@@ -316,24 +316,26 @@ impl std::fmt::Debug for ObjectPool {
 }
 
 impl ObjectPool {
+    fn from_parts(root: PathBuf, packs: PackStore) -> Self {
+        let git_packs = Arc::new(GitPackSet::new_with(root.join("git").join("pack"), GitHashAlgo::Sha1));
+        let git_sha256_packs = Arc::new(GitPackSet::new_with(root.join("git-sha256").join("pack"), GitHashAlgo::Sha256));
+        Self { root, packs: Arc::new(packs), git_packs, git_sha256_packs, fetcher: None }
+    }
+
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(root.join("blobs"))?;
         fs::create_dir_all(root.join("git"))?;
         fs::create_dir_all(root.join("tmp"))?;
-        let packs = Arc::new(PackStore::open(root.join("packs"), root.join("tmp"))?);
-        let git_packs = Arc::new(GitPackSet::new_with(root.join("git").join("pack"), GitHashAlgo::Sha1));
-        let git_sha256_packs = Arc::new(GitPackSet::new_with(root.join("git-sha256").join("pack"), GitHashAlgo::Sha256));
-        Ok(Self { root, packs, git_packs, git_sha256_packs, fetcher: None })
+        let packs = PackStore::open(root.join("packs"), root.join("tmp"))?;
+        Ok(Self::from_parts(root, packs))
     }
 
     /// Open an existing object pool strictly read-only without creating directories.
     pub fn open_readonly(root: impl AsRef<Path>) -> Self {
         let root = root.as_ref().to_path_buf();
-        let packs = Arc::new(PackStore::open_readonly(root.join("packs"), root.join("tmp")));
-        let git_packs = Arc::new(GitPackSet::new_with(root.join("git").join("pack"), GitHashAlgo::Sha1));
-        let git_sha256_packs = Arc::new(GitPackSet::new_with(root.join("git-sha256").join("pack"), GitHashAlgo::Sha256));
-        Self { root, packs, git_packs, git_sha256_packs, fetcher: None }
+        let packs = PackStore::open_readonly(root.join("packs"), root.join("tmp"));
+        Self::from_parts(root, packs)
     }
 
     /// Follow a chain of `GitObjKind::Tag` objects starting at `start`, returning all visited tag
@@ -2633,7 +2635,7 @@ mod git_pack_gc_tests {
     #[test]
     fn put_git_raw_refreshes_old_pack() {
         check_pack_reuse(|pool, oid, kind, body| {
-            pool.put_git_raw(&oid, &crate::encode_loose_git(kind, body).unwrap().1).unwrap()
+            pool.put_git_raw(&oid, &crate::encode_loose_git_with(GitHashAlgo::Sha1, kind, body).unwrap().1).unwrap()
         });
     }
 

@@ -5908,8 +5908,12 @@ mod tests {
         let c2 = commit_layer(&srv_repo, "main", "c2", Some("main"));
         let tree_oid = GitOid::from_hex(&c2[0].tree_id).unwrap();
         let (_, tree_raw) = srv_repo.pool.get_git_object(&tree_oid).unwrap();
-        let blob_oid =
-            layr_objects::decode_git_tree(&tree_raw).unwrap().into_iter().find(|e| e.name == "missing.txt").unwrap().oid;
+        let blob_oid = layr_objects::decode_git_tree_with(layr_objects::GitHashAlgo::Sha1, &tree_raw)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "missing.txt")
+            .unwrap()
+            .oid;
         let blob_path = srv_repo.pool.git_path(&blob_oid);
         let saved_blob = fs::read(&blob_path).unwrap();
         fs::remove_file(&blob_path).unwrap();

@@ -84,6 +84,20 @@ pub struct RemotePolicyConfig {
     pub sync: SyncMode,
 }
 
+impl Default for RemotePolicyConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            priority: default_priority(),
+            caches: CacheSyncPolicy::default(),
+            layers: default_layers(),
+            peer_id: None,
+            auth_token: None,
+            sync: SyncMode::default(),
+        }
+    }
+}
+
 fn default_priority() -> u32 {
     50
 }
@@ -359,17 +373,17 @@ pub fn verify_peer_signature(pub_sign_b64: &str, msg: &[u8], sig_b64: &str) -> R
     Ok(vk.verify(msg, &sig).is_ok())
 }
 
+/// Explicit Layr home override from `$LAYR_HOME` or `$LAYR2_HOME`, if non-empty.
+pub fn layr_home_env() -> Option<PathBuf> {
+    ["LAYR_HOME", "LAYR2_HOME"]
+        .into_iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+        .map(PathBuf::from)
+}
+
 /// Resolve Layr home directory (`$LAYR_HOME`, `$LAYR2_HOME`, or `~/.layr`).
 pub fn layr_home() -> PathBuf {
-    for var in ["LAYR_HOME", "LAYR2_HOME"] {
-        if let Ok(v) = std::env::var(var)
-            && !v.trim().is_empty()
-        {
-            return PathBuf::from(v);
-        }
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(home).join(".layr")
+    layr_home_env().unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string())).join(".layr"))
 }
 
 impl GlobalConfig {

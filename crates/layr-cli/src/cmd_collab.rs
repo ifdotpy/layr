@@ -198,10 +198,6 @@ pub fn print_bisect(ctx: &CliCtx, res: &BisectResult) -> Result<()> {
     })
 }
 
-pub fn cmd_bisect(ctx: &CliCtx, good: String, bad: String, on_peer: Option<String>, command: Vec<String>) -> Result<()> {
-    print_bisect(ctx, &execute_bisect(ctx, &good, &bad, on_peer, command)?)
-}
-
 pub fn cmd_change_open(
     ctx: &CliCtx,
     rev: String,
@@ -269,10 +265,6 @@ pub fn cmd_queue_add(ctx: &CliCtx, change_id: String, expect: Option<String>) ->
     ctx.check_rev_in_active_line(&repo, expect.as_deref())?;
     let ch = queue_change_with_expect(&repo, &change_id, expect.as_deref())?;
     ctx.emit_or(&ch, || println!("Queued change {} -> {}", ch.id, ch.target_ref))
-}
-
-pub fn cmd_queue_list(ctx: &CliCtx) -> Result<()> {
-    cmd_change_list(ctx, Some("queued".into()))
 }
 
 pub(crate) fn run_queue_drain(
@@ -485,7 +477,7 @@ pub fn cmd_cache_save(
     let (mut results, mut skipped, mut missing, mut checks) = (vec![], vec![], vec![], InstallChecks::default());
     for (cname, decl) in rcfg.caches.iter().filter(|(c, _)| name.as_ref().is_none_or(|n| n == *c)) {
         let dir = CacheManager::declared_dir(&repo, &root, scope.as_deref(), cname, decl)?;
-        if !dir.try_exists()? {
+        if layr_cache::dir_missing_or_empty(&dir)? {
             missing.push((cname.as_str(), decl.path.as_str()));
             continue;
         }
@@ -590,7 +582,11 @@ pub fn cmd_cache_save(
             println!("No [caches.*] entries declared in layr.toml (.layrattributes `regenerable` only excludes paths from snapshots).\nAdd e.g.:\n  [caches.cargo]\n  path = \"target\"\n  adapter = \"cargo\"");
         } else if !missing.is_empty() {
             let names: Vec<_> = missing.iter().map(|(c, p)| format!("{c} ({p})")).collect();
-            println!("Declared cache directories do not exist on disk in '{}': {}.", root.display(), names.join(", "));
+            println!(
+                "Declared cache directories do not exist on disk or are empty in '{}': {}.",
+                root.display(),
+                names.join(", ")
+            );
         }
     })?;
     Ok(if results.is_empty() { 1 } else { 0 })

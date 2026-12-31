@@ -11,7 +11,7 @@ use crate::protocol::block_on_net;
 use crate::remote::{cloud_base_url, peer_base_url};
 use crate::util::project_db_path;
 use anyhow::{Context, Result, bail};
-use layr_core::{CacheSyncPolicy, GlobalConfig, LayerVisibility, PeerRecord, RemotePolicyConfig, Repo, SyncMode, now_unix};
+use layr_core::{CacheSyncPolicy, GlobalConfig, LayerVisibility, PeerRecord, RemotePolicyConfig, Repo, now_unix};
 use layr_objects::{WrappedLayerKey, unwrap_layer_key};
 use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
@@ -444,8 +444,7 @@ pub async fn pair_with_peer_async(
         caches: CacheSyncPolicy::Auto,
         layers: layers_allowed.into_iter().collect(),
         peer_id: Some(pair_resp.peer_id.clone()),
-        auth_token: None,
-        sync: SyncMode::Manual,
+        ..Default::default()
     };
     cfg.remotes.insert(remote_name.clone(), remote_policy.clone());
     cfg.save(home)?;

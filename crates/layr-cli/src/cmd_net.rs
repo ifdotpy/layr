@@ -22,7 +22,7 @@ use layr_net::{
 };
 use layr_objects::{GitOid, ObjectPool};
 use layr_run::build_remote_run_handler;
-use serde_json::{Value, from_str, json, to_string, to_value};
+use serde_json::{Value, from_str, json, to_value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::fs;
@@ -330,14 +330,7 @@ pub fn cmd_peer_admin_status(ctx: &CliCtx, peer_url: String) -> Result<()> {
         for p in &rep.projects {
             println!("  {}: {:.1} MiB ({} cache groups)", p.project, mib(p.total_cache_bytes), p.caches.len());
             for c in &p.caches {
-                println!(
-                    "    {} [{} / {}]: {} entries ({:.1} MiB)",
-                    c.cache_name,
-                    c.format,
-                    c.toolchain,
-                    c.entries,
-                    mib(c.bytes)
-                );
+                crate::cmd_cache_vol::print_cache_group("    ", &c.cache_name, &c.format, &c.toolchain, c.entries, c.bytes);
             }
         }
         if let Some(ref gc) = rep.last_gc {
@@ -591,9 +584,8 @@ pub fn cmd_remote_add(ctx: &CliCtx, args: RemoteAddArgs) -> Result<()> {
         priority,
         layers: final_layers,
         caches: policy,
-        peer_id: None,
-        auth_token: None,
         sync: sync_mode,
+        ..Default::default()
     };
     let (scope, project) = edit_remotes(ctx, local, |remotes| {
         remotes.insert(name.clone(), remote_cfg);
@@ -1000,34 +992,18 @@ pub fn cmd_clone(ctx: &CliCtx, source: String, project: String, lazy: bool, remo
         let default_layers = vec![if parsed_transport.is_some_and(|t| t.is_git()) { MAIN_LAYER } else { "*" }.into()];
         rcfg.remotes.insert(
             rname.clone(),
-            RemotePolicyConfig {
-                url: url.to_string(),
-                priority,
-                caches: CacheSyncPolicy::OnDemand,
-                layers: default_layers,
-                peer_id: None,
-                auth_token: None,
-                sync: SyncMode::Manual,
-            },
+            RemotePolicyConfig { url: url.to_string(), priority, layers: default_layers, ..Default::default() },
         );
         repo.save_repo_config(&rcfg)?;
+        repo.sync_all_line_git_remotes()?;
     }
     let mut rep = sync_pull(&repo, &rname, None)?;
     if let Some(mut line) = repo.get_line(MAIN_LAYER)? {
         let updates = collect_ff_layer_updates(&repo, &line, false, ctx.json)?;
         if !updates.is_empty() {
-            for (lname, oid) in updates {
-                line.layer_heads.insert(lname, oid);
-            }
-            repo.db.write(|tx| {
-                tx.execute(
-                    "UPDATE lines SET layer_heads_json = ?1 WHERE name = ?2",
-                    rusqlite::params![to_string(&line.layer_heads)?, MAIN_LAYER],
-                )?;
-                Ok(())
-            })?;
-            repo.materialize_line_layers(&line)?;
-            repo.refresh_line_git(MAIN_LAYER)?;
+            let _ws_lock = repo.lock_line_workspace(MAIN_LAYER)?;
+            line.layer_heads.extend(updates);
+            repo.advance_clean_line_unlocked(&line, &BTreeMap::new(), true)?;
         }
     }
     pull_git_layers_into(&repo, MAIN_LAYER, &mut rep)?;

@@ -3,17 +3,17 @@
 //! Replaces multi-step CI glue (`new` + `snap` + `remote add` + `push` + `fork --pod-id` +
 //! `node unmount` + lockfile markers + size guards) with a single tool-agnostic volume lifecycle.
 
-use crate::cmd_node::{image_baseline, record_image_entry};
+use crate::cmd_node::build_and_record_image;
 use crate::context::{CliCtx, GIB, gib, mib};
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use layr_cache::{CacheEntryRecord, CacheManager, PlatformKey};
+use layr_cache::{CacheEntryRecord, PlatformKey};
 use layr_core::db::{CACHE_FORMAT_EROFS, CACHE_FORMAT_EXT4};
-use layr_core::{CacheSyncPolicy, RemotePolicyConfig, Repo, SyncMode, now_unix, short_oid};
+use layr_core::{CacheSyncPolicy, RemotePolicyConfig, Repo, now_unix, short_oid};
 use layr_net::{PushOptions, resolve_peer_client_url, sync_push_with_options};
 use layr_node::{
-    DEFAULT_CACHE_CHUNK_SIZE, DEFAULT_IMAGE_CHUNK_SIZE, DEFAULT_NODE_SOCKET, LeaseQueryRequest, MountRequest, NodeHealthResponse,
-    build_erofs_tree_to_pool, build_raw_ext4_tree_to_pool, node_health, node_lease_info, node_leases, node_mount, node_unmount,
+    DEFAULT_NODE_SOCKET, LeaseQueryRequest, MountRequest, NodeHealthResponse, node_health, node_lease_info, node_leases,
+    node_mount, node_unmount,
 };
 use layr_objects::ObjectId;
 use serde_json::json;
@@ -132,26 +132,6 @@ pub(crate) fn check_by_name_mount(tree_id: Option<&str>, health: &NodeHealthResp
     Ok(())
 }
 
-fn dir_or_file_size(path: &Path) -> Result<u64> {
-    let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
-    if meta.is_file() {
-        return Ok(meta.len());
-    }
-    let (mut total, mut stack) = (0u64, vec![path.to_path_buf()]);
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let p = entry.path();
-            let Ok(m) = fs::symlink_metadata(&p) else { continue };
-            if m.is_dir() {
-                stack.push(p);
-            } else if m.is_file() {
-                total = total.saturating_add(m.len());
-            }
-        }
-    }
-    Ok(total)
-}
-
 fn peer_is_healthy(home: &Path, peer_url: &str) -> bool {
     let Ok(client) = resolve_peer_client_url(home, peer_url) else { return false };
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return false };
@@ -188,36 +168,24 @@ pub(crate) fn git_ancestors(workspace: &Path) -> (Vec<String>, Option<String>) {
     (ancestors, head)
 }
 
-pub(crate) fn attach_symlink(src: &Path, dst: &Path) -> Result<()> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if let Ok(meta) = fs::symlink_metadata(dst) {
-        if meta.is_dir() {
-            fs::remove_dir_all(dst)?;
-        } else {
-            fs::remove_file(dst)?;
-        }
-    }
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(src, dst)?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    bail!("symlinking {} -> {} is only supported on Unix", dst.display(), src.display())
+pub(crate) fn mount_workspace_context(workspace: Option<&Path>) -> Result<(Option<PathBuf>, Vec<String>, Option<String>)> {
+    let canon_ws = workspace.filter(|w| w.is_dir()).map(fs::canonicalize).transpose()?;
+    let (ancestors, head_oid) = canon_ws.as_deref().map(git_ancestors).unwrap_or_default();
+    Ok((canon_ws, ancestors, head_oid))
 }
 
-pub(crate) fn sync_mounted_cache_mtimes(
-    ws: &Path,
-    rel_target: &str,
-    head_oid: Option<&str>,
-    rep: &layr_node::MountResponse,
-    skip_git_mtime_sync: bool,
+pub(crate) fn mount_and_attach_volume(
     socket: &Path,
-    pod_id: &str,
-) -> Result<()> {
-    if !skip_git_mtime_sync
+    req: &MountRequest,
+    canon_ws: Option<&Path>,
+    head_oid: Option<&str>,
+    rel_target: &str,
+    into: Option<&Path>,
+    skip_git_mtime_sync: bool,
+) -> Result<layr_node::MountResponse> {
+    let rep = node_mount(socket, req)?;
+    if let Some(ws) = canon_ws
+        && !skip_git_mtime_sync
         && rep.baseline_mtime > 0
         && let (Some(head), Some(warm)) = (head_oid, rep.commit_oid.as_deref())
         && let Err(e) = layr_cache::sync_workspace_source_mtimes_from_git(
@@ -243,10 +211,22 @@ pub(crate) fn sync_mounted_cache_mtimes(
             },
         )
     {
-        let _ = node_unmount(socket, pod_id);
+        let _ = node_unmount(socket, &req.pod_id);
         return Err(e);
     }
-    Ok(())
+    if let Some(dst) = into {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(dst) {
+            if meta.is_dir() { fs::remove_dir_all(dst)? } else { fs::remove_file(dst)? }
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&rep.merged_path, dst)?;
+        #[cfg(not(unix))]
+        bail!("symlinking {} -> {} is only supported on Unix", dst.display(), rep.merged_path);
+    }
+    Ok(rep)
 }
 
 pub fn cmd_cache_mount(ctx: &CliCtx, args: CacheMountArgs) -> Result<()> {
@@ -280,8 +260,7 @@ pub fn cmd_cache_mount(ctx: &CliCtx, args: CacheMountArgs) -> Result<()> {
     };
     check_by_name_mount(args.tree_id.as_deref(), &health)?;
 
-    let canon_ws = args.workspace.as_ref().filter(|w| w.is_dir()).map(fs::canonicalize).transpose()?;
-    let (ancestors, head_oid) = canon_ws.as_deref().map(git_ancestors).unwrap_or_default();
+    let (canon_ws, ancestors, head_oid) = mount_workspace_context(args.workspace.as_deref())?;
     let key = args.key_file.as_deref().map(hash_file_blake3).transpose()?;
     let project = ctx.project_or(canon_ws.as_deref(), &args.name);
 
@@ -302,33 +281,23 @@ pub fn cmd_cache_mount(ctx: &CliCtx, args: CacheMountArgs) -> Result<()> {
         ..Default::default()
     };
 
-    let rep = match node_mount(&args.socket, &req) {
+    let rel_target = canon_ws
+        .as_deref()
+        .and_then(|ws| args.into.as_deref().map(|p| p.strip_prefix(ws).unwrap_or(p).to_string_lossy().into_owned()))
+        .unwrap_or_else(|| args.name.clone());
+    let rep = match mount_and_attach_volume(
+        &args.socket,
+        &req,
+        canon_ws.as_deref(),
+        head_oid.as_deref(),
+        &rel_target,
+        args.into.as_deref(),
+        args.skip_git_mtime_sync,
+    ) {
         Ok(rep) => rep,
         Err(e) if args.if_available => return emit_miss(&format!("{e:#}")),
         Err(e) => return Err(e),
     };
-
-    if let Some(ref ws) = canon_ws {
-        let rel_target = args
-            .into
-            .as_deref()
-            .and_then(|p| p.strip_prefix(ws).ok().or(Some(p)))
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| args.name.clone());
-        sync_mounted_cache_mtimes(
-            ws,
-            &rel_target,
-            head_oid.as_deref(),
-            &rep,
-            args.skip_git_mtime_sync,
-            &args.socket,
-            &req.pod_id,
-        )?;
-    }
-
-    if let Some(ref into) = args.into {
-        attach_symlink(Path::new(&rep.merged_path), into)?;
-    }
 
     ctx.emit_or(
         &json!({
@@ -363,11 +332,7 @@ pub fn cmd_cache_publish(ctx: &CliCtx, args: CachePublishArgs) -> Result<()> {
     // Resolve `--from`, following active node overlay leases safely.
     let src_path = if args.from.is_symlink() {
         let target = fs::canonicalize(&args.from).with_context(|| format!("resolve symlink {}", args.from.display()))?;
-        if has_node_lease(&args.socket, &target)
-            || CacheManager::is_node_overlay_mount(&target)
-            || target.is_dir()
-            || target.is_file()
-        {
+        if target.is_dir() || target.is_file() {
             target
         } else {
             bail!("publish source {} is not a readable directory or file", args.from.display());
@@ -422,7 +387,8 @@ pub fn cmd_cache_publish(ctx: &CliCtx, args: CachePublishArgs) -> Result<()> {
     }
 
     if args.max_size_gb > 0 {
-        let actual = dir_or_file_size(&src_path)?;
+        let meta = fs::metadata(&src_path).with_context(|| format!("stat {}", src_path.display()))?;
+        let actual = if meta.is_file() { meta.len() } else { layr_cache::dir_disk_usage(&src_path) };
         if actual > args.max_size_gb.saturating_mul(GIB) {
             bail!(
                 "refusing to publish '{}': source {} is {:.2} GiB (exceeds --max-size-gb {})",
@@ -435,30 +401,16 @@ pub fn cmd_cache_publish(ctx: &CliCtx, args: CachePublishArgs) -> Result<()> {
     }
 
     let repo = Repo::open(&ctx.home, &project).or_else(|_| Repo::init(&ctx.home, &project))?;
-    let baseline = image_baseline();
-    let rep = if fmt == CACHE_FORMAT_EXT4 {
-        build_raw_ext4_tree_to_pool(&src_path, baseline, DEFAULT_IMAGE_CHUNK_SIZE, &repo.pool)?
-    } else {
-        let origin_root = canon_ws.as_ref().map(|w| w.to_string_lossy().into_owned());
-        build_erofs_tree_to_pool(&src_path, baseline, 1001, 1001, DEFAULT_CACHE_CHUNK_SIZE, origin_root, &repo.pool)?
-    };
+    let origin_root = canon_ws.as_ref().map(|w| w.to_string_lossy().into_owned());
+    let (rep, _) = build_and_record_image(&repo, &commit_oid, &args.name, &src_path, plat, &fmt, origin_root, None)?;
     let (tree_id, total_bytes, chunk_count) = (rep.tree_id, rep.manifest.total_bytes, rep.chunk_count);
-    record_image_entry(&repo, &commit_oid, &args.name, plat, &fmt, baseline, &rep)?;
 
     let mut pushed = false;
     if let Some(ref peer_url) = args.peer {
         let mut rcfg = repo.load_repo_config()?;
         rcfg.remotes.insert(
             "peer".into(),
-            RemotePolicyConfig {
-                url: peer_url.clone(),
-                priority: 10,
-                sync: SyncMode::Manual,
-                layers: vec!["main".into()],
-                caches: CacheSyncPolicy::Auto,
-                peer_id: None,
-                auth_token: None,
-            },
+            RemotePolicyConfig { url: peer_url.clone(), priority: 10, caches: CacheSyncPolicy::Auto, ..Default::default() },
         );
         repo.save_repo_config(&rcfg)?;
 
@@ -508,6 +460,10 @@ pub fn cmd_cache_publish(ctx: &CliCtx, args: CachePublishArgs) -> Result<()> {
     )
 }
 
+pub(crate) fn print_cache_group(indent: &str, name: &str, fmt: &str, tc: &str, entries: usize, bytes: u64) {
+    println!("{indent}{name} [{fmt} / {tc}]: {entries} entries ({:.1} MiB)", mib(bytes));
+}
+
 pub fn cmd_cache_status(ctx: &CliCtx, peer: Option<String>, socket: PathBuf) -> Result<()> {
     let has_sock = socket.exists();
     let node_health_val = has_sock.then(|| node_health(&socket).ok()).flatten();
@@ -515,15 +471,25 @@ pub fn cmd_cache_status(ctx: &CliCtx, peer: Option<String>, socket: PathBuf) -> 
     let peer_status = peer.as_deref().map(|url| resolve_peer_client_url(&ctx.home, url)?.admin_status_blocking()).transpose()?;
     let local_groups = ctx.open_repo().ok().and_then(|r| r.db.cache_entries_summary().ok()).unwrap_or_default();
     let local_entries: usize = local_groups.iter().map(|g| g.3).sum();
+    let local_caches: Vec<_> = local_groups
+        .iter()
+        .map(|(name, fmt, tc, entries, bytes)| {
+            json!({ "cache": name, "format": fmt, "toolchain": tc, "entries": entries, "bytes": bytes })
+        })
+        .collect();
     ctx.emit_or(
         &json!({
             "local_entries": local_entries,
+            "local_caches": local_caches,
             "node_health": node_health_val,
             "active_leases": leases,
             "peer": peer_status,
         }),
         || {
             println!("Local cache entries: {local_entries}");
+            for (name, fmt, tc, entries, bytes) in &local_groups {
+                print_cache_group("  ", name, fmt, tc, *entries, *bytes);
+            }
             if let Some(ref nh) = node_health_val {
                 println!(
                     "Node daemon v{} ({}): ro_trees={} ro_leases={} pod_mounts={} nvme_pool={:.1} MiB",

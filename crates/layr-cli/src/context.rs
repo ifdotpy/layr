@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use layr_core::{GlobalConfig, LineRecord, MAIN_LAYER, ProjectDb, Repo, layr_home};
+use layr_core::{GlobalConfig, LineRecord, MAIN_LAYER, ProjectDb, Repo, layr_home, layr_home_env};
 use serde::Serialize;
 use std::env;
 use std::fs;
@@ -66,13 +66,23 @@ impl CliCtx {
         Self::resolve_at(home_flag, project_flag, line_flag, json, cwd)
     }
 
-    fn discover_from_cwd(&mut self) {
-        let found = ((self.project.is_none() || self.line.is_none())
+    fn discover_from_cwd(&mut self, allow_infer: bool) {
+        let mut found = (self.project.is_none() || self.line.is_none())
             .then(|| detect_from_cwd(&self.home, &self.cwd))
             .flatten()
-            .filter(|(p, _)| self.project.as_ref().is_none_or(|cur| cur == p)))
-        .or_else(|| self.project.is_none().then(|| detect_from_marker(&self.cwd)).flatten());
-        if let Some((project, line)) = found {
+            .filter(|(p, _)| self.project.as_ref().is_none_or(|cur| cur == p));
+        if found.is_none()
+            && allow_infer
+            && !self
+                .explicit_project
+                .as_deref()
+                .is_some_and(|p| ProjectDb::is_layr_project_db(&self.home.join("projects").join(p).join("meta.sqlite")))
+            && let Some((home, proj, line)) = infer_home_from_cwd(&self.home, &self.cwd, self.explicit_project.as_deref())
+        {
+            self.home = home;
+            found = Some((proj, line));
+        }
+        if let Some((project, line)) = found.or_else(|| self.project.is_none().then(|| detect_from_marker(&self.cwd)).flatten()) {
             self.project = Some(project);
             if self.line.is_none() {
                 self.line = line;
@@ -87,8 +97,9 @@ impl CliCtx {
         json: bool,
         cwd: PathBuf,
     ) -> Result<Self> {
+        let allow_infer = home_flag.is_none() && layr_home_env().is_none();
         let mut ctx = Self::explicit(home_flag, project_flag, line_flag, json, cwd)?;
-        ctx.discover_from_cwd();
+        ctx.discover_from_cwd(allow_infer);
         Ok(ctx)
     }
 
@@ -116,7 +127,7 @@ impl CliCtx {
             }
             // Explicit `cwd` must discover project & line solely from `resolved`, never from server `-l` or `LAYR_PROJECT`/`LAYR_LINE`.
             let mut ctx = Self { home: self.home.clone(), json, cwd: resolved, ..Default::default() };
-            ctx.discover_from_cwd();
+            ctx.discover_from_cwd(false);
             return Ok(ctx);
         }
         Self::resolve_at(
@@ -384,6 +395,61 @@ fn detect_from_cwd(home: &Path, cwd: &Path) -> Option<(String, Option<String>)> 
     None
 }
 
+fn owned_by_euid(path: &Path, regular: bool) -> bool {
+    fs::symlink_metadata(path).ok().is_some_and(|m| {
+        #[cfg(unix)]
+        let uid_ok = {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: `geteuid` has no preconditions and cannot fail.
+            m.uid() == unsafe { libc::geteuid() }
+        };
+        #[cfg(not(unix))]
+        let uid_ok = true;
+        uid_ok && (!regular || m.is_file())
+    })
+}
+
+/// Infer a non-default `LAYR_HOME` from `cwd` when neither `--home` nor `$LAYR_HOME` was given.
+/// Matches `<H>/projects/<P>/...` only when `<H>` lies outside `default_home` (and its lines),
+/// `<H>`, `config.toml`, and `meta.sqlite` are owned by the current user (not symlinks), no
+/// strict ancestor of `<H>` is a Git checkout or Layr project DB, and `detect_from_cwd` confirms.
+fn infer_home_from_cwd(
+    default_home: &Path,
+    cwd: &Path,
+    explicit_project: Option<&str>,
+) -> Option<(PathBuf, String, Option<String>)> {
+    let canon_cwd = canon_or(cwd);
+    if canon_cwd.starts_with(canon_or(default_home))
+        || best_line(default_home, &candidate_names(default_home, &canon_cwd), &canon_cwd).is_some()
+    {
+        return None;
+    }
+    let is_git_checkout = |a: &Path| {
+        let g = a.join(".git");
+        g.symlink_metadata().is_ok_and(|m| !m.is_dir() || g.join("HEAD").symlink_metadata().is_ok())
+    };
+    for p_dir in canon_cwd.ancestors() {
+        let Some(projects_dir) = p_dir.parent().filter(|p| p.file_name().is_some_and(|n| n == "projects")) else { continue };
+        let Some(h_dir) = projects_dir.parent() else { continue };
+        let (cfg, meta) = (h_dir.join("config.toml"), p_dir.join("meta.sqlite"));
+        if !h_dir.join("objects").is_dir()
+            || !ProjectDb::is_layr_project_db(&meta)
+            || ![(h_dir, false), (projects_dir, false), (p_dir, false), (&cfg, true), (&meta, true)]
+                .into_iter()
+                .all(|(p, r)| owned_by_euid(p, r))
+            || h_dir.ancestors().skip(1).any(|a| is_git_checkout(a) || ProjectDb::is_layr_project_db(&a.join("meta.sqlite")))
+        {
+            continue;
+        }
+        if let Some((proj, line)) = detect_from_cwd(h_dir, cwd)
+            && explicit_project.is_none_or(|p| p == proj)
+        {
+            return Some((h_dir.to_path_buf(), proj, line));
+        }
+    }
+    None
+}
+
 fn detect_from_marker(cwd: &Path) -> Option<(String, Option<String>)> {
     cwd.ancestors().find_map(|dir| {
         let raw = fs::read_to_string(dir.join(".layr-project")).ok()?;
@@ -531,6 +597,86 @@ mod tests {
         assert_eq!(ctx_moved.line.as_deref(), Some("main"));
         let ctx_stale_old = CliCtx::resolve_at(Some(new_home), None, None, false, old_main).unwrap();
         assert!(ctx_stale_old.project.is_none(), "recreated pre-relocation path must not match relocated project");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn infer_home_from_cwd_detects_custom_home_and_enforces_boundaries() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let base = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("layr-ctx-infer-{}-{nanos}", std::process::id()));
+        let default_home = base.join("default_home");
+        let host = Repo::init(&default_home, "host").unwrap();
+
+        // 1. Legitimate custom home `<H>/projects/attar/lines/main/sub` (and symlinked path).
+        let custom_home = base.join("custom_home");
+        let attar = Repo::init(&custom_home, "attar").unwrap();
+        let sub = attar.project_dir.join("lines/main/src");
+        fs::create_dir_all(&sub).unwrap();
+        let want = Some((custom_home.clone(), "attar".to_owned(), Some("main".to_owned())));
+        assert_eq!(infer_home_from_cwd(&default_home, &sub, None), want);
+        assert_eq!(infer_home_from_cwd(&default_home, &sub, Some("attar")), want);
+        assert_eq!(infer_home_from_cwd(&default_home, &sub, Some("other")), None);
+        #[cfg(unix)]
+        {
+            let link = base.join("custom_link");
+            std::os::unix::fs::symlink(&custom_home, &link).unwrap();
+            assert_eq!(infer_home_from_cwd(&default_home, &link.join("projects/attar/lines/main/src"), None), want);
+        }
+        // Internal project subdirs like `git/` or `common.git/` must NOT infer.
+        let internal_git = attar.project_dir.join("git/main");
+        fs::create_dir_all(&internal_git).unwrap();
+        assert_eq!(infer_home_from_cwd(&default_home, &internal_git, None), None);
+        assert_eq!(infer_home_from_cwd(&default_home, &attar.project_dir.join("common.git"), None), None);
+
+        // 2. Fake home nested inside default home is refused.
+        let nested_in_default = host.project_dir.join("lines/main/fake-home");
+        let evil1 = Repo::init(&nested_in_default, "evil1").unwrap();
+        assert_eq!(infer_home_from_cwd(&default_home, &evil1.project_dir.join("lines/main"), None), None);
+
+        // 3. Fake home nested inside an `--attach` line of default home is refused.
+        let attached = base.join("attached_ws");
+        fs::create_dir_all(&attached).unwrap();
+        host.line_new("att", None, Some(&attached)).unwrap();
+        let nested_in_att = attached.join("fake-home");
+        let evil2 = Repo::init(&nested_in_att, "evil2").unwrap();
+        assert_eq!(infer_home_from_cwd(&default_home, &evil2.project_dir.join("lines/main"), None), None);
+
+        // 4. Fake home inside an untrusted Git checkout (`.git/HEAD` or `.git` file) is refused,
+        //    while a stray empty `.git/` directory on an ancestor volume mount does not block a real home.
+        let git_checkout = base.join("untrusted_git");
+        fs::create_dir_all(git_checkout.join(".git")).unwrap();
+        fs::write(git_checkout.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let evil3 = Repo::init(git_checkout.join("fake-home"), "evil3").unwrap();
+        assert_eq!(infer_home_from_cwd(&default_home, &evil3.project_dir.join("lines/main"), None), None);
+        let git_wt = base.join("untrusted_git_wt");
+        fs::create_dir_all(&git_wt).unwrap();
+        fs::write(git_wt.join(".git"), "gitdir: /tmp/somewhere\n").unwrap();
+        let evil3b = Repo::init(git_wt.join("fake-home"), "evil3b").unwrap();
+        assert_eq!(infer_home_from_cwd(&default_home, &evil3b.project_dir.join("lines/main"), None), None);
+        let mount_root = base.join("mount_with_empty_dot_git");
+        fs::create_dir_all(mount_root.join(".git")).unwrap();
+        let valid_under_mount = mount_root.join("layr-home");
+        let valid_proj = Repo::init(&valid_under_mount, "valid").unwrap();
+        assert_eq!(
+            infer_home_from_cwd(&default_home, &valid_proj.project_dir.join("lines/main"), None),
+            Some((valid_under_mount, "valid".to_owned(), Some("main".to_owned())))
+        );
+
+        // 5. Fake home missing `objects/` or with symlinked `config.toml` / `meta.sqlite` is refused.
+        let no_objs = base.join("no_objs_home");
+        let evil4 = Repo::init(&no_objs, "evil4").unwrap();
+        fs::remove_dir_all(no_objs.join("objects")).unwrap();
+        assert_eq!(infer_home_from_cwd(&default_home, &evil4.project_dir.join("lines/main"), None), None);
+        #[cfg(unix)]
+        {
+            let sym_cfg_home = base.join("sym_cfg_home");
+            let evil5 = Repo::init(&sym_cfg_home, "evil5").unwrap();
+            let real_cfg = base.join("real_cfg.toml");
+            fs::rename(sym_cfg_home.join("config.toml"), &real_cfg).unwrap();
+            std::os::unix::fs::symlink(&real_cfg, sym_cfg_home.join("config.toml")).unwrap();
+            assert_eq!(infer_home_from_cwd(&default_home, &evil5.project_dir.join("lines/main"), None), None);
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

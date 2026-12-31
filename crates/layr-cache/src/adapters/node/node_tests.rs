@@ -1388,3 +1388,43 @@ fn legacy_npm_and_pnpm_self_verified_without_lockfile_hash() {
         "hashless Bun cache must fail closed even on unchanged lockfile"
     );
 }
+
+#[test]
+fn empty_install_dir_is_refused_by_admission_and_dir_helper() {
+    let dir = TempDirGuard::new("empty-install-admit");
+    let repo = Repo::init(dir.0.join("home"), "app").unwrap();
+    let ws = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+    fs::write(ws.join("package.json"), r#"{"name":"app","version":"1.0.0"}"#).unwrap();
+    fs::write(ws.join("package-lock.json"), r#"{"lockfileVersion":3,"packages":{"":{"name":"app"}}}"#).unwrap();
+    let head = repo.commit("main", CommitOptions { message: "init".into(), ..Default::default() }).unwrap()[0].oid.clone();
+
+    let nm = ws.join("node_modules");
+    assert!(crate::dir_missing_or_empty(&nm).unwrap(), "missing dir is missing_or_empty");
+    fs::create_dir_all(nm.join(".bin")).unwrap();
+    assert!(crate::dir_missing_or_empty(&nm).unwrap(), "dir with only empty subdir is empty");
+    CacheOriginMeta::default().save(&nm).unwrap();
+    assert!(crate::dir_missing_or_empty(&nm).unwrap(), "dir with only sidecar meta is empty");
+
+    let plat = PlatformKey::for_workspace("npm", &ws);
+    let out = CacheManager::stage_cache(
+        &repo,
+        &head,
+        "node",
+        &nm,
+        "npm",
+        &plat,
+        Some(&ws),
+        Some(Path::new("node_modules")),
+        None,
+        None,
+        &mut InstallChecks::default(),
+    )
+    .unwrap();
+    assert!(
+        matches!(&out, SaveOutcome::Skipped(s) if s.reason == crate::SkipReason::Unknown && s.detail.as_deref().is_some_and(|d| d.contains("empty"))),
+        "empty install dir must be skipped by admission, got: {out:?}"
+    );
+
+    fs::write(nm.join("real.txt"), b"ok").unwrap();
+    assert!(!crate::dir_missing_or_empty(&nm).unwrap(), "dir with a file is non-empty");
+}

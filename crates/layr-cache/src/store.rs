@@ -633,6 +633,12 @@ pub(crate) fn graph_is_empty(dir: &Path) -> Result<bool> {
     walk(dir, true).with_context(|| format!("read {}", dir.display()))
 }
 
+/// True when `dir` does not exist on disk or is a provably empty cache directory.
+/// Unreadable subtrees return `Ok(false)` so admission can report a structured skip instead of aborting.
+pub fn dir_missing_or_empty(dir: &Path) -> Result<bool> {
+    Ok(!dir.try_exists()? || (dir.is_dir() && graph_is_empty(dir).unwrap_or(false)))
+}
+
 /// Exact oldest comparison time across outputs in `dir`: every file, symlink (own + target), and
 /// `.ninja_log` entry, excluding the root sidecar and adapter-defined root sentinels (`skip`).
 /// `Ok(None)` means the graph has no comparison outputs.
@@ -711,6 +717,9 @@ impl CacheManager {
             return Ok(Admission::Publish(None, BTreeMap::new()));
         }
         if evidence == Evidence::Install {
+            if graph_is_empty(dir).unwrap_or(false) {
+                return skip(SkipReason::Unknown, "cache directory is empty");
+            }
             if let Some(o) = origin {
                 if o.check_path(rel).is_err() {
                     return skip(SkipReason::Changed, "saved install path differs from current declaration");

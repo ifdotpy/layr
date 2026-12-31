@@ -805,6 +805,7 @@ enum CacheCmd {
         socket: PathBuf,
     },
     /// Show local, node-lease, and optional remote peer cache status
+    #[command(alias = "list", alias = "ls")]
     Status {
         #[arg(long, alias = "remote")]
         peer: Option<String>,
@@ -1248,7 +1249,10 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
         _ => {}
     }
     let resolve = match cli.cmd {
-        Cmd::Daemon { sub: DaemonCmd::Status { .. } } | Cmd::Sys { sub: SysCmd::Doctor | SysCmd::Version } => CliCtx::explicit,
+        Cmd::Daemon { sub: DaemonCmd::Status { .. } }
+        | Cmd::Sys { sub: SysCmd::Doctor | SysCmd::Version }
+        | Cmd::New { .. }
+        | Cmd::Clone { .. } => CliCtx::explicit,
         _ => CliCtx::resolve_at,
     };
     let ctx = resolve(cli.home, cli.project, cli.line, cli.json, cwd)?;
@@ -1258,7 +1262,7 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
         use crate::cmd_collab::*;
         use crate::cmd_net::*;
         use crate::cmd_node::*;
-        use crate::cmd_release::{cmd_release_publish, cmd_self_update};
+        use crate::cmd_release::{cmd_release_publish, self_update_install};
         use crate::cmd_vcs::*;
         use Cmd::*;
         let ctx = &ctx;
@@ -1392,7 +1396,9 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
                             List => cmd_config_list(ctx)?,
                         }
                     }
-                    Update(args) => cmd_self_update(ctx, args)?,
+                    Update(args) => {
+                        self_update_install(ctx, args)?;
+                    }
                     Version => print_version(ctx)?,
                     Watch { once, interval_ms } => cmd_watch(ctx, once, interval_ms)?,
                 }
@@ -1424,8 +1430,12 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
                         }
                     }
                     Rebase { onto, stop } => cmd_rebase(ctx, onto, stop.choice())?,
-                    CherryPick { rev, stop } => cmd_cherry_pick(ctx, rev, stop.choice())?,
-                    Revert { rev, stop } => cmd_revert(ctx, rev, stop.choice())?,
+                    CherryPick { rev, stop } => {
+                        run_single_commit_op(ctx, &rev, "Cherry-picked", stop.choice(), layr_core::Repo::cherry_pick_with)?
+                    }
+                    Revert { rev, stop } => {
+                        run_single_commit_op(ctx, &rev, "Reverted", stop.choice(), layr_core::Repo::revert_with)?
+                    }
                 }
             }
             Why { path, rev, lines, layer } => cmd_why(ctx, path, rev, lines, layer)?,
@@ -1442,7 +1452,10 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
                     LandExtra { allow_conflicts: true, ..Default::default() },
                 );
             }
-            Line { sub: LineCmd::Fork { dst, from_line } } => cmd_line_fork(ctx, dst, from_line, &[])?,
+            Line { sub: LineCmd::Fork { dst, from_line } } => {
+                let repo = ctx.open_repo()?;
+                fork_line(&repo, dst, from_line.unwrap_or_else(|| ctx.active_line()), &[])?.emit(ctx, &repo, "Forked")?;
+            }
             Checkpoint { sub: CheckpointCmd::Rollback { epoch } } => cmd_checkpoint_rollback(ctx, epoch, None)?,
             Cache { sub } => {
                 use CacheCmd::*;
@@ -1465,7 +1478,7 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
                     SeedCc(args) => cmd_cache_seed_cc(ctx, args)?,
                 }
             }
-            Bisect { good, bad, on_peer, command } => cmd_bisect(ctx, good, bad, on_peer, command)?,
+            Bisect { good, bad, on_peer, command } => print_bisect(ctx, &execute_bisect(ctx, &good, &bad, on_peer, command)?)?,
             Queue { sub: QueueCmd::Add { change_id, expect } } => cmd_queue_add(ctx, change_id, expect)?,
             Node { sub: NodeCmd::Freeze { socket, pod_id, remote, push } } => cmd_node_freeze(ctx, socket, pod_id, remote, push)?,
             Image { sub: ImageCmd::Compose { layers, img } } => cmd_image_compose(ctx, layers, img)?,

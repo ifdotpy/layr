@@ -394,7 +394,7 @@ pub(crate) fn normalize_prefix(path: &Path) -> String {
     path.to_string_lossy().trim_end_matches('/').to_string()
 }
 
-pub(crate) fn dir_disk_usage(path: &Path) -> u64 {
+pub fn dir_disk_usage(path: &Path) -> u64 {
     fs::read_dir(path)
         .into_iter()
         .flatten()

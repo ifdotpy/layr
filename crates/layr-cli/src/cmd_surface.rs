@@ -10,7 +10,7 @@ use crate::{cmd_collab::*, cmd_net::*, cmd_node::*, cmd_vcs::*, jobs};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
 use layr_node::NodeDaemonConfig;
-use layr_node::client::{DEFAULT_CACHE_NAME, DEFAULT_NODE_SOCKET};
+use layr_node::client::DEFAULT_NODE_SOCKET;
 use layr_run::resolve_lease_mode;
 use serde_json::{json, to_value};
 use std::collections::VecDeque;
@@ -140,40 +140,23 @@ pub struct NodeServeArgs {
 
 impl NodeServeArgs {
     pub fn into_daemon_config(self, layr_home: PathBuf) -> Result<NodeDaemonConfig> {
-        let Self {
-            socket: socket_path,
-            data_root,
-            mount_root,
-            peer: peer_url,
-            s3: s3_prefix,
-            mem_cache_mb,
-            uid: default_uid,
-            gid: default_gid,
-            metrics_listen,
-            block_backend,
-            snapshotter_socket,
-            snapshotter_root,
-            drain_timeout_secs,
-            max_ro_trees,
-            max_nvme_gb,
-        } = self;
         Ok(NodeDaemonConfig {
-            socket_path,
-            data_root,
-            mount_root,
+            socket_path: self.socket,
+            data_root: self.data_root,
+            mount_root: self.mount_root,
             layr_home,
-            peer_url,
-            s3_prefix,
-            mem_cache_mb,
-            default_uid,
-            default_gid,
-            metrics_listen,
-            block_backend: block_backend.parse()?,
-            snapshotter_socket,
-            snapshotter_root,
-            drain_timeout_secs,
-            max_ro_trees,
-            max_nvme_gb,
+            peer_url: self.peer,
+            s3_prefix: self.s3,
+            mem_cache_mb: self.mem_cache_mb,
+            default_uid: self.uid,
+            default_gid: self.gid,
+            metrics_listen: self.metrics_listen,
+            block_backend: self.block_backend.parse()?,
+            snapshotter_socket: self.snapshotter_socket,
+            snapshotter_root: self.snapshotter_root,
+            drain_timeout_secs: self.drain_timeout_secs,
+            max_ro_trees: self.max_ro_trees,
+            max_nvme_gb: self.max_nvme_gb,
         })
     }
 }
@@ -292,24 +275,12 @@ impl ForkOptions {
         self.list || (self.name.is_none() && self.from.is_none() && self.pod_id.is_none())
     }
 
-    pub fn create(self, repo: &layr_core::Repo) -> Result<CreatedLine> {
-        let name = self.name.context("missing workspace name")?;
-        if let Some(source) = self.from_line {
+    pub fn create(mut self, repo: &layr_core::Repo) -> Result<CreatedLine> {
+        let name = self.name.take().context("missing workspace name")?;
+        if let Some(source) = self.from_line.take() {
             fork_line(repo, name, source, &self.mount)
         } else {
-            create_line_with_policy(
-                repo,
-                &self.mount,
-                LineNewArgs {
-                    name,
-                    from: self.from,
-                    attach: self.attach,
-                    no_private: self.no_private,
-                    read_only: self.read_only,
-                    allow_write: self.allow_write,
-                    deny_write: self.deny_write,
-                },
-            )
+            create_line_with_policy(repo, name, self)
         }
     }
 }
@@ -335,25 +306,8 @@ pub fn cmd_fork(ctx: &CliCtx, mut opts: ForkOptions) -> Result<()> {
     }
 
     // 2. Cluster node CoW mount: `layr fork --pod-id <pod> ...`
-    if let Some(pod_id) = opts.pod_id {
-        return cmd_node_mount(
-            ctx,
-            NodeMountArgs {
-                socket,
-                workspace: opts.workspace,
-                cache_name: opts.cache_name.unwrap_or_else(|| DEFAULT_CACHE_NAME.into()),
-                target_path: opts.target_path.unwrap_or_else(|| "target".into()),
-                pod_id,
-                remote: opts.remote,
-                s3: opts.s3,
-                tree_id: opts.tree_id,
-                from_state: opts.from_state,
-                extra_lower: opts.extra_lower,
-                mode: opts.mode.unwrap_or_else(|| "erofs-overlay".into()),
-                skip_git_mtime_sync: opts.skip_git_mtime_sync,
-                peer_wait_secs: opts.peer_wait_secs,
-            },
-        );
+    if let Some(pod_id) = opts.pod_id.take() {
+        return cmd_node_mount(ctx, socket, pod_id, opts);
     }
 
     let repo = ctx.open_repo()?;
@@ -677,7 +631,7 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
         let lease_mode = resolve_lease_mode(opts.exclusive, opts.slots, opts.no_lease)?;
         let workspace = opts.memo_options.workspace.clone();
         let (command_str, notes) = (opts.command.join(" "), format!("auto-frozen on memo '{memo_name}' failure"));
-        let rep = exec_memo_report(ctx, memo_name, opts.memo_options, opts.remote.clone(), lease_mode, opts.command)?;
+        let rep = opts.memo_options.execute(ctx, memo_name, opts.command, opts.remote.clone(), lease_mode)?;
         if !ctx.json {
             print_memo_report(&rep);
         }
@@ -783,7 +737,7 @@ impl LandOptions {
             list_queue,
         } = self;
         if list_queue {
-            return cmd_queue_list(ctx).map(|_| 0);
+            return cmd_change_list(ctx, Some("queued".into())).map(|_| 0);
         }
         let dispatch = speculative || !peers.is_empty();
         if drain || (rev.is_none() && dispatch) {

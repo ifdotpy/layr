@@ -1551,59 +1551,54 @@ impl Repo {
         tree_b: Option<GitOid>,
         visit: &mut impl FnMut(Vec<u8>, GitStep, GitStep) -> Result<()>,
     ) -> Result<()> {
+        fn rec(
+            pool: &layr_objects::ObjectPool,
+            prefix: &[u8],
+            tree_a: Option<GitOid>,
+            tree_b: Option<GitOid>,
+            visit: &mut impl FnMut(Vec<u8>, GitStep, GitStep) -> Result<()>,
+        ) -> Result<()> {
+            if tree_a == tree_b {
+                return Ok(());
+            }
+            let mut entries = BTreeMap::new();
+            for (side, tree) in [tree_a, tree_b].into_iter().enumerate() {
+                let Some(oid) = tree else { continue };
+                let (kind, raw) = pool.get_git_object(&oid)?;
+                if kind != GitObjKind::Tree {
+                    bail!("expected Git tree object {oid}, got {kind:?}");
+                }
+                for entry in layr_objects::git_tree_entries_with(oid.algo(), &raw) {
+                    let (name, oid, mode) = entry?;
+                    entries.entry(name.to_vec()).or_insert([None, None])[side] = Some((oid, mode));
+                }
+            }
+            for (name, [a, b]) in entries {
+                if a == b {
+                    continue;
+                }
+                let full = if prefix.is_empty() { name } else { [prefix, b"/", &name].concat() };
+                match (a, b) {
+                    (Some((old, 0o040000)), Some((new, 0o040000))) => rec(pool, &full, Some(old), Some(new), visit)?,
+                    (Some((old, 0o040000)), new) => {
+                        rec(pool, &full, Some(old), None, visit)?;
+                        if new.is_some() {
+                            visit(full, None, new)?;
+                        }
+                    }
+                    (old, Some((new, 0o040000))) => {
+                        if old.is_some() {
+                            visit(full.clone(), old, None)?;
+                        }
+                        rec(pool, &full, None, Some(new), visit)?;
+                    }
+                    (old, new) => visit(full, old, new)?,
+                }
+            }
+            Ok(())
+        }
         let _pin = pool.pin_git_packs(false)?;
-        Self::diff_git_tree_entries_inner(pool, prefix, tree_a, tree_b, visit)
-    }
-
-    fn diff_git_tree_entries_inner(
-        pool: &layr_objects::ObjectPool,
-        prefix: &[u8],
-        tree_a: Option<GitOid>,
-        tree_b: Option<GitOid>,
-        visit: &mut impl FnMut(Vec<u8>, GitStep, GitStep) -> Result<()>,
-    ) -> Result<()> {
-        if tree_a == tree_b {
-            return Ok(());
-        }
-        let mut entries = BTreeMap::new();
-        for (side, tree) in [tree_a, tree_b].into_iter().enumerate() {
-            let Some(oid) = tree else {
-                continue;
-            };
-            let (kind, raw) = pool.get_git_object(&oid)?;
-            if kind != GitObjKind::Tree {
-                bail!("expected Git tree object {oid}, got {kind:?}");
-            }
-            for entry in layr_objects::git_tree_entries_with(oid.algo(), &raw) {
-                let (name, oid, mode) = entry?;
-                entries.entry(name.to_vec()).or_insert([None, None])[side] = Some((oid, mode));
-            }
-        }
-        for (name, [a, b]) in entries {
-            if a == b {
-                continue;
-            }
-            let full = if prefix.is_empty() { name } else { [prefix, b"/", &name].concat() };
-            match (a, b) {
-                (Some((old, 0o040000)), Some((new, 0o040000))) => {
-                    Self::diff_git_tree_entries_inner(pool, &full, Some(old), Some(new), visit)?;
-                }
-                (Some((old, 0o040000)), new) => {
-                    Self::diff_git_tree_entries_inner(pool, &full, Some(old), None, visit)?;
-                    if new.is_some() {
-                        visit(full, None, new)?;
-                    }
-                }
-                (old, Some((new, 0o040000))) => {
-                    if old.is_some() {
-                        visit(full.clone(), old, None)?;
-                    }
-                    Self::diff_git_tree_entries_inner(pool, &full, None, Some(new), visit)?;
-                }
-                (old, new) => visit(full, old, new)?,
-            }
-        }
-        Ok(())
+        rec(pool, prefix, tree_a, tree_b, visit)
     }
 }
 

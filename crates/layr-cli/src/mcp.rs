@@ -442,6 +442,9 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                     crate::cmd_collab::check_cache_source(&repo, root, Some(&line), &cfg, Some(artifact))?;
                     let platform = PlatformKey::for_workspace(&decl.adapter, root);
                     let dir = CacheManager::declared_dir(&repo, root, Some(&line), artifact, decl)?;
+                    if layr_cache::dir_missing_or_empty(&dir)? {
+                        bail!("cache '{artifact}' directory '{}' is missing or empty", decl.path);
+                    }
                     return match CacheManager::save_declared(
                         &repo,
                         root,
@@ -516,8 +519,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                 if let Some(name) = opts.memo {
                     let lease = layr_run::resolve_lease_mode(opts.exclusive, opts.slots, opts.no_lease)?;
                     opts.memo_options.workspace = req_ctx.cwd.clone();
-                    let project = req_ctx.project_or(None, "default");
-                    return to_json(opts.memo_options.execute(&req_ctx, project, name, opts.command, None, lease)?);
+                    return to_json(opts.memo_options.execute(&req_ctx, name, opts.command, None, lease)?);
                 }
                 Ok(crate::jobs::dispatch(&req_ctx, opts)?.to_string())
             }
