@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.24.1](https://github.com/ifdotpy/layr/compare/v2.24.0...v2.24.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cli:** add cache list, infer LAYR_HOME from cwd, and guard empty cache saves ([#609](https://github.com/ifdotpy/layr/issues/609)) ([371ea2a](https://github.com/ifdotpy/layr/commit/371ea2ad583c40d2dc4a352402ce2c809e251fd6))
+
 ## [2.24.0](https://github.com/ifdotpy/layr/compare/v2.23.7...v2.24.0) (2026-12-31)
 
 
