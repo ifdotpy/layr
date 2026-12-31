@@ -892,7 +892,7 @@ fn run_local(
                 });
                 match staged {
                     Ok(Some((dir, SaveOutcome::Published(rec)))) => {
-                        if rec.bytes > 0 || !layr_cache::dir_is_empty(&dir) {
+                        if rec.bytes > 0 || !layr_cache::dir_is_empty(&decl.adapter, &dir) {
                             entries.push(rec);
                         }
                     }

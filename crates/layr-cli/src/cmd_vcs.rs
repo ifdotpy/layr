@@ -2994,7 +2994,7 @@ pub fn cmd_config_list(ctx: &CliCtx) -> Result<()> {
 const ARCHIVE_AFTER_DAYS_KEY: &str = "lines.archive_after_days";
 
 /// `user.name` / `user.email` live in the machine config (`~/.layr/config.toml`, `[author]`).
-fn author_config_field(key: &str) -> Option<&'static str> {
+pub(crate) fn author_config_field(key: &str) -> Option<&'static str> {
     match key {
         "user.name" | "author.name" => Some("name"),
         "user.email" | "author.email" => Some("email"),

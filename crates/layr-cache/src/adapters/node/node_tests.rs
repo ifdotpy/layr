@@ -1469,4 +1469,13 @@ fn empty_install_dir_is_refused_by_admission_and_dir_helper() {
 
     fs::write(nm.join("real.txt"), b"ok").unwrap();
     assert!(!crate::nothing_to_save("npm", &nm).unwrap(), "dir with a file is non-empty");
+
+    // Adapter-excluded subdirectories (such as Cargo `incremental/` beside `.fingerprint/`) count as empty.
+    let cargo_dir = ws.join("target");
+    fs::create_dir_all(cargo_dir.join("debug/.fingerprint")).unwrap();
+    fs::create_dir_all(cargo_dir.join("debug/incremental/crate-1")).unwrap();
+    fs::write(cargo_dir.join("debug/incremental/crate-1/dep-graph.bin"), b"ignored").unwrap();
+    assert!(crate::dir_is_empty("cargo", &cargo_dir), "cargo dir with only excluded incremental/ files is empty");
+    fs::write(cargo_dir.join("debug/.fingerprint/marker"), b"ok").unwrap();
+    assert!(!crate::dir_is_empty("cargo", &cargo_dir), "cargo dir with non-excluded file is non-empty");
 }

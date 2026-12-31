@@ -400,9 +400,53 @@ fn cache_save_distinguishes_undeclared_caches_from_missing_dirs() -> anyhow::Res
     let doctor_json: serde_json::Value = serde_json::from_str(&run_no_home(&["sys", "doctor", "--json"]))?;
     let trust_id_json: serde_json::Value = serde_json::from_str(&run_no_home(&["trust", "id", "--json"]))?;
     assert_eq!(doctor_json["peer_id"], trust_id_json["id"], "sys doctor and trust id must target the same default home");
+    run_no_home(&["sys", "config", "set", "author.name", "Default Author"]);
+    assert_eq!(
+        run_no_home(&["sys", "config", "get", "user.name"]).trim(),
+        "Default Author",
+        "author.name and user.name must target the same default home"
+    );
     run_no_home(&["new", "created-in-default"]);
     assert!(fake_user_home.join(".layr/projects/created-in-default/meta.sqlite").is_file());
     assert!(!home.join("projects/created-in-default").exists(), "`layr new` must not write into inferred custom home");
+
+    // 6. Standing inside a project with an unreadable WAL (no -shm) must not break home-wide commands
+    //    like `trust id` or `sys gc --stats`, while project commands (`status`, `cache list`) still fail.
+    let wal_main = fake_user_home.join(".layr/projects/created-in-default/lines/main");
+    fs::write(fake_user_home.join(".layr/projects/created-in-default/meta.sqlite-wal"), vec![0u8; 4096])?;
+    let _ = fs::remove_file(fake_user_home.join(".layr/projects/created-in-default/meta.sqlite-shm"));
+    let run_in_wal = |args: &[&str]| {
+        Command::new(crate::support::layr_bin())
+            .current_dir(&wal_main)
+            .env("HOME", &fake_user_home)
+            .env_remove("LAYR_HOME")
+            .env_remove("LAYR2_HOME")
+            .env_remove("LAYR_PROJECT")
+            .env_remove("LAYR_LINE")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(run_in_wal(&["trust", "id", "--json"]).status.success(), "home-wide trust id must survive broken cwd DB");
+    assert!(
+        run_in_wal(&["sys", "gc", "--stats", "--json"]).status.success(),
+        "home-wide sys gc --stats must survive broken cwd DB"
+    );
+    assert!(!run_in_wal(&["cache", "list"]).status.success(), "project-scoped cache list must report broken cwd DB");
+    assert!(!run_in_wal(&["status"]).status.success(), "project-scoped status must report broken cwd DB");
+    let layr_cc_link = fake_user_home.join("layr-cc");
+    std::os::unix::fs::symlink(crate::support::layr_bin(), &layr_cc_link)?;
+    let cc_out = Command::new(&layr_cc_link)
+        .current_dir(&wal_main)
+        .env("HOME", &fake_user_home)
+        .env_remove("LAYR_HOME")
+        .env_remove("LAYR2_HOME")
+        .env_remove("LAYR_PROJECT")
+        .env_remove("LAYR_LINE")
+        .args(["sh", "-c", "exit 0"])
+        .output()
+        .unwrap();
+    assert!(cc_out.status.success(), "layr-cc must pass through transparently on broken cwd DB: {cc_out:?}");
 
     let _ = fs::remove_dir_all(&fake_user_home);
     fs::remove_dir_all(&home)?;

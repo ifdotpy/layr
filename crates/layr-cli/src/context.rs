@@ -67,8 +67,8 @@ impl CliCtx {
     }
 
     pub(crate) fn discover_from_cwd(&mut self, allow_infer: bool) -> Result<()> {
-        let checked_default = self.project.is_none() || self.line.is_none();
-        let default_hit = checked_default.then(|| detect_from_cwd(&self.home, &self.cwd)).flatten();
+        let default_hit =
+            (self.project.is_none() || self.line.is_none()).then(|| detect_from_cwd(&self.home, &self.cwd)).flatten();
         let mut found = default_hit.clone().filter(|(p, _)| self.project.as_ref().is_none_or(|cur| cur == p));
         let explicit_in_home = self.explicit_project.as_deref().is_some_and(|p| {
             Repo::validate_open_project_name(p).is_ok()
@@ -84,8 +84,7 @@ impl CliCtx {
                 }
             }
             if allow_infer
-                && let Some((home, proj, line)) =
-                    infer_home_from_cwd(&self.home, &self.cwd, self.explicit_project.as_deref(), checked_default)?
+                && let Some((home, proj, line)) = infer_home_from_cwd(&self.home, &self.cwd, self.explicit_project.as_deref())?
             {
                 self.home = home;
                 found = Some((proj, line));
@@ -423,7 +422,6 @@ fn infer_home_from_cwd(
     default_home: &Path,
     cwd: &Path,
     explicit_project: Option<&str>,
-    default_checked: bool,
 ) -> Result<Option<(PathBuf, String, Option<String>)>> {
     let canon_cwd = canon_or(cwd);
     if canon_cwd.starts_with(canon_or(default_home)) {
@@ -433,7 +431,7 @@ fn infer_home_from_cwd(
         let g = a.join(".git");
         g.symlink_metadata().is_ok_and(|m| !m.is_dir() || g.join("HEAD").symlink_metadata().is_ok())
     };
-    let mut checked_default_lines = default_checked;
+    let mut checked_default_lines = false;
     for p_dir in canon_cwd.ancestors() {
         let Some(projects_dir) = p_dir.parent().filter(|p| p.file_name().is_some_and(|n| n == "projects")) else { continue };
         let Some(h_dir) = projects_dir.parent() else { continue };
@@ -641,33 +639,39 @@ mod tests {
         let sub = attar.project_dir.join("lines/main/src");
         fs::create_dir_all(&sub).unwrap();
         let want = Some((custom_home.clone(), "attar".to_owned(), Some("main".to_owned())));
-        assert_eq!(infer_home_from_cwd(&default_home, &sub, None, false).unwrap(), want);
-        assert_eq!(infer_home_from_cwd(&default_home, &sub, Some("attar"), false).unwrap(), want);
-        assert_eq!(infer_home_from_cwd(&default_home, &sub, Some("other"), false).unwrap(), None);
+        assert_eq!(infer_home_from_cwd(&default_home, &sub, None).unwrap(), want);
+        assert_eq!(infer_home_from_cwd(&default_home, &sub, Some("attar")).unwrap(), want);
+        assert_eq!(infer_home_from_cwd(&default_home, &sub, Some("other")).unwrap(), None);
         let link = base.join("custom_link");
         std::os::unix::fs::symlink(&custom_home, &link).unwrap();
-        assert_eq!(infer_home_from_cwd(&default_home, &link.join("projects/attar/lines/main/src"), None, false).unwrap(), want);
+        assert_eq!(infer_home_from_cwd(&default_home, &link.join("projects/attar/lines/main/src"), None).unwrap(), want);
         // Internal project subdirs like `git/` or `common.git/` must NOT infer.
         let internal_git = attar.project_dir.join("git/main");
         fs::create_dir_all(&internal_git).unwrap();
-        assert_eq!(infer_home_from_cwd(&default_home, &internal_git, None, false).unwrap(), None);
-        assert_eq!(infer_home_from_cwd(&default_home, &attar.project_dir.join("common.git"), None, false).unwrap(), None);
+        assert_eq!(infer_home_from_cwd(&default_home, &internal_git, None).unwrap(), None);
+        assert_eq!(infer_home_from_cwd(&default_home, &attar.project_dir.join("common.git"), None).unwrap(), None);
 
         // 2. Fake home nested inside default home (including via symlinked default_home) is refused.
         let nested_in_default = host.project_dir.join("lines/main/fake-home");
         let evil1 = Repo::init(&nested_in_default, "evil1").unwrap();
-        assert_eq!(infer_home_from_cwd(&default_home, &evil1.project_dir.join("lines/main"), None, false).unwrap(), None);
+        assert_eq!(infer_home_from_cwd(&default_home, &evil1.project_dir.join("lines/main"), None).unwrap(), None);
         let default_link = base.join("default_home_link");
         std::os::unix::fs::symlink(&default_home, &default_link).unwrap();
-        assert_eq!(infer_home_from_cwd(&default_link, &evil1.project_dir.join("lines/main"), None, false).unwrap(), None);
+        assert_eq!(infer_home_from_cwd(&default_link, &evil1.project_dir.join("lines/main"), None).unwrap(), None);
 
-        // 3. Fake home nested inside an `--attach` line of default home is refused.
+        // 3. Fake home nested inside an `--attach` line of default home (even with `.git` removed) is refused.
         let attached = base.join("attached_ws");
         fs::create_dir_all(&attached).unwrap();
         host.line_new("att", None, Some(&attached)).unwrap();
+        let _ = fs::remove_file(attached.join(".git")).or_else(|_| fs::remove_dir_all(attached.join(".git")));
         let nested_in_att = attached.join("fake-home");
         let evil2 = Repo::init(&nested_in_att, "evil2").unwrap();
-        assert_eq!(infer_home_from_cwd(&default_home, &evil2.project_dir.join("lines/main"), None, false).unwrap(), None);
+        let evil2_main = evil2.project_dir.join("lines/main");
+        assert_eq!(infer_home_from_cwd(&default_home, &evil2_main, None).unwrap(), None);
+        let mut ctx_att_nested = CliCtx::explicit(Some(default_home.clone()), None, None, false, evil2_main).unwrap();
+        ctx_att_nested.discover_from_cwd(true).unwrap();
+        assert_eq!(ctx_att_nested.home, default_home, "nested fake home in attached line without .git must not hijack home");
+        assert!(ctx_att_nested.project.is_none());
 
         // 4. Fake home inside or AT the root of an untrusted Git checkout (or on `p_dir`) is refused,
         //    while a stray empty `.git/` directory on an ancestor volume mount does not block a real home.
@@ -675,28 +679,28 @@ mod tests {
         fs::create_dir_all(git_checkout.join(".git")).unwrap();
         fs::write(git_checkout.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         let evil3 = Repo::init(git_checkout.join("fake-home"), "evil3").unwrap();
-        assert_eq!(infer_home_from_cwd(&default_home, &evil3.project_dir.join("lines/main"), None, false).unwrap(), None);
+        assert_eq!(infer_home_from_cwd(&default_home, &evil3.project_dir.join("lines/main"), None).unwrap(), None);
         let git_root_home = base.join("untrusted_git_root");
         let evil3_root = Repo::init(&git_root_home, "evil3root").unwrap();
         fs::create_dir_all(git_root_home.join(".git")).unwrap();
         fs::write(git_root_home.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        assert_eq!(infer_home_from_cwd(&default_home, &evil3_root.project_dir.join("lines/main"), None, false).unwrap(), None);
+        assert_eq!(infer_home_from_cwd(&default_home, &evil3_root.project_dir.join("lines/main"), None).unwrap(), None);
         let git_pdir_home = base.join("untrusted_git_pdir");
         let evil3_pdir = Repo::init(&git_pdir_home, "evil3pdir").unwrap();
         fs::create_dir_all(evil3_pdir.project_dir.join(".git")).unwrap();
         fs::write(evil3_pdir.project_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        assert_eq!(infer_home_from_cwd(&default_home, &evil3_pdir.project_dir.join("lines/main"), None, false).unwrap(), None);
+        assert_eq!(infer_home_from_cwd(&default_home, &evil3_pdir.project_dir.join("lines/main"), None).unwrap(), None);
         let git_wt = base.join("untrusted_git_wt");
         fs::create_dir_all(&git_wt).unwrap();
         fs::write(git_wt.join(".git"), "gitdir: /tmp/somewhere\n").unwrap();
         let evil3b = Repo::init(git_wt.join("fake-home"), "evil3b").unwrap();
-        assert_eq!(infer_home_from_cwd(&default_home, &evil3b.project_dir.join("lines/main"), None, false).unwrap(), None);
+        assert_eq!(infer_home_from_cwd(&default_home, &evil3b.project_dir.join("lines/main"), None).unwrap(), None);
         let mount_root = base.join("mount_with_empty_dot_git");
         fs::create_dir_all(mount_root.join(".git")).unwrap();
         let valid_under_mount = mount_root.join("layr-home");
         let valid_proj = Repo::init(&valid_under_mount, "valid").unwrap();
         assert_eq!(
-            infer_home_from_cwd(&default_home, &valid_proj.project_dir.join("lines/main"), None, false).unwrap(),
+            infer_home_from_cwd(&default_home, &valid_proj.project_dir.join("lines/main"), None).unwrap(),
             Some((valid_under_mount, "valid".to_owned(), Some("main".to_owned())))
         );
 
@@ -704,13 +708,13 @@ mod tests {
         let no_objs = base.join("no_objs_home");
         let evil4 = Repo::init(&no_objs, "evil4").unwrap();
         fs::remove_dir_all(no_objs.join("objects")).unwrap();
-        assert_eq!(infer_home_from_cwd(&default_home, &evil4.project_dir.join("lines/main"), None, false).unwrap(), None);
+        assert_eq!(infer_home_from_cwd(&default_home, &evil4.project_dir.join("lines/main"), None).unwrap(), None);
         let sym_cfg_home = base.join("sym_cfg_home");
         let evil5 = Repo::init(&sym_cfg_home, "evil5").unwrap();
         let real_cfg = base.join("real_cfg.toml");
         fs::rename(sym_cfg_home.join("config.toml"), &real_cfg).unwrap();
         std::os::unix::fs::symlink(&real_cfg, sym_cfg_home.join("config.toml")).unwrap();
-        assert_eq!(infer_home_from_cwd(&default_home, &evil5.project_dir.join("lines/main"), None, false).unwrap(), None);
+        assert_eq!(infer_home_from_cwd(&default_home, &evil5.project_dir.join("lines/main"), None).unwrap(), None);
 
         // 6. `.layr-project` marker inside a custom home does not override custom-home inference,
         //    and an indeterminate SQLite DB (nonempty WAL without `-shm`) fails fast instead of

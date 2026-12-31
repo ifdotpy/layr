@@ -1038,10 +1038,8 @@ layr sys stats      shows the top passthrough reasons of the project"
                 let p = c.require_project().ok();
                 (c.home, p)
             }
-            Err(e) => {
-                eprintln!("{bin_name}: {e}");
-                return Some(ExitCode::from(1));
-            }
+            // Never break builds if project discovery hits an unreadable/corrupt DB: pass through cleanly.
+            Err(_) => (layr_core::layr_home(), None),
         }
     };
 
@@ -1257,7 +1255,7 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
         | Cmd::Sys { sub: SysCmd::Doctor | SysCmd::Version }
         | Cmd::New { .. }
         | Cmd::Clone { .. } => None,
-        Cmd::Daemon { .. } | Cmd::Peer { .. } | Cmd::Sys { sub: SysCmd::Update(_) | SysCmd::Gc { .. } } => Some(false),
+        Cmd::Daemon { .. } | Cmd::Peer { .. } | Cmd::Sys { sub: SysCmd::Update(_) | SysCmd::Gc { .. } } => Some((false, true)),
         Cmd::Trust { sub }
             if !matches!(
                 sub,
@@ -1269,17 +1267,20 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
                     }
             ) =>
         {
-            Some(false)
+            Some((false, true))
         }
         Cmd::Sys { sub: SysCmd::Config { sub: ConfigCmd::Get { key } | ConfigCmd::Set { key, .. } } }
-            if matches!(key.as_str(), "user.name" | "user.email") =>
+            if cmd_vcs::author_config_field(key).is_some() =>
         {
-            Some(false)
+            Some((false, true))
         }
-        _ => Some(home_unset && layr_core::layr_home_env().is_none()),
+        _ => Some((home_unset && layr_core::layr_home_env().is_none(), false)),
     };
-    if let Some(allow_infer) = discover_mode {
-        ctx.discover_from_cwd(allow_infer)?;
+    if let Some((allow_infer, ignore_err)) = discover_mode {
+        let res = ctx.discover_from_cwd(allow_infer);
+        if !ignore_err {
+            res?;
+        }
     }
     let code = (|| -> Result<i32> {
         use crate::cmd_cache_seed::cmd_cache_seed_cc;

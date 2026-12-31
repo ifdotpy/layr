@@ -618,14 +618,14 @@ enum Admission {
 /// The most pending inputs a published graph carries. A longer history skips the save; it is never cut.
 pub(crate) const MAX_OBLIGATIONS: usize = 20_000;
 
-/// Cheap early-exit check: true when `dir` holds no ingestible file or symlink other than the root sidecar.
-pub(crate) fn graph_is_empty(dir: &Path) -> Result<bool> {
-    fn walk(dir: &Path, root: bool) -> io::Result<bool> {
+fn graph_is_empty_with(dir: &Path, skip_dir: &dyn Fn(&Path) -> bool) -> Result<bool> {
+    fn walk(dir: &Path, root: bool, skip_dir: &dyn Fn(&Path) -> bool) -> io::Result<bool> {
         for e in fs::read_dir(dir)? {
             let e = e?;
             let ft = e.file_type()?;
             let empty = if ft.is_dir() {
-                walk(&e.path(), false)?
+                let p = e.path();
+                skip_dir(&p) || walk(&p, false, skip_dir)?
             } else if ft.is_file() || ft.is_symlink() {
                 root && e.file_name() == CACHE_META_FILE
             } else {
@@ -637,19 +637,26 @@ pub(crate) fn graph_is_empty(dir: &Path) -> Result<bool> {
         }
         Ok(true)
     }
-    walk(dir, true).with_context(|| format!("read {}", dir.display()))
+    walk(dir, true, skip_dir).with_context(|| format!("read {}", dir.display()))
 }
 
-/// True when `dir` is a provably empty cache directory (no ingestible files or symlinks other than
-/// the root sidecar). Unreadable subtrees return `false` so admission can report a structured skip.
-pub fn dir_is_empty(dir: &Path) -> bool {
-    dir.is_dir() && graph_is_empty(dir).unwrap_or(false)
+/// Cheap early-exit check: true when `dir` holds no ingestible file or symlink other than the root sidecar.
+pub(crate) fn graph_is_empty(dir: &Path) -> Result<bool> {
+    graph_is_empty_with(dir, &|_| false)
+}
+
+/// True when `dir` is a provably empty cache directory for `adapter` (no ingestible files or
+/// symlinks other than the root sidecar and adapter-excluded directories such as Cargo `incremental/`).
+/// Unreadable subtrees return `false` so admission can report a structured skip.
+pub fn dir_is_empty(adapter: &str, dir: &Path) -> bool {
+    let handler = adapter_for_name(adapter);
+    dir.is_dir() && graph_is_empty_with(dir, &|p| handler.skip_dir(p)).unwrap_or(false)
 }
 
 /// True when `dir` is missing, or empty for an adapter other than a build graph. Saving an empty
 /// graph is valid: it records when the build starts.
 pub fn nothing_to_save(adapter: &str, dir: &Path) -> Result<bool> {
-    Ok(!dir.try_exists()? || (adapter_evidence(adapter) != Evidence::History && dir_is_empty(dir)))
+    Ok(!dir.try_exists()? || (adapter_evidence(adapter) != Evidence::History && dir_is_empty(adapter, dir)))
 }
 
 /// Exact oldest comparison time across outputs in `dir`: every file, symlink (own + target), and
