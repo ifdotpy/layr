@@ -1272,7 +1272,7 @@ mod tests {
                 assert!(index_matches_tree(&dec_split, &tree));
                 // Overlay delta on top of SHA-256 shared base.
                 fs::write(dir.join("dir_0/file_00.txt"), "sha256-updated\n").unwrap();
-                let oid2 = layr_objects::git_hash_with(GitHashAlgo::Sha256, layr_objects::GitObjKind::Blob, b"sha256-updated\n");
+                let oid2 = GitOid::from_hex(git(dir, &["hash-object", "-w", "dir_0/file_00.txt"]).trim()).unwrap();
                 tree.insert("dir_0/file_00.txt".into(), GitTreeLeaf::from_git_mode(0o100644, oid2));
                 assert!(write_git_index(&dg, dir, &tree, None).unwrap());
                 assert_eq!(git(dir, &["diff", "--name-only"]).trim(), "");
