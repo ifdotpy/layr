@@ -17,8 +17,8 @@
 use anyhow::Result;
 use layr_core::{CommitOptions, FileChangeKind, MAIN_LAYER, Repo, SyncMode, now_unix};
 use layr_net::{
-    PullOutcome, RemoteTransport, compute_allowed_layers, effective_remotes, push_snapshot_digest, resolve_remote_policy,
-    sync_pull_if_changed, sync_push_with_options,
+    PullOutcome, PushOptions, RemoteTransport, compute_allowed_layers, effective_remotes, push_snapshot_digest,
+    resolve_remote_policy, sync_pull_if_changed, sync_push_with_options,
 };
 use layr_vfs_core::OverlapRegistry;
 use serde::{Deserialize, Serialize};
@@ -364,7 +364,7 @@ fn sync_project_with_continuous_remote(repo: &Repo, remote_name: &str, state: &m
                 eprintln!("layr sync: not pushing line '{line}' to '{remote_name}': {why}");
             }
             state.push_digest = None;
-            sync_push_with_options(repo, remote_name, None, None, None, None, &held)?;
+            sync_push_with_options(repo, remote_name, PushOptions { held_lines: Some(&held), ..Default::default() })?;
             state.push_digest = digest;
             ex.pushed = true;
         }

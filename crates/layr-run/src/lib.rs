@@ -398,10 +398,11 @@ fn run_impl(
         .resolve_single_rev(spec.line_context.as_deref(), "main", &spec.rev)?
         .ok_or_else(|| anyhow!("cannot resolve revision '{}'", spec.rev))?;
     let rev_trimmed = spec.rev.trim();
-    let line_name =
-        if matches!(rev_trimmed, "@" | "HEAD" | "head") { spec.line_context.as_deref().unwrap_or("main") } else { rev_trimmed };
-    if let Some(line) = repo.get_line(line_name)? {
-        let branch = line.attached_ref.unwrap_or_else(|| format!("refs/heads/{line_name}"));
+    let is_head_rev = matches!(rev_trimmed, "@" | "HEAD" | "head");
+    let line_name = if is_head_rev { spec.line_context.as_deref().unwrap_or("main") } else { rev_trimmed };
+    let resolved_line = repo.get_line(line_name)?;
+    if let Some(ref line) = resolved_line {
+        let branch = line.attached_ref.clone().unwrap_or_else(|| format!("refs/heads/{line_name}"));
         if let Some(tip) = repo.get_ref("main", &branch)?
             && tip.target_oid != commit_oid
             && repo.is_ancestor(&commit_oid, &tip.target_oid)?
@@ -411,6 +412,9 @@ fn run_impl(
                 format!("line '{line_name}' is behind {branch}; pass {branch} to run the newer commit"),
             );
         }
+    }
+    if !spec.work {
+        spec.line_context = resolved_line.filter(|_| !is_head_rev || spec.line_context.is_some()).map(|l| l.name);
     }
 
     if spec.preview.is_some() {
@@ -1012,7 +1016,11 @@ fn run_on_remote_peer(repo: &Repo, commit_oid: &str, remote_name: &str, spec: &R
         RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => base_url,
         other => bail!("remote '{remote_name}' ({other:?}) does not support `layr run --on`"),
     };
-    let _ = layr_net::sync_push_with_extra_roots(repo, remote_name, Some(false), &[commit_oid.to_string()])?;
+    let _ = layr_net::sync_push_with_options(
+        repo,
+        remote_name,
+        layr_net::PushOptions { include_caches: Some(false), extra_roots: &[commit_oid.to_string()], ..Default::default() },
+    )?;
     let client = PeerClient::new_with_timeout(base_url, repo.global_cfg.peer.clone(), remote_run_timeout())?;
     let resp = client.remote_run_blocking(
         &repo.project,
@@ -1975,19 +1983,28 @@ mod tests {
 
         let (r_name, w_name) = run_with("main", None, "one");
         assert_eq!((r_name.exit_code, r_name.commit_oid.as_str()), (0, c1.as_str()));
+        assert_eq!(r_name.run.as_ref().unwrap().freshness, "current");
         assert!(w_name.iter().any(|w| w.contains("line 'main' is behind refs/heads/main")), "{w_name:?}");
 
         let (r_at, w_at) = run_with("@", Some("main"), "one");
         assert_eq!((r_at.exit_code, r_at.commit_oid.as_str()), (0, c1.as_str()));
+        assert_eq!(r_at.run.as_ref().unwrap().freshness, "current");
         assert!(w_at.iter().any(|w| w.contains("line 'main' is behind refs/heads/main")), "{w_at:?}");
 
-        let (r_ref, w_ref) = run_with("refs/heads/main", None, "two");
+        let (r_ref, w_ref) = run_with("refs/heads/main", Some("main"), "two");
         assert_eq!((r_ref.exit_code, r_ref.commit_oid.as_str()), (0, c2.as_str()));
+        assert_eq!(r_ref.run.as_ref().unwrap().freshness, "unknown");
         assert!(w_ref.is_empty(), "{w_ref:?}");
 
-        let (r_oid, w_oid) = run_with(&c1, None, "one");
-        assert_eq!((r_oid.exit_code, r_oid.commit_oid.as_str()), (0, c1.as_str()));
+        let (r_oid, w_oid) = run_with(&c2, Some("main"), "two");
+        assert_eq!((r_oid.exit_code, r_oid.commit_oid.as_str()), (0, c2.as_str()));
+        assert_eq!(r_oid.run.as_ref().unwrap().freshness, "unknown");
         assert!(w_oid.is_empty(), "{w_oid:?}");
+
+        let (r_side, w_side) = run_with("side", Some("main"), "two");
+        assert_eq!((r_side.exit_code, r_side.commit_oid.as_str()), (0, c2.as_str()));
+        assert_eq!(r_side.run.as_ref().unwrap().freshness, "current");
+        assert!(w_side.is_empty(), "{w_side:?}");
 
         let _ = fs::remove_dir_all(&home);
     }

@@ -244,10 +244,14 @@ impl LineVfs {
         self.journal.lock().unwrap().sync()
     }
 
+    fn open_node(&self, ino: u64) -> VfsResult<Arc<Inode>> {
+        self.ensure_open()?;
+        self.slab.get(ino).ok_or(VfsError::NotFound)
+    }
+
     pub fn sync_inode(&self, ino: u64, datasync: bool) -> VfsResult<()> {
         let _eg = self.epoch_lock.read().unwrap();
-        self.ensure_open()?;
-        let node = self.slab.get(ino).ok_or(VfsError::NotFound)?;
+        let node = self.open_node(ino)?;
         let upper = if node.kind == FileType::Regular && node.in_upper.load(Ordering::Acquire) {
             node.state.lock().unwrap().upper_rel_path.as_ref().map(|r| self.epochs.read().unwrap().resolve_upper_path(r))
         } else {
@@ -351,9 +355,7 @@ impl LineVfs {
     /// 2. `getattr`: return attributes of `ino` using lock-free per-inode atomics.
     pub fn getattr(&self, ino: u64) -> VfsResult<FileAttr> {
         let _eg = self.epoch_lock.read().unwrap();
-        self.ensure_open()?;
-        let node = self.slab.get(ino).ok_or(VfsError::NotFound)?;
-        Ok(node.attr(self.uid, self.gid, &self.mtime_policy))
+        Ok(self.open_node(ino)?.attr(self.uid, self.gid, &self.mtime_policy))
     }
 
     /// Conservatively mark `ino` dirty and track active writable opens so shared writable mappings
@@ -545,12 +547,14 @@ impl LineVfs {
         Ok(node.attr(self.uid, self.gid, &self.mtime_policy))
     }
 
+    fn get_dir(&self, ino: u64) -> VfsResult<Arc<Inode>> {
+        let node = self.slab.get(ino).ok_or(VfsError::NotFound)?;
+        (node.kind == FileType::Directory).then_some(node).ok_or(VfsError::NotDir)
+    }
+
     fn readdir_page(&self, dir_ino: u64, cookie: u64, max_entries: usize) -> VfsResult<ReaddirPage> {
         self.ensure_open()?;
-        let dir_node = self.slab.get(dir_ino).ok_or(VfsError::NotFound)?;
-        if dir_node.kind != FileType::Directory {
-            return Err(VfsError::NotDir);
-        }
+        let dir_node = self.get_dir(dir_ino)?;
         // Read the key before listing: a change during the build keys a newer listing, never an older one.
         let version = dir_node.state.lock().unwrap().dir.as_ref().map_or(0, |d| d.version);
         let key = (dir_ino, dir_node.generation.load(Ordering::Acquire), version);
@@ -734,13 +738,6 @@ impl LineVfs {
     ///
     /// Executes zero-lock on `InodeSlab` and never holds per-inode mutex across disk I/O.
     pub fn read(&self, ino: u64, offset: u64, size: u32) -> VfsResult<Vec<u8>> {
-        if size == 0 {
-            let _eg = self.epoch_lock.read().unwrap();
-            self.ensure_open()?;
-            let node = self.slab.get(ino).ok_or(VfsError::NotFound)?;
-            require_regular(&node, "read")?;
-            return Ok(Vec::new());
-        }
         let cap = size as usize;
         let mut buf = Vec::with_capacity(cap);
         let (n, _) = self.read_into(ino, offset, &mut buf.spare_capacity_mut()[..cap])?;
@@ -754,8 +751,7 @@ impl LineVfs {
     /// 5b. `read_into`: zero-copy read directly into possibly uninitialized `dst`, returning `(bytes_read, FileAttr)`.
     pub fn read_into(&self, ino: u64, offset: u64, dst: &mut [std::mem::MaybeUninit<u8>]) -> VfsResult<(usize, FileAttr)> {
         let _eg = self.epoch_lock.read().unwrap();
-        self.ensure_open()?;
-        let node = self.slab.get(ino).ok_or(VfsError::NotFound)?;
+        let node = self.open_node(ino)?;
         require_regular(&node, "read")?;
         if dst.is_empty() {
             return Ok((0, node.attr(self.uid, self.gid, &self.mtime_policy)));
@@ -920,10 +916,7 @@ impl LineVfs {
         validate_name("entry", name)?;
         let _eg = self.epoch_lock.read().unwrap();
         let _ns = self.namespace_lock.write().unwrap();
-        let parent_node = self.slab.get(parent).ok_or(VfsError::NotFound)?;
-        if parent_node.kind != FileType::Directory {
-            return Err(VfsError::NotDir);
-        }
+        let parent_node = self.get_dir(parent)?;
         self.check_child_write_allowed(parent, name, is_dir)?;
         if self.find_child(parent, name)?.is_some() {
             return Err(VfsError::AlreadyExists);
@@ -1062,10 +1055,7 @@ impl LineVfs {
         validate_name("entry", name)?;
         let _eg = self.epoch_lock.read().unwrap();
         let _ns = self.namespace_lock.write().unwrap();
-        let parent_node = self.slab.get(parent).ok_or(VfsError::NotFound)?;
-        if parent_node.kind != FileType::Directory {
-            return Err(VfsError::NotDir);
-        }
+        let parent_node = self.get_dir(parent)?;
         self.check_child_write_allowed(parent, name, false)?;
         let child = self.resolve_child(parent, name, false)?;
         if expect_dir {
@@ -1276,9 +1266,7 @@ impl LineVfs {
     /// 13. `readlink`: read the target of symlink `ino`.
     pub fn readlink(&self, ino: u64) -> VfsResult<String> {
         let _eg = self.epoch_lock.read().unwrap();
-        self.ensure_open()?;
-        let node = self.slab.get(ino).ok_or(VfsError::NotFound)?;
-        self.readlink_node(&node)
+        self.readlink_node(&self.open_node(ino)?)
     }
 
     fn readlink_node(&self, node: &Arc<Inode>) -> VfsResult<String> {
@@ -2061,10 +2049,7 @@ impl LineVfs {
     }
 
     fn resolve_child(&self, parent: u64, name: &str, inc_lookup: bool) -> VfsResult<Arc<Inode>> {
-        let parent_node = self.slab.get(parent).ok_or(VfsError::NotFound)?;
-        if parent_node.kind != FileType::Directory {
-            return Err(VfsError::NotDir);
-        }
+        let parent_node = self.get_dir(parent)?;
 
         // Fast path: check already-materialized child under brief per-dir mutex.
         let lower_bindings: Vec<LowerDirBinding> = {

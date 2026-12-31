@@ -43,11 +43,10 @@ pub use protocol::{
     read_project_meta_snapshot, validate_raw_blob_frame,
 };
 pub use remote::{
-    GitLayerSyncReport, LazyCloneReport, PullOutcome, RemoteTransport, S3Store, SyncReport, compute_allowed_layers,
+    GitLayerSyncReport, LazyCloneReport, PullOutcome, PushOptions, RemoteTransport, S3Store, SyncReport, compute_allowed_layers,
     effective_remotes, lazy_clone_project, prune_meta_snapshot_caches, push_snapshot_digest, resolve_remote_policy, run_aws,
-    sync_fetch, sync_pull, sync_pull_git_layers, sync_pull_if_changed, sync_push, sync_push_git_layers,
-    sync_push_git_layers_with_expect, sync_push_layers, sync_push_tags, sync_push_with_expect, sync_push_with_extra_roots,
-    sync_push_with_options,
+    sync_fetch, sync_pull, sync_pull_git_layers, sync_pull_if_changed, sync_push, sync_push_git_layers_with_expect,
+    sync_push_tags, sync_push_with_options,
 };
 pub use transfer::push_tree_closure_to_peer;
 
@@ -703,7 +702,11 @@ mod tests {
         cfg_a.save(&home_a).unwrap();
 
         // Explicitly asking to push `private` layer to a Git remote MUST BE REFUSED!
-        let refuse = sync_push_layers(&repo_a, "origin", Some(&["private".into()]), None);
+        let refuse = sync_push_with_options(
+            &repo_a,
+            "origin",
+            PushOptions { explicit_layers: Some(&["private".into()]), ..Default::default() },
+        );
         assert!(refuse.is_err(), "explicit push of private layer to git remote must fail");
 
         // Normal `sync_push` pushes `main` ONLY and filters `private`!
@@ -1067,7 +1070,7 @@ mod tests {
         assert!(bogus_expect.is_err(), "direct git-layer push must enforce --expect");
 
         // Push upper Git layers to their respective dedicated bare Git repos
-        let gl_push = sync_push_git_layers(&repo_a, None, "main").unwrap();
+        let gl_push = sync_push_git_layers_with_expect(&repo_a, None, "main", None).unwrap();
         assert_eq!(gl_push.synced.len(), 2);
 
         // Verify strict physical isolation across all 3 bare Git repositories!
@@ -2659,7 +2662,13 @@ mod tests {
             "git push must filter out E2EE asset layer: {:?}",
             git_rep.filtered_layers
         );
-        let explicit_err = sync_push_layers(&repo_a, "github", Some(&["assets".into()]), None).unwrap_err().to_string();
+        let explicit_err = sync_push_with_options(
+            &repo_a,
+            "github",
+            PushOptions { explicit_layers: Some(&["assets".into()]), ..Default::default() },
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             explicit_err.contains("zero-leak"),
             "explicit push of asset layer to git remote must fail zero-leak guard: {explicit_err}"
@@ -5618,11 +5627,12 @@ mod tests {
         let r3 = sync_push_with_options(
             &repo_a,
             &rname,
-            Some(&["private".into()]),
-            Some(false),
-            Some(&c2),
-            None,
-            &std::collections::BTreeSet::new(),
+            PushOptions {
+                explicit_layers: Some(&["private".into()]),
+                include_caches: Some(false),
+                expected_target_oid: Some(&c2),
+                ..Default::default()
+            },
         )
         .expect("layer-restricted --expect push must query main");
         assert!(r3.transferred_blobs >= 1);

@@ -123,11 +123,31 @@ pub fn execute_run(
 }
 
 pub fn print_run(repo: &Repo, res: &RunResult, state_id: Option<&str>) {
+<<<<<<< ours
     let (label, run_meta) = res.run.as_ref().map_or(("commit", String::new()), |i| {
         let skipped = if i.cache_save_skipped { " cache_publication=skipped" } else { "" };
         let lbl = if i.kind == "work" { "work_base" } else { "commit" };
         (lbl, format!(" workspace={}{skipped} id={}", i.freshness, i.id))
     });
+||||||| base
+    if let Some(info) = &res.run {
+        eprintln!(
+            "[{}] {}={} workspace={}{}",
+            info.id,
+            info.kind,
+            short_oid(&info.tree),
+            info.freshness,
+            if info.cache_save_skipped { " cache publication skipped" } else { "" }
+        );
+    }
+=======
+    if let Some(info) = &res.run {
+        let oid = if info.kind == "commit" && !res.commit_oid.is_empty() { &res.commit_oid } else { &info.tree };
+        let ws = if info.freshness == "unknown" { String::new() } else { format!(" workspace={}", info.freshness) };
+        let skipped = if info.cache_save_skipped { " cache publication skipped" } else { "" };
+        eprintln!("[{}] {}={}{ws}{skipped}", info.id, info.kind, short_oid(oid));
+    }
+>>>>>>> theirs
     if res.skipped_unchanged {
         eprintln!(
             "[layr run] {label}={} exit=0 SKIPPED_UNCHANGED (reused from {}){run_meta}",

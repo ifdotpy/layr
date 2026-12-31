@@ -106,25 +106,97 @@ fn a_linked_lockfile_or_manifest_is_refused() {
     }
 }
 
-/// A lockfile's manager makes the install whatever Node alias is declared. Without a lockfile the
-/// declared alias names the manager.
+/// A lockfile's manager makes the install whatever Node alias is declared, and editing a manifest
+/// without changing the lockfile keeps the identity warm. Without a lockfile, the declared alias
+/// and manifests decide the identity.
 #[test]
 fn manifests_managers_and_ambiguous_lockfiles_decide_the_identity() {
     let dir = TempDirGuard::new("identity");
     let ws = dir.0.join("ws");
     fs::create_dir_all(&ws).unwrap();
-    fs::write(ws.join("package.json"), br#"{"scripts":{"postinstall":"echo A"}}"#).unwrap();
+    fs::write(ws.join("package.json"), br#"{"scripts":{"check":"echo A"}}"#).unwrap();
     let id = |alias| NodeAdapter(alias).compute_lockfile_hash(&ws);
-    assert_ne!(id("npm").unwrap(), id("pnpm").unwrap(), "no lockfile: the declared manager");
+    let no_lock_a = id("npm").unwrap();
+    assert_ne!(no_lock_a, id("pnpm").unwrap(), "no lockfile: the declared manager");
+    fs::write(ws.join("package.json"), br#"{"scripts":{"check":"echo B"}}"#).unwrap();
+    assert_ne!(id("npm").unwrap(), no_lock_a, "no lockfile: manifest edit invalidates");
     fs::write(ws.join("package-lock.json"), b"{}").unwrap();
     let a = id("npm").unwrap();
     assert_eq!((id("node").unwrap(), id("pnpm").unwrap()), (a.clone(), a.clone()), "the lockfile's manager");
-    fs::write(ws.join("package.json"), br#"{"scripts":{"postinstall":"echo B"}}"#).unwrap();
-    assert_ne!(id("npm").unwrap(), a);
+    fs::write(ws.join("package.json"), br#"{"scripts":{"check":"echo C"}}"#).unwrap();
+    assert_eq!(id("npm").unwrap(), a, "with a lockfile: manifest-only edit stays warm");
     fs::rename(ws.join("package-lock.json"), ws.join("npm-shrinkwrap.json")).unwrap();
     assert_ne!(id("npm").unwrap(), a, "another lockfile");
     fs::write(ws.join("yarn.lock"), b"").unwrap();
     assert!(id("node").unwrap_err().to_string().contains("ambiguous lockfiles"));
+}
+
+#[test]
+fn v223_cache_upgrades_warm_across_manifest_edits_and_lockless_still_invalidates() {
+    let dir = TempDirGuard::new("v223-upgrade");
+    let ws = dir.0.join("ws");
+    let nm = ws.join("node_modules");
+    fs::create_dir_all(nm.join(".pnpm")).unwrap();
+    let lock = b"lockfileVersion: '9.0'\n\nimporters: {}\n";
+    fs::write(ws.join("pnpm-lock.yaml"), lock).unwrap();
+    fs::write(nm.join(".pnpm/lock.yaml"), lock).unwrap();
+    fs::write(ws.join("package.json"), br#"{"name":"app","scripts":{"check":"echo v1"}}"#).unwrap();
+
+    let (lock_only_id, legacy_id) =
+        super::installed("pnpm", &ws, Path::new("node_modules"), &mut InstallChecks::default()).unwrap();
+    assert_eq!(lock_only_id, legacy_id);
+
+    // 1. Existing v2.23.x cache (whose install_identity included package.json, while lockfile_hash
+    //    recorded the lockfile-only hash) warms cleanly even after package.json is edited.
+    let v223_meta = CacheOriginMeta {
+        version: crate::adapters::ORIGIN_VERSION,
+        origin_root: Some(ws.to_string_lossy().to_string()),
+        adapter: "pnpm".into(),
+        install_identity: Some("deadbeef".repeat(8)),
+        lockfile_hash: Some(lock_only_id.clone()),
+        ..Default::default()
+    };
+    v223_meta.save(&nm).unwrap();
+    fs::write(ws.join("package.json"), br#"{"name":"app","scripts":{"check":"echo v2"}}"#).unwrap();
+    NodeAdapter("pnpm").relocate(&mk_ctx(&ws, &nm, "node_modules")).unwrap();
+    let mut donor_meta = v223_meta.clone();
+    crate::store::verify_live_install_origin(&mut donor_meta, false, || Ok((lock_only_id.clone(), legacy_id.clone()))).unwrap();
+    assert_eq!(donor_meta.install_identity.as_deref(), Some(lock_only_id.as_str()));
+
+    // 2. Changing pnpm-lock.yaml still fails closed for the v2.23.x cache.
+    fs::write(ws.join("pnpm-lock.yaml"), b"lockfileVersion: '9.1'\n\nimporters: {}\n").unwrap();
+    let err = NodeAdapter("pnpm").relocate(&mk_ctx(&ws, &nm, "node_modules")).unwrap_err().to_string();
+    assert!(err.contains("lockfile stale"), "{err}");
+
+    // 3. npm-shrinkwrap.json never false-hits on a stale v2.23.x meta.
+    fs::remove_file(ws.join("pnpm-lock.yaml")).unwrap();
+    fs::write(ws.join("npm-shrinkwrap.json"), br#"{"packages":{}}"#).unwrap();
+    let sw_meta = CacheOriginMeta {
+        version: crate::adapters::ORIGIN_VERSION,
+        origin_root: Some(ws.to_string_lossy().to_string()),
+        adapter: "npm".into(),
+        install_identity: Some("deadbeef".repeat(8)),
+        lockfile_hash: Some(NO_LOCKFILE_SENTINEL.into()),
+        ..Default::default()
+    };
+    sw_meta.save(&nm).unwrap();
+    assert!(NodeAdapter("npm").relocate(&mk_ctx(&ws, &nm, "node_modules")).unwrap_err().to_string().contains("lockfile stale"));
+
+    // 4. Lockless project invalidates on package.json edits and never matches lockfile_hash="none".
+    fs::remove_file(ws.join("npm-shrinkwrap.json")).unwrap();
+    let lockless_id = install_identity("pnpm", &ws, Some(Path::new("node_modules"))).unwrap();
+    let lockless_meta = CacheOriginMeta {
+        version: crate::adapters::ORIGIN_VERSION,
+        origin_root: Some(ws.to_string_lossy().to_string()),
+        adapter: "pnpm".into(),
+        install_identity: Some(lockless_id),
+        lockfile_hash: Some(NO_LOCKFILE_SENTINEL.into()),
+        ..Default::default()
+    };
+    lockless_meta.save(&nm).unwrap();
+    NodeAdapter("pnpm").relocate(&mk_ctx(&ws, &nm, "node_modules")).unwrap();
+    fs::write(ws.join("package.json"), br#"{"name":"app","scripts":{"check":"echo v3"}}"#).unwrap();
+    assert!(NodeAdapter("pnpm").relocate(&mk_ctx(&ws, &nm, "node_modules")).unwrap_err().to_string().contains("lockfile stale"));
 }
 
 #[test]
@@ -565,7 +637,7 @@ fn legacy_npm_and_pnpm_verify_staged_modules_and_interop_identities() {
     fs::write(staged_pnpm.join(".pnpm/lock.yaml"), plock).unwrap();
     let staged_res = super::installed_at("pnpm", &ws2, Path::new("node_modules"), &staged_pnpm).unwrap();
     let (v3_id, legacy_id) = (staged_res.inputs.v3_id, staged_res.inputs.legacy_id);
-    assert_ne!(v3_id, legacy_id, "v3 identity hashes package.json + lockfile while legacy hashes lockfile only");
+    assert_eq!(v3_id, legacy_id, "with a standard lockfile, v3 identity hashes lockfiles only and matches legacy_id");
     let legacy_meta = CacheOriginMeta { version: 0, lockfile_hash: Some(legacy_id.clone()), ..Default::default() };
     super::verify_lockfile("pnpm", &ws2, "node_modules", Some(&legacy_meta)).unwrap();
     #[cfg(unix)]
@@ -949,13 +1021,13 @@ fn legacy_npm_and_pnpm_self_verified_without_lockfile_hash() {
     let rep_ch = restore(&line_a, "npm_child_nohash", &decl_child);
     assert!(rep_ch.cold_fallback && !rep_ch.warm_hit, "nested workspace child without lockfile_hash must stay cold: {rep_ch:?}");
 
-    // 4. Drifted package.json with unchanged lockfile still rejects self-verified legacy npm cache.
+    // 4. Editing package.json with unchanged lockfile keeps self-verified legacy npm cache warm.
     let _ = fs::remove_dir_all(ws.join("node_modules"));
-    fs::write(ws.join("package.json"), br#"{"name":"root","dependencies":{"dep":"1.0.0","extra":"1.0.0"}}"#).unwrap();
+    fs::write(ws.join("package.json"), br#"{"name":"root","dependencies":{"dep":"1.0.0"},"scripts":{"check":"true"}}"#).unwrap();
     snap("B-manifest");
     let line_b = repo.get_line("main").unwrap().unwrap();
     let rep_bm = restore(&line_b, "npm_nohash", &decl_root);
-    assert!(rep_bm.cold_fallback && !rep_bm.warm_hit, "changed package.json must reject legacy npm cache: {rep_bm:?}");
+    assert!(rep_bm.warm_hit && !rep_bm.cold_fallback, "manifest-only edit with unchanged lockfile must stay warm: {rep_bm:?}");
 
     // 5. Drifted package-lock.json rejects self-verified legacy npm cache.
     fs::write(ws.join("package.json"), br#"{"name":"root","dependencies":{"dep":"1.0.0"}}"#).unwrap();

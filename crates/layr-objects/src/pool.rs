@@ -687,13 +687,10 @@ impl ObjectPool {
         }
     }
 
-    /// Whether a new write of blob `id` can reuse the stored copy: a pack (never for a private
-    /// blob) or the loose file at `path` (ensuring mode 0600 when `private`).
-    fn reuse_blob(&self, id: &ObjectId, path: &Path, private: bool) -> Result<bool> {
-        if !private && self.packs.touch_pack_if_contains(id) {
-            return Ok(deduped(true));
-        }
-        if !touch_existing_file(path, MIN_BLOB_FRAME_LEN) {
+    /// Refresh mtime on an existing object file (and enforce mode 0600 when `private`), marking it
+    /// deduplicated if present and valid.
+    fn freshen_existing(path: &Path, private: bool, min_len: u64) -> Result<bool> {
+        if !touch_existing_file(path, min_len) {
             return Ok(false);
         }
         #[cfg(unix)]
@@ -701,6 +698,15 @@ impl ObjectPool {
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         }
         Ok(deduped(true))
+    }
+
+    /// Whether a new write of blob `id` can reuse the stored copy: a pack (never for a private
+    /// blob) or the loose file at `path` (ensuring mode 0600 when `private`).
+    fn reuse_blob(&self, id: &ObjectId, path: &Path, private: bool) -> Result<bool> {
+        if !private && self.packs.touch_pack_if_contains(id) {
+            return Ok(deduped(true));
+        }
+        Self::freshen_existing(path, private, MIN_BLOB_FRAME_LEN)
     }
 
     /// A unique path in `objects/tmp/`.
@@ -712,12 +718,7 @@ impl ObjectPool {
     /// Lock-free atomic write (temp file + rename, born mode 0600 for private blobs).
     /// Only deduplicates when the existing file is valid AND its mtime was successfully refreshed.
     fn atomic_write(&self, dst: &Path, bytes: &[u8], private: bool, min_len: u64) -> Result<()> {
-        if touch_existing_file(dst, min_len) {
-            #[cfg(unix)]
-            if private && (fs::metadata(dst)?.permissions().mode() & 0o777) != 0o600 {
-                fs::set_permissions(dst, fs::Permissions::from_mode(0o600))?;
-            }
-            deduped(true);
+        if Self::freshen_existing(dst, private, min_len)? {
             return Ok(());
         }
         if let Some(parent) = dst.parent() {
@@ -742,12 +743,7 @@ impl ObjectPool {
         // On concurrent identical content-addressed writes, rename is atomic on POSIX.
         if let Err(e) = fs::rename(&tmp, dst) {
             let _ = fs::remove_file(&tmp);
-            if touch_existing_file(dst, min_len) {
-                #[cfg(unix)]
-                if private && (fs::metadata(dst)?.permissions().mode() & 0o777) != 0o600 {
-                    fs::set_permissions(dst, fs::Permissions::from_mode(0o600))?;
-                }
-                deduped(true);
+            if Self::freshen_existing(dst, private, min_len)? {
                 return Ok(());
             }
             return Err(e.into());

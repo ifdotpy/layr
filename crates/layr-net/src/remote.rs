@@ -522,10 +522,6 @@ fn is_empty_git_remote_ref_error(err_text: &str) -> bool {
     lower.contains("couldn't find remote ref") || lower.contains("could not find remote ref")
 }
 
-pub fn sync_push_git_layers(repo: &Repo, explicit_layers: Option<&[String]>, branch: &str) -> Result<GitLayerSyncReport> {
-    sync_push_git_layers_with_expect(repo, explicit_layers, branch, None)
-}
-
 pub fn sync_push_git_layers_with_expect(
     repo: &Repo,
     explicit_layers: Option<&[String]>,
@@ -662,9 +658,21 @@ fn effective_include_caches(transport: &RemoteTransport, policy: &RemotePolicyCo
     !transport.is_git() && override_opt.unwrap_or(policy.caches == CacheSyncPolicy::Auto)
 }
 
+/// Options for [`sync_push_with_options`]. For `peer://`, `layr://` and `s3://` remotes the refs
+/// of `held_lines` are not sent (see [`hold_line_refs`]); `main` must never be held.
+#[derive(Default)]
+pub struct PushOptions<'a> {
+    pub explicit_layers: Option<&'a [String]>,
+    pub include_caches: Option<bool>,
+    pub expected_target_oid: Option<&'a str>,
+    pub keep_cache_entries: Option<usize>,
+    pub held_lines: Option<&'a BTreeSet<String>>,
+    pub extra_roots: &'a [String],
+}
+
 /// Push local commits, refs, objects, and (per policy) warm caches to a configured remote.
 pub fn sync_push(repo: &Repo, remote_name: &str, include_caches_override: Option<bool>) -> Result<SyncReport> {
-    sync_push_layers(repo, remote_name, None, include_caches_override)
+    sync_push_with_options(repo, remote_name, PushOptions { include_caches: include_caches_override, ..Default::default() })
 }
 
 /// Push tags. A non-Git remote gets `main`, without the refs of `held_lines`.
@@ -686,33 +694,15 @@ pub fn sync_push_tags(repo: &Repo, remote_name: &str, held_lines: &BTreeSet<Stri
         }
         return Ok(SyncReport { transferred_git, synced_refs: pushed_refs, ..SyncReport::new(remote_name, "git") });
     }
-    sync_push_with_options(repo, remote_name, Some(&[layr_core::MAIN_LAYER.to_string()]), Some(false), None, None, held_lines)
-}
-
-pub fn sync_push_layers(
-    repo: &Repo,
-    remote_name: &str,
-    explicit_layers: Option<&[String]>,
-    include_caches_override: Option<bool>,
-) -> Result<SyncReport> {
-    sync_push_with_expect(repo, remote_name, explicit_layers, include_caches_override, None)
-}
-
-pub fn sync_push_with_expect(
-    repo: &Repo,
-    remote_name: &str,
-    explicit_layers: Option<&[String]>,
-    include_caches_override: Option<bool>,
-    expected_target_oid: Option<&str>,
-) -> Result<SyncReport> {
     sync_push_with_options(
         repo,
         remote_name,
-        explicit_layers,
-        include_caches_override,
-        expected_target_oid,
-        None,
-        &BTreeSet::new(),
+        PushOptions {
+            explicit_layers: Some(&[layr_core::MAIN_LAYER.to_string()]),
+            include_caches: Some(false),
+            held_lines: Some(held_lines),
+            ..Default::default()
+        },
     )
 }
 
@@ -742,51 +732,17 @@ fn read_push_snapshot(
     Ok(snapshot)
 }
 
-/// [`sync_push`] preserving additional commit OIDs as push roots (e.g. for remote `--on <peer>`
-/// runs or speculative queue drains whose candidate commits have no live ref).
-pub fn sync_push_with_extra_roots(
-    repo: &Repo,
-    remote_name: &str,
-    include_caches_override: Option<bool>,
-    extra_roots: &[String],
-) -> Result<SyncReport> {
-    sync_push_inner(repo, remote_name, None, include_caches_override, None, None, &BTreeSet::new(), extra_roots)
-}
-
-/// [`sync_push`] with every option. For `peer://`, `layr://` and `s3://` remotes the refs of
-/// `held_lines` are not sent (see [`hold_line_refs`]); `main` must never be held.
-pub fn sync_push_with_options(
-    repo: &Repo,
-    remote_name: &str,
-    explicit_layers: Option<&[String]>,
-    include_caches_override: Option<bool>,
-    expected_target_oid: Option<&str>,
-    keep_cache_entries: Option<usize>,
-    held_lines: &BTreeSet<String>,
-) -> Result<SyncReport> {
-    sync_push_inner(
-        repo,
-        remote_name,
+pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<'_>) -> Result<SyncReport> {
+    let empty_held = BTreeSet::new();
+    let PushOptions {
         explicit_layers,
-        include_caches_override,
+        include_caches: include_caches_override,
         expected_target_oid,
         keep_cache_entries,
         held_lines,
-        &[],
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sync_push_inner(
-    repo: &Repo,
-    remote_name: &str,
-    explicit_layers: Option<&[String]>,
-    include_caches_override: Option<bool>,
-    expected_target_oid: Option<&str>,
-    keep_cache_entries: Option<usize>,
-    held_lines: &BTreeSet<String>,
-    extra_roots: &[String],
-) -> Result<SyncReport> {
+        extra_roots,
+    } = opts;
+    let held_lines = held_lines.unwrap_or(&empty_held);
     if held_lines.contains(layr_core::MAIN_LAYER) {
         bail!("line 'main' cannot be held back from a push");
     }

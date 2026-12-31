@@ -10,7 +10,7 @@ use clap::Args;
 use layr_cache::{CacheEntryRecord, CacheManager, PlatformKey};
 use layr_core::db::{CACHE_FORMAT_EROFS, CACHE_FORMAT_EXT4};
 use layr_core::{CacheSyncPolicy, RemotePolicyConfig, Repo, SyncMode, now_unix, short_oid};
-use layr_net::{resolve_peer_client_url, sync_push_with_options};
+use layr_net::{PushOptions, resolve_peer_client_url, sync_push_with_options};
 use layr_node::{
     DEFAULT_CACHE_CHUNK_SIZE, DEFAULT_IMAGE_CHUNK_SIZE, DEFAULT_NODE_SOCKET, LeaseQueryRequest, MountRequest, NodeHealthResponse,
     build_erofs_tree_to_pool, build_raw_ext4_tree_to_pool, node_health, node_lease_info, node_leases, node_mount, node_unmount,
@@ -461,7 +461,7 @@ pub fn cmd_cache_publish(ctx: &CliCtx, args: CachePublishArgs) -> Result<()> {
         let mut last_err = None;
         for attempt in 1..=max_attempts {
             let _ = wait_peer_healthy(&ctx.home, peer_url, args.peer_wait_secs);
-            match sync_push_with_options(&repo, "peer", None, Some(true), None, None, &Default::default()) {
+            match sync_push_with_options(&repo, "peer", PushOptions { include_caches: Some(true), ..Default::default() }) {
                 Ok(_) => {
                     pushed = true;
                     last_err = None;

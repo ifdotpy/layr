@@ -4109,7 +4109,9 @@ pub(crate) fn verify_live_install_origin(
         bail!("unverified: legacy install lacks manifest identity");
     }
     let (v3_id, legacy_id) = compute_ids()?;
-    if !unmarked && meta.install_identity.as_deref() != Some(v3_id.as_str()) {
+    let matched = meta.install_identity.as_deref() == Some(v3_id.as_str())
+        || (!v3_id.starts_with(NO_LOCKFILE_SENTINEL) && meta.lockfile_hash.as_deref() == Some(v3_id.as_str()));
+    if !unmarked && !matched {
         bail!("unverified: the install does not match its saved lockfile hash");
     }
     meta.version = ORIGIN_VERSION;
