@@ -1076,7 +1076,7 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
     let mut complete = true;
     let mut visited = HashSet::new();
     #[cfg(unix)]
-    let mut visited_ino: HashSet<(u64, u64)> = HashSet::new();
+    let mut visited_ino: HashMap<(u64, u64), PathBuf> = HashMap::new();
     let mut stack: Vec<(PathBuf, bool, bool)> = vec![(root.to_path_buf(), false, true)];
     while let Some((dir, inside_project, is_root)) = stack.pop() {
         let rd = match opt_io(fs::read_dir(&dir)) {
@@ -1104,16 +1104,21 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
                     && is_layr_project_dir(&canon)
                 {
                     #[cfg(unix)]
-                    let new_ino = fs::metadata(&canon)
-                        .ok()
-                        .map(|cm| {
-                            use std::os::unix::fs::MetadataExt;
-                            visited_ino.insert((cm.dev(), cm.ino()))
-                        })
-                        .unwrap_or(true);
-                    #[cfg(not(unix))]
-                    let new_ino = true;
-                    if visited.insert(canon.clone()) && new_ino {
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        let Ok(cm) = fs::metadata(&canon) else {
+                            complete = false;
+                            continue;
+                        };
+                        if let Some(prev) = visited_ino.insert((cm.dev(), cm.ino()), canon.clone()) {
+                            let Ok(prev_canon) = fs::canonicalize(&prev) else {
+                                complete = false;
+                                continue;
+                            };
+                            visited.insert(prev_canon);
+                        }
+                    }
+                    if visited.insert(canon.clone()) {
                         out.push(canon.clone());
                         stack.push((canon, true, false));
                     }
@@ -1130,21 +1135,31 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
                 continue;
             }
             #[cfg(unix)]
-            if let Ok(m) = e.metadata() {
-                use std::os::unix::fs::MetadataExt;
-                if !visited_ino.insert((m.dev(), m.ino())) {
-                    // Confirm canonical path on inode collision so filesystems with non-unique
-                    // inodes never silently skip a distinct project during GC.
-                    if fs::canonicalize(&p).ok().is_none_or(|c| !visited.insert(c)) {
-                        continue;
+            match e.metadata() {
+                Ok(m) => {
+                    use std::os::unix::fs::MetadataExt;
+                    match dedup_dir_by_inode(&p, (m.dev(), m.ino()), &mut visited_ino, &mut visited, |x| fs::canonicalize(x)) {
+                        DirDedup::Visit => {}
+                        DirDedup::Skip => continue,
+                        DirDedup::Incomplete => {
+                            complete = false;
+                            continue;
+                        }
                     }
+                }
+                Err(_) => {
+                    complete = false;
+                    continue;
                 }
             }
             #[cfg(not(unix))]
-            if let Ok(canon) = fs::canonicalize(&p)
-                && !visited.insert(canon)
-            {
-                continue;
+            match fs::canonicalize(&p) {
+                Ok(canon) if !visited.insert(canon) => continue,
+                Ok(_) => {}
+                Err(_) => {
+                    complete = false;
+                    continue;
+                }
             }
             let db_path = p.join("meta.sqlite");
             let is_proj = match lstat_opt(&db_path) {
@@ -1169,6 +1184,43 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
         }
     }
     (out, complete)
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirDedup {
+    Visit,
+    Skip,
+    Incomplete,
+}
+
+/// Deduplicate directories by `(dev, ino)` without calling `canonicalize` on the common path.
+/// On an inode collision, confirm canonical paths and fail closed (`Incomplete`) if `canonicalize`
+/// fails so GC never silently skips a project and marks discovery complete.
+#[cfg(unix)]
+fn dedup_dir_by_inode(
+    path: &Path,
+    ino_key: (u64, u64),
+    visited_ino: &mut HashMap<(u64, u64), PathBuf>,
+    visited: &mut HashSet<PathBuf>,
+    mut canon: impl FnMut(&Path) -> std::io::Result<PathBuf>,
+) -> DirDedup {
+    match visited_ino.entry(ino_key) {
+        std::collections::hash_map::Entry::Vacant(v) => {
+            v.insert(path.to_path_buf());
+            DirDedup::Visit
+        }
+        std::collections::hash_map::Entry::Occupied(o) => {
+            let Ok(prev_canon) = canon(o.get()) else {
+                return DirDedup::Incomplete;
+            };
+            visited.insert(prev_canon);
+            let Ok(cur_canon) = canon(path) else {
+                return DirDedup::Incomplete;
+            };
+            if visited.insert(cur_canon) { DirDedup::Visit } else { DirDedup::Skip }
+        }
+    }
 }
 
 fn collect_checkpoint_roots(ckpt_dir: &Path, roots: &mut Vec<(String, String)>) -> bool {
@@ -2433,6 +2485,34 @@ fn gc_root_matrix_and_fail_closed_invariants() {
     let disc_root = home.join("disc");
     fs::create_dir_all(disc_root.join("p1/meta.sqlite")).unwrap();
     assert!(!discover_project_dirs(&disc_root).1);
+
+    // dedup_dir_by_inode: canonicalize failure on inode collision fails closed instead of skipping.
+    #[cfg(unix)]
+    {
+        let mut visited_ino = HashMap::new();
+        let mut visited = HashSet::new();
+        let p1 = Path::new("/projects/a");
+        let p2 = Path::new("/projects/b");
+        assert_eq!(dedup_dir_by_inode(p1, (1, 42), &mut visited_ino, &mut visited, |p| Ok(p.to_path_buf())), DirDedup::Visit);
+        // Same canonical path -> deduplicated skip.
+        assert_eq!(dedup_dir_by_inode(p2, (1, 42), &mut visited_ino, &mut visited, |_| Ok(p1.to_path_buf())), DirDedup::Skip);
+        // Distinct canonical path on non-unique inode FS -> visited.
+        assert_eq!(dedup_dir_by_inode(p2, (1, 42), &mut visited_ino, &mut visited, |p| Ok(p.to_path_buf())), DirDedup::Visit);
+        // Canonicalize failure on current or previous path -> Incomplete (fail closed).
+        let p3 = Path::new("/projects/c");
+        assert_eq!(
+            dedup_dir_by_inode(p3, (1, 42), &mut visited_ino, &mut visited, |p| {
+                if p == p3 { Err(std::io::Error::new(ErrorKind::PermissionDenied, "denied")) } else { Ok(p.to_path_buf()) }
+            }),
+            DirDedup::Incomplete
+        );
+        assert_eq!(
+            dedup_dir_by_inode(p3, (1, 42), &mut visited_ino, &mut visited, |p| {
+                if p == p1 { Err(std::io::Error::new(ErrorKind::PermissionDenied, "denied")) } else { Ok(p.to_path_buf()) }
+            }),
+            DirDedup::Incomplete
+        );
+    }
 
     let _ = fs::remove_dir_all(&home);
 }

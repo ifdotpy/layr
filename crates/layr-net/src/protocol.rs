@@ -981,9 +981,9 @@ pub(crate) fn apply_project_meta_opts(
                     c.layer, c.oid
                 )));
             }
-            if msg_blob.len() < 5 || &msg_blob[..5] != b"LYRE1" {
+            if !layr_objects::is_encrypted_envelope(&msg_blob) {
                 return Err(HttpError::bad_request(format!(
-                    "zero-leak violation: private layer '{}' commit '{}' message_blob is not AEAD encrypted (missing LYRE1 header)",
+                    "zero-leak violation: private layer '{}' commit '{}' message_blob is not AEAD encrypted (missing LYRE2/LYRE1 header)",
                     c.layer, c.oid
                 )));
             }

@@ -64,9 +64,14 @@ fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], union: bool) -> (MergeOut
         return (MergeOutcome { content: marker, has_conflicts: true, auto_resolved: false }, 0);
     };
 
-    let base_lines: Vec<&str> = b_str.lines().collect();
-    let ours_lines: Vec<&str> = o_str.lines().collect();
-    let theirs_lines: Vec<&str> = t_str.lines().collect();
+    let base_lines: Vec<&str> = b_str.split_inclusive('\n').collect();
+    let ours_lines: Vec<&str> = o_str.split_inclusive('\n').collect();
+    let theirs_lines: Vec<&str> = t_str.split_inclusive('\n').collect();
+    let eol = if b_str.contains("\r\n") || (!b_str.contains('\n') && (o_str.contains("\r\n") || t_str.contains("\r\n"))) {
+        "\r\n"
+    } else {
+        "\n"
+    };
 
     let ours_hunks = line_edits(&base_lines, &ours_lines);
     let theirs_hunks = line_edits(&base_lines, &theirs_lines);
@@ -74,6 +79,11 @@ fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], union: bool) -> (MergeOut
     let mut out: Vec<&str> = Vec::new();
     let mut has_conflicts = false;
     let mut base_pos = 0usize;
+    let ensure_line_break = |out: &mut Vec<&str>| {
+        if out.last().is_some_and(|l| !l.ends_with('\n')) {
+            out.push(eol);
+        }
+    };
 
     let (mut ours_rem, mut theirs_rem) = (ours_hunks.as_slice(), theirs_hunks.as_slice());
     while let (Some((oh, o_tail)), Some((th, t_tail))) = (ours_rem.split_first(), theirs_rem.split_first()) {
@@ -111,16 +121,27 @@ fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], union: bool) -> (MergeOut
             } else if union && span_start == span_end {
                 union_regions += 1;
                 out.extend(ours_span);
+                if !theirs_span.is_empty() {
+                    ensure_line_break(&mut out);
+                }
                 out.extend(theirs_span);
             } else {
                 has_conflicts = true;
+                ensure_line_break(&mut out);
                 out.push(CONFLICT_START);
+                out.push(eol);
                 out.extend(ours_span);
+                ensure_line_break(&mut out);
                 out.push(CONFLICT_BASE);
+                out.push(eol);
                 out.extend_from_slice(&base_lines[span_start..span_end]);
+                ensure_line_break(&mut out);
                 out.push(CONFLICT_MID);
+                out.push(eol);
                 out.extend(theirs_span);
+                ensure_line_break(&mut out);
                 out.push(CONFLICT_END);
+                out.push(eol);
             }
             base_pos = span_end;
         }
@@ -130,11 +151,7 @@ fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], union: bool) -> (MergeOut
     }
 
     out.extend_from_slice(&base_lines[base_pos..]);
-    let mut joined = out.join("\n");
-    if !joined.is_empty() && (o_str.ends_with('\n') || t_str.ends_with('\n')) {
-        joined.push('\n');
-    }
-    (MergeOutcome { content: joined.into_bytes(), has_conflicts, auto_resolved: false }, union_regions)
+    (MergeOutcome { content: out.concat().into_bytes(), has_conflicts, auto_resolved: false }, union_regions)
 }
 
 /// Extract compact structured conflict hunks (±2 context lines) from a merged file containing
@@ -592,5 +609,51 @@ mod tests {
         assert!(d.patch.contains("--- a/\"bad\\tname\"\n+++ b/\"bad\\tname\"\n"));
         assert_eq!(d.id().len(), 16);
         assert!(unified_diff("u.txt", b"old\n", b"new\n").contains("-old\n+new\n"));
+    }
+
+    #[test]
+    fn merge_preserves_crlf_and_mixed_line_endings() {
+        // Clean disjoint merge of CRLF file must preserve CRLF on every line.
+        let base = b"1\r\n2\r\n3\r\n4\r\n";
+        let ours = b"1a\r\n2\r\n3\r\n4\r\n";
+        let theirs = b"1\r\n2\r\n3\r\n4b\r\n";
+        let clean = merge_3way(base, ours, theirs);
+        assert!(!clean.has_conflicts);
+        assert_eq!(clean.content, b"1a\r\n2\r\n3\r\n4b\r\n");
+
+        // Conflicting CRLF merge keeps CRLF in lines and conflict markers, and hunks extract cleanly.
+        let conflict = merge_3way(b"a\r\nb\r\n", b"a\r\nours\r\n", b"a\r\ntheirs\r\n");
+        assert!(conflict.has_conflicts);
+        assert_eq!(
+            conflict.content,
+            b"a\r\n<<<<<<< ours\r\nours\r\n||||||| base\r\nb\r\n=======\r\ntheirs\r\n>>>>>>> theirs\r\n"
+        );
+        assert!(contains_conflict_markers(&conflict.content));
+        let hunks = extract_conflict_hunks("crlf.txt", &conflict.content);
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(
+            (hunks[0].ours.as_slice(), hunks[0].base.as_slice(), hunks[0].theirs.as_slice()),
+            (["ours".to_string()].as_slice(), ["b".to_string()].as_slice(), ["theirs".to_string()].as_slice(),)
+        );
+
+        // Union merge on CRLF preserves CRLF.
+        let (union_out, regions) = merge_3way_union(b"a\r\n", b"a\r\nours\r\n", b"a\r\ntheirs\r\n").expect("CRLF union merge");
+        assert_eq!(regions, 1);
+        assert_eq!(union_out, b"a\r\nours\r\ntheirs\r\n");
+
+        // Mixed EOL file preserves untouched line endings verbatim.
+        let mixed = merge_3way(b"a\r\nb\nc\r\n", b"A\r\nb\nc\r\n", b"a\r\nb\nC\r\n");
+        assert!(!mixed.has_conflicts);
+        assert_eq!(mixed.content, b"A\r\nb\nC\r\n");
+
+        // Missing trailing newline at conflict / union boundary never glues markers or lines together.
+        let no_nl = merge_3way(b"a\nb", b"a\nours", b"a\ntheirs");
+        assert!(no_nl.has_conflicts);
+        assert!(contains_conflict_markers(&no_nl.content));
+        assert_eq!(no_nl.content, b"a\n<<<<<<< ours\nours\n||||||| base\nb\n=======\ntheirs\n>>>>>>> theirs\n");
+
+        let (union_no_nl, regions) = merge_3way_union(b"a\n", b"a\nours", b"a\ntheirs").expect("no-nl union");
+        assert_eq!(regions, 1);
+        assert_eq!(union_no_nl, b"a\nours\ntheirs");
     }
 }

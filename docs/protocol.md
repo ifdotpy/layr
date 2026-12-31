@@ -74,7 +74,7 @@ Layr blobs are content-addressed by 32-byte BLAKE3 `ObjectId`s and stored/transf
 - `magic` is `b"RAW1"` (single payload) or `b"CHK1"` (JSON `ChunkManifest`).
 - `ObjectId = BLAKE3(magic || 0x00 || payload)`.
 - For network inputs (`validate_raw_blob_frame`, `put_blob_raw_frame`, read-through fetches, streaming cache materialization), `raw_len` MUST NOT exceed `MAX_BLOB_FRAME_RAW_LEN = 64 MiB` (checked **before** allocation). Both decompressed byte length (`== raw_len`) and BLAKE3 digest (`== ObjectId`) are verified, and `ChunkManifest.total_len` is bounded by `chunks.len() * MAX_BLOB_FRAME_RAW_LEN`. Local disk reads of pre-v2.2 private objects remain unrestricted for backward compatibility.
-- Private layer objects (`LayerVisibility::Private` / `Asset`) are AEAD-encrypted (`LYRE1`) prior to framing and stored with mode `0600` (`?private=1` on single-object PUT; preserved across read-through materialization).
+- Private layer objects (`LayerVisibility::Private` / `Asset`) are AEAD-encrypted (`LYRE2` XChaCha20-Poly1305; legacy `LYRE1` ChaCha20-Poly1305 remains readable) prior to framing and stored with mode `0600` (`?private=1` on single-object PUT; preserved across read-through materialization).
 
 ### 3.2 Variable-Size Chunk Manifests (`CHK1` + FastCDC)
 
@@ -183,7 +183,7 @@ Clients persist `<project_dir>/sync_cursors/<16-hex-blake3(remote\0url)>.json`:
 - Accepts `ProjectPushRequest` (optionally `Content-Encoding: zstd`, optional `delta: true` flag when trimmed against `common`).
 - **Delta push parent check:** When `delta == true`, before applying metadata the server verifies that every commit parent referenced by `req.commits` and every non-tag `req.refs` target not included in `req.commits` itself is reachable from the server's refs and present in the server's object pool. If a concurrent ref deletion + GC removed that parent, the server returns **`409 Conflict`**; the client automatically retries once with a full push (`common = []`, `delta = false`). Full pushes and v2.0 clients (`delta = false`) are never blocked by shallow/external parents.
 - **Atomic `--expect` CAS:** When `expected_main_oid` is set, `refs/heads/main` is checked inside the SQLite write transaction (`409 Conflict` on mismatch).
-- Enforces layer visibility immutability, signed key-rotation proofs, zero-leak `LYRE1` checks, fast-forward/refusal rules, and protected-ref check/approval gates.
+- Enforces layer visibility immutability, signed key-rotation proofs, zero-leak `LYRE2`/`LYRE1` checks, fast-forward/refusal rules, and protected-ref check/approval gates.
 
 ### 4.3 Object Transfer
 

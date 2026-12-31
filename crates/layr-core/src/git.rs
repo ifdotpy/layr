@@ -1053,16 +1053,36 @@ pub(crate) fn sync_index(
     Ok(())
 }
 
+/// Reject empty, leading-`-`, or control-character Git remote URLs so an untrusted URL
+/// can never be interpreted as a Git CLI option (such as `--upload-pack=...`).
+pub fn validate_git_remote_url(url: &str) -> Result<()> {
+    if url.is_empty() || url.starts_with('-') || url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        bail!("invalid Git remote URL '{url}'");
+    }
+    Ok(())
+}
+
+fn validate_git_remote_ref(remote_ref: &str) -> Result<()> {
+    if remote_ref.starts_with('-') {
+        bail!("invalid Git ref name '{remote_ref}'");
+    }
+    validate_git_ref_name(remote_ref)
+}
+
 /// Query the current OID of `remote_ref` on a Git remote via `git ls-remote`.
 pub fn git_ls_remote_oid(_pool: &ObjectPool, remote_url: &str, remote_ref: &str) -> Result<Option<GitOid>> {
+    validate_git_remote_url(remote_url)?;
+    validate_git_remote_ref(remote_ref)?;
     let tmp = make_temp_git_bridge(GitHashAlgo::Sha1)?;
     let _guard = TempDirGuard(tmp.clone());
     git_ls_remote_oid_in_bridge(&tmp, remote_url, remote_ref)
 }
 
 fn git_ls_remote_oid_in_bridge(git_dir: &Path, remote_url: &str, remote_ref: &str) -> Result<Option<GitOid>> {
+    validate_git_remote_url(remote_url)?;
+    validate_git_remote_ref(remote_ref)?;
     let out = git_net_cmd(git_dir, layr_objects::cost::net_op::git::LS_REMOTE, remote_url)
-        .args(["ls-remote", "--refs", remote_url, remote_ref])
+        .args(["ls-remote", "--refs", "--", remote_url, remote_ref])
         .output()
         .context("spawn git ls-remote")?;
     if !out.status.success() {
@@ -1138,6 +1158,7 @@ pub(crate) fn push_ref(
     after_precheck: Option<&std::sync::Barrier>,
 ) -> Result<GitPushOutcome> {
     let count_commits = lock.is_some();
+    validate_git_remote_url(remote_url)?;
     validate_strict_git_ref_name(remote_ref)?;
     let algo = local_oid.algo();
     let tmp = make_temp_git_bridge(algo)?;
@@ -1192,7 +1213,7 @@ pub(crate) fn push_ref(
     }
     let status = cmd
         .env("LC_ALL", "C")
-        .args(["--porcelain", "--progress", remote_url, &format!("{local_oid}:{remote_ref}")])
+        .args(["--porcelain", "--progress", "--", remote_url, &format!("{local_oid}:{remote_ref}")])
         .output()
         .context("spawn git push")?;
     if !status.status.success() {
@@ -1281,6 +1302,8 @@ pub fn git_fetch_public_with_have(
     remote_ref: &str,
     known_tips: &[GitOid],
 ) -> Result<(GitOid, GitImport)> {
+    validate_git_remote_url(remote_url)?;
+    validate_git_remote_ref(remote_ref)?;
     let algo = if let Some(first) = known_tips.first() {
         first.algo()
     } else {
@@ -1313,7 +1336,7 @@ pub fn git_fetch_public_with_have(
     }
 
     let out = git_net_cmd(&tmp, layr_objects::cost::net_op::git::FETCH, remote_url)
-        .args(["fetch", "--no-tags", remote_url, &format!("{remote_ref}:refs/tmp/fetched")])
+        .args(["fetch", "--no-tags", "--", remote_url, &format!("{remote_ref}:refs/tmp/fetched")])
         .output()
         .context("spawn git fetch")?;
     if !out.status.success() {
@@ -1802,6 +1825,27 @@ mod pack_progress_tests {
         let (tip2, imp2) = super::git_fetch_public_with_have(&pool, bare.to_str().unwrap(), "refs/heads/main", &[tip1]).unwrap();
         assert_ne!(tip2, tip1);
         assert_eq!(imp2.imported.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_remote_commands_reject_option_like_urls_and_refs() {
+        let dir = std::env::temp_dir().join(format!("layr-git-url-check-{}", uuid::Uuid::now_v7().simple()));
+        let pool = layr_objects::ObjectPool::open(dir.join("pool")).unwrap();
+        let marker = dir.join("pwned");
+        let evil_url = format!("--upload-pack=touch {}", marker.display());
+        let oid = layr_objects::GitOid::Sha1([1; 20]);
+
+        for bad_url in ["", "-u", evil_url.as_str(), "https://example.com/a\nb.git"] {
+            assert!(super::validate_git_remote_url(bad_url).is_err(), "expected rejection for '{bad_url}'");
+            assert!(super::git_ls_remote_oid(&pool, bad_url, "refs/heads/main").is_err());
+            assert!(super::git_fetch_public_with_have(&pool, bad_url, "refs/heads/main", &[]).is_err());
+            assert!(super::git_push_public_outcome(&pool, bad_url, &oid, "refs/heads/main").is_err());
+        }
+        assert!(super::git_ls_remote_oid(&pool, "https://example.com/repo.git", "--heads").is_err());
+        assert!(super::git_fetch_public_with_have(&pool, "https://example.com/repo.git", "--all", &[]).is_err());
+        assert!(!marker.exists(), "Git option injection must never execute");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
