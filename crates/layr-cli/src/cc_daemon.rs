@@ -63,7 +63,7 @@ mod imp {
     #[serde(tag = "op", rename_all = "snake_case")]
     enum CcReq {
         Lookup { project: String, args: Vec<String>, ctx: ActionExecCtx, local_only: bool },
-        Store { project: String, prepared: PreparedCompileMiss, local_only: bool },
+        Store { project: String, prepared: Box<PreparedCompileMiss>, local_only: bool },
     }
 
     #[derive(Debug, Serialize, Deserialize)]
@@ -358,7 +358,7 @@ mod imp {
             }
             CcResp::Miss { prepared, degraded } => {
                 emit_deg(degraded);
-                CcReq::Store { project: project.to_string(), prepared: *prepared, local_only }
+                CcReq::Store { project: project.to_string(), prepared, local_only }
             }
             _ => return None,
         };

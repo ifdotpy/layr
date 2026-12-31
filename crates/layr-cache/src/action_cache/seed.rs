@@ -2,12 +2,14 @@
 //! `.o` objects in a Ninja/GN out-dir or `compile_commands.json` without recompiling.
 
 use super::{
-    ActionExecCtx, DirectPrep, ParsedCompile, PreparedCompileMiss, action_row_bytes, bin_stem_lower,
-    compiler_version_fingerprint, compute_direct_key, effective_action_cache_budget, env_action_cache_max_bytes,
+    ActionExecCtx, BuildOutcome, DirectPrep, ParsedCompile, PreparedCompileMiss, action_row_bytes, arg_has_wdate_time,
+    bin_stem_lower, compiler_version_fingerprint, compute_direct_key, effective_action_cache_budget, env_action_cache_max_bytes,
     inputs_unchanged, is_direct_uncacheable, is_supported_cc_binary, load_valid_manifest, parse_cacheable_compile,
-    parse_makefile_deps, probes, prune_action_budget, run_preprocessor, store_cc_object, store_direct_bytes,
+    parse_makefile_deps, probes, prune_action_budget, read_source_snapshot, run_preprocessor, store_cc_object,
+    store_direct_bytes, version_is_clang,
 };
 use crate::cache_common::{lookup_action_oid, resolve_under};
+use crate::digest_cache::HeaderFlags;
 use anyhow::{Context, Result, bail};
 use layr_core::ProjectDb;
 use layr_objects::ObjectPool;
@@ -468,8 +470,11 @@ fn seed_one(
         Err(reasons) => return SkippedPassthrough(reasons.join("; ")),
     };
     let Some(obj_mtime) = check_object_fresh(cwd, &parsed, ninja_deps) else { return SkippedStale };
-    let Ok(raw_source) = fs::read(resolve_under(cwd, &parsed.input_file)) else { return SkippedStale };
-    if probes::contains_time_macro(&raw_source) {
+    let Ok((raw_source, source_hash, source_stat)) = read_source_snapshot(&resolve_under(cwd, &parsed.input_file)) else {
+        return SkippedStale;
+    };
+    let source_flags = HeaderFlags::scan(&raw_source);
+    if source_flags.has_wdate_time || arg_has_wdate_time(&parsed.canonical_args) {
         return pass("source uses __DATE__, __TIME__ or __TIMESTAMP__");
     }
     let ctx = ActionExecCtx {
@@ -483,24 +488,45 @@ fn seed_one(
     };
     let version = format!("{compiler}\0{ver}");
     let direct = parsed.allows_direct_mode();
-    let source_hash = blake3::hash(&raw_source);
+    let clang_pp = parsed.is_clang || version_is_clang(&version);
     let direct_key = compute_direct_key(&version, &parsed, &source_hash, &ctx);
     if direct && direct_manifest_valid_and_cached(pool, db, &direct_key) {
         return AlreadyCached;
     }
 
-    let Some(pp) = run_preprocessor(compiler, &parsed, &ctx, parsed.trace_eligible()) else {
+    let prep_started = SystemTime::now();
+    let Some(pp) = run_preprocessor(compiler, &parsed, &ctx, parsed.trace_eligible(), clang_pp) else {
         return pass("preprocessor failed");
     };
+    if probes::stderr_has_date_time(&pp.stderr) || probes::stdout_has_date_time_pragma(&pp.stdout) {
+        return pass("source uses __DATE__, __TIME__ or __TIMESTAMP__");
+    }
     if !all_deps_not_newer(cwd, &pp.dependencies, obj_mtime) {
         return SkippedStale;
     }
-    let Some(prepared) = PreparedCompileMiss::build(parsed, pp, &ctx, &version, direct_key, &source_hash, &raw_source, direct)
-    else {
-        return pass("dependency list unreadable");
+    let prepared = match PreparedCompileMiss::build(
+        compiler,
+        parsed,
+        pp,
+        &ctx,
+        &version,
+        direct_key,
+        &source_hash,
+        source_stat,
+        source_flags,
+        prep_started,
+        direct,
+        clang_pp,
+    ) {
+        BuildOutcome::Ready(p) => p,
+        BuildOutcome::TimeMacro => return pass("source uses __DATE__, __TIME__ or __TIMESTAMP__"),
+        BuildOutcome::Unreadable => return pass("dependency list unreadable"),
     };
+    if matches!(prepared.direct_prep, DirectPrep::Retryable) {
+        return SkippedStale;
+    }
     let cc_already = artifact_cached(pool, db, &prepared.action_key);
-    let dm_needed = !matches!(prepared.direct_prep, DirectPrep::Retryable)
+    let dm_needed = matches!(prepared.direct_prep, DirectPrep::Ready(_) | DirectPrep::Uncacheable(_))
         && !is_direct_uncacheable(&prepared.direct_key, &prepared.action_key)
         && !direct_manifest_valid_and_cached(pool, db, &prepared.direct_key);
     if cc_already && !dm_needed {
@@ -680,7 +706,7 @@ mod tests {
         assert_eq!(fs::read(build.join("a.o")).unwrap(), orig_obj);
         assert_eq!(ActionCache::stats(&repo.db).unwrap().direct_hits, 1);
 
-        // P3-16: seeding a TU with an uncacheable header (__DATE__) reports Seeded once, then AlreadyCached.
+        // Seeding a TU with `__DATE__` in a header skips caching via `-Wdate-time`.
         fs::write(build.join("date.h"), "static const char kDate[] = __DATE__;\n").unwrap();
         fs::write(build.join("date.cc"), "#include \"date.h\"\nconst char *d() { return kDate; }\n").unwrap();
         assert!(
@@ -692,9 +718,28 @@ mod tests {
                 .success()
         );
         let date_entry = [mk("clang++ -MMD -MF date.o.d -O2 -c date.cc -o date.o", "date.cc", "date.o")];
-        let rep_d1 = seed_compdb(&repo.pool, &repo.db, &date_entry, &opts).unwrap();
+        let rep_dt = seed_compdb(&repo.pool, &repo.db, &date_entry, &opts).unwrap();
+        assert_eq!((rep_dt.seeded, rep_dt.skipped_passthrough), (0, 1));
+
+        // P3-16: seeding a TU with an uncacheable Direct Mode header reports Seeded once, then AlreadyCached.
+        fs::write(
+            build.join("unc.h"),
+            "#define OPT_HDR \"opt.h\"\n#if __has_include(OPT_HDR)\nstatic const int kUnc = 1;\n#else\nstatic const int kUnc = 2;\n#endif\n",
+        )
+        .unwrap();
+        fs::write(build.join("unc.cc"), "#include \"unc.h\"\nint d() { return kUnc; }\n").unwrap();
+        assert!(
+            Command::new("clang++")
+                .current_dir(&build)
+                .args(["-MMD", "-MF", "unc.o.d", "-O2", "-c", "unc.cc", "-o", "unc.o"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let unc_entry = [mk("clang++ -MMD -MF unc.o.d -O2 -c unc.cc -o unc.o", "unc.cc", "unc.o")];
+        let rep_d1 = seed_compdb(&repo.pool, &repo.db, &unc_entry, &opts).unwrap();
         assert_eq!((rep_d1.seeded, rep_d1.already_cached), (1, 0));
-        let rep_d2 = seed_compdb(&repo.pool, &repo.db, &date_entry, &opts).unwrap();
+        let rep_d2 = seed_compdb(&repo.pool, &repo.db, &unc_entry, &opts).unwrap();
         assert_eq!((rep_d2.seeded, rep_d2.already_cached), (0, 1));
 
         let _ = fs::remove_dir_all(&root);

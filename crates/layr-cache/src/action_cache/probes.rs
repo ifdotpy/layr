@@ -1,132 +1,59 @@
-//! Fail-closed C/C++ preprocessor probe scanner for Direct Mode (`layr-cc`).
+//! Clang-native Direct Mode probe and macro analyzer (`layr-cc`).
 //!
-//! Normalizes line endings, splices `\` + horizontal/vertical whitespace + `\n` outside C++11
-//! raw strings, strips C++14 digit separators and phase-3 comments onto single spaces, skips
-//! non-conditional directives without opening `'`, extracts literal `__has_include` /
-//! `__has_include_next` queries, tracks TU-wide paste macro propagation, and fails closed
-//! (`None`) on any ambiguous construct.
+//! Consumes Clang's `-E -dD` active definitions and `-E -frewrite-includes` conditional stream
+//! instead of re-implementing a C/C++ preprocessor lexer.
 
+use super::clang::normalize_lexical;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 #[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
 pub(crate) struct IncludeProbe {
     pub(crate) is_next: bool,
     pub(crate) is_quoted: bool,
     pub(crate) name: String,
+    pub(crate) include_stack: Vec<PathBuf>,
 }
 
-const HAZARD_QUERIES: [&str; 6] = ["__has_include", "__has_include_next", "__has_embed", "__TIME__", "__DATE__", "__TIMESTAMP__"];
-const SAFE_QUERIES: [&str; 23] = [
-    "__has_warning",
-    "__has_feature",
-    "__has_extension",
-    "__has_builtin",
-    "__has_attribute",
-    "__has_cpp_attribute",
-    "__has_c_attribute",
-    "__has_declspec_attribute",
-    "__has_ptrcheck",
-    "__has_safe_buffers",
-    "__has_keyword",
-    "__has_constexpr_builtin",
-    "__has_identifier",
-    "__has_target_feature",
-    "__has_unique_object_representations",
-    "__has_virtual_destructor",
-    "__has_trivial_constructor",
-    "__has_trivial_copy",
-    "__has_trivial_assign",
-    "__has_trivial_destructor",
-    "__has_nothrow_constructor",
-    "__has_nothrow_copy",
-    "__has_nothrow_assign",
-];
+const PROBE_TARGETS: [&str; 3] = ["__has_include", "__has_include_next", "__has_embed"];
 
-fn is_id(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+pub(crate) fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+pub(crate) fn stderr_has_date_time(stderr: &[u8]) -> bool {
+    contains_bytes(stderr, b"[-Wdate-time]")
+}
+
+/// Detect `#pragma clang/GCC diagnostic ignored "-Wdate-time"` or `"-Weverything"` in `-E` stdout.
+pub(crate) fn stdout_has_date_time_pragma(stdout: &[u8]) -> bool {
+    stdout.split(|&b| b == b'\n').any(|line| {
+        let Some(r) = line.trim_ascii_start().strip_prefix(b"#").map(<[u8]>::trim_ascii_start) else { return false };
+        &r[..take_ident(r, 0)] == b"pragma"
+            && contains_bytes(r, b"diagnostic")
+            && (contains_bytes(r, b"Wdate-time") || contains_bytes(r, b"Weverything"))
+    })
 }
 
 fn is_id_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_'
 }
-
-fn is_suspicious_has(id: &str) -> bool {
-    id == "__has" || ["__has_", "_has_include", "_has_embed", "has_include", "has_embed"].iter().any(|p| id.starts_with(p))
+fn is_id(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
-
-/// Phase-2 cursor that transparently skips `\` + `[ \t\x0b\x0c]*` + `\n`.
-#[derive(Clone, Copy)]
-struct Cur<'a>(&'a [u8], usize);
-
-impl Cur<'_> {
-    fn peek(&mut self) -> Option<u8> {
-        while let Some(&b) = self.0.get(self.1) {
-            if b == b'\\' {
-                let mut j = self.1 + 1;
-                while matches!(self.0.get(j), Some(b' ' | b'\t' | b'\x0b' | b'\x0c')) {
-                    j += 1;
-                }
-                if self.0.get(j) == Some(&b'\n') {
-                    self.1 = j + 1;
-                    continue;
-                }
-            }
-            return Some(b);
-        }
-        None
-    }
-
-    fn next(&mut self) -> Option<u8> {
-        let b = self.peek()?;
-        self.1 += 1;
-        Some(b)
-    }
-
-    fn try_skip_block(&mut self, single_line: bool) -> Option<bool> {
-        let mut p = *self;
-        if p.next() != Some(b'/') || p.next() != Some(b'*') {
-            return Some(false);
-        }
-        while let Some(b) = p.next() {
-            if single_line && b == b'\n' {
-                return None;
-            }
-            if b == b'*' && p.peek() == Some(b'/') {
-                p.next();
-                *self = p;
-                return Some(true);
-            }
-        }
-        None
-    }
-
-    fn skip_quoted(&mut self, q: u8, mut out: Option<&mut Vec<u8>>) {
-        let mut esc = false;
-        while let Some(b) = self.peek().filter(|&b| b != b'\n') {
-            self.next();
-            if let Some(buf) = out.as_deref_mut() {
-                buf.push(b);
-            }
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == q {
-                break;
-            }
-        }
-    }
+fn take_ident(b: &[u8], i: usize) -> usize {
+    (i..b.len()).find(|&k| !is_id(b[k])).unwrap_or(b.len())
 }
-
-fn skip_quoted(bytes: &[u8], i: usize) -> usize {
-    let mut c = Cur(bytes, i + 1);
-    c.skip_quoted(bytes[i], None);
-    c.1
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while b.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    i
 }
-
-fn take_ident(bytes: &[u8], i: usize) -> usize {
-    (i..bytes.len()).find(|&x| !is_id(bytes[x])).unwrap_or(bytes.len())
+fn trim_u(b: &[u8]) -> &[u8] {
+    std::str::from_utf8(b).map_or_else(|_| b.trim_ascii_start(), |s| s.trim_start().as_bytes())
 }
 
 fn normalize_newlines(bytes: &[u8]) -> Cow<'_, [u8]> {
@@ -142,212 +69,44 @@ fn normalize_newlines(bytes: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 
-pub(crate) fn contains_time_macro(bytes: &[u8]) -> bool {
-    let lf = normalize_newlines(bytes);
-    let mut c = Cur(&lf, 0);
-    while let Some(b) = c.next() {
-        if b == b'_'
-            && HAZARD_QUERIES[3..].iter().any(|h| {
-                let mut p = c;
-                h.as_bytes()[1..].iter().all(|&w| p.next() == Some(w))
-            })
-        {
-            return true;
+fn scan_quoted(bytes: &[u8], open: usize, reject_cmt: bool) -> Option<usize> {
+    let q = *bytes.get(open)?;
+    let (mut i, mut esc) = (open + 1, false);
+    while let Some(&c) = bytes.get(i) {
+        if c == b'\n' || (reject_cmt && !esc && c == b'/' && matches!(bytes.get(i + 1), Some(b'*' | b'/'))) {
+            return None;
+        }
+        i += 1;
+        if esc {
+            esc = false;
+        } else if c == b'\\' {
+            esc = true;
+        } else if c == q {
+            return Some(i);
         }
     }
-    false
+    None
 }
 
-fn try_skip_raw(bytes: &[u8], start: usize, allow_raw_strings: bool) -> Option<Option<usize>> {
-    let Some(paren) = (start..bytes.len().min(start + 17))
-        .find(|&j| !bytes[j].is_ascii() || b" ()\\\t\x0b\x0c\n\r".contains(&bytes[j]))
-        .filter(|&p| bytes[p] == b'(')
-    else {
-        return Some(None);
-    };
-    if !allow_raw_strings {
-        return None;
-    }
-    let pat = [b")".as_slice(), &bytes[start..paren], b"\""].concat();
-    bytes[paren + 1..].windows(pat.len()).position(|w| w == pat).map(|e| Some(paren + 1 + e + pat.len()))
-}
-
-fn normalize_source(bytes: &[u8], allow_raw_strings: bool) -> Option<String> {
-    if bytes.contains(&0) {
-        return None;
-    }
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    let text = String::from_utf8_lossy(bytes);
-    let lf = normalize_newlines(text.as_bytes());
-    let mut c = Cur(&lf, 0);
-    let mut out = Vec::with_capacity(lf.len());
-    // 0 = mid-line, 1 = line start, 2 = after `#`, 3 = raw directive, 4 = raw directive after quote.
-    let mut st = 1u8;
-    while let Some(b) = c.peek() {
-        if st <= 3 && c.try_skip_block(st == 3)? {
-            out.push(b' ');
-            continue;
-        }
-        c.next();
-        match b {
-            b'\n' => {
-                out.push(b);
-                st = 1;
-            }
-            b'?' if {
-                let mut p = c;
-                p.next() == Some(b'?') && p.next().is_some_and(|n| b"=/'()!<>-".contains(&n))
-            } =>
-            {
-                return None;
-            }
-            b'/' if st <= 3 && c.peek() == Some(b'/') => {
-                while c.peek().is_some_and(|n| n != b'\n') {
-                    c.next();
-                }
-            }
-            b'"' | b'\'' if st == 3 => st = 4,
-            b'/' if st == 4 && c.peek() == Some(b'*') => return None,
-            _ if st >= 3 => {}
-            b' ' | b'\t' | b'\x0b' | b'\x0c' => out.push(b' '),
-            b'#' if st == 1 => {
-                out.push(b);
-                st = 2;
-            }
-            b'%' if st == 1 && c.peek() == Some(b':') => return None,
-            b'"' | b'\'' => {
-                st = 0;
-                out.push(b);
-                c.skip_quoted(b, Some(&mut out));
-            }
-            _ if is_id_start(b) => {
-                let start = out.len();
-                out.push(b);
-                while c.peek().is_some_and(is_id) {
-                    out.push(c.next()?);
-                }
-                if st == 2 {
-                    st = match &out[start..] {
-                        b"line" => return None,
-                        b"pragma" | b"error" | b"warning" | b"ident" => 3,
-                        _ => 0,
-                    };
-                } else {
-                    st = 0;
-                    if matches!(&out[start..], b"R" | b"u8R" | b"uR" | b"UR" | b"LR")
-                        && c.peek() == Some(b'"')
-                        && let Some(end) = try_skip_raw(c.0, c.1 + 1, allow_raw_strings)?
-                    {
-                        out.truncate(start);
-                        out.extend_from_slice(b"\"\"");
-                        c.1 = end;
-                    }
-                }
-            }
-            _ if b.is_ascii_digit() || (b == b'.' && c.peek().is_some_and(|n| n.is_ascii_digit())) => {
-                if st == 2 && b.is_ascii_digit() {
-                    return None;
-                }
-                st = 0;
-                out.push(b);
-                while let Some(nb) = c.peek() {
-                    if nb == b'\'' {
-                        let mut p = c;
-                        p.next();
-                        if p.peek().is_some_and(is_id) {
-                            out.push(p.next()?);
-                            c = p;
-                        } else {
-                            break;
-                        }
-                    } else if is_id(nb) || nb == b'.' {
-                        out.push(c.next()?);
-                        if b"eEpP".contains(&nb) && matches!(c.peek(), Some(b'+' | b'-')) {
-                            out.push(c.next()?);
-                        }
-                    } else {
-                        break;
-                    }
-                }
-            }
-            _ => {
-                st = 0;
-                out.push(b);
-            }
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn chain_matches_hazard(chain: &[(&str, bool)], h: &str) -> bool {
-    if chain.iter().all(|&(_, f)| f) {
-        return chain.iter().map(|&(t, _)| t).collect::<String>() == h;
-    }
-    let mut cur = 0;
-    for (i, &(t, f)) in chain.iter().enumerate() {
-        if !f {
-            continue;
-        }
-        if i == 0 && !h.starts_with(t) {
-            return false;
-        }
-        if i + 1 == chain.len() {
-            return h[cur..].ends_with(t);
-        }
-        let Some(rel) = h[cur..].find(t) else { return false };
-        cur += rel + t.len();
-    }
-    true
-}
-
-fn inspect_pastes(body: &str, params: &[&str]) -> Option<bool> {
-    let bytes = body.as_bytes();
-    let fixed = |t: &str| !t.is_empty() && !params.contains(&t);
-    let (mut i, mut generic) = (0, false);
-    while i < bytes.len() {
-        if matches!(bytes[i], b'"' | b'\'') {
-            i = skip_quoted(bytes, i);
-        } else if body[i..].starts_with("##") {
-            let stop = bytes[..i].iter().rposition(|b| !b.is_ascii_whitespace()).map_or(0, |p| p + 1);
-            let start = bytes[..stop].iter().rposition(|&b| !is_id(b)).map_or(0, |p| p + 1);
-            let left = &body[start..stop];
-            let mut saw_va_opt = stop > 0 && bytes[stop - 1] == b')';
-            let mut chain = vec![(left, fixed(left))];
-            while body[i..].starts_with("##") {
-                let j = skip_ws(bytes, i + 2);
-                let mut k = take_ident(bytes, j);
-                let tok = &body[j..k];
-                if tok == "__VA_OPT__" {
-                    saw_va_opt = true;
-                    chain.push(("", false));
-                    let lp = skip_ws(bytes, k);
-                    if bytes.get(lp) == Some(&b'(') {
-                        k = find_matching_paren(body, lp)? + 1;
-                    }
-                } else {
-                    chain.push((tok, fixed(tok)));
-                }
-                i = skip_ws(bytes, k);
-            }
-            if HAZARD_QUERIES.iter().any(|h| chain_matches_hazard(&chain, h)) {
-                if saw_va_opt || chain.iter().any(|&(t, f)| f && !t.bytes().all(|b| b == b'_')) {
-                    return None;
-                }
-                generic |= !left.is_empty();
-            }
+fn skip_pp_num(b: &[u8], mut i: usize) -> usize {
+    while let Some(&c) = b.get(i) {
+        if c == b'\'' && b.get(i + 1).is_some_and(|&n| is_id(n)) {
+            i += 2;
+        } else if is_id(c) || c == b'.' {
+            i += 1 + usize::from(matches!(c, b'e' | b'E' | b'p' | b'P') && matches!(b.get(i + 1), Some(b'+' | b'-')));
         } else {
-            i += 1;
+            break;
         }
     }
-    Some(generic)
+    i
 }
 
-fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
-    let (bytes, mut depth, mut i) = (s.as_bytes(), 0, open_idx);
-    while i < bytes.len() {
-        match bytes[i] {
+fn match_paren(b: &[u8], open: usize) -> Option<usize> {
+    let (mut depth, mut i) = (0usize, open);
+    while i < b.len() {
+        match b[i] {
             b'"' | b'\'' => {
-                i = skip_quoted(bytes, i);
+                i = scan_quoted(b, i, false)?;
                 continue;
             }
             b'(' => depth += 1,
@@ -364,290 +123,476 @@ fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
     None
 }
 
-fn parse_header_arg(raw: &str) -> Option<(bool, String)> {
-    let t = raw.trim();
-    let (q, inner, bad) = match (t.as_bytes().first(), t.as_bytes().last()) {
-        (Some(b'<'), Some(b'>')) if t.len() > 2 => (false, &t[1..t.len() - 1], "<>\"\n\r\u{FFFD}"),
-        (Some(b'"'), Some(b'"')) if t.len() > 2 => (true, &t[1..t.len() - 1], "\"\n\r\u{FFFD}"),
-        _ => return None,
-    };
-    (!inner.chars().any(|c| bad.contains(c))).then(|| (q, inner.into()))
+#[derive(PartialEq, Eq)]
+enum Tok<'a> {
+    Id(&'a str),
+    Num(&'a str),
+    Paste,
+    VaOpt(Vec<Tok<'a>>),
+    LP,
+    RP,
+    Comma,
+    Other,
 }
 
-fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
-    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-        i += 1;
-    }
-    i
-}
-
-#[derive(Default)]
-pub(crate) struct TuScan {
-    paste_macros: HashSet<String>,
-    prop_edges: HashMap<String, Vec<String>>,
-    if_idents: HashSet<String>,
-}
-
-/// Shared scanner for `#define` bodies and `#if` / `#elif` expressions.
-fn scan_expr(
-    expr: &str,
-    def: Option<(&str, &[&str])>,
-    probes: &mut Vec<IncludeProbe>,
-    wrappers: &HashSet<String>,
-    tu: &mut TuScan,
-) -> Option<()> {
-    let is_define = def.is_some();
-    let bytes = expr.as_bytes();
-    let arg_empty = |l, r| expr[l + 1..r].trim().is_empty();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if is_define && matches!(b, b'"' | b'\'') {
-            i = skip_quoted(bytes, i);
-        } else if (!is_define && b == b'"') || (b == b'(' && bytes.get(skip_ws(bytes, i + 1)) == Some(&b'<')) {
-            return None;
-        } else if !is_define && b == b')' {
-            let next = skip_ws(bytes, i + 1);
-            if bytes.get(next) == Some(&b'(') && !arg_empty(next, find_matching_paren(expr, next)?) {
-                return None;
-            }
+fn tokenize(s: &str) -> Option<Vec<Tok<'_>>> {
+    let (b, mut out, mut i) = (s.as_bytes(), Vec::new(), 0);
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
             i += 1;
-        } else if is_id_start(b) {
-            let end = take_ident(bytes, i + 1);
-            let id = &expr[i..end];
-            i = end;
-            let j = skip_ws(bytes, i);
-            if id == "defined" {
-                let (tok, next) = if bytes.get(j) == Some(&b'(') {
-                    let c = find_matching_paren(expr, j)?;
-                    (expr[j + 1..c].trim(), c + 1)
+        } else if matches!(c, b'"' | b'\'') {
+            i = scan_quoted(b, i, false)?;
+            out.push(Tok::Other);
+        } else if b[i..].starts_with(b"##") || b[i..].starts_with(b"%:%:") {
+            out.push(Tok::Paste);
+            i += if c == b'#' { 2 } else { 4 };
+        } else if is_id_start(c) {
+            let e = take_ident(b, i + 1);
+            if &s[i..e] == "__VA_OPT__" {
+                let lp = skip_ws(b, e);
+                if b.get(lp) == Some(&b'(') {
+                    let cl = match_paren(b, lp)?;
+                    out.push(Tok::VaOpt(tokenize(&s[lp + 1..cl])?));
+                    i = cl + 1;
                 } else {
-                    let k = take_ident(bytes, j);
-                    (&expr[j..k], k)
-                };
-                if !tok.is_empty() && tok.bytes().all(is_id) {
-                    i = next;
-                    continue;
-                }
-            }
-            if matches!(id, "__has_include" | "__has_include_next") && (!is_define || id == "__has_include") {
-                if bytes.get(j) != Some(&b'(') {
-                    return None;
-                }
-                let close = find_matching_paren(expr, j)?;
-                let (is_quoted, name) = parse_header_arg(&expr[j + 1..close])?;
-                if is_define && is_quoted {
-                    return None;
-                }
-                probes.push(IncludeProbe { is_next: id == "__has_include_next", is_quoted, name });
-                i = close + 1;
-            } else if SAFE_QUERIES.contains(&id) || wrappers.contains(id) {
-                if bytes.get(j) == Some(&b'(') {
-                    let close = find_matching_paren(expr, j)?;
-                    if !SAFE_QUERIES.contains(&id) {
-                        let a = expr[j + 1..close].trim();
-                        if a.len() < 2 || !a.starts_with('"') || !a.ends_with('"') || skip_quoted(a.as_bytes(), 0) != a.len() {
-                            return None;
-                        }
-                    }
-                    i = close + 1;
-                }
-            } else if is_suspicious_has(id) || (!is_define && (id.contains("__has_include") || id.contains("__has_embed"))) {
-                return None;
-            } else if let Some((def_name, params)) = def {
-                let skip = id == def_name
-                    || params.contains(&id)
-                    || (bytes.get(j) == Some(&b'(')
-                        && find_matching_paren(expr, j).is_some_and(|c1| {
-                            let k = skip_ws(bytes, c1 + 1);
-                            bytes.get(k) == Some(&b'(') && find_matching_paren(expr, k).is_some_and(|c2| arg_empty(k, c2))
-                        }));
-                if !skip {
-                    tu.prop_edges.entry(id.into()).or_default().push(def_name.into());
+                    out.push(Tok::VaOpt(Vec::new()));
+                    i = e;
                 }
             } else {
-                tu.if_idents.insert(id.to_string());
+                out.push(Tok::Id(&s[i..e]));
+                i = e;
             }
+        } else if c.is_ascii_digit() {
+            let e = skip_pp_num(b, i + 1);
+            out.push(Tok::Num(&s[i..e]));
+            i = e;
         } else {
-            i += 1;
+            out.push(match c {
+                b'(' => Tok::LP,
+                b')' => Tok::RP,
+                b',' => Tok::Comma,
+                _ => Tok::Other,
+            });
+            i += s[i..].chars().next().map_or(1, char::len_utf8);
         }
     }
-    Some(())
+    Some(out)
 }
 
-fn scan_define(
-    after_kw: &str,
-    in_else: bool,
-    probes: &mut Vec<IncludeProbe>,
-    wrappers: &mut HashSet<String>,
-    tu: &mut TuScan,
-) -> Option<()> {
-    let s = after_kw.trim_start();
-    let name_end = take_ident(s.as_bytes(), 0);
-    if name_end == 0 {
-        return None;
-    }
-    let name = &s[..name_end];
-    let tail = &s[name_end..];
-    let (params, body) = if let Some(after_lp) = tail.strip_prefix('(') {
-        let (raw_p, rest) = after_lp.split_once(')')?;
-        let ps = raw_p
-            .split(',')
-            .map(|r| match r.trim() {
-                "..." => "__VA_ARGS__",
-                t => t.strip_suffix("...").map_or(t, str::trim),
-            })
-            .filter(|p| !p.is_empty())
-            .collect();
-        (ps, rest.trim())
-    } else {
-        (Vec::new(), tail.trim())
-    };
-    if matches!(name, "__has_include" | "__has_include_next") && matches!(body, "0" | "(0)") {
-        return Some(());
-    }
-    if body.contains("%:%:") {
-        return None;
-    }
-    if inspect_pastes(body, &params)? {
-        tu.paste_macros.insert(name.to_string());
-    }
-    scan_expr(body, Some((name, &params)), probes, wrappers, tu)?;
-    fn unwrap_parens(mut s: &str) -> &str {
-        while s.starts_with('(') && find_matching_paren(s, 0) == Some(s.len() - 1) {
-            s = s[1..s.len() - 1].trim();
+fn strip_parens<'a, 'b>(mut t: &'b [Tok<'a>]) -> &'b [Tok<'a>] {
+    while t.len() >= 2 && t[0] == Tok::LP && t[t.len() - 1] == Tok::RP {
+        let mut d = 0usize;
+        if !t.iter().enumerate().all(|(i, x)| {
+            d = match x {
+                Tok::LP => d + 1,
+                Tok::RP => d - 1,
+                _ => d,
+            };
+            d > 0 || i + 1 == t.len()
+        }) {
+            break;
         }
-        s
+        t = &t[1..t.len() - 1];
     }
-    if params.len() == 1
-        && unwrap_parens(body)
-            .strip_prefix("__has_warning")
-            .map(str::trim_start)
-            .is_some_and(|a| a.starts_with('(') && unwrap_parens(a) == params[0])
-    {
-        if in_else {
-            return None;
-        }
-        wrappers.insert(name.to_string());
-    } else if !matches!(body, "0" | "(0)") {
-        wrappers.remove(name);
-    }
-    Some(())
+    t
 }
 
-fn any_ident(s: &str, mut pred: impl FnMut(&str) -> bool) -> bool {
-    let (b, mut i) = (s.as_bytes(), 0);
-    while i < b.len() {
-        if is_id_start(b[i]) && (i == 0 || !is_id(b[i - 1])) {
-            let end = take_ident(b, i + 1);
-            if pred(&s[i..end]) {
-                return true;
+pub(crate) struct DefineAnalysis {
+    all_defined: HashSet<String>,
+    hazardous: HashSet<String>,
+    warning_wrappers: HashSet<String>,
+}
+
+fn end_match(t: &Tok<'_>, target: &str, ps: &[&str], all: &HashSet<String>, first: bool) -> bool {
+    match t {
+        Tok::Id(id) => ps.contains(id) || all.contains(*id) || if first { target.starts_with(id) } else { target.ends_with(id) },
+        Tok::Num(n) => {
+            if first {
+                target.starts_with(n)
+            } else {
+                target.ends_with(n)
             }
-            i = end;
-        } else {
-            i += 1;
+        }
+        _ => true,
+    }
+}
+
+fn exempt_concat(t: &[Tok<'_>], ci: usize, ps: &[&str], all: &HashSet<String>, haz: &HashSet<String>) -> bool {
+    if t.get(ci + 1) != Some(&Tok::LP) {
+        return false;
+    }
+    let (mut d, mut comma, mut n_comma) = (0usize, 0usize, 0usize);
+    for (j, x) in t.iter().enumerate().skip(ci + 1) {
+        match x {
+            Tok::LP => d += 1,
+            Tok::RP if d == 1 => {
+                d = 0;
+                break;
+            }
+            Tok::RP => d -= 1,
+            Tok::Comma if d == 1 => {
+                comma = j;
+                n_comma += 1;
+            }
+            _ => {}
+        }
+    }
+    d == 0
+        && n_comma == 1
+        && matches!(&t[ci + 2..comma], [Tok::Id(a0)] if !ps.contains(a0)
+            && !all.contains(*a0)
+            && !PROBE_TARGETS.into_iter().chain(haz.iter().map(String::as_str)).any(|s| s.starts_with(a0)))
+}
+
+fn toks_haz(t: &[Tok<'_>], name: &str, ps: &[&str], all: &HashSet<String>, pc: &HashSet<&str>, haz: &HashSet<String>) -> bool {
+    let mut i = 0;
+    while i < t.len() {
+        match &t[i] {
+            Tok::VaOpt(inner) => {
+                if (i > 0 && t[i - 1] == Tok::Paste)
+                    || t.get(i + 1) == Some(&Tok::Paste)
+                    || toks_haz(inner, name, ps, all, pc, haz)
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            Tok::Paste => {
+                if i == 0 || i + 1 >= t.len() {
+                    return true;
+                }
+                let (mut st, mut en) = (i - 1, i + 1);
+                while t.get(en + 1) == Some(&Tok::Paste) {
+                    if en + 2 >= t.len() {
+                        return true;
+                    }
+                    en += 2;
+                }
+                if t[st] == Tok::Comma {
+                    if en == st + 2 {
+                        i = en + 1;
+                        continue;
+                    }
+                    st += 2;
+                }
+                if t[st..=en].iter().any(|x| matches!(x, Tok::VaOpt(_)) || matches!(x, Tok::Id(id) if PROBE_TARGETS.contains(id)))
+                    || PROBE_TARGETS
+                        .into_iter()
+                        .chain(haz.iter().map(String::as_str))
+                        .any(|s| end_match(&t[st], s, ps, all, true) && end_match(&t[en], s, ps, all, false))
+                {
+                    return true;
+                }
+                i = en + 1;
+            }
+            Tok::Id(id) => {
+                if PROBE_TARGETS.contains(id)
+                    || (haz.contains(*id)
+                        && *id != name
+                        && !ps.contains(id)
+                        && !(pc.contains(id) && exempt_concat(t, i, ps, all, haz)))
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            _ => i += 1,
         }
     }
     false
 }
 
-impl TuScan {
-    /// Scan a source or header buffer for Direct Mode soundness and extract literal
-    /// `__has_include` / `__has_include_next` probes. Returns `None` if preprocessing is required.
-    pub(crate) fn scan_file(&mut self, bytes: &[u8], allow_raw_strings: bool) -> Option<Vec<IncludeProbe>> {
-        let clean = normalize_source(bytes, allow_raw_strings)?;
-        if any_ident(&clean, |id| id == "__has_embed") {
-            return None;
+pub(crate) fn analyze_defines(dd: &str) -> DefineAnalysis {
+    let (mut all_defined, mut multi, mut defs) = (HashSet::new(), HashSet::new(), Vec::new());
+    for line in dd.lines() {
+        let Some(rest) = line.strip_prefix("#define ").map(str::trim_start) else { continue };
+        let ne = take_ident(rest.as_bytes(), 0);
+        if ne == 0 {
+            continue;
         }
-        let (mut probes, mut wrappers, mut cond_stack) = (Vec::new(), HashSet::new(), Vec::new());
-        for raw_line in clean.lines() {
-            let trimmed = raw_line.trim_start();
-            let Some(rest) = trimmed.strip_prefix('#').map(str::trim_start) else {
-                if trimmed.contains("%:%:") {
-                    return None;
-                }
-                continue;
-            };
-            let end = take_ident(rest.as_bytes(), 0);
-            let (kw, arg) = (&rest[..end], &rest[end..]);
-            match kw {
-                "define" => scan_define(arg, cond_stack.contains(&true), &mut probes, &mut wrappers, self)?,
-                "undef" => {
-                    wrappers.remove(arg.trim());
-                }
-                "if" => {
-                    cond_stack.push(false);
-                    scan_expr(arg, None, &mut probes, &wrappers, self)?;
-                }
-                "ifdef" | "ifndef" => cond_stack.push(false),
-                "elif" | "else" | "elifdef" | "elifndef" => {
-                    if let Some(t) = cond_stack.last_mut() {
-                        *t = true;
-                    } else {
-                        cond_stack.push(true);
-                    }
-                    if kw == "elif" {
-                        scan_expr(arg, None, &mut probes, &wrappers, self)?;
-                    }
-                }
-                "endif" => {
-                    cond_stack.pop();
-                }
-                _ => {}
+        let name = &rest[..ne];
+        if !all_defined.insert(name.to_owned()) {
+            multi.insert(name);
+        }
+        let tail = &rest[ne..];
+        let (params, var, body) = if let Some(lp) = tail.strip_prefix('(') {
+            if let Some((rp, rest_b)) = lp.split_once(')') {
+                let mut v = false;
+                let ps: Vec<&str> = rp
+                    .split(',')
+                    .filter_map(|p| match p.trim() {
+                        "" => None,
+                        "..." => {
+                            v = true;
+                            Some("__VA_ARGS__")
+                        }
+                        s => match s.strip_suffix("...") {
+                            Some(n) => {
+                                v = true;
+                                Some(n.trim())
+                            }
+                            None => Some(s),
+                        },
+                    })
+                    .collect();
+                (Some(ps), v, Some(rest_b.trim()))
+            } else {
+                (Some(Vec::new()), true, None)
+            }
+        } else {
+            (None, false, Some(tail.trim()))
+        };
+        defs.push((name, params, var, body.and_then(tokenize)));
+    }
+    let mut pc: HashSet<&str> = HashSet::new();
+    while {
+        let mut ch = false;
+        for (name, ps, var, toks) in &defs {
+            if !multi.contains(name)
+                && !pc.contains(name)
+                && !var
+                && let (Some([p0, p1]), Some(t)) = (ps.as_deref(), toks.as_deref())
+                && p0 != p1
+                && (matches!(t, [Tok::Id(a), Tok::Paste, Tok::Id(b)] if a == p0 && b == p1)
+                    || matches!(t, [Tok::Id(o), Tok::LP, Tok::Id(a), Tok::Comma, Tok::Id(b), Tok::RP] if pc.contains(o) && a == p0 && b == p1))
+            {
+                ch |= pc.insert(name);
             }
         }
-        Some(probes)
+        ch
+    } {}
+    let mut warning_wrappers = HashSet::new();
+    if !all_defined.contains("__has_warning") {
+        for (name, ps, var, toks) in &defs {
+            if !multi.contains(name)
+                && !var
+                && let (Some([p0]), Some(t)) = (ps.as_deref(), toks.as_deref())
+                && let [Tok::Id("__has_warning"), Tok::LP, arg @ .., Tok::RP] = strip_parens(t)
+                && matches!(strip_parens(arg), [Tok::Id(a)] if a == p0)
+            {
+                warning_wrappers.insert((*name).to_owned());
+            }
+        }
     }
+    let mut hazardous = HashSet::new();
+    while {
+        let mut ch = false;
+        for (name, ps, _, toks) in &defs {
+            if !hazardous.contains(*name)
+                && toks.as_deref().is_none_or(|t| toks_haz(t, name, ps.as_deref().unwrap_or(&[]), &all_defined, &pc, &hazardous))
+            {
+                hazardous.insert((*name).to_owned());
+                ch = true;
+            }
+        }
+        ch
+    } {}
+    DefineAnalysis { all_defined, hazardous, warning_wrappers }
+}
 
-    pub(crate) fn finish(&mut self) -> bool {
-        let mut work: Vec<String> = self.paste_macros.iter().cloned().collect();
-        while let Some(id) = work.pop() {
-            if self.if_idents.contains(&id) {
+fn is_virt(p: &str) -> bool {
+    matches!(p, "<built-in>" | "<command line>" | "<command-line>")
+}
+fn is_virt_path(p: &Path) -> bool {
+    p.to_str().is_some_and(is_virt)
+}
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b
+        || (!is_virt_path(a)
+            && !is_virt_path(b)
+            && matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(ca), Ok(cb)) if ca == cb))
+}
+fn unclosed_cmt(b: &[u8]) -> bool {
+    b.windows(2).rposition(|w| w == b"/*").is_some_and(|o| !b[o + 2..].windows(2).any(|w| w == b"*/"))
+}
+
+fn parse_arg(expr: &str, open: usize, allow_angle: bool) -> Option<(bool, &str, usize)> {
+    let close = match_paren(expr.as_bytes(), open)?;
+    let inner = expr[open + 1..close].trim();
+    let (quoted, path) = inner.strip_prefix('"').and_then(|r| r.strip_suffix('"')).map(|s| (true, s)).or_else(|| {
+        allow_angle.then(|| inner.strip_prefix('<').and_then(|r| r.strip_suffix('>')).map(|s| (false, s))).flatten()
+    })?;
+    let safe = !path.is_empty()
+        && !["\\", "\"", "\n", "\r", "\0", "/*", "//", "??", "%:"].iter().any(|p| path.contains(p))
+        && (quoted || (!path.contains('<') && !path.contains('>')));
+    safe.then_some((quoted, path, close))
+}
+
+fn scan_disabled_block(mut lines: &[&[u8]], stack: &[PathBuf], defs: &DefineAnalysis, probes: &mut Vec<IncludeProbe>) -> bool {
+    if lines.last().is_some_and(|l| l.trim_ascii() == b"#endif") {
+        lines = &lines[..lines.len() - 1];
+    }
+    if lines.len() >= 2 && lines[0].trim_ascii() == b"#if 0" {
+        lines = &lines[1..];
+    }
+    let raw = lines.join(&b'\n');
+    if raw.is_empty() || raw.contains(&0) {
+        return false;
+    }
+    let (mut sp, mut i) = (Vec::with_capacity(raw.len()), 0);
+    while i < raw.len() {
+        if raw[i] == b'\\' {
+            if raw.get(i + 1) == Some(&b'\n') {
+                i += 2;
+                continue;
+            }
+            let mut j = i + 1;
+            while matches!(raw.get(j), Some(b' ' | b'\t' | b'\x0b' | b'\x0c')) {
+                j += 1;
+            }
+            if j > i + 1 && raw.get(j) == Some(&b'\n') {
                 return false;
             }
-            for next in self.prop_edges.get(&id).into_iter().flatten() {
-                if self.paste_macros.insert(next.clone()) {
-                    work.push(next.clone());
-                }
-            }
         }
-        true
+        sp.push(raw[i]);
+        i += 1;
     }
+    if contains_bytes(&sp, b"??") || contains_bytes(&sp, b"%:") {
+        return false;
+    }
+    let (mut cl, mut i) = (Vec::with_capacity(sp.len()), 0);
+    while i < sp.len() {
+        let c = sp[i];
+        if c.is_ascii_digit() || (c == b'.' && sp.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+            let e = skip_pp_num(&sp, i + 1);
+            cl.extend_from_slice(&sp[i..e]);
+            i = e;
+        } else if matches!(c, b'"' | b'\'') {
+            let Some(e) = scan_quoted(&sp, i, true) else { return false };
+            cl.extend_from_slice(&sp[i..e]);
+            i = e;
+        } else if sp[i..].starts_with(b"/*") {
+            let Some(r) = sp[i + 2..].windows(2).position(|w| w == b"*/") else { return false };
+            cl.push(b' ');
+            i += r + 4;
+        } else if sp[i..].starts_with(b"//") {
+            cl.push(b' ');
+            i = sp[i + 2..].iter().position(|&b| b == b'\n').map_or(sp.len(), |r| i + 2 + r);
+        } else {
+            cl.push(c);
+            i += 1;
+        }
+    }
+    let Ok(text) = std::str::from_utf8(&cl) else { return false };
+    let Some(ah) = text.trim_start().strip_prefix('#').map(str::trim_start) else { return false };
+    let ke = take_ident(ah.as_bytes(), 0);
+    if !matches!(&ah[..ke], "if" | "elif") {
+        return false;
+    }
+    let (expr, b, mut k) = (&ah[ke..], &ah.as_bytes()[ke..], 0);
+    while k < b.len() {
+        let c = b[k];
+        if c == b'"' {
+            return false;
+        } else if c.is_ascii_digit() || (c == b'.' && b.get(k + 1).is_some_and(u8::is_ascii_digit)) {
+            k = skip_pp_num(b, k + 1);
+        } else if c == b'\'' {
+            let Some(n) = scan_quoted(b, k, false) else { return false };
+            k = n;
+        } else if is_id_start(c) {
+            let e = take_ident(b, k + 1);
+            let (id, j) = (&expr[k..e], skip_ws(b, e));
+            if id == "defined" {
+                let (tok, next) = if b.get(j) == Some(&b'(') {
+                    let Some(cl) = match_paren(b, j) else { return false };
+                    (expr[j + 1..cl].trim(), cl + 1)
+                } else {
+                    let ie = take_ident(b, j);
+                    (&expr[j..ie], ie)
+                };
+                if tok.is_empty() || !is_id_start(tok.as_bytes()[0]) || !tok.bytes().all(is_id) {
+                    return false;
+                }
+                k = next;
+            } else if id == "__has_embed" {
+                return false;
+            } else if matches!(id, "__has_include" | "__has_include_next") {
+                if defs.hazardous.contains(id) || b.get(j) != Some(&b'(') {
+                    return false;
+                }
+                let Some((is_quoted, path, cl)) = parse_arg(expr, j, true) else { return false };
+                probes.push(IncludeProbe {
+                    is_next: id == "__has_include_next",
+                    is_quoted,
+                    name: path.to_owned(),
+                    include_stack: stack.to_vec(),
+                });
+                k = cl + 1;
+            } else if ((id == "__has_warning" && !defs.all_defined.contains("__has_warning"))
+                || defs.warning_wrappers.contains(id))
+                && !defs.hazardous.contains(id)
+                && b.get(j) == Some(&b'(')
+                && let Some((true, _, cl)) = parse_arg(expr, j, false)
+            {
+                k = cl + 1;
+            } else if defs.hazardous.contains(id) {
+                return false;
+            } else {
+                k = e;
+            }
+        } else {
+            k += expr[k..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    true
 }
 
-#[cfg(test)]
-fn scan_include_probes(bytes: &[u8]) -> Option<Vec<IncludeProbe>> {
-    let mut tu = TuScan::default();
-    let probes = tu.scan_file(bytes, true)?;
-    tu.finish().then_some(probes)
-}
-
-#[cfg(test)]
-fn scan_include_probes_c(bytes: &[u8]) -> Option<Vec<IncludeProbe>> {
-    let mut tu = TuScan::default();
-    let probes = tu.scan_file(bytes, false)?;
-    tu.finish().then_some(probes)
-}
-
-/// True when a `-D` macro value contains a suspicious `__has_*` / `has_include` / `has_embed`
-/// token, or assigns `__TIME__` / `__DATE__` / `__TIMESTAMP__` on the RHS of `=`.
-pub(crate) fn suspicious_define_value(val: &str) -> bool {
-    any_ident(val, |id| !SAFE_QUERIES.contains(&id) && is_suspicious_has(id))
-        || val.split_once('=').is_some_and(|(_, rhs)| any_ident(rhs, |id| HAZARD_QUERIES[3..].contains(&id)))
-}
-
-/// Conservative check for compiler command-line arguments (such as `-D...` or `-include ...`).
-pub(crate) fn hidden_probe_arg(text: &str) -> bool {
-    ["__has_embed", "__has_include", "##", "%:", "??"].iter().any(|p| text.contains(p))
-        || text.contains(['\r', '\n'])
-        || text.split('#').skip(1).any(|r| {
-            let c = r.trim_start();
-            c.starts_with("line") || c.starts_with(|ch: char| matches!(ch, '/' | '\\') || ch.is_ascii_digit())
-        })
-        || text
-            .trim_end()
-            .strip_suffix('\\')
-            .is_some_and(|p| p.ends_with(|c: char| c.is_ascii_alphanumeric() || "_#%:".contains(c)))
+/// Parse Clang `-E -dD` and `-E -frewrite-includes` output, returning `(probes, ok)` so partial
+/// probes remain available as search witnesses even when `ok == false`.
+pub(crate) fn scan_clang_rewrite(cwd: &Path, dd_stdout: &str, rw_stdout: &[u8]) -> (Vec<IncludeProbe>, bool) {
+    let defs = analyze_defines(dd_stdout);
+    let norm = normalize_newlines(rw_stdout);
+    let (mut probes, mut stack, mut ok) = (Vec::new(), Vec::<PathBuf>::new(), true);
+    let mut dis: Option<Vec<&[u8]>> = None;
+    for line in norm.split(|&b| b == b'\n') {
+        if let Some(blk) = &mut dis {
+            if line == b"#if 0 /* disabled by -frewrite-includes */" {
+                ok = false;
+            } else if line == b"#endif /* disabled by -frewrite-includes */" {
+                let real: Vec<PathBuf> = stack.iter().filter(|p| !is_virt_path(p)).cloned().collect();
+                ok &= !real.is_empty() && scan_disabled_block(&std::mem::take(blk), &real, &defs, &mut probes);
+                dis = None;
+            } else {
+                blk.push(line);
+            }
+        } else if line == b"#if 0 /* disabled by -frewrite-includes */" {
+            dis = Some(Vec::new());
+        } else if line == b"#endif /* disabled by -frewrite-includes */" {
+            ok = false;
+        } else if let Some(m) = line.strip_prefix(b"# ")
+            && m.first().is_some_and(u8::is_ascii_digit)
+        {
+            let Some((file, flags)) =
+                std::str::from_utf8(m).ok().and_then(|s| s.split_once('"')).and_then(|(_, r)| r.split_once('"'))
+            else {
+                ok = false;
+                continue;
+            };
+            if file.contains('\\') || !flags.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_whitespace()) {
+                ok = false;
+                continue;
+            }
+            let fp = if is_virt(file) { PathBuf::from(file) } else { normalize_lexical(&cwd.join(file)) };
+            match flags.split_whitespace().next() {
+                Some("1") => stack.push(fp),
+                Some("2") => ok &= stack.pop().is_some() && stack.last().is_some_and(|t| same_path(t, &fp)),
+                _ if stack.is_empty() || (stack.len() == 1 && is_virt_path(&stack[0])) => stack = vec![fp],
+                _ => ok &= same_path(stack.last().unwrap(), &fp),
+            }
+        } else if let Some(ah) = trim_u(line).strip_prefix(b"#").map(trim_u) {
+            let ke = take_ident(ah, 0);
+            let arg = trim_u(&ah[ke..]);
+            ok &= match &ah[..ke] {
+                b"warning" => !unclosed_cmt(ah),
+                b"pragma" => {
+                    !ah.trim_ascii_end().ends_with(b"\\") && (&arg[..take_ident(arg, 0)] != b"mark" || !unclosed_cmt(arg))
+                }
+                _ => true,
+            };
+        }
+    }
+    (probes, ok && dis.is_none() && stack.len() == 1)
 }
 
 #[cfg(test)]
@@ -655,295 +600,107 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_hidden_probes_and_macro_pasting_in_ifs() {
-        for query in [
-            "__has_embed(\"data\")",
-            "#if __has_embed(\"data\")\n#endif",
-            "#if __has_\\\ninclude(MACRO)\n#endif",
-            "#if __has_\\\r\ninclude(MACRO)\n#endif",
-            "#if __has_\\   \t\ninclude(MACRO)\n#endif",
-            "#define P(x) __has_ ## x",
-            "#define P(...) __has_##__VA_ARGS__",
-            "#define CAT(a, ...) a ## __VA_ARGS__\n#if CAT(X, Y)\n#endif",
-            "#define PROBE(a,b) a ## b\n#if PROBE(__has_,include)(<Foo/Opt.h>)\n#endif",
-            "#define CAT(a,b) a ## b\n#define CHECK CAT(__has_, include)",
-            "#define CAT(a,b) a ## b\n#define A __h\n#define B as_include\n#define M(x,y) CAT(x,y)\n#if M(A,B)(<Foo/Opt.h>)\n#endif",
-            "#define CAT(a,b) a ## b\n#if CAT(X,Y)(F)\n#endif",
-            "#if __has_include(MACRO)\n#endif",
-            "??=??=",
-            "# 18 \"query.c\" 1",
-            "#line 18",
-            "#line 18 \"Don't.h\"",
-            "#/**/ 18",
-            "const char *s = R\"(unterminated\";",
-            "/* unterminated comment",
-        ] {
-            assert!(scan_include_probes(query.as_bytes()).is_none(), "expected None for {query:?}");
-        }
-    }
-
-    #[test]
-    fn accepts_real_sdk_comments_concat_macros_and_literal_probes() {
-        let sample = b"\
-/* [???] process and group IDs */
-#define _LIBCPP_CONCAT_IMPL(_X, _Y) _X##_Y
-#define INT64_C(v) (v ## LL)
-#define LOG(fmt, ...) printf(fmt, ##__VA_ARGS__)
+    fn analyzes_define_hazards_pure_concat_and_va_opt() {
+        let safe_dd = "\
 #define BUILDFLAG_CAT_INDIRECT(a, b) a ## b
 #define BUILDFLAG_CAT(a, b) BUILDFLAG_CAT_INDIRECT(a, b)
 #define BUILDFLAG(flag) (BUILDFLAG_CAT(BUILDFLAG_INTERNAL_, flag)())
-#ifndef __has_include
-#define __has_include(x) 0
-#endif
-#if BUILDFLAG(IS_APPLE) && __has_include(<stdint.h>)
-#endif /* !__has_include(<ptrcheck.h>) */
-#if defined(__has_include) && __has_include(\"opt.h\")
-#elif __has_include_next(<float.h>)
-#endif
-#if __has_warning(\"-Winvalid-specialization\")
-#endif
-#error \"the __has_include check should move\"
-#define VALUE \\\n42
+#define UPRV_HAS_WARNING(x) __has_warning(x)
+#define SK_ABORT(fmt, ...) abort(fmt, ##__VA_ARGS__)
+#define BASE_IS_EMPTY(...) BASE_INTERNAL_IS_##__VA_OPT__(NON_)##EMPTY
+#define INT64_C(v) (v ## LL)
 ";
-        let probes = scan_include_probes(sample).expect("sample should be analyzable");
+        let defs = analyze_defines(safe_dd);
+        assert!(defs.hazardous.contains("BUILDFLAG_CAT_INDIRECT"));
+        assert!(defs.hazardous.contains("BUILDFLAG_CAT"));
+        assert!(!defs.hazardous.contains("BUILDFLAG"));
+        assert!(!defs.hazardous.contains("SK_ABORT"));
+        assert!(defs.hazardous.contains("BASE_IS_EMPTY"));
+        assert!(!defs.hazardous.contains("INT64_C"));
+        assert!(defs.warning_wrappers.contains("UPRV_HAS_WARNING"));
+
+        let bad_dd = "\
+#define CAT(a, b) a ## b
+#define CHECK CAT(__has_, include)
+#define Y CHECK(\"opt.h\")
+#define F(x, y) CAT(x, y)()
+#define BUILDFLAG_CAT(a, b) a ## b
+#define BUILDFLAG_INTERNAL_X() __has_include(\"opt.h\")
+#define BUILDFLAG(flag) (BUILDFLAG_CAT(BUILDFLAG_INTERNAL_, flag)())
+#define MULTI_W(x) __has_warning(x)
+#define MULTI_W(x) 0
+";
+        let bad = analyze_defines(bad_dd);
+        for h in ["CAT", "CHECK", "Y", "F", "BUILDFLAG_INTERNAL_X", "BUILDFLAG"] {
+            assert!(bad.hazardous.contains(h), "expected {h} in hazardous: {:?}", bad.hazardous);
+        }
+        assert!(!bad.warning_wrappers.contains("MULTI_W"));
+    }
+
+    #[test]
+    fn scans_rewrite_blocks_stacks_sentinels_and_desync_guards() {
+        let cwd = Path::new("/repo/out");
+        let dd = "#define UPRV_HAS_WARNING(x) __has_warning(x)\n#define H __has_include(\"x.h\")\n";
+        let rw = b"\
+# 1 \"<built-in>\"
+# 1 \"main.cc\"
+#if 0 /* disabled by -frewrite-includes */
+#if __has_include(<stdint.h>)
+#endif
+#endif /* disabled by -frewrite-includes */
+#if 0 /* disabled by -frewrite-includes */
+#if 0
+#elif UPRV_HAS_WARNING(\"-Wimplicit-fallthrough\") && !defined(H) && __has_include(\"opt.h\")
+#endif
+#endif /* disabled by -frewrite-includes */
+# 1 \"sub/a.h\" 1
+#if 0 /* disabled by -frewrite-includes */
+#if /* cmt */ __has_include_next(<float.h>) // tail
+#endif
+#endif /* disabled by -frewrite-includes */
+# 2 \"main.cc\" 2
+";
+        let (probes, ok) = scan_clang_rewrite(cwd, dd, rw);
+        assert!(ok);
         assert_eq!(
             probes,
             vec![
-                IncludeProbe { is_next: false, is_quoted: false, name: "stdint.h".into() },
-                IncludeProbe { is_next: false, is_quoted: true, name: "opt.h".into() },
-                IncludeProbe { is_next: true, is_quoted: false, name: "float.h".into() },
+                IncludeProbe {
+                    is_next: false,
+                    is_quoted: false,
+                    name: "stdint.h".into(),
+                    include_stack: vec![PathBuf::from("/repo/out/main.cc")],
+                },
+                IncludeProbe {
+                    is_next: false,
+                    is_quoted: true,
+                    name: "opt.h".into(),
+                    include_stack: vec![PathBuf::from("/repo/out/main.cc")],
+                },
+                IncludeProbe {
+                    is_next: true,
+                    is_quoted: false,
+                    name: "float.h".into(),
+                    include_stack: vec![PathBuf::from("/repo/out/main.cc"), PathBuf::from("/repo/out/sub/a.h")],
+                },
             ]
         );
-        assert_eq!(
-            scan_include_probes(b"#if __has_\\\ninclude(<x.h>)\n#endif"),
-            Some(vec![IncludeProbe { is_next: false, is_quoted: false, name: "x.h".into() }])
-        );
-        assert_eq!(scan_include_probes(b"#define INT64_C(v) (v ## LL)\n#if INT64_C(1) > 0\n#endif"), Some(vec![]));
-        assert_eq!(
-            scan_include_probes(b"#if __has_\\  \t\ninclude(<x.h>)\n#endif"),
-            Some(vec![IncludeProbe { is_next: false, is_quoted: false, name: "x.h".into() }])
-        );
-    }
 
-    #[test]
-    fn handles_lexer_edge_cases_for_line_endings_numbers_raw_strings_and_directives() {
-        let cases: &[(&[u8], Vec<IncludeProbe>)] = &[
-            (b"#if __has_include(<a.h>)\r#endif\r", vec![IncludeProbe { is_next: false, is_quoted: false, name: "a.h".into() }]),
-            (
-                b"#if __has_include(<a.h>)\r\n#endif\r\n",
-                vec![IncludeProbe { is_next: false, is_quoted: false, name: "a.h".into() }],
-            ),
-            (
-                b"int x = 10'000; int y = 0xFF'AA; int z = 0b10'10; // don't touch\n#if 10'000 && __has_include(\"opt.h\")\n#endif\n",
-                vec![IncludeProbe { is_next: false, is_quoted: true, name: "opt.h".into() }],
-            ),
-            (
-                b"const char *s = R\"(a\"b /* not a comment)\";\nconst char8_t *t = u8R\"d(\\\n\"/*)d\";\n#if __has_include(\"opt.h\")\n#endif\n",
-                vec![IncludeProbe { is_next: false, is_quoted: true, name: "opt.h".into() }],
-            ),
-            (
-                b"const char *unclosed = 'x\n#if __has_include(\"opt.h\")\n#endif\n",
-                vec![IncludeProbe { is_next: false, is_quoted: true, name: "opt.h".into() }],
-            ),
-            (
-                b"#pragma mark Don't\n#warning Don't\n#error Don't\n#ident \"Don't\"\n#if __has_include(\"opt.h\")\n#endif\n",
-                vec![IncludeProbe { is_next: false, is_quoted: true, name: "opt.h".into() }],
-            ),
-            (
-                b"#if /* line1\nline2 */ __has_include(<opt.h>)\n#elif /* a\nb */ !__has_include(<opt2.h>)\n#endif\n",
-                vec![
-                    IncludeProbe { is_next: false, is_quoted: false, name: "opt.h".into() },
-                    IncludeProbe { is_next: false, is_quoted: false, name: "opt2.h".into() },
-                ],
-            ),
-            (
-                b"#if!__has_include(<opt.h>)\n#elif(__has_include(<opt2.h>))\n#endif\n",
-                vec![
-                    IncludeProbe { is_next: false, is_quoted: false, name: "opt.h".into() },
-                    IncludeProbe { is_next: false, is_quoted: false, name: "opt2.h".into() },
-                ],
-            ),
-        ];
-        for (src, want) in cases {
-            assert_eq!(scan_include_probes(src), Some(want.clone()), "case {:?}", String::from_utf8_lossy(src));
-        }
-        assert!(suspicious_define_value("CAT(__has_,include)"));
-        assert!(suspicious_define_value("__has_include(<x.h>)"));
-        assert!(!suspicious_define_value("__DATE__="));
-        assert!(!suspicious_define_value("_LIBCPP_CONSTINIT=constinit"));
-    }
-
-    #[test]
-    fn accepts_apple_sdk_queries_literal_define_probes_and_warning_wrappers() {
-        let queries = b"\
-#if defined(__has_ptrcheck) && __has_ptrcheck
-#endif
-#if __has_safe_buffers
-#endif
-#if __has_keyword(__is_final)
-#endif
-#define SEC_HAS_LIBDER __has_include(<libDER/libDER.h>)
-#define UPRV_HAS_WARNING(x) __has_warning(x)
-#if UPRV_HAS_WARNING(\"-Wimplicit-fallthrough\")
-#endif
-";
-        let probes = scan_include_probes(queries).expect("SDK queries should be accepted");
-        assert_eq!(probes, vec![IncludeProbe { is_next: false, is_quoted: false, name: "libDER/libDER.h".into() }]);
-
-        for rejected in [
-            "#define BAD_QUOTED __has_include(\"local.h\")",
-            "#define BAD_NEXT __has_include_next(<x.h>)",
-            "#define BAD_PARAM(x) __has_include(x)",
-            "#if UNKNOWN_WRAP(\"-Wimplicit-fallthrough\")\n#endif",
-            "#if __has_unknown_query(1)\n#endif",
+        for bad_rw in [
+            b"# 1 \"main.cc\"\n#if 0 /* disabled by -frewrite-includes */\n#if H\n#endif\n#endif /* disabled by -frewrite-includes */\n".as_slice(),
+            b"# 1 \"main.cc\"\n#if 0 /* disabled by -frewrite-includes */\n#if __has_\\ \t\ninclude(<x.h>)\n#endif\n#endif /* disabled by -frewrite-includes */\n",
+            b"# 1 \"main.cc\"\n#if 0 /* disabled by -frewrite-includes */\n#if __has_embed(\"x\")\n#endif\n#endif /* disabled by -frewrite-includes */\n",
+            b"# 1 \"main.cc\"\n#pragma mark - see src/*.h\n",
+            b"# 1 \"main.cc\"\n#warning see src/*.h\n",
+            b"# 1 \"main.cc\"\n#if 0 /* disabled by -frewrite-includes */\n#if \"a/*b\"\n#endif\n#endif /* disabled by -frewrite-includes */\n",
+            b"# 1 \"main.cc\"\n#if 0 /* disabled by -frewrite-includes */\n#if ??=\n#endif\n#endif /* disabled by -frewrite-includes */\n",
         ] {
-            assert!(scan_include_probes(rejected.as_bytes()).is_none(), "expected None for {rejected:?}");
-        }
-    }
-
-    #[test]
-    fn handles_macroman_comments_warning_fallback_and_paste_chains() {
-        assert_eq!(
-            scan_include_probes(b"/* CA\x92s key */\n#if __has_include(<stdint.h>)\n#endif"),
-            Some(vec![IncludeProbe { is_next: false, is_quoted: false, name: "stdint.h".into() }])
-        );
-        assert!(scan_include_probes(b"#if __has_include(\"bad\x92.h\")\n#endif").is_none());
-
-        let fallback = b"\
-#ifdef __has_warning
-#define UPRV_HAS_WARNING(x) __has_warning(x)
-#else
-#define UPRV_HAS_WARNING(x) 0
-#endif
-#if UPRV_HAS_WARNING(\"-Wimplicit-fallthrough\")
-#endif
-#define ABSL_INTERNAL_C_SYMBOL_HELPER_2(x, v) x##_##v
-#define FRIEND_TEST(test_case_name, test_name) friend class test_case_name##_##test_name##_Test
-#define XPC_DECL(name) typedef struct _##name##_s * name##_t
-#define EXPORT_TEMPLATE_INVOKE_2(which, style, e) EXPORT_TEMPLATE_##which##_##style(e)
-#define ABSL_LOG(severity) ABSL_LOG_INTERNAL_LOG_IMPL(_##severity)
-#define OS_WORKGROUP_SUBCLASS_DECL_PROTO(name, swift_name, ...) OS_SWIFT_NAME(swift_name) OS_OBJECT_DECL_PROTOCOL(name ## __VA_ARGS__)
-";
-        assert_eq!(scan_include_probes(fallback), Some(vec![]));
-
-        for rejected in [
-            "#define P(x) __has_ ## x",
-            "#define Q(x) x ## _include",
-            "#define C(a,b) a##_##b\n#if C(__has, include)(<x.h>)\n#endif",
-            "#define D(x) _##x\n#if D(_has_include)(<x.h>)\n#endif",
-        ] {
-            assert!(scan_include_probes(rejected.as_bytes()).is_none(), "expected None for {rejected:?}");
-        }
-    }
-
-    #[test]
-    fn round2_scanner_and_time_macro_regressions() {
-        // P0-1: `/*` inside `#pragma`, `#warning`, `#error`, `#ident` must fail closed.
-        for raw_dir in [
-            "#pragma mark - see src/*.h\n#if __has_include(\"opt.h\")\n#endif\n/* end */",
-            "#warning see src/*.h\n#if __has_include(\"opt.h\")\n#endif\n/* end */",
-            "#error see src/*.h\n#if __has_include(\"opt.h\")\n#endif\n/* end */",
-            "#ident \"src/*.h\"\n#if __has_include(\"opt.h\")\n#endif\n/* end */",
-            "#error \"http://a\" /*\n#if __has_include(\"opt.h\")\n#endif\n*/",
-            "#pragma pack(1) /* multi\nline */\n#if __has_include(\"opt.h\")\n#endif\n",
-            "#pragma mark Don't /* c */\n#if __has_include(\"opt.h\")\n#endif\n",
-            "#error \"http://a/*b\"\n#if __has_include(\"opt.h\")\n#endif\n",
-        ] {
-            assert!(scan_include_probes(raw_dir.as_bytes()).is_none(), "expected None for {raw_dir:?}");
-        }
-        for sdk_pragma in [
-            "#pragma pack(1)    /* push packing of 1 byte */\n#if __has_include(\"opt.h\")\n#endif\n",
-            "#pragma once // see src/*.h\n#if __has_include(\"opt.h\")\n#endif\n",
-        ] {
-            assert_eq!(
-                scan_include_probes(sdk_pragma.as_bytes()),
-                Some(vec![IncludeProbe { is_next: false, is_quoted: true, name: "opt.h".into() }]),
-                "expected probe for {sdk_pragma:?}"
-            );
+            assert!(!scan_clang_rewrite(cwd, dd, bad_rw).1, "expected reject for {:?}", String::from_utf8_lossy(bad_rw));
         }
 
-        // P0-2: Leading UTF-8 BOM must be stripped before line-1 directives.
-        assert_eq!(
-            scan_include_probes(b"\xEF\xBB\xBF#if __has_include(\"opt.h\")\n#endif\n"),
-            Some(vec![IncludeProbe { is_next: false, is_quoted: true, name: "opt.h".into() }])
-        );
-
-        // P3-8: FF/VT splices, `\n\r` newlines, and `#\x0c`.
-        for src in [
-            b"#if __has_\\\x0c\ninclude(<x.h>)\n#endif\n".as_slice(),
-            b"#if __has_\\\x0b\ninclude(<x.h>)\n#endif\n",
-            b"#if __has_\\\n\rinclude(<x.h>)\n#endif\n",
-            b"#\x0cif __has_include(<x.h>)\n#endif\n",
-        ] {
-            assert_eq!(
-                scan_include_probes(src),
-                Some(vec![IncludeProbe { is_next: false, is_quoted: false, name: "x.h".into() }]),
-                "splice case {src:?}"
-            );
-        }
-
-        // P3-8: NUL bytes fail closed.
-        assert!(scan_include_probes(b"#\0if __has_include(<x.h>)\n#endif\n").is_none());
-
-        // P3-8: `R"(` fails closed in C mode, allowed in C++ mode.
-        let raw_c = b"const char *s = R\"(a\"b /* not comment)\";\n#if __has_include(\"opt.h\")\n#endif\n";
-        assert!(scan_include_probes_c(raw_c).is_none());
-        assert_eq!(
-            scan_include_probes(raw_c),
-            Some(vec![IncludeProbe { is_next: false, is_quoted: true, name: "opt.h".into() }])
-        );
-
-        // P3-8: warning wrapper in `#else` / `#elif` or misused with non-string arg fails closed.
-        for bad_wrap in [
-            "#if 1\n#define W(x) x\n#else\n#define W(x) __has_warning(x)\n#endif\n#if W(__has_include(\"opt.h\"))\n#endif\n",
-            "#if 1\n#define W(x) x\n#elif 1\n#define W(x) __has_warning(x)\n#endif\n#if W(__has_include(\"opt.h\"))\n#endif\n",
-            "#if 0\n#define W(x) __has_warning(x)\n#endif\n#if W(__has_include(\"opt.h\"))\n#endif\n",
-        ] {
-            assert!(scan_include_probes(bad_wrap.as_bytes()).is_none(), "expected None for {bad_wrap:?}");
-        }
-
-        // P3-8: `__VA_OPT__` adjacent to `##` fails closed; Blink BASE_IS_EMPTY stays allowed.
-        assert!(scan_include_probes(b"#define M(...) __h##__VA_OPT__(as_include)\n#if M(1)(<x.h>)\n#endif\n").is_none());
-        assert!(scan_include_probes(b"#define M(...) __VA_OPT__(__has_)##include\n#if M(1)(<x.h>)\n#endif\n").is_none());
-        assert_eq!(
-            scan_include_probes(
-                b"#define BASE_IS_EMPTY(...) BASE_INTERNAL_IS_##__VA_OPT__(NON_)##EMPTY\n#define BASE_INTERNAL_IS_EMPTY 1\n"
-            ),
-            Some(vec![])
-        );
-
-        // P3-8: Multi-step alias and cross-header propagation (both forward and reverse order);
-        // real Chromium/macOS SDK macros remain allowed.
-        let two_step = b"#define CAT(a,b) a##b\n#define X CAT(__h, as_include)\n#define Y X(\"opt.h\")\n#if Y\n#endif\n";
-        assert!(scan_include_probes(two_step).is_none());
-        let h_cat = b"#define CAT(a,b) a##b\n";
-        let h_use = b"#define X CAT(__h, as_include)\n#define Y X(\"opt.h\")\n#if Y\n#endif\n";
-        let mut tu_fwd = TuScan::default();
-        assert!(tu_fwd.scan_file(h_cat, true).is_some());
-        assert!(tu_fwd.scan_file(h_use, true).is_some());
-        assert!(!tu_fwd.finish());
-        let mut tu_rev = TuScan::default();
-        assert!(tu_rev.scan_file(h_use, true).is_some());
-        assert!(tu_rev.scan_file(h_cat, true).is_some());
-        assert!(!tu_rev.finish());
-        assert_eq!(scan_include_probes(b"#define PA_WINDOWS_HANDLE_TYPE(name) name##__,\n"), Some(vec![]));
-
-        // P3-9: Spliced, pasted, and `-D` RHS time macros.
-        for tm in [
-            b"const char *t = __TI\\\nME__;\n".as_slice(),
-            b"const char *t = __TI\\ \x0c\nME__;\n",
-            b"const char *t = __TI\\\n\rME__;\n",
-            b"const char *d = __DA\\\r\nTE__;\n",
-        ] {
-            assert!(contains_time_macro(tm), "expected time macro for {tm:?}");
-        }
-        assert!(suspicious_define_value("T=__TIME__"));
-        assert!(suspicious_define_value("D=__DATE__"));
-        assert!(suspicious_define_value("TS=__TIMESTAMP__"));
-        assert!(!suspicious_define_value("__TIME__="));
-        assert!(!suspicious_define_value("__TIMESTAMP__="));
-        for pasted_time in ["#define T __TI##ME__\n", "#define T __DA##TE__\n", "#define T(x) __TI##x\n"] {
-            assert!(scan_include_probes(pasted_time.as_bytes()).is_none(), "expected None for {pasted_time:?}");
-        }
+        assert!(stderr_has_date_time(b"a.cc:1:1: warning: ... [-Wdate-time]\n"));
+        assert!(stdout_has_date_time_pragma(b"#pragma clang diagnostic ignored \"-Wdate-time\"\n"));
+        assert!(stdout_has_date_time_pragma(b"#pragma GCC diagnostic ignored \"-Weverything\"\n"));
+        assert!(!stdout_has_date_time_pragma(b"#pragma clang diagnostic ignored \"-Wunused\"\n"));
     }
 }
