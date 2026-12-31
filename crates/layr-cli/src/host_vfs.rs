@@ -354,20 +354,15 @@ fn lower_reaper_thread_priority() {
 fn lower_reaper_thread_priority() {}
 
 fn reap_unreachable_caches(home: &Path, stop: &AtomicBool) {
-    let Ok(projects) = Repo::list_projects(home) else {
-        return;
-    };
-    for proj in projects {
+    for proj in Repo::list_projects(home).unwrap_or_default() {
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let Ok(repo) = Repo::open(home, &proj) else {
-            continue;
-        };
-        if repo.db.skip_for_sweep("trash reaper") {
-            continue;
+        if let Ok(repo) = Repo::open(home, &proj)
+            && !repo.db.skip_for_sweep("trash reaper")
+        {
+            let _ = layr_cache::CacheManager::gc_unreachable(&repo, false);
         }
-        let _ = layr_cache::CacheManager::gc_unreachable(&repo, false);
     }
 }
 

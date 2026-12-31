@@ -285,6 +285,52 @@ fn gc_unreachable_keeps_open_line_roots_and_sweeps_unreachable_and_orphans() {
 }
 
 #[test]
+fn gc_unreachable_preserves_external_workspace_entries() {
+    let home = tmp_dir("gc-ext-ws");
+    let repo = Repo::init(&home, "demo").unwrap();
+    let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+    let plat = PlatformKey::exact("linux", "x86_64", "rustc-test");
+
+    write_all(&main_dir.join("a.txt"), b"0");
+    let c0 = repo.commit("main", CommitOptions { message: "c0".into(), ..Default::default() }).unwrap()[0].oid.clone();
+    write_all(&main_dir.join("a.txt"), b"1");
+    let _c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
+    write_all(&main_dir.join("a.txt"), b"2");
+    let c2 = repo.commit("main", CommitOptions { message: "c2".into(), ..Default::default() }).unwrap()[0].oid.clone();
+    write_all(&main_dir.join("a.txt"), b"3");
+    let _c3 = repo.commit("main", CommitOptions { message: "c3".into(), ..Default::default() }).unwrap()[0].oid.clone();
+
+    let d_managed = home.join("d-managed");
+    write_all(&d_managed.join("x"), b"managed-old");
+    CacheManager::save_seed(&repo, &c0, "target", &d_managed, "none", &plat).unwrap();
+    let d_parent = home.join("d-parent");
+    write_all(&d_parent.join("x"), b"managed-parent");
+    CacheManager::save_seed(&repo, &c2, "target", &d_parent, "none", &plat).unwrap();
+
+    // External `--workspace` commit OID does not live in `commits`.
+    let ext_oid = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let d_ext = home.join("d-ext");
+    write_all(&d_ext.join("x"), b"external");
+    let ext_rec = CacheManager::save_seed(&repo, ext_oid, "target", &d_ext, "none", &plat).unwrap();
+    ensure_unpacked_tree(&repo, &ext_rec.tree_id).unwrap();
+
+    let old_ts = layr_core::now_unix() - EVICT_PROTECT_RECENT_SECS - 120;
+    repo.db
+        .write(|tx| {
+            tx.execute("UPDATE cache_entries SET created_at = ?1, last_used_at = ?1", params![old_ts])?;
+            Ok(())
+        })
+        .unwrap();
+
+    let rep = CacheManager::gc_unreachable_with_grace(&repo, false, Duration::ZERO).unwrap();
+    assert_eq!(rep.evicted_cache_entries, 1, "only unreachable managed C0 should be evicted: {rep:?}");
+    assert_eq!(rep.kept_cache_entries, 2, "main parent C2 and external commit cache must survive: {rep:?}");
+    let remaining: std::collections::BTreeSet<String> =
+        CacheManager::stats(&repo).unwrap().entries.into_iter().map(|e| e.commit_oid).collect();
+    assert!(remaining.contains(ext_oid) && remaining.contains(&c2) && !remaining.contains(&c0), "{remaining:?}");
+}
+
+#[test]
 fn gc_unreachable_protects_active_leases_and_recent_entries() {
     let home = tmp_dir("gc-leases");
     let repo = Repo::init(&home, "demo").unwrap();

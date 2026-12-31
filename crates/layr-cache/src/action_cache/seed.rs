@@ -2,10 +2,10 @@
 //! `.o` objects in a Ninja/GN out-dir or `compile_commands.json` without recompiling.
 
 use super::{
-    ActionExecCtx, ParsedCompile, PreparedCompileMiss, action_row_bytes, bin_stem_lower, clang, compiler_version_fingerprint,
-    compute_action_key, compute_direct_key, contains_time_macro, effective_action_cache_budget, encode_artifact,
-    env_action_cache_max_bytes, is_supported_cc_binary, load_valid_manifest, parse_cacheable_compile, parse_makefile_deps,
-    prune_action_budget, run_preprocessor, store_direct_manifest,
+    ActionExecCtx, DirectStoreOutcome, ParsedCompile, PreparedCompileMiss, action_row_bytes, bin_stem_lower, clang,
+    compiler_version_fingerprint, compute_action_key, compute_direct_key, contains_time_macro, effective_action_cache_budget,
+    encode_artifact, env_action_cache_max_bytes, is_direct_uncacheable, is_supported_cc_binary, load_valid_manifest,
+    parse_cacheable_compile, parse_makefile_deps, prune_action_budget, run_preprocessor, store_direct_manifest,
 };
 use crate::cache_common::{lookup_action_oid, resolve_under, upsert_action_row};
 use anyhow::{Context, Result, bail};
@@ -445,11 +445,8 @@ fn artifact_cached(pool: &ObjectPool, db: &ProjectDb, action_key: &str) -> bool 
     lookup_action_oid(db, action_key).ok().flatten().is_some_and(|oid| pool.has_blob(&oid))
 }
 
-fn direct_manifest_valid_and_cached(pool: &ObjectPool, db: &ProjectDb, canonical_args: &[String], direct_key: &str) -> bool {
-    load_valid_manifest(pool, db, canonical_args, direct_key)
-        .ok()
-        .flatten()
-        .is_some_and(|m| artifact_cached(pool, db, &m.action_key))
+fn direct_manifest_valid_and_cached(pool: &ObjectPool, db: &ProjectDb, direct_key: &str) -> bool {
+    load_valid_manifest(pool, db, direct_key).ok().flatten().is_some_and(|m| artifact_cached(pool, db, &m.action_key))
 }
 
 fn memoized_compiler_version(
@@ -516,15 +513,15 @@ fn seed_one(
         return EntryOutcome::SkippedPassthrough("compiler --version failed".into());
     };
     let version = format!("{compiler}\0{ver}");
-    let frameworks = clang::frameworks(&parsed.canonical_args);
+    let trace_eligible = parsed.direct_allowed && clang::supported(&parsed.canonical_args);
     let direct = parsed.allows_direct_mode();
     let source_hash = blake3::hash(&raw_source);
     let direct_key = compute_direct_key(&version, &parsed, &source_hash, &ctx);
-    if direct && direct_manifest_valid_and_cached(pool, db, &parsed.canonical_args, &direct_key) {
+    if direct && direct_manifest_valid_and_cached(pool, db, &direct_key) {
         return EntryOutcome::AlreadyCached;
     }
 
-    let Some(pp) = run_preprocessor(compiler, &parsed, &ctx, frameworks) else {
+    let Some(pp) = run_preprocessor(compiler, &parsed, &ctx, trace_eligible) else {
         return EntryOutcome::SkippedPassthrough("preprocessor failed".into());
     };
     if !all_deps_not_newer(cwd, &pp.dependencies, obj_mtime) {
@@ -533,10 +530,11 @@ fn seed_one(
     let Some(action_key) = compute_action_key(&version, &parsed, &pp, &source_hash, &ctx) else {
         return EntryOutcome::SkippedPassthrough("dependency list unreadable".into());
     };
-    let prepared = PreparedCompileMiss::new(parsed, pp, &ctx, action_key, direct_key, direct);
+    let prepared = PreparedCompileMiss::new(parsed, pp, &ctx, action_key, direct_key, &source_hash, direct);
     let cc_already = artifact_cached(pool, db, &prepared.action_key);
-    let dm_needed = prepared.dep_paths.is_some()
-        && !direct_manifest_valid_and_cached(pool, db, &prepared.canonical_args, &prepared.direct_key);
+    let dm_needed = prepared.search_trace.is_some()
+        && !is_direct_uncacheable(&prepared.direct_key, &prepared.action_key)
+        && !direct_manifest_valid_and_cached(pool, db, &prepared.direct_key);
     if cc_already && !dm_needed {
         return EntryOutcome::AlreadyCached;
     }
@@ -564,15 +562,12 @@ fn seed_one(
     } else {
         action_row_bytes(db, &prepared.action_key)
     };
-    let dm_len = if dm_needed {
-        match store_direct_manifest(pool, db, &prepared, cap) {
-            Ok(super::DirectStoreOutcome::Stored(n)) => n,
-            _ => 0,
-        }
-    } else {
-        0
-    };
-    prune_action_budget(db, cap, &[(&prepared.action_key, obj_len), (&prepared.direct_key, dm_len)]);
+    let dm_stored =
+        if dm_needed { store_direct_manifest(pool, db, &prepared, cap).map_or(0, DirectStoreOutcome::stored_bytes) } else { 0 };
+    if cc_already && dm_stored == 0 {
+        return EntryOutcome::AlreadyCached;
+    }
+    prune_action_budget(db, cap, &[(&prepared.action_key, obj_len), (&prepared.direct_key, dm_stored)]);
     EntryOutcome::Seeded
 }
 
@@ -721,6 +716,23 @@ mod tests {
         }
         assert_eq!(fs::read(build.join("a.o")).unwrap(), orig_obj);
         assert_eq!(ActionCache::stats(&repo.db).unwrap().direct_hits, 1);
+
+        // P3-16: seeding a TU with an uncacheable header (__DATE__) reports Seeded once, then AlreadyCached.
+        fs::write(build.join("date.h"), "static const char kDate[] = __DATE__;\n").unwrap();
+        fs::write(build.join("date.cc"), "#include \"date.h\"\nconst char *d() { return kDate; }\n").unwrap();
+        assert!(
+            Command::new("clang++")
+                .current_dir(&build)
+                .args(["-MMD", "-MF", "date.o.d", "-O2", "-c", "date.cc", "-o", "date.o"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let date_entry = [mk("clang++ -MMD -MF date.o.d -O2 -c date.cc -o date.o", "date.cc", "date.o")];
+        let rep_d1 = seed_compdb(&repo.pool, &repo.db, &date_entry, &opts).unwrap();
+        assert_eq!((rep_d1.seeded, rep_d1.already_cached), (1, 0));
+        let rep_d2 = seed_compdb(&repo.pool, &repo.db, &date_entry, &opts).unwrap();
+        assert_eq!((rep_d2.seeded, rep_d2.already_cached), (0, 1));
 
         let _ = fs::remove_dir_all(&root);
     }

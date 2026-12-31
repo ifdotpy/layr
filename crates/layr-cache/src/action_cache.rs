@@ -32,7 +32,7 @@ use layr_core::{ProjectDb, now_unix};
 use layr_objects::fsutil::FileStatKey;
 use layr_objects::{ObjectId, ObjectPool};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -151,9 +151,8 @@ struct DirectManifest {
     action_key: String,
     /// `(resolved_header_path, content_blake3_hex)` for every included header.
     headers: Vec<(String, String)>,
-    /// Other possible header paths that must not exist (prevents `#461` Case 3a).
-    shadow_probes: Vec<String>,
-    framework_search: Option<Box<clang::Search>>,
+    /// Unified compiler search trace (absent paths, directory witnesses, and file identities).
+    search: clang::Search,
     /// The caller's exact dependency output, including targets and -MP phony rules.
     depfile: Option<String>,
 }
@@ -249,12 +248,12 @@ pub struct PreparedCompileMiss {
     pub cwd: PathBuf,
     pub input_file: PathBuf,
     pub output_file: PathBuf,
-    pub canonical_args: Vec<String>,
-    pub dep_paths: Option<Vec<String>>,
     #[serde(default)]
-    framework_search: Option<Box<clang::Search>>,
+    pub source_hash: String,
+    #[serde(default)]
+    pub trace_failed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    framework_trace: Option<Box<clang::TraceState>>,
+    pub(super) search_trace: Option<Box<clang::TraceState>>,
     #[serde(default)]
     depfile: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -346,7 +345,7 @@ impl ActionCache {
         // resolve to the same executable and report identical versions.
         let version = format!("{compiler}\0{version}");
 
-        let frameworks = clang::frameworks(&parsed.canonical_args);
+        let trace_eligible = parsed.direct_allowed && clang::supported(&parsed.canonical_args);
         let direct = !ctx.disable_direct && parsed.allows_direct_mode();
         let source_hash = blake3::hash(&raw_source);
         let direct_key = compute_direct_key(&version, &parsed, &source_hash, ctx);
@@ -354,23 +353,20 @@ impl ActionCache {
             return Ok(ActionLookupOutcome::Hit { key, object_id });
         }
 
-        // Keep the preprocessed key identical for response files and plain argv.
-        let Some(pp) = run_preprocessor(compiler, &parsed, ctx, frameworks) else {
+        // Keep the preprocessed key identical for response files, plain argv, and disable_direct.
+        let Some(pp) = run_preprocessor(compiler, &parsed, ctx, trace_eligible) else {
             return passthrough(db, vec!["preprocessor failed".into()]);
         };
         let Some(key) = compute_action_key(&version, &parsed, &pp, &source_hash, ctx) else {
             return passthrough(db, vec!["dependency list unreadable".into()]);
         };
         let dep_file = parsed.dep_file.clone();
-        let prepared = PreparedCompileMiss::new(parsed, pp, ctx, key.clone(), direct_key, direct);
+        let prepared = PreparedCompileMiss::new(parsed, pp, ctx, key.clone(), direct_key, &source_hash, direct);
         let cap = effective_action_cache_budget(db, &ctx.cwd, ctx.action_cache_max_bytes);
         let restore = |obj_bytes: &[u8], store_local: bool| -> Result<()> {
             restore_cc_outputs(&ctx.cwd, dep_file.as_deref(), prepared.depfile.as_deref(), &prepared.output_file, obj_bytes)?;
             if store_local {
-                let mlen = match store_direct_manifest(pool, db, &prepared, cap) {
-                    Ok(DirectStoreOutcome::Stored(n)) => n,
-                    _ => 0,
-                };
+                let mlen = store_direct_manifest(pool, db, &prepared, cap).map_or(0, DirectStoreOutcome::stored_bytes);
                 if mlen > 0 {
                     let obj_len = encode_artifact(obj_bytes).len() as u64;
                     prune_action_budget(db, cap, &[(&prepared.action_key, obj_len), (&prepared.direct_key, mlen)]);
@@ -406,6 +402,12 @@ impl ActionCache {
         if !abs_output.is_file() {
             return Ok(None);
         }
+        let abs_input = resolve_under(&prepared.cwd, &prepared.input_file);
+        if !prepared.source_hash.is_empty()
+            && fs::read(&abs_input).ok().is_none_or(|b| blake3::hash(&b).to_hex().as_str() != prepared.source_hash)
+        {
+            return Ok(None);
+        }
         let obj_bytes = fs::read(&abs_output).with_context(|| format!("read compiled object {}", abs_output.display()))?;
         let payload = encode_artifact(&obj_bytes);
         let stored_len = payload.len() as u64;
@@ -416,10 +418,7 @@ impl ActionCache {
         }
         let oid = pool.put_blob(&payload)?;
         upsert_action_row(db, &prepared.action_key, &oid, stored_len as i64)?;
-        let manifest_len = match store_direct_manifest(pool, db, prepared, cap) {
-            Ok(DirectStoreOutcome::Stored(n)) => n,
-            _ => 0,
-        };
+        let manifest_len = store_direct_manifest(pool, db, prepared, cap).map_or(0, DirectStoreOutcome::stored_bytes);
         prune_action_budget(db, cap, &[(&prepared.action_key, stored_len), (&prepared.direct_key, manifest_len)]);
         Ok(Some((prepared.action_key.clone(), oid, payload)))
     }
@@ -515,27 +514,22 @@ fn load_action_cache_cfg(db: &ProjectDb, cwd: &Path) -> layr_core::config::Actio
 }
 
 fn global_cache_unlimited(db: &ProjectDb) -> bool {
-    let Some(home) = db.path().parent().and_then(Path::parent).and_then(Path::parent) else {
-        return false;
-    };
-    let path = home.join("config.toml");
-    let Ok(text) = fs::read_to_string(path) else {
-        return false;
-    };
-    toml::from_str::<layr_core::GlobalConfig>(&text).is_ok_and(|cfg| cfg.defaults.cache_limit_gb == 0)
+    db.path()
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .and_then(|home| fs::read_to_string(home.join("config.toml")).ok())
+        .and_then(|text| toml::from_str::<layr_core::GlobalConfig>(&text).ok())
+        .is_some_and(|cfg| cfg.defaults.cache_limit_gb == 0)
 }
 
 pub(super) fn effective_action_cache_budget(db: &ProjectDb, cwd: &Path, override_bytes: Option<u64>) -> Option<u64> {
     if let Some(bytes) = override_bytes {
         return (bytes > 0).then_some(bytes);
     }
-    if let Some(mb) = load_action_cache_cfg(db, cwd).max_mb {
-        return (mb > 0).then(|| mb.saturating_mul(1024 * 1024));
-    }
-    if global_cache_unlimited(db) {
-        return None;
-    }
-    Some(DEFAULT_ACTION_CACHE_MAX_MB.saturating_mul(1024 * 1024))
+    let mb =
+        load_action_cache_cfg(db, cwd).max_mb.or_else(|| (!global_cache_unlimited(db)).then_some(DEFAULT_ACTION_CACHE_MAX_MB))?;
+    (mb > 0).then(|| mb.saturating_mul(1024 * 1024))
 }
 
 pub(super) fn action_row_bytes(db: &ProjectDb, key: &str) -> u64 {
@@ -597,9 +591,7 @@ struct ParsedCompile {
 
 impl ParsedCompile {
     fn allows_direct_mode(&self) -> bool {
-        self.direct_allowed
-            && self.response_files.is_empty()
-            && (!clang::frameworks(&self.canonical_args) || clang::supported(&self.canonical_args))
+        self.direct_allowed && self.response_files.is_empty() && clang::supported(&self.canonical_args)
     }
 }
 
@@ -612,23 +604,23 @@ struct PreprocessResult {
 
 impl PreparedCompileMiss {
     /// Keeps the dependency list for a direct manifest only when the source is `eligible` and
-    /// any framework search was traced completely.
+    /// the compiler search trace succeeded completely.
     fn new(
         parsed: ParsedCompile,
         pp: PreprocessResult,
         ctx: &ActionExecCtx,
         action_key: String,
         direct_key: String,
+        source_hash: &blake3::Hash,
         eligible: bool,
     ) -> Self {
-        let frameworks = clang::frameworks(&parsed.canonical_args);
         let isysroot = extract_isysroot(&parsed.canonical_args, &ctx.cwd);
         let content_paths: Vec<PathBuf> = parsed
             .content_paths
             .iter()
             .filter_map(|flag| file_flag(CONTENT_FLAGS, flag).map(|(_, raw)| resolve_under(&ctx.cwd, Path::new(raw))))
             .collect();
-        let framework_trace = if eligible && frameworks {
+        let search_trace = if eligible {
             let sdk = ctx.env.get("SDKROOT").map(String::as_str);
             clang::trace(
                 &ctx.cwd,
@@ -644,6 +636,7 @@ impl PreparedCompileMiss {
         } else {
             None
         };
+        let trace_failed = eligible && search_trace.is_none();
         Self {
             response_files: parsed.response_files,
             action_key,
@@ -651,10 +644,9 @@ impl PreparedCompileMiss {
             cwd: ctx.cwd.clone(),
             input_file: parsed.input_file,
             output_file: parsed.output_file,
-            canonical_args: parsed.canonical_args,
-            dep_paths: (eligible && (!frameworks || framework_trace.is_some())).then_some(pp.dependencies),
-            framework_search: None,
-            framework_trace,
+            source_hash: source_hash.to_hex().to_string(),
+            trace_failed,
+            search_trace,
             depfile: parsed.dep_file.is_some().then_some(pp.depfile),
             plugin_inputs: parsed
                 .plugin_args
@@ -1086,28 +1078,29 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
 }
 
 fn contains_time_macro(bytes: &[u8]) -> bool {
-    let Ok(s) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    s.contains("__DATE__") || s.contains("__TIME__") || s.contains("__TIMESTAMP__")
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        let Some(rel) = bytes[i..].iter().position(|&b| b == b'_') else { break };
+        i += rel;
+        let rest = &bytes[i..];
+        if rest.starts_with(b"__DATE__") || rest.starts_with(b"__TIME__") || rest.starts_with(b"__TIMESTAMP__") {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn extract_isysroot(canonical_args: &[String], cwd: &Path) -> Option<PathBuf> {
     let mut args = canonical_args.iter();
     let mut found = None;
     while let Some(arg) = args.next() {
-        if arg == "-isysroot" {
+        if matches!(arg.as_str(), "-isysroot" | "--sysroot") {
             if let Some(next) = args.next() {
                 found = Some(resolve_under(cwd, Path::new(next)));
             }
-        } else if let Some(rest) = arg.strip_prefix("--sysroot=") {
-            if !rest.is_empty() {
-                found = Some(resolve_under(cwd, Path::new(rest)));
-            }
-        } else if arg == "--sysroot" {
-            if let Some(next) = args.next() {
-                found = Some(resolve_under(cwd, Path::new(next)));
-            }
+        } else if let Some(rest) = arg.strip_prefix("--sysroot=").filter(|r| !r.is_empty()) {
+            found = Some(resolve_under(cwd, Path::new(rest)));
         } else if matches!(arg.as_str(), "-mllvm" | "-Xclang") || flag_takes_separate_arg(arg) {
             args.next();
         }
@@ -1257,10 +1250,8 @@ fn compute_action_key(
 }
 
 fn compute_direct_key(version: &str, parsed: &ParsedCompile, source_hash: &blake3::Hash, ctx: &ActionExecCtx) -> String {
-    // A manifest names absolute headers, even with remapped debug paths.
-    // Older framework manifests lack the negative lookups. Keep unrelated hits warm.
-    let domain = if clang::frameworks(&parsed.canonical_args) { b"layr-cc-direct-v7\0" } else { b"layr-cc-direct-v6\0" };
-    let mut hasher = compile_key(domain, version, parsed, ctx, true);
+    // Unified compiler search-trace manifest format (invalidates pre-trace manifests).
+    let mut hasher = compile_key(b"layr-cc-direct-v8\0", version, parsed, ctx, true);
     // Direct hits replay the exact depfile. Object reuse across other target names
     // remains possible through the preprocessed key.
     hasher.update(b"\0deps\0");
@@ -1281,28 +1272,6 @@ fn compute_direct_key(version: &str, parsed: &ParsedCompile, source_hash: &blake
     format!("dm:{}", hex::encode(hasher.finalize().as_bytes()))
 }
 
-fn extract_include_search_dirs(input_file: &Path, canonical_args: &[String], cwd: &Path) -> Vec<PathBuf> {
-    let mut dirs = vec![resolve_under(cwd, input_file.parent().unwrap_or(Path::new("")))];
-    let mut args = canonical_args.iter();
-    while let Some(arg) = args.next() {
-        let Some(rest) = ["-I", "-isystem", "-iquote", "-idirafter"].iter().find_map(|prefix| arg.strip_prefix(prefix)) else {
-            if flag_takes_separate_arg(arg) || matches!(arg.as_str(), "-mllvm" | "-Xclang") {
-                args.next();
-            }
-            continue;
-        };
-        let dir = if rest.is_empty() { args.next().map(String::as_str).unwrap_or("") } else { rest };
-        if !dir.is_empty() && dir != "-" {
-            // Preserve symlink spellings so a search directory can be retargeted.
-            let path = resolve_under(cwd, Path::new(dir));
-            if !dirs.contains(&path) {
-                dirs.push(path);
-            }
-        }
-    }
-    dirs
-}
-
 /// Parse a Makefile `.d` depfile into the ordered list of dependency paths (skipping the target).
 fn parse_makefile_deps(text: &str) -> Vec<String> {
     let mut deps = Vec::new();
@@ -1311,56 +1280,6 @@ fn parse_makefile_deps(text: &str) -> Vec<String> {
         false
     });
     deps
-}
-
-fn insert_collapsed_absent_probe(shadow_set: &mut BTreeSet<String>, dir: &Path, relative: &Path) {
-    let mut cur = dir.to_path_buf();
-    for comp in relative.components() {
-        cur.push(comp);
-        if matches!(cur.try_exists(), Ok(false)) {
-            shadow_set.insert(cur.to_string_lossy().to_string());
-            return;
-        }
-    }
-    shadow_set.insert(cur.to_string_lossy().to_string());
-}
-
-fn record_non_framework_probe(
-    file: &Path,
-    probe: &probes::IncludeProbe,
-    search_dirs: &[PathBuf],
-    headers: &mut Vec<(String, String)>,
-    seen_headers: &mut BTreeSet<PathBuf>,
-    shadow_set: &mut BTreeSet<String>,
-) -> Option<()> {
-    let rel = Path::new(&probe.name);
-    let mut candidates: Vec<&Path> = Vec::new();
-    let start = if probe.is_next {
-        let idx = search_dirs.iter().position(|d| file.starts_with(d))?;
-        idx + 1
-    } else {
-        if probe.is_quoted
-            && let Some(parent) = file.parent()
-        {
-            candidates.push(parent);
-        }
-        0
-    };
-    for dir in search_dirs.iter().skip(start) {
-        candidates.push(dir.as_path());
-    }
-    for dir in candidates {
-        let cand = dir.join(rel);
-        if cand.is_file() {
-            if seen_headers.insert(cand.clone()) {
-                let bytes = fs::read(&cand).ok()?;
-                headers.push((cand.to_string_lossy().to_string(), blake3::hash(&bytes).to_hex().to_string()));
-            }
-            return Some(());
-        }
-        insert_collapsed_absent_probe(shadow_set, dir, rel);
-    }
-    Some(())
 }
 
 const DIRECT_UNCACHEABLE_MAX: usize = 16_384;
@@ -1372,18 +1291,25 @@ enum DirectStoreOutcome {
     Retryable,
 }
 
-fn direct_uncacheable_set() -> &'static Mutex<HashSet<(String, String)>> {
-    DIRECT_UNCACHEABLE.get_or_init(Default::default)
+impl DirectStoreOutcome {
+    pub(super) fn stored_bytes(self) -> u64 {
+        match self {
+            Self::Stored(n) => n,
+            _ => 0,
+        }
+    }
 }
 
-#[cfg(test)]
-pub(crate) fn is_direct_uncacheable(direct_key: &str, action_key: &str) -> bool {
-    let guard = direct_uncacheable_set().lock().unwrap_or_else(|e| e.into_inner());
-    guard.contains(&(direct_key.to_owned(), action_key.to_owned()))
+fn direct_uncacheable_lock() -> std::sync::MutexGuard<'static, HashSet<(String, String)>> {
+    DIRECT_UNCACHEABLE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(super) fn is_direct_uncacheable(direct_key: &str, action_key: &str) -> bool {
+    direct_uncacheable_lock().contains(&(direct_key.to_owned(), action_key.to_owned()))
 }
 
 fn mark_direct_uncacheable(direct_key: &str, action_key: &str) -> DirectStoreOutcome {
-    let mut guard = direct_uncacheable_set().lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = direct_uncacheable_lock();
     if guard.len() >= DIRECT_UNCACHEABLE_MAX {
         guard.clear();
     }
@@ -1397,129 +1323,66 @@ fn store_direct_manifest(
     prepared: &PreparedCompileMiss,
     cap: Option<u64>,
 ) -> Result<DirectStoreOutcome> {
-    // Response-file compiles omit `dep_paths` even though they share keys with plain commands;
-    // never memoize them as uncacheable so the plain invocation can still populate `dm:`.
-    let Some(dep_paths) = &prepared.dep_paths else {
-        return Ok(DirectStoreOutcome::Retryable);
-    };
-    if direct_uncacheable_set()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&(prepared.direct_key.clone(), prepared.action_key.clone()))
-    {
+    if is_direct_uncacheable(&prepared.direct_key, &prepared.action_key) {
         return Ok(DirectStoreOutcome::Uncacheable);
     }
     let mark = || mark_direct_uncacheable(&prepared.direct_key, &prepared.action_key);
-    let cwd = &prepared.cwd;
-    let abs_input = resolve_under(cwd, &prepared.input_file);
-    let mut trace = prepared.framework_trace.clone();
-    let is_framework = trace.is_some();
-    let search_dirs = if is_framework {
-        Vec::new()
-    } else if let Some(search) = &prepared.framework_search {
-        if !search.unchanged() {
-            return Ok(DirectStoreOutcome::Retryable);
-        }
-        Vec::new()
-    } else {
-        extract_include_search_dirs(&prepared.input_file, &prepared.canonical_args, cwd)
+    let trace_err = |e| match e {
+        clang::TraceErr::Retryable => DirectStoreOutcome::Retryable,
+        clang::TraceErr::Uncacheable => mark(),
     };
-
-    let mut headers = Vec::new();
-    let mut seen_headers: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut shadow_set = BTreeSet::new();
-
-    // Scan the primary source file for literal `__has_include` probes or unsafe constructs.
-    let input_bytes = fs::read(&abs_input)?;
-    let Some(input_probes) = probes::scan_include_probes(&input_bytes, is_framework) else {
+    if prepared.trace_failed {
         return Ok(mark());
+    }
+    // Response-file compiles omit `search_trace` even though they share keys with
+    // plain commands; never memoize them as uncacheable so the plain invocation can populate `dm:`.
+    let Some(trace_ref) = &prepared.search_trace else {
+        return Ok(DirectStoreOutcome::Retryable);
     };
-    for probe in &input_probes {
-        if let Some(t) = trace.as_deref_mut() {
-            if t.record_probe(&abs_input, probe).is_none() {
-                return Ok(mark());
-            }
-        } else if !is_framework
-            && prepared.framework_search.is_none()
-            && record_non_framework_probe(&abs_input, probe, &search_dirs, &mut headers, &mut seen_headers, &mut shadow_set)
-                .is_none()
-        {
-            return Ok(mark());
-        }
+    let cwd = &prepared.cwd;
+    let abs_input = clang::normalize_lexical(&resolve_under(cwd, &prepared.input_file));
+    let Ok(input_bytes) = fs::read(&abs_input) else {
+        return Ok(DirectStoreOutcome::Retryable);
+    };
+    if !prepared.source_hash.is_empty() && blake3::hash(&input_bytes).to_hex().as_str() != prepared.source_hash {
+        return Ok(DirectStoreOutcome::Retryable);
+    }
+    let mut trace = (**trace_ref).clone();
+    let mut scan_file = |path: &Path, bytes: &[u8]| -> Option<DirectStoreOutcome> {
+        let Some(found) = probes::scan_include_probes(bytes) else { return Some(mark()) };
+        found.iter().find_map(|p| trace.record_probe(path, p).err().map(trace_err))
+    };
+    if let Some(early) = scan_file(&abs_input, &input_bytes) {
+        return Ok(early);
     }
 
-    for dep in dep_paths {
-        let abs = resolve_under(cwd, Path::new(dep));
-        if abs == abs_input {
+    let mut headers = Vec::new();
+    for abs in trace_ref.dependencies() {
+        if *abs == abs_input {
             continue;
         }
-        let bytes = fs::read(&abs)?;
+        let Ok(bytes) = fs::read(abs) else {
+            return Ok(DirectStoreOutcome::Retryable);
+        };
         if contains_time_macro(&bytes) {
             return Ok(mark());
         }
-        let Some(dep_probes) = probes::scan_include_probes(&bytes, is_framework) else {
-            return Ok(mark());
-        };
-        for probe in &dep_probes {
-            if let Some(t) = trace.as_deref_mut() {
-                if t.record_probe(&abs, probe).is_none() {
-                    return Ok(mark());
-                }
-            } else if !is_framework
-                && prepared.framework_search.is_none()
-                && record_non_framework_probe(&abs, probe, &search_dirs, &mut headers, &mut seen_headers, &mut shadow_set)
-                    .is_none()
-            {
-                return Ok(mark());
-            }
-        }
-        let digest = blake3::hash(&bytes).to_hex().to_string();
-
-        // The compiler groups -I, -isystem, etc. independently of argv order.
-        // For each possible include spelling, record a prefix-collapsed absent probe per dir.
-        let mut probe = |relative: &Path| {
-            for dir in &search_dirs {
-                let candidate = dir.join(relative);
-                if candidate != abs {
-                    insert_collapsed_absent_probe(&mut shadow_set, dir, relative);
-                }
-            }
-        };
-        let mut matched = false;
-        for dir in &search_dirs {
-            if let Ok(relative) = abs.strip_prefix(dir) {
-                matched = true;
-                probe(relative);
-            }
-        }
-        if !matched && let Some(name) = abs.file_name() {
-            probe(Path::new(name));
+        if let Some(early) = scan_file(abs, &bytes) {
+            return Ok(early);
         }
         // Re-open the compiler's spelling on hits so a retargeted symlink invalidates.
-        if seen_headers.insert(abs.clone()) {
-            headers.push((abs.to_string_lossy().to_string(), digest));
-        }
+        headers.push((abs.to_string_lossy().to_string(), blake3::hash(&bytes).to_hex().to_string()));
     }
 
-    let framework_search = if let Some(t) = trace {
-        let Some(search) = t.finish() else {
-            return Ok(mark());
-        };
-        if !search.unchanged() {
-            return Ok(DirectStoreOutcome::Retryable);
-        }
-        Some(Box::new(search))
-    } else {
-        prepared.framework_search.clone()
+    let search = match trace.finish() {
+        Ok(s) => s,
+        Err(e) => return Ok(trace_err(e)),
     };
+    if !search.unchanged() {
+        return Ok(DirectStoreOutcome::Retryable);
+    }
 
-    let manifest = DirectManifest {
-        action_key: prepared.action_key.clone(),
-        headers,
-        shadow_probes: shadow_set.into_iter().collect(),
-        framework_search,
-        depfile: prepared.depfile.clone(),
-    };
+    let manifest = DirectManifest { action_key: prepared.action_key.clone(), headers, search, depfile: prepared.depfile.clone() };
     let bytes = serde_json::to_vec(&manifest)?;
     if cap.is_some_and(|c| bytes.len() as u64 > c) {
         return Ok(DirectStoreOutcome::Retryable);
@@ -1530,19 +1393,11 @@ fn store_direct_manifest(
 }
 
 /// The manifest stored under `direct_key`, if every lookup and header it recorded is unchanged.
-fn load_valid_manifest(
-    pool: &ObjectPool,
-    db: &ProjectDb,
-    canonical_args: &[String],
-    direct_key: &str,
-) -> Result<Option<DirectManifest>> {
+fn load_valid_manifest(pool: &ObjectPool, db: &ProjectDb, direct_key: &str) -> Result<Option<DirectManifest>> {
     let Some(oid) = lookup_action_oid(db, direct_key)? else { return Ok(None) };
     let Ok(raw) = pool.get_blob(&oid) else { return Ok(None) };
     let Ok(manifest) = serde_json::from_slice::<DirectManifest>(&raw) else { return Ok(None) };
-    // 1. A competing header may now take precedence (`#461` Case 3a).
-    let valid = (!clang::frameworks(canonical_args) || manifest.framework_search.as_deref().is_some_and(clang::Search::unchanged))
-        && manifest.shadow_probes.iter().all(|probe| matches!(Path::new(probe).try_exists(), Ok(false)))
-        // 2. Verify content BLAKE3 of every included header (`#461` Case 5: mtime-restored edits!).
+    let valid = manifest.search.unchanged()
         && manifest.headers.iter().all(|(path, want)| hash_file_blake3_cached(Path::new(path)).is_ok_and(|got| got == *want));
     Ok(valid.then_some(manifest))
 }
@@ -1556,7 +1411,7 @@ fn try_direct_mode_hit(
     ctx: &ActionExecCtx,
     remote: Option<&dyn ActionCacheRemote>,
 ) -> Result<Option<(String, ObjectId)>> {
-    let Some(manifest) = load_valid_manifest(pool, db, &parsed.canonical_args, direct_key)? else { return Ok(None) };
+    let Some(manifest) = load_valid_manifest(pool, db, direct_key)? else { return Ok(None) };
     let restore = |obj_bytes: &[u8], _store_local: bool| {
         restore_cc_outputs(&ctx.cwd, parsed.dep_file.as_deref(), manifest.depfile.as_deref(), &parsed.output_file, obj_bytes)
     };

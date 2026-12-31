@@ -79,6 +79,30 @@ pub(crate) fn delete_cache_key_tx(
     )
 }
 
+pub(crate) fn delete_cache_key_if_stale_tx(
+    tx: &Transaction<'_>,
+    c: &CacheEntryRecord,
+    fresh_cutoff: Option<i64>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM cache_entries
+         WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain=?5
+           AND tree_id=?6 AND created_at<=?7 AND last_used_at<=?8
+           AND (?9 IS NULL OR (created_at<?9 AND last_used_at<?9))",
+        params![
+            c.commit_oid,
+            c.cache_name,
+            c.os,
+            c.arch,
+            c.toolchain,
+            c.tree_id.to_hex(),
+            c.created_at,
+            c.last_used_at,
+            fresh_cutoff
+        ],
+    )
+}
+
 fn mk_relocate_ctx(
     dir: &Path,
     workspace_root: &Path,

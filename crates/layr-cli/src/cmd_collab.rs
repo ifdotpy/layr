@@ -580,7 +580,7 @@ pub fn cmd_cache_save(
             "image": image, "image_skipped": refused.then_some(SkipReason::Image), "eviction": eviction,
         }));
     }
-    if any_saved_unlimited {
+    if any_saved_unlimited && !external {
         let _ = CacheManager::gc_unreachable(&repo, false);
     }
     let missing_json: Vec<_> = missing.iter().map(|(c, p)| json!({ "cache": c, "path": p })).collect();

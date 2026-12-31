@@ -4,7 +4,7 @@ use crate::adapters::{ORIGIN_VERSION, dir_disk_usage, raw_toolchain};
 use crate::cache_common::open_lock_file;
 use crate::store::{
     CacheEntryRecord, CacheManager, ENTRY_COLUMNS, EVICT_PROTECT_RECENT_SECS, action_cache_totals, cache_entry_from_row,
-    delete_cache_key_tx, is_real_dir, probe_unpacked_lock_noncreating, query_cache_entries, remove_path_any,
+    delete_cache_key_if_stale_tx, is_real_dir, probe_unpacked_lock_noncreating, query_cache_entries, remove_path_any,
     remove_unpacked_if_unused,
 };
 use anyhow::Result;
@@ -49,16 +49,13 @@ fn entry_key(r: &CacheEntryRecord) -> EntryKey {
 struct DbReachPlan {
     /// The counts the database alone can answer.
     report: ReachableGcReport,
+    root_commits: BTreeSet<String>,
     active_storage_keys: HashSet<String>,
     evicted: Vec<CacheEntryRecord>,
     remaining_tree_ids: HashSet<String>,
 }
 
-fn plan_reachable_entries(
-    conn: &rusqlite::Connection,
-    leased_trees: &HashSet<String>,
-    recent_cutoff: Option<i64>,
-) -> Result<DbReachPlan> {
+fn collect_root_commits(conn: &rusqlite::Connection) -> Result<(usize, BTreeSet<String>, HashSet<String>)> {
     let mut root_commits: BTreeSet<String> = BTreeSet::new();
     let mut rollback_heads: BTreeSet<String> = BTreeSet::new();
     let mut active_storage_keys: HashSet<String> = HashSet::new();
@@ -73,17 +70,10 @@ fn plan_reachable_entries(
                 json_extract(row_json, '$.pending_from_heads_json'), json_extract(row_json, '$.storage_id'), 1
              FROM archived_lines",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, i64>(4)? != 0,
-            ))
-        })?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, i64>(4)? != 0)))?;
         for row in rows {
-            let (name, heads_json, pending_json, storage_id, archived) = row?;
+            let (name, heads_json, pending_json, storage_id, archived): (String, String, Option<String>, Option<String>, bool) =
+                row?;
             if !archived {
                 active_lines += 1;
             }
@@ -113,33 +103,48 @@ fn plan_reachable_entries(
 
     // Protect immediate parent commit(s) of `main` for 1-step rollback.
     for head in rollback_heads {
-        if let Some(parents_json) = conn
-            .query_row("SELECT parents_json FROM commits WHERE oid = ?1", params![head], |r| r.get::<_, String>(0))
-            .optional()?
+        if let Some(parents_json) =
+            conn.query_row("SELECT parents_json FROM commits WHERE oid = ?1", [&head], |r| r.get::<_, String>(0)).optional()?
             && let Ok(parents) = serde_json::from_str::<Vec<String>>(&parents_json)
         {
             root_commits.extend(parents);
         }
     }
+    Ok((active_lines, root_commits, active_storage_keys))
+}
+
+fn plan_reachable_entries(
+    conn: &rusqlite::Connection,
+    leased_trees: &HashSet<String>,
+    recent_cutoff: Option<i64>,
+) -> Result<DbReachPlan> {
+    let (active_lines, root_commits, active_storage_keys) = collect_root_commits(conn)?;
 
     let rows = query_cache_entries(conn, "", [])?;
     let (ac_count, ac_bytes) = action_cache_totals(conn)?;
 
+    let mut has_commit = conn.prepare("SELECT EXISTS(SELECT 1 FROM commits WHERE oid = ?1)")?;
     let mut groups: BTreeSet<(String, String, String, String)> = BTreeSet::new();
     let mut kept_keys: HashSet<EntryKey> = HashSet::new();
     let mut leased_candidates: Vec<(EntryKey, String)> = Vec::new();
     for r in &rows {
-        groups.insert((r.cache_name.clone(), r.os.clone(), r.arch.clone(), raw_toolchain(&r.toolchain).to_owned()));
         let recent = recent_cutoff.is_some_and(|cut| r.last_used_at >= cut || r.created_at >= cut);
-        if root_commits.contains(&r.commit_oid) || recent {
+        // External `--workspace` caches (commits not in `commits`) are preserved by reachability GC.
+        if root_commits.contains(&r.commit_oid)
+            || recent
+            || !has_commit.query_row([&r.commit_oid], |row| row.get::<_, bool>(0))?
+        {
             kept_keys.insert(entry_key(r));
-        } else if leased_trees.contains(&r.tree_id.to_hex()) {
-            leased_candidates.push((entry_key(r), r.tree_id.to_hex()));
+        } else {
+            groups.insert((r.cache_name.clone(), r.os.clone(), r.arch.clone(), raw_toolchain(&r.toolchain).to_owned()));
+            if leased_trees.contains(&r.tree_id.to_hex()) {
+                leased_candidates.push((entry_key(r), r.tree_id.to_hex()));
+            }
         }
     }
 
     // Keep the exact nearest warm ancestor `find_warm_cache` would resolve for every root commit
-    // and every `(cache_name, os, arch, toolchain)` group present in `cache_entries`.
+    // and every managed `(cache_name, os, arch, toolchain)` group candidate.
     let mut lookup = conn.prepare(&format!(
         "SELECT {ENTRY_COLUMNS} FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain IN (?5, ?6)
          ORDER BY created_at DESC, (toolchain = ?6) DESC LIMIT 1",
@@ -180,7 +185,7 @@ fn plan_reachable_entries(
             evicted.push(r);
         }
     }
-    Ok(DbReachPlan { report, active_storage_keys, evicted, remaining_tree_ids })
+    Ok(DbReachPlan { report, root_commits, active_storage_keys, evicted, remaining_tree_ids })
 }
 
 /// Finished trees in `_unpacked`, as `(tree id, path)`. Symlinks and `.tmp-` staging are left out.
@@ -276,19 +281,34 @@ impl CacheManager {
                 leased_trees.insert(tree);
             }
         }
-        let recent_cutoff = (!grace.is_zero()).then(|| now_unix().saturating_sub(grace.as_secs().min(i64::MAX as u64) as i64));
-
-        let plan = if dry_run {
-            repo.db.read(|conn| plan_reachable_entries(conn, &leased_trees, recent_cutoff))?
-        } else {
-            repo.db.write(|tx| {
-                let plan = plan_reachable_entries(tx, &leased_trees, recent_cutoff)?;
+        let cutoff = || (!grace.is_zero()).then(|| now_unix().saturating_sub(grace.as_secs().min(i64::MAX as u64) as i64));
+        // Walk ancestry outside any write transaction; take a brief write lock solely to
+        // recheck roots/freshness and delete stale rows.
+        let mut plan = repo.db.read(|conn| plan_reachable_entries(conn, &leased_trees, cutoff()))?;
+        if !dry_run && !plan.evicted.is_empty() {
+            let (kept_back, kept_back_bytes, remaining) = repo.db.write(|tx| {
+                let (_, cur_roots, _) = collect_root_commits(tx)?;
+                let (mut n, mut b) = (0usize, 0u64);
+                let fresh_cutoff = cutoff();
+                let stale_ok = cur_roots.is_subset(&plan.root_commits);
                 for c in &plan.evicted {
-                    delete_cache_key_tx(tx, &c.commit_oid, &c.cache_name, &c.os, &c.arch, &c.toolchain)?;
+                    if !stale_ok || delete_cache_key_if_stale_tx(tx, c, fresh_cutoff)? == 0 {
+                        n += 1;
+                        b += c.bytes;
+                    }
                 }
-                Ok(plan)
-            })?
-        };
+                let live: HashSet<String> = tx
+                    .prepare("SELECT DISTINCT tree_id FROM cache_entries")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok((n, b, live))
+            })?;
+            plan.report.evicted_cache_entries -= kept_back;
+            plan.report.evicted_cache_bytes -= kept_back_bytes;
+            plan.report.kept_cache_entries += kept_back;
+            plan.report.kept_cache_bytes += kept_back_bytes;
+            plan.remaining_tree_ids = remaining;
+        }
 
         let mut report = ReachableGcReport { mode: "reachable".into(), dry_run, ..plan.report };
         for (tree, path) in unpacked_trees(repo) {

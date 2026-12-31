@@ -2113,30 +2113,29 @@ impl ObjectPool {
     }
 
     /// Unlink candidate dead objects in batches under brief exclusive `snapshot_barrier` locks,
-    /// re-checking each file's `mtime < threshold` in parallel so no post-mark object is deleted.
-    pub fn unlink_dead_batched<K: Eq + std::hash::Hash + Sync>(
+    /// re-checking each file's `mtime < threshold` so no post-mark object is ever deleted.
+    pub fn unlink_dead_batched<K: Eq + std::hash::Hash>(
         &self,
         dead: Vec<(K, PathBuf, u64)>,
         threshold: Option<SystemTime>,
         skip: &HashSet<K>,
     ) -> Result<(u64, u64, u64)> {
         let (mut del, mut freed, mut kept) = (0u64, 0u64, 0u64);
-        for batch in dead.chunks(1024) {
+        let mut iter = dead.into_iter().peekable();
+        while iter.peek().is_some() {
             let barrier = self.snapshot_barrier()?;
             barrier.lock()?;
-            let (bd, bf, bk) = batch
-                .par_iter()
-                .map(|(id, path, len)| {
-                    let stale = !skip.contains(id)
-                        && threshold.is_some_and(|t| {
-                            fs::symlink_metadata(path).ok().and_then(|m| m.modified().ok()).is_some_and(|m| m < t)
-                        });
-                    if stale && fs::remove_file(path).is_ok() { (1u64, *len, 0u64) } else { (0u64, 0u64, *len) }
-                })
-                .reduce(|| (0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
-            del += bd;
-            freed += bf;
-            kept += bk;
+            for (id, path, len) in iter.by_ref().take(256) {
+                let stale = !skip.contains(&id)
+                    && threshold
+                        .is_some_and(|t| fs::symlink_metadata(&path).ok().and_then(|m| m.modified().ok()).is_some_and(|m| m < t));
+                if stale && fs::remove_file(&path).is_ok() {
+                    del += 1;
+                    freed += len;
+                } else {
+                    kept += len;
+                }
+            }
         }
         Ok((del, freed, kept))
     }
