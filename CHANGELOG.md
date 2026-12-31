@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.23.7](https://github.com/ifdotpy/layr/compare/v2.23.6...v2.23.7) (2026-12-31)
+
+
+### Bug Fixes
+
+* fix run receipt freshness and key node cache by lockfiles ([#602](https://github.com/ifdotpy/layr/issues/602)) ([fca1501](https://github.com/ifdotpy/layr/commit/fca1501d9a446c9ae70fb898c2dd60ca87b75fff))
+
 ## [2.23.6](https://github.com/ifdotpy/layr/compare/v2.23.5...v2.23.6) (2026-12-31)
 
 
