@@ -8,13 +8,8 @@ pub(crate) use lockfile::{StagedInstall, installed_at, installed_at_with, legacy
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
-use std::fs::{canonicalize, read_dir, read_link, remove_file};
-#[cfg(unix)]
-use std::os::unix::fs::symlink;
-use std::path::{
-    Component::{CurDir, ParentDir},
-    Path, PathBuf,
-};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
 use super::{CacheAdapter, Evidence, RelocateContext, RelocateReport, normalize_prefix, workspace_version};
 use lockfile::verify_lockfile;
@@ -71,7 +66,7 @@ impl CacheAdapter for NodeAdapter {
         let rewrites = symlinks
             .par_iter()
             .map(|link| -> Result<Option<bool>> {
-                let target = read_link(link).with_context(|| format!("read_link {}", link.display()))?;
+                let target = fs::read_link(link).with_context(|| format!("read_link {}", link.display()))?;
                 let new_target = if target.is_absolute() {
                     old_root
                         .as_deref()
@@ -92,24 +87,24 @@ impl CacheAdapter for NodeAdapter {
                     }
                 };
                 let Some(new_target) = new_target else { return Ok(None) };
-                remove_file(link)?;
+                fs::remove_file(link)?;
                 #[cfg(unix)]
-                symlink(&new_target, link)?;
+                std::os::unix::fs::symlink(&new_target, link)?;
                 Ok(Some(target.is_relative()))
             })
             .collect::<Result<Vec<_>>>()?;
-        let canon_root = canonicalize(&ctx.new_root).unwrap_or_else(|_| ctx.new_root.clone());
-        let canon_cache = canonicalize(&ctx.cache_dir).unwrap_or_else(|_| ctx.cache_dir.clone());
-        let canon_scope = ctx.cache_dir.parent().and_then(Path::parent).and_then(|p| canonicalize(p).ok());
+        let canon_root = fs::canonicalize(&ctx.new_root).unwrap_or_else(|_| ctx.new_root.clone());
+        let canon_cache = fs::canonicalize(&ctx.cache_dir).unwrap_or_else(|_| ctx.cache_dir.clone());
+        let canon_scope = ctx.cache_dir.parent().and_then(Path::parent).and_then(|p| fs::canonicalize(p).ok());
         symlinks.par_iter().zip(&rewrites).try_for_each(|(link, rewrite)| -> Result<()> {
-            let target = read_link(link)?;
+            let target = fs::read_link(link)?;
             // Paths inside the destination cache are checked in `cache_dir`, which may not be
             // linked into the workspace yet.
             let resolved = match target.strip_prefix(&logical_root) {
                 Ok(rest) if target.is_absolute() => ctx.cache_dir.join(rest),
                 _ => link.parent().unwrap_or(&ctx.cache_dir).join(&target),
             };
-            let Ok(canon) = canonicalize(&resolved) else {
+            let Ok(canon) = fs::canonicalize(&resolved) else {
                 let relative = rewrite.unwrap_or(target.is_relative());
                 bail!(
                     "broken {}link {} -> {}",
@@ -140,10 +135,10 @@ fn lexical_join(base: &Path, rel: &Path) -> PathBuf {
     let mut out = base.to_path_buf();
     for c in rel.components() {
         match c {
-            ParentDir => {
+            Component::ParentDir => {
                 out.pop();
             }
-            CurDir => {}
+            Component::CurDir => {}
             c => out.push(c),
         }
     }
@@ -151,7 +146,7 @@ fn lexical_join(base: &Path, rel: &Path) -> PathBuf {
 }
 
 fn collect_symlinks(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in read_dir(dir)? {
+    for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         let ft = entry.file_type()?;

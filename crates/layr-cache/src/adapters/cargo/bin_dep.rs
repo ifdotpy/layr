@@ -1,9 +1,7 @@
 //! Cargo binary dep-info (`dep-*` in `.fingerprint/` / `build/*/fingerprint/`) codec and relocation.
 
 use anyhow::Result;
-use std::ops::Range;
 use std::path::Path;
-use std::str::from_utf8;
 
 use crate::cache_common::{dep_matches_unbumpable, is_abs_dep_bytes};
 
@@ -28,12 +26,11 @@ pub(super) enum BinDepKind {
     Workspace,
 }
 
-pub(super) type BinDepEntries = Vec<(BinDepKind, Range<usize>)>;
+pub(super) type BinDepEntries = Vec<(BinDepKind, std::ops::Range<usize>)>;
 
 pub(super) fn parse_cargo_binary_dep(data: &[u8]) -> Option<BinDepEntries> {
-    use BinDepKind::*;
     let mut at = 0usize;
-    let take = |at: &mut usize, n: usize| -> Option<Range<usize>> {
+    let take = |at: &mut usize, n: usize| -> Option<std::ops::Range<usize>> {
         let end = at.checked_add(n).filter(|&e| e <= data.len())?;
         let r = *at..end;
         *at = end;
@@ -60,31 +57,30 @@ pub(super) fn parse_cargo_binary_dep(data: &[u8]) -> Option<BinDepEntries> {
         if flag(&mut at)? {
             take(&mut at, CHECKSUM_HEADER_LEN)?;
             let c = bytes(&mut at)?;
-            from_utf8(&data[c]).ok()?;
+            std::str::from_utf8(&data[c]).ok()?;
         }
         let abs = is_abs_dep_bytes(&data[path.clone()]);
         let k = match (kind, abs) {
-            (RAW_KIND_PACKAGE, false) => Package,
-            (RAW_KIND_TARGET_OR_ABS, false) => Target,
-            (RAW_KIND_TARGET_OR_ABS, true) => Absolute,
-            (RAW_KIND_WORKSPACE, false) => Workspace,
+            (RAW_KIND_PACKAGE, false) => BinDepKind::Package,
+            (RAW_KIND_TARGET_OR_ABS, false) => BinDepKind::Target,
+            (RAW_KIND_TARGET_OR_ABS, true) => BinDepKind::Absolute,
+            (RAW_KIND_WORKSPACE, false) => BinDepKind::Workspace,
             _ => return None,
         };
         out.push((k, path));
     }
     for _ in 0..u32_(&mut at)? {
         let k = bytes(&mut at)?;
-        from_utf8(&data[k]).ok()?;
+        std::str::from_utf8(&data[k]).ok()?;
         if flag(&mut at)? {
             let v = bytes(&mut at)?;
-            from_utf8(&data[v]).ok()?;
+            std::str::from_utf8(&data[v]).ok()?;
         }
     }
     (at == data.len()).then_some(out)
 }
 
 pub(super) fn relocate_cargo_binary_dep(path: &Path, pairs: &[(String, String)]) -> Result<Result<bool, String>> {
-    use BinDepKind::*;
     let (data, orig_mtime) = read_with_mtime(path)?;
     if !pairs.iter().any(|(old, _)| !old.is_empty() && data.windows(old.len()).any(|w| w == old.as_bytes())) {
         return Ok(Ok(false));
@@ -94,20 +90,26 @@ pub(super) fn relocate_cargo_binary_dep(path: &Path, pairs: &[(String, String)])
     };
     let mut out = Vec::with_capacity(data.len());
     let (mut cursor, mut changed) = (0usize, false);
-    // Only rewrite Absolute file paths; the trailing env-dep table stays untouched
+    // Only rewrite BinDepKind::Absolute file paths; the trailing env-dep table stays untouched
     // so Cargo natively compares recorded compile-time env values against the live environment.
     for (kind, range) in entries {
-        if kind == Absolute
-            && let Ok(s) = from_utf8(&data[range.clone()])
+        if kind == BinDepKind::Absolute
+            && let Ok(s) = std::str::from_utf8(&data[range.clone()])
+            && let Some((new, rest)) = pairs.iter().find_map(|(old, new)| {
+                if old.is_empty() {
+                    return None;
+                }
+                let rest = s.strip_prefix(old.as_str())?;
+                (rest.is_empty() || rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\')))
+                    .then_some((new.as_str(), rest))
+            })
         {
-            let mut replaced = s.to_owned();
-            if pairs.iter().any(|(old, new)| super::rewrite_path_prefix(&mut replaced, old, new)) {
-                out.extend_from_slice(&data[cursor..range.start - U32_LEN]);
-                out.extend_from_slice(&(replaced.len() as u32).to_le_bytes());
-                out.extend_from_slice(replaced.as_bytes());
-                cursor = range.end;
-                changed = true;
-            }
+            let replaced = format!("{new}{rest}");
+            out.extend_from_slice(&data[cursor..range.start - U32_LEN]);
+            out.extend_from_slice(&(replaced.len() as u32).to_le_bytes());
+            out.extend_from_slice(replaced.as_bytes());
+            cursor = range.end;
+            changed = true;
         }
     }
     if !changed {
@@ -123,16 +125,15 @@ pub(super) fn cargo_binary_dep_hits(
     unit_root: Option<&PkgRoot>,
     dir_cache: &mut DirHits,
 ) -> Result<Option<String>> {
-    use BinDepKind::*;
     let Some(entries) = parse_cargo_binary_dep(data) else {
         return Ok(wctx.unproved());
     };
     for (kind, range) in entries {
-        if kind == Target {
+        if kind == BinDepKind::Target {
             continue;
         }
-        let p = from_utf8(&data[range])?;
-        if kind == Package && !Path::new(p).is_absolute() {
+        let p = std::str::from_utf8(&data[range])?;
+        if kind == BinDepKind::Package && !Path::new(p).is_absolute() {
             let Some(root) = unit_root else {
                 return Ok(wctx.unproved());
             };
@@ -146,7 +147,7 @@ pub(super) fn cargo_binary_dep_hits(
         {
             return Ok(Some(u.to_owned()));
         }
-        if kind == Absolute
+        if kind == BinDepKind::Absolute
             && Path::new(p).is_absolute()
             && let Some(u) = trace_abs_hit(p, wctx, dir_cache)
         {

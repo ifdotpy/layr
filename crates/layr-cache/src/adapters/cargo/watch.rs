@@ -24,18 +24,12 @@
 //! sharing the same `CARGO_TARGET_DIR` is out of scope.
 
 use anyhow::Result;
-use layr_core::{Repo, RepoConfig};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
-use std::fs::{canonicalize, read, read_dir, read_to_string};
-use std::iter::successors;
-use std::ops::ControlFlow::{Break, Continue};
-use std::path::{
-    Component::{Normal, ParentDir},
-    Path, PathBuf,
-};
-use std::str::from_utf8;
+use std::fs;
+use std::ops::ControlFlow;
+use std::path::{Component, Path, PathBuf};
 use toml::Value as TomlValue;
 
 use crate::adapters::{Stamp, normalize_prefix};
@@ -46,17 +40,11 @@ use crate::cache_common::{
 };
 use crate::inputs::{InputFloor, lower_to, stamp_of};
 
-use super::bin_dep::{
-    BinDepKind::{Absolute, Package, Target, Workspace as BinWs},
-    parse_cargo_binary_dep,
-};
+use super::bin_dep::{BinDepKind, parse_cargo_binary_dep};
 use super::{
-    CargoDirState,
-    CargoFileKind::{self, DepInfo, FingerprintJson, Timestamp},
-    cargo_workspace_rel, collect_cargo_metadata_files, index_classic_fingerprints, is_cargo_unit_hash,
-    unit_dep_fingerprint_dir_with_map, unit_pkg_and_hash_from_fingerprint,
+    CargoDirState, CargoFileKind, cargo_workspace_rel, collect_cargo_metadata_files, index_classic_fingerprints,
+    is_cargo_unit_hash, unit_dep_fingerprint_dir_with_map, unit_pkg_and_hash_from_fingerprint,
 };
-use PkgRoot::{External, Workspace};
 
 const MAX_REPO_SCAN_BUDGET: usize = 100_000;
 const MAX_EXT_QUEUE_DIRS: usize = 512;
@@ -102,13 +90,13 @@ pub(super) struct WatchCtx<'a> {
 
 pub(super) fn sibling_ws_caches(root: &Path, canon_root: Option<&Path>, cache_rel_path: &str) -> Vec<PathBuf> {
     let Some(canon_root) = canon_root else { return Vec::new() };
-    let Ok(cfg) = RepoConfig::load(root) else { return Vec::new() };
+    let Ok(cfg) = layr_core::RepoConfig::load(root) else { return Vec::new() };
     let self_norm = cache_rel_path.trim_matches('/');
     cfg.caches
         .into_values()
         .filter_map(|d| {
             let rel = d.path.trim_matches('/');
-            (!rel.is_empty() && rel != self_norm && Repo::validate_workspace_rel_path(root, rel).is_ok())
+            (!rel.is_empty() && rel != self_norm && layr_core::Repo::validate_workspace_rel_path(root, rel).is_ok())
                 .then(|| canon_root.join(rel))
         })
         .collect()
@@ -130,7 +118,7 @@ impl<'a> WatchCtx<'a> {
         let canon_ws_cache = canon_root.map(|cr| {
             Path::new(rel_cache)
                 .parent()
-                .and_then(|p| canonicalize(cr.join(p)).ok())
+                .and_then(|p| fs::canonicalize(cr.join(p)).ok())
                 .and_then(|cp| Path::new(rel_cache).file_name().map(|f| cp.join(f)))
                 .unwrap_or_else(|| cr.join(rel_cache))
         });
@@ -176,7 +164,7 @@ impl<'a> WatchCtx<'a> {
 
 fn lex_norm_str(s: &str) -> String {
     let abs = s.starts_with('/');
-    let mut parts = Vec::new();
+    let mut parts: Vec<&str> = Vec::new();
     for seg in s.split('/') {
         match seg {
             "" | "." => {}
@@ -206,12 +194,12 @@ fn file_name_str(p: &Path) -> &str {
 }
 
 fn has_parent_component(path: &Path) -> bool {
-    path.components().any(|c| matches!(c, ParentDir))
+    path.components().any(|c| matches!(c, Component::ParentDir))
 }
 
 fn read_regular_toml(path: &Path) -> Result<Option<TomlValue>, ()> {
     match path.symlink_metadata() {
-        Ok(m) if m.is_file() => read_to_string(path).ok().and_then(|s| toml::from_str(&s).ok()).map(Some).ok_or(()),
+        Ok(m) if m.is_file() => fs::read_to_string(path).ok().and_then(|s| toml::from_str(&s).ok()).map(Some).ok_or(()),
         Err(e) if is_not_found_or_not_dir(&e) => Ok(None),
         _ => Err(()),
     }
@@ -234,7 +222,7 @@ fn resolve_external_no_symlink(cand: &Path, repo_root: &Path) -> Option<(PathBuf
     if lcp.as_os_str().is_empty() {
         return None;
     }
-    let canon_lcp = canonicalize(&lcp).ok()?;
+    let canon_lcp = fs::canonicalize(&lcp).ok()?;
     let tail = cand.strip_prefix(&lcp).ok()?.to_str()?;
     let resolved = resolve_no_symlink(&canon_lcp, tail).ok().flatten()?;
     Some((resolved, canon_lcp != lcp))
@@ -256,17 +244,17 @@ fn in_skipped_repo_dir(p: &Path, canon_root: &Path, wctx: &WatchCtx<'_>) -> bool
     wctx.in_managed_cache(p)
         || wctx.sibling_ws_caches.iter().any(|c| p.starts_with(c))
         || p.strip_prefix(canon_root)
-            .is_ok_and(|rel| rel.components().any(|c| matches!(c, Normal(s) if s == ".git" || s == "node_modules")))
+            .is_ok_and(|rel| rel.components().any(|c| matches!(c, Component::Normal(s) if s == ".git" || s == "node_modules")))
 }
 
 fn ext_dir_has_manifest_or_overflow(targets: &HashSet<PathBuf>, budget: &mut usize) -> bool {
     let mut visited = HashSet::new();
-    let mut stack: Vec<_> = targets.iter().cloned().collect();
+    let mut stack: Vec<PathBuf> = targets.iter().cloned().collect();
     while let Some(dir) = stack.pop() {
         if !visited.insert(dir.clone()) {
             continue;
         }
-        let Ok(rd) = read_dir(&dir) else {
+        let Ok(rd) = fs::read_dir(&dir) else {
             return true;
         };
         for entry in rd {
@@ -286,7 +274,7 @@ fn ext_dir_has_manifest_or_overflow(targets: &HashSet<PathBuf>, budget: &mut usi
             if ft.is_dir() {
                 stack.push(entry.path());
             } else if ft.is_symlink()
-                && let Ok(c) = canonicalize(entry.path())
+                && let Ok(c) = fs::canonicalize(entry.path())
                 && c.is_dir()
             {
                 stack.push(c);
@@ -305,10 +293,10 @@ struct RepoInventory {
 impl RepoInventory {
     fn scan(canon_root: &Path, ws_base: &Path, wctx: &WatchCtx<'_>, cache_dir: &Path) -> Self {
         let mut inv = Self { pkgs: HashMap::new(), ambiguous: HashSet::new(), clean: true };
-        let mut manifests = Vec::new();
+        let mut manifests: Vec<(PathBuf, Option<String>, bool)> = Vec::new();
         let (mut in_repo_link_targets, mut ext_link_targets) = (HashSet::new(), HashSet::new());
-        let mut glob_anchors = Vec::new();
-        let (mut skipped_dirs, mut dir_links) = (Vec::new(), Vec::new());
+        let mut glob_anchors: Vec<(PathBuf, bool)> = Vec::new();
+        let (mut skipped_dirs, mut dir_links): (Vec<PathBuf>, Vec<PathBuf>) = (Vec::new(), Vec::new());
         let (mut ext_queue, mut ext_seen) = (VecDeque::new(), HashSet::new());
 
         let inspect_refs = |dir: &Path,
@@ -368,57 +356,78 @@ impl RepoInventory {
 
         let mut stack = vec![canon_root.to_path_buf()];
         let mut budget = 0usize;
-        inv.clean = (|| {
-            while let Some(dir) = stack.pop() {
-                for entry in read_dir(&dir).ok()? {
-                    budget += 1;
-                    if budget > MAX_REPO_SCAN_BUDGET {
-                        return None;
+        'walk: while let Some(dir) = stack.pop() {
+            if !inv.clean {
+                break;
+            }
+            let Ok(rd) = fs::read_dir(&dir) else {
+                inv.clean = false;
+                break;
+            };
+            for entry in rd {
+                budget += 1;
+                if budget > MAX_REPO_SCAN_BUDGET {
+                    inv.clean = false;
+                    break 'walk;
+                }
+                let Ok(entry) = entry else {
+                    inv.clean = false;
+                    break 'walk;
+                };
+                let name = entry.file_name();
+                let Ok(ft) = entry.file_type() else {
+                    inv.clean = false;
+                    break 'walk;
+                };
+                let p = entry.path();
+                if ((name == ".git" || name == "node_modules") && ft.is_dir())
+                    || p == cache_dir
+                    || p == wctx.ws_cache
+                    || wctx.is_managed_cache(&p)
+                    || wctx.is_sibling_cache(&p)
+                {
+                    skipped_dirs.push(p);
+                    continue;
+                }
+                if name == "Cargo.toml" {
+                    if !ft.is_file() {
+                        inv.clean = false;
+                        break 'walk;
                     }
-                    let entry = entry.ok()?;
-                    let name = entry.file_name();
-                    let ft = entry.file_type().ok()?;
-                    let p = entry.path();
-                    if ((name == ".git" || name == "node_modules") && ft.is_dir())
-                        || p == cache_dir
-                        || p == wctx.ws_cache
-                        || wctx.is_managed_cache(&p)
-                        || wctx.is_sibling_cache(&p)
-                    {
-                        skipped_dirs.push(p);
-                        continue;
-                    }
-                    if name == "Cargo.toml" {
-                        if !ft.is_file() {
-                            return None;
-                        }
-                        let v = read_regular_toml(&p).ok()??;
-                        let pkg = toml_pkg_name(&v).map(str::to_owned);
-                        if let Some(ref name) = pkg {
-                            inv.pkgs.entry(name.clone()).or_default().push(dir.clone());
-                        }
-                        let has_refs = inspect_refs(&dir, &v, true, &mut ext_queue, &mut glob_anchors)?;
-                        manifests.push((dir.clone(), pkg, has_refs));
-                    } else if ft.is_dir() {
-                        stack.push(p);
-                    } else if ft.is_symlink()
-                        && let Ok(canon_d) = canonicalize(&p)
-                        && canon_d.is_dir()
-                    {
-                        dir_links.push(p);
-                        if !wctx.in_managed_cache(&canon_d) {
-                            if canon_d.starts_with(canon_root) && !in_skipped_repo_dir(&canon_d, canon_root, wctx) {
-                                in_repo_link_targets.insert(canon_d);
-                            } else {
-                                ext_link_targets.insert(canon_d);
+                    match read_regular_toml(&p) {
+                        Ok(Some(v)) => {
+                            let pkg = toml_pkg_name(&v).map(str::to_owned);
+                            if let Some(ref name) = pkg {
+                                inv.pkgs.entry(name.clone()).or_default().push(dir.clone());
                             }
+                            let Some(has_refs) = inspect_refs(&dir, &v, true, &mut ext_queue, &mut glob_anchors) else {
+                                inv.clean = false;
+                                break 'walk;
+                            };
+                            manifests.push((dir.clone(), pkg, has_refs));
+                        }
+                        _ => {
+                            inv.clean = false;
+                            break 'walk;
+                        }
+                    }
+                } else if ft.is_dir() {
+                    stack.push(p);
+                } else if ft.is_symlink()
+                    && let Ok(canon_d) = fs::canonicalize(&p)
+                    && canon_d.is_dir()
+                {
+                    dir_links.push(p);
+                    if !wctx.in_managed_cache(&canon_d) {
+                        if canon_d.starts_with(canon_root) && !in_skipped_repo_dir(&canon_d, canon_root, wctx) {
+                            in_repo_link_targets.insert(canon_d);
+                        } else {
+                            ext_link_targets.insert(canon_d);
                         }
                     }
                 }
             }
-            Some(())
-        })()
-        .is_some();
+        }
         if inv.clean && !ext_link_targets.is_empty() && ext_dir_has_manifest_or_overflow(&ext_link_targets, &mut budget) {
             inv.clean = false;
         }
@@ -438,8 +447,18 @@ impl RepoInventory {
         }
         if inv.clean && !in_repo_link_targets.is_empty() {
             for (m_dir, pkg_opt, has_refs) in &manifests {
-                let aliased = successors(Some(m_dir.as_path()), |a| (*a != canon_root).then(|| a.parent()).flatten())
-                    .any(|a| in_repo_link_targets.contains(a));
+                let mut anc = Some(m_dir.as_path());
+                let mut aliased = false;
+                while let Some(a) = anc {
+                    if in_repo_link_targets.contains(a) {
+                        aliased = true;
+                        break;
+                    }
+                    if a == canon_root {
+                        break;
+                    }
+                    anc = a.parent();
+                }
                 if aliased {
                     if *has_refs {
                         inv.clean = false;
@@ -502,7 +521,7 @@ impl RepoInventory {
         if inv.clean && !manifests.is_empty() {
             match read_regular_toml(&ws_base.join("Cargo.lock")) {
                 Ok(Some(v)) => {
-                    let mut counts = HashMap::new();
+                    let mut counts: HashMap<String, (usize, bool)> = HashMap::new();
                     for pkg in v.get("package").and_then(TomlValue::as_array).into_iter().flatten() {
                         if let Some(name) = pkg.get("name").and_then(TomlValue::as_str) {
                             let e = counts.entry(name.to_owned()).or_insert((0, false));
@@ -528,8 +547,8 @@ impl RepoInventory {
 
 fn pkg_root_from_canon(canon_d: PathBuf, has_prefix_symlink: bool, canon_root: &Path) -> PkgRoot {
     match canon_d.strip_prefix(canon_root) {
-        Ok(rel) => Workspace(norm_os_path(rel)),
-        Err(_) => External { dir: canon_d, has_prefix_symlink },
+        Ok(rel) => PkgRoot::Workspace(norm_os_path(rel)),
+        Err(_) => PkgRoot::External { dir: canon_d, has_prefix_symlink },
     }
 }
 
@@ -562,50 +581,53 @@ pub(super) fn collect_cargo_unit_roots(
         b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && !matches!(b.get(2), Some(b'/' | b'\\'))
     };
     // Keep only paths per unit so `.d` files are streamed and dropped one unit at a time (bounded RSS).
-    let mut unit_dep_files: HashMap<_, Vec<_>> = HashMap::new();
-    let mut unit_pkg_rels = HashMap::new();
-    let mut hash_to_unit: HashMap<_, Option<PathBuf>> = HashMap::new();
-    let mut run_bs_units = Vec::new();
+    let mut unit_dep_files: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut unit_pkg_rels: HashMap<PathBuf, (String, Vec<String>, HashSet<String>)> = HashMap::new();
+    let mut hash_to_unit: HashMap<(String, String), Option<PathBuf>> = HashMap::new();
+    let mut run_bs_units: Vec<(PathBuf, String, PathBuf)> = Vec::new();
     for (path, kind) in work {
         let fname = file_name_str(path);
         match kind {
-            DepInfo => {
+            CargoFileKind::DepInfo => {
                 if let Some(unit_dir) = unit_dep_fingerprint_dir_with_map(cache_dir, path, fp_by_profile_hash) {
                     unit_dep_files.entry(unit_dir).or_default().push(path.clone());
                 }
             }
-            Timestamp => {
+            CargoFileKind::Timestamp => {
                 let Some(unit_dir) = path.parent() else { continue };
                 let Some((pkg, _)) = unit_pkg_and_hash_from_fingerprint(path) else { continue };
                 if fname.starts_with("dep-") {
-                    if let Ok(raw) = read(path)
+                    if let Ok(raw) = fs::read(path)
                         && let Some(entries) = parse_cargo_binary_dep(&raw)
                     {
                         let (mut rels, mut non_pkg) = (Vec::new(), HashSet::new());
                         for (k, r) in entries {
-                            let Ok(s) = from_utf8(&raw[r]) else { continue };
-                            if k == Package {
+                            let Ok(s) = std::str::from_utf8(&raw[r]) else { continue };
+                            if k == BinDepKind::Package {
                                 rels.push(s.to_owned());
-                            } else if matches!(k, Absolute | BinWs) {
+                            } else if matches!(k, BinDepKind::Absolute | BinDepKind::Workspace) {
                                 let norm = norm_slashes(s).into_owned();
                                 let lex = lex_norm_str(&norm);
-                                for s in [norm, lex] {
-                                    if let Some(ws) = wctx.strip_ws_prefix(&s) {
-                                        non_pkg.insert(ws.to_owned());
-                                    }
-                                    if k == BinWs
-                                        && let Some(w) = wctx.ws_rel
-                                    {
-                                        non_pkg.insert(format!("{w}/{s}"));
-                                    }
-                                    non_pkg.insert(s);
+                                if let Some(ws) = wctx.strip_ws_prefix(&norm) {
+                                    non_pkg.insert(ws.to_owned());
                                 }
+                                if let Some(ws) = wctx.strip_ws_prefix(&lex) {
+                                    non_pkg.insert(ws.to_owned());
+                                }
+                                if k == BinDepKind::Workspace
+                                    && let Some(w) = wctx.ws_rel
+                                {
+                                    non_pkg.insert(format!("{w}/{norm}"));
+                                    non_pkg.insert(format!("{w}/{lex}"));
+                                }
+                                non_pkg.insert(norm);
+                                non_pkg.insert(lex);
                             }
                         }
                         unit_pkg_rels.insert(unit_dir.to_path_buf(), (pkg, rels, non_pkg));
                     }
                 } else if fname.starts_with("build-script-")
-                    && let Ok(raw) = read_to_string(path)
+                    && let Ok(raw) = fs::read_to_string(path)
                 {
                     let h = raw.trim();
                     if is_cargo_unit_hash(h) {
@@ -620,7 +642,7 @@ pub(super) fn collect_cargo_unit_roots(
                     }
                 }
             }
-            FingerprintJson if fname.starts_with("run-build-script-") => {
+            CargoFileKind::FingerprintJson if fname.starts_with("run-build-script-") => {
                 if let Some(unit_dir) = path.parent()
                     && let Some((pkg, _)) = unit_pkg_and_hash_from_fingerprint(path)
                 {
@@ -631,14 +653,14 @@ pub(super) fn collect_cargo_unit_roots(
         }
     }
 
-    let mut inv = None;
+    let mut inv: Option<RepoInventory> = None;
     let mut is_unique_pkg = |pkg: &str, canon_r: &Path| {
         let inv = inv.get_or_insert_with(|| RepoInventory::scan(canon_root, &ws_base, wctx, cache_dir));
         inv.clean && !inv.ambiguous.contains(pkg) && inv.pkgs.get(pkg).is_some_and(|rs| rs.len() == 1 && rs[0] == canon_r)
     };
-    let mut manifest_names = HashMap::new();
-    let mut anc_manifests = HashMap::new();
-    let mut unit_roots = HashMap::new();
+    let mut manifest_names: HashMap<PathBuf, Result<Option<String>, ()>> = HashMap::new();
+    let mut anc_manifests: HashMap<PathBuf, Result<Option<(PathBuf, bool, String)>, ()>> = HashMap::new();
+    let mut unit_roots: HashMap<PathBuf, PkgRoot> = HashMap::new();
     let mut manifest_name = |canon_d: &Path| -> Result<Option<String>, ()> {
         manifest_names
             .entry(canon_d.to_path_buf())
@@ -653,7 +675,7 @@ pub(super) fn collect_cargo_unit_roots(
         let mut dep_toks = Vec::new();
         let mut read_any = false;
         for dp in dep_paths {
-            if let Ok(text) = read_to_string(dp) {
+            if let Ok(text) = fs::read_to_string(dp) {
                 read_any = true;
                 for_each_makefile_prereq(&text, false, false, |tok| {
                     if !is_env_tok(tok) {
@@ -667,7 +689,7 @@ pub(super) fn collect_cargo_unit_roots(
             continue;
         }
         let dep_toks = &dep_toks;
-        let clean_rels: Vec<_> = pkg_rels
+        let clean_rels: Vec<String> = pkg_rels
             .iter()
             .filter(|r| !r.is_empty() && !Path::new(r).is_absolute() && !has_parent_component(Path::new(r)))
             .map(|r| norm_slashes(r).into_owned())
@@ -686,7 +708,7 @@ pub(super) fn collect_cargo_unit_roots(
                             return None;
                         }
                         let mut cur = tp.parent();
-                        let mut found = None;
+                        let mut found: Option<(PathBuf, bool)> = None;
                         for _ in 0..MAX_ANCESTOR_DEPTH {
                             let Some(anc) = cur else { break };
                             let entry = anc_manifests.entry(anc.to_path_buf()).or_insert_with(|| {
@@ -737,13 +759,16 @@ pub(super) fn collect_cargo_unit_roots(
             continue;
         }
 
-        let mut tok_set = HashSet::with_capacity(dep_toks.len());
+        let mut tok_set: HashSet<(u8, String)> = HashSet::with_capacity(dep_toks.len());
         for tok in dep_toks {
             let norm = norm_slashes(tok);
             if !non_pkg.is_empty() {
                 let lex = lex_norm_str(&norm);
-                let hit = |s: &str| non_pkg.contains(s) || wctx.strip_ws_prefix(s).is_some_and(|w| non_pkg.contains(w));
-                if hit(&norm) || hit(&lex) {
+                if non_pkg.contains(norm.as_ref())
+                    || non_pkg.contains(&lex)
+                    || wctx.strip_ws_prefix(&norm).is_some_and(|w| non_pkg.contains(w))
+                    || wctx.strip_ws_prefix(&lex).is_some_and(|w| non_pkg.contains(w))
+                {
                     continue;
                 }
             }
@@ -760,7 +785,7 @@ pub(super) fn collect_cargo_unit_roots(
         // Derive candidates once from the most selective prerequisite, then verify remaining
         // prerequisites in O(1) per candidate via `tok_set`.
         let rel0 = clean_rels.iter().max_by_key(|r| r.len()).unwrap();
-        let mut cands = HashMap::new();
+        let mut cands: HashMap<PathBuf, (bool, bool, Vec<(u8, String)>)> = HashMap::new();
         for (space, tok) in &tok_set {
             let pfx = if *space == TOK_EXT_ABS {
                 tok.strip_suffix(rel0.as_str()).and_then(|p| p.strip_suffix('/')).map(|p| if p.is_empty() { "/" } else { p })
@@ -798,10 +823,9 @@ pub(super) fn collect_cargo_unit_roots(
                 continue;
             }
             cands.retain(|canon_r, (is_abs, _, pfxs)| {
-                let has_tok = |sp: u8, pfx: &str, rel: &str| tok_set.contains(&(sp, join_tok_pfx(sp, pfx, rel)));
                 let mut hit = false;
                 for (space, pfx) in pfxs.iter() {
-                    if has_tok(*space, pfx, rel) {
+                    if tok_set.contains(&(*space, join_tok_pfx(*space, pfx, rel))) {
                         hit = true;
                         if *space != TOK_REL {
                             *is_abs = true;
@@ -809,17 +833,18 @@ pub(super) fn collect_cargo_unit_roots(
                     }
                 }
                 if !hit && let Ok(ws_rel_p) = canon_r.strip_prefix(canon_root) {
-                    if has_tok(TOK_WS_ABS, &norm_os_path(ws_rel_p), rel) {
+                    let ws_pfx = norm_os_path(ws_rel_p);
+                    if tok_set.contains(&(TOK_WS_ABS, join_tok_pfx(TOK_WS_ABS, &ws_pfx, rel))) {
                         hit = true;
                         *is_abs = true;
                     } else if let Some(b) = canon_ws_base.as_deref()
                         && let Ok(rp) = canon_r.strip_prefix(b)
-                        && has_tok(TOK_REL, &norm_os_path(rp), rel)
+                        && tok_set.contains(&(TOK_REL, join_tok_pfx(TOK_REL, &norm_os_path(rp), rel)))
                     {
                         hit = true;
                     }
                 }
-                if !hit && has_tok(TOK_EXT_ABS, &norm_os_path(canon_r), rel) {
+                if !hit && tok_set.contains(&(TOK_EXT_ABS, join_tok_pfx(TOK_EXT_ABS, &norm_os_path(canon_r), rel))) {
                     hit = true;
                     *is_abs = true;
                 }
@@ -840,7 +865,7 @@ pub(super) fn collect_cargo_unit_roots(
     }
 
     for (run_dir, pkg, json_path) in run_bs_units {
-        let Ok(raw) = read_to_string(&json_path) else { continue };
+        let Ok(raw) = fs::read_to_string(&json_path) else { continue };
         let Ok(val) = serde_json::from_str::<Value>(&raw) else { continue };
         let Some(deps) = val.get("deps").and_then(Value::as_array) else { continue };
         let resolved = deps
@@ -885,7 +910,7 @@ fn walk_dir_entries<T>(
     }
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let Ok(rd) = read_dir(&d) else {
+        let Ok(rd) = fs::read_dir(&d) else {
             return Some(on_error());
         };
         for entry in rd {
@@ -977,16 +1002,16 @@ pub(super) fn root_rel_hits(root: &PkgRoot, rel: &str, wctx: &WatchCtx<'_>, dir_
     let Some(canon_root) = wctx.canon_root else { return wctx.unproved() };
     let q = if rel.is_empty() { "." } else { rel };
     let has_parent = has_parent_component(Path::new(q));
-    if let Workspace(b) = root
+    if let PkgRoot::Workspace(b) = root
         && let Some(u) = dep_matches_unbumpable(q, wctx.root, wctx.new_prefix, wctx.old_prefix, Some(b), wctx.unbumpable, false)
     {
         return Some(u.to_owned());
     }
     let (base, blocked) = root.base_and_escape(canon_root, has_parent, wctx.root_is_symlinked);
-    if matches!(root, External { .. }) && blocked {
+    if matches!(root, PkgRoot::External { .. }) && blocked {
         return wctx.unproved();
     }
-    let fail_on_escape = matches!(root, Workspace(_)) && wctx.root_is_symlinked;
+    let fail_on_escape = matches!(root, PkgRoot::Workspace(_)) && wctx.root_is_symlinked;
     trace_path_to_workspace(&base, Path::new(q), wctx, dir_cache, &mut Walk::default(), 0, fail_on_escape)
 }
 
@@ -1033,10 +1058,10 @@ pub(super) fn fingerprint_json_hits(
                 }
                 continue;
             }
-            if let Some(u) = dep_matches_unbumpable(p, wctx.root, wctx.new_prefix, wctx.old_prefix, None, wctx.unbumpable, true)
-                .map(str::to_owned)
-                .or_else(|| trace_abs_hit(p, wctx, dir_cache))
-            {
+            if let Some(u) = dep_matches_unbumpable(p, wctx.root, wctx.new_prefix, wctx.old_prefix, None, wctx.unbumpable, true) {
+                return Some(u.to_owned());
+            }
+            if let Some(u) = trace_abs_hit(p, wctx, dir_cache) {
                 return Some(u);
             }
         }
@@ -1077,7 +1102,7 @@ impl FloorRecorder<'_> {
             &mut Walk::default(),
             || true,
             |d, name, walk, stack| {
-                let Ok(c) = canonicalize(d.join(name)) else {
+                let Ok(c) = fs::canonicalize(d.join(name)) else {
                     return Some(true);
                 };
                 if c.starts_with(self.canon_root) && !allowed_ws.is_some_and(|a| c.starts_with(a)) {
@@ -1134,7 +1159,7 @@ impl FloorRecorder<'_> {
             Ok(None) => {
                 let norm = norm_slashes(q).into_owned();
                 match root {
-                    Workspace(b) => {
+                    PkgRoot::Workspace(b) => {
                         let lex = lex_norm_str(&if b.is_empty() { norm } else { format!("{b}/{norm}") });
                         if lex.is_empty() {
                             self.floor.min_global(ts);
@@ -1142,13 +1167,13 @@ impl FloorRecorder<'_> {
                             self.file(lex, ts, allow_dir);
                         }
                     }
-                    External { dir, .. } if has_parent => {
+                    PkgRoot::External { dir, .. } if has_parent => {
                         let lex = lex_norm_str(&format!("{}/{norm}", norm_os_path(dir)));
                         if Path::new(&lex).starts_with(self.canon_root) {
                             self.floor.min_global(ts);
                         }
                     }
-                    External { .. } => {}
+                    PkgRoot::External { .. } => {}
                 }
             }
             Err(()) => self.floor.min_global(ts),
@@ -1159,7 +1184,7 @@ impl FloorRecorder<'_> {
         let norm = norm_slashes(p);
         let path = Path::new(norm.as_ref());
         if let Some(ws_sub) = self.wctx.strip_ws_prefix(&norm) {
-            self.root_rel(&Workspace(String::new()), ws_sub, ts, allow_dir, false);
+            self.root_rel(&PkgRoot::Workspace(String::new()), ws_sub, ts, allow_dir, false);
         } else if let Some((c, _)) = resolve_external_no_symlink(path, self.wctx.root) {
             self.resolved(&c, ts, allow_dir);
         } else {
@@ -1168,27 +1193,6 @@ impl FloorRecorder<'_> {
                 Some(None) => {}
                 None => self.floor.min_global(ts),
             }
-        }
-    }
-
-    fn record_path(
-        &mut self,
-        p: &str,
-        base: Option<&PkgRoot>,
-        ts: Stamp,
-        allow_dir: bool,
-        force_abs: bool,
-        fail_on_missing: bool,
-    ) -> bool {
-        if force_abs || Path::new(p).is_absolute() {
-            self.abs(p, ts, allow_dir);
-            true
-        } else if let Some(b) = base {
-            self.root_rel(b, p, ts, allow_dir, fail_on_missing);
-            true
-        } else {
-            self.floor.min_global(ts);
-            false
         }
     }
 
@@ -1240,13 +1244,13 @@ fn trace_path_hops(
         cur,
         q,
         &|p| p.parent().is_none().then_some(None),
-        &mut |p, _, is_link| if reject(p, is_link) { Break(None) } else { Continue(()) },
-        &|_, at_end, _| Break(if allow_missing_leaf && at_end { Some(None) } else { None }),
+        &mut |p, _, is_link| if reject(p, is_link) { ControlFlow::Break(None) } else { ControlFlow::Continue(()) },
+        &|_, at_end, _| ControlFlow::Break(if allow_missing_leaf && at_end { Some(None) } else { None }),
         &|| None,
     );
     match res {
-        Break(v) => v,
-        Continue(end) => canonicalize(&end).ok().map(Some),
+        ControlFlow::Break(v) => v,
+        ControlFlow::Continue(end) => fs::canonicalize(&end).ok().map(Some),
     }
 }
 
@@ -1267,20 +1271,19 @@ fn check_external_abs_outside_ws(p: &Path, canon_root: &Path) -> Option<Option<P
 /// rebuilt workspace crates. Any unproved, corrupt, or symlink-escaping unit fails closed into
 /// `InputFloor::global`.
 pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel_path: &str) -> Result<Option<InputFloor>> {
-    use CargoFileKind::*;
     let mut work = Vec::new();
     collect_cargo_metadata_files(cache_dir, CargoDirState::Root, &mut work)?;
-    let (mut min_all, mut unit_invoked, mut has_units) = (None, HashMap::<_, Stamp>::new(), false);
+    let (mut min_all, mut unit_invoked, mut has_units) = (None::<Stamp>, HashMap::<PathBuf, Stamp>::new(), false);
     for (path, kind) in &work {
-        if matches!(kind, Ignored | StaleBuildCache) {
+        if matches!(kind, CargoFileKind::Ignored | CargoFileKind::StaleBuildCache) {
             continue;
         }
-        if *kind == Entry && !path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+        if *kind == CargoFileKind::Entry && !path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
             continue;
         }
         if let Some(s) = entry_stamp(path) {
             lower_to(&mut min_all, s);
-            if *kind == Entry {
+            if *kind == CargoFileKind::Entry {
                 continue;
             }
             let fname = file_name_str(path);
@@ -1289,19 +1292,23 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
             {
                 unit_invoked.entry(parent.to_path_buf()).and_modify(|c| *c = (*c).min(s)).or_insert(s);
             }
-            has_units |= *kind == FingerprintJson || (*kind == Timestamp && fname.starts_with("dep-"));
+            has_units |=
+                *kind == CargoFileKind::FingerprintJson || (*kind == CargoFileKind::Timestamp && fname.starts_with("dep-"));
         }
     }
     let Some(min_all) = min_all else {
         return Ok(None);
     };
-    let Some((root, canon_root)) = root.filter(|_| has_units).and_then(|r| Some((r, canonicalize(r).ok()?))) else {
+    let (Some(root), true) = (root, has_units) else {
+        return Ok(Some(InputFloor::uniform(min_all)));
+    };
+    let Ok(canon_root) = fs::canonicalize(root) else {
         return Ok(Some(InputFloor::uniform(min_all)));
     };
 
     let (new_prefix, canon_prefix) = (normalize_prefix(root), normalize_prefix(&canon_root));
     let old_prefix = (canon_prefix != new_prefix).then_some(canon_prefix.as_str());
-    let (canon_cache, ws_rel) = (canonicalize(cache_dir).ok(), cargo_workspace_rel(root, cache_rel_path));
+    let (canon_cache, ws_rel) = (fs::canonicalize(cache_dir).ok(), cargo_workspace_rel(root, cache_rel_path));
     let wctx = WatchCtx::new(
         root,
         Some(&canon_root),
@@ -1325,7 +1332,7 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
                     .flatten()
                     .is_some_and(|v| v.get("workspace").is_some_and(TomlValue::is_table))
             })
-            .map(|_| Workspace(rel.to_owned()))
+            .map(|_| PkgRoot::Workspace(rel.to_owned()))
     };
     let mut rec =
         FloorRecorder { canon_root: &canon_root, wctx: &wctx, escapes: HashMap::new(), floor: InputFloor::empty(min_all) };
@@ -1336,43 +1343,45 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
     };
 
     for (path, kind) in &work {
-        if *kind != Timestamp || !file_name_str(path).starts_with("dep-") {
+        if *kind != CargoFileKind::Timestamp || !file_name_str(path).starts_with("dep-") {
             continue;
         }
         let ts = base_ts(path);
-        let Some((raw, entries)) = read(path).ok().and_then(|raw| parse_cargo_binary_dep(&raw).map(|e| (raw, e))) else {
+        let Ok(raw) = fs::read(path) else {
+            rec.floor.min_global(ts);
+            continue;
+        };
+        let Some(entries) = parse_cargo_binary_dep(&raw) else {
             rec.floor.min_global(ts);
             continue;
         };
         parsed_deps.insert(path.clone());
         let unit_root = path.parent().and_then(|d| unit_roots.get(d));
         for (k, r) in entries {
-            let Ok(p) = from_utf8(&raw[r]) else {
+            let Ok(p) = std::str::from_utf8(&raw[r]) else {
                 rec.floor.min_global(ts);
                 break;
             };
-            let in_ws = k == BinWs;
-            if k == Target {
+            let in_ws = k == BinDepKind::Workspace;
+            if k == BinDepKind::Target {
                 rec.target_rel(canon_cache.as_deref(), p, ts);
-            } else if !rec.record_path(
-                p,
-                if in_ws { proven_ws_root.as_ref() } else { unit_root },
-                ts,
-                false,
-                k == Absolute,
-                in_ws,
-            ) {
+            } else if Path::new(p).is_absolute() || k == BinDepKind::Absolute {
+                rec.abs(p, ts, false);
+            } else if let Some(base) = if in_ws { proven_ws_root.as_ref() } else { unit_root } {
+                rec.root_rel(base, p, ts, false, in_ws);
+            } else {
+                rec.floor.min_global(ts);
                 break;
             }
         }
     }
 
     for (path, kind) in &work {
-        if *kind != FingerprintJson {
+        if *kind != CargoFileKind::FingerprintJson {
             continue;
         }
         let ts = base_ts(path);
-        let val = read_to_string(path).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let val = fs::read_to_string(path).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
         let Some(local) = val.as_ref().and_then(|v| v.get("local")?.as_array()) else {
             rec.floor.min_global(ts);
             continue;
@@ -1402,15 +1411,12 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
                     continue;
                 }
                 match unit_root {
-                    Some(Workspace(b))
-                        if !b.is_empty() && {
-                            let abs = canon_root.join(b);
-                            !rec.dir_escapes_scope(&abs, Some(&abs))
-                        } =>
+                    Some(PkgRoot::Workspace(b))
+                        if !b.is_empty() && !rec.dir_escapes_scope(&canon_root.join(b), Some(&canon_root.join(b))) =>
                     {
                         rec.floor.min_subtree(b.clone(), ts);
                     }
-                    Some(External { dir, .. }) if !rec.dir_escapes_scope(dir, None) => {}
+                    Some(PkgRoot::External { dir, .. }) if !rec.dir_escapes_scope(dir, None) => {}
                     _ => rec.floor.min_global(ts),
                 }
             } else if let Some(ric) = item.get("RerunIfChanged") {
@@ -1436,7 +1442,12 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
                         rec.floor.min_global(rts);
                         break;
                     };
-                    if !rec.record_path(p, unit_root, rts, true, is_abs_dep_path(p), false) {
+                    if Path::new(p).is_absolute() || is_abs_dep_path(p) {
+                        rec.abs(p, rts, true);
+                    } else if let Some(ur) = unit_root {
+                        rec.root_rel(ur, p, rts, true, false);
+                    } else {
+                        rec.floor.min_global(rts);
                         break;
                     }
                 }

@@ -3,12 +3,8 @@
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::env::var;
-use std::fs::{canonicalize, read, read_dir};
-use std::iter::once;
-use std::mem::take;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::str::from_utf8;
 
 use super::{
     C_DRIVERS, CACHE_META_FILE, CLANG_REVISION, CacheAdapter, MtimeUnavailable, RUST_REVISION, RelocateContext, RelocateReport,
@@ -17,8 +13,8 @@ use super::{
 use crate::cache_common::{dep_matches_unbumpable, find_ninja_rule_colon, tokenize_makefile_prereqs};
 
 mod log;
+pub(crate) use log::bound_by_ninja_log;
 use log::verify_ninja_deps;
-pub(crate) use log::{bound_by_ninja_log, le_u32, ninja_log_v5_duration, parse_ninja_deps_records};
 
 /// reports `baseline_mtime` for `LayrFS` deterministic `mtime` (ADR-0005, ADR-0006).
 #[derive(Clone, Copy, Debug, Default)]
@@ -42,7 +38,7 @@ impl CacheAdapter for NinjaAdapter {
     fn identity(&self, name: &str, root: &Path) -> Option<String> {
         let name = &*name.to_ascii_lowercase();
         let probe = || {
-            let (revisions, search) = (self.checkout_identity(name, root)?, var("PATH").ok()?);
+            let (revisions, search) = (self.checkout_identity(name, root)?, std::env::var("PATH").ok()?);
             // A graph can mix drivers (clang + clang++, cc + c++), so hash every present driver.
             let drivers = C_DRIVERS
                 .par_iter()
@@ -72,7 +68,7 @@ impl CacheAdapter for NinjaAdapter {
         // Sources go no later than the oldest output second, so no output, log or manifest moves.
         let mut rep = RelocateReport { baseline_mtime: Some(clamp_baseline_mtime(ctx.baseline_mtime)), ..Default::default() };
         run_verify(ctx, &mut rep, &[])?;
-        if rep.checked_files == 0 && read_dir(&ctx.cache_dir)?.any(|e| e.is_ok_and(|e| e.file_name() != CACHE_META_FILE)) {
+        if rep.checked_files == 0 && fs::read_dir(&ctx.cache_dir)?.any(|e| e.is_ok_and(|e| e.file_name() != CACHE_META_FILE)) {
             bail!("unsupported_format: no build graph in {}", ctx.cache_rel_path);
         }
         Ok(rep)
@@ -93,9 +89,6 @@ impl CacheAdapter for NinjaAdapter {
 
 #[derive(Default)]
 struct NinjaScan {
-    old_prefix: Option<String>,
-    new_prefix: String,
-    base: String,
     visited: HashSet<(PathBuf, bool)>,
     extra_deps: Vec<String>,
     outside_out: bool,
@@ -124,18 +117,16 @@ fn has_non_out_var(s: &str) -> bool {
 }
 
 fn run_verify(ctx: &RelocateContext, rep: &mut RelocateReport, unbumpable: &[String]) -> Result<()> {
-    let mut scan = NinjaScan {
-        old_prefix: ctx.old_root.as_deref().map(normalize_prefix),
-        new_prefix: normalize_prefix(&ctx.new_root),
-        base: ctx.cache_rel_path.trim_matches('/').to_owned(),
-        ..Default::default()
-    };
-    verify_graph(&ctx.cache_dir, ctx, rep, unbumpable, &mut scan)?;
-    for df in take(&mut scan.extra_deps) {
+    let old = ctx.old_root.as_deref();
+    let mut scan = NinjaScan::default();
+    verify_graph(&ctx.cache_dir, old, ctx, rep, unbumpable, &mut scan)?;
+    let (old_prefix, new_prefix, base) =
+        (old.map(normalize_prefix), normalize_prefix(&ctx.new_root), Some(ctx.cache_rel_path.trim_matches('/')));
+    for df in std::mem::take(&mut scan.extra_deps) {
         if !df.contains('$') {
             let p = ctx.cache_dir.join(&df);
             if p.is_file() {
-                verify_ninja_file_recursive(&p, ctx, unbumpable, &mut scan, true)?;
+                verify_ninja_file_recursive(&p, ctx, old_prefix.as_deref(), &new_prefix, base, unbumpable, &mut scan, true)?;
             }
             continue;
         }
@@ -149,12 +140,21 @@ fn run_verify(ctx: &RelocateContext, rep: &mut RelocateReport, unbumpable: &[Str
             {
                 let mut stack = vec![ctx.cache_dir.clone()];
                 while let Some(d) = stack.pop() {
-                    for e in read_dir(&d)?.flatten() {
+                    for e in fs::read_dir(&d)?.flatten() {
                         let p = e.path();
                         if p.is_dir() {
                             stack.push(p);
                         } else if p.extension().and_then(|s| s.to_str()) == Some(ext) {
-                            verify_ninja_file_recursive(&p, ctx, unbumpable, &mut scan, true)?;
+                            verify_ninja_file_recursive(
+                                &p,
+                                ctx,
+                                old_prefix.as_deref(),
+                                &new_prefix,
+                                base,
+                                unbumpable,
+                                &mut scan,
+                                true,
+                            )?;
                         }
                     }
                 }
@@ -168,14 +168,17 @@ fn run_verify(ctx: &RelocateContext, rep: &mut RelocateReport, unbumpable: &[Str
 
 fn verify_graph(
     dir: &Path,
+    old: Option<&Path>,
     ctx: &RelocateContext,
     report: &mut RelocateReport,
     unbumpable: &[String],
     scan: &mut NinjaScan,
 ) -> Result<()> {
-    let root = &ctx.new_root;
+    let (root, old_prefix, new_prefix) = (&ctx.new_root, old.map(normalize_prefix), normalize_prefix(&ctx.new_root));
+    // Ninja resolves all build/subninja paths relative to the graph working directory, not nested files.
+    let graph_base = ctx.cache_rel_path.trim_matches('/');
     let mut siso = false;
-    for entry in read_dir(dir)? {
+    for entry in fs::read_dir(dir)? {
         let entry = entry?;
         if dir == ctx.cache_dir && entry.file_name() == CACHE_META_FILE {
             continue;
@@ -195,7 +198,7 @@ fn verify_graph(
             report.baseline_mtime = f.map(|s| s.0);
         }
         if kind.is_dir() {
-            verify_graph(&path, ctx, report, unbumpable, scan)?;
+            verify_graph(&path, old, ctx, report, unbumpable, scan)?;
             continue;
         }
         if name == ".siso_deps" && !dir.join(".siso_fs_state").is_file() {
@@ -207,7 +210,7 @@ fn verify_graph(
             }
             match &*name {
                 ".ninja_deps" => {
-                    verify_ninja_deps(&path, root, scan.old_prefix.as_deref(), &scan.new_prefix, Some(&scan.base), unbumpable)?
+                    verify_ninja_deps(&path, root, old_prefix.as_deref(), &new_prefix, Some(graph_base), unbumpable)?
                 }
                 ".siso_fs_state" => {
                     if !unbumpable.is_empty() {
@@ -218,7 +221,16 @@ fn verify_graph(
                     }
                     siso = true;
                 }
-                _ => verify_ninja_file_recursive(&path, ctx, unbumpable, scan, name.ends_with(".d"))?,
+                _ => verify_ninja_file_recursive(
+                    &path,
+                    ctx,
+                    old_prefix.as_deref(),
+                    &new_prefix,
+                    Some(graph_base),
+                    unbumpable,
+                    scan,
+                    name.ends_with(".d"),
+                )?,
             }
             if name != "args.gn" {
                 report.checked_files += 1;
@@ -226,7 +238,7 @@ fn verify_graph(
         }
     }
     if siso {
-        let from = ctx.old_root.as_deref().context("missing original Siso workspace")?;
+        let from = old.context("missing original Siso workspace")?;
         if from != root {
             let out = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Siso)
                 .current_dir(root)
@@ -256,7 +268,7 @@ fn tokenize_ninja(rest: &str, split_words: bool) -> Result<Vec<String>> {
             }
         } else if split_words && matches!(ch, ' ' | '|' | ':') {
             if !cur.is_empty() {
-                out.push(take(&mut cur));
+                out.push(std::mem::take(&mut cur));
             }
         } else {
             cur.push(ch);
@@ -306,21 +318,25 @@ fn find_unescaped_ninja_colon(s: &str) -> Option<usize> {
 fn verify_ninja_file_recursive(
     path: &Path,
     ctx: &RelocateContext,
+    old_prefix: Option<&str>,
+    new_prefix: &str,
+    base_rel: Option<&str>,
     unbumpable: &[String],
     scan: &mut NinjaScan,
     is_dep: bool,
 ) -> Result<()> {
-    let key = (canonicalize(path).unwrap_or_else(|_| path.to_path_buf()), is_dep);
+    let key = (fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()), is_dep);
     if !scan.visited.insert(key) {
         return Ok(());
     }
-    let bytes = read(path).with_context(|| format!("read {}", path.display()))?;
+    let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     if bytes.contains(&0) {
         bail!("corrupted ninja file (NUL byte) in {}", path.display());
     }
-    let text = from_utf8(&bytes).with_context(|| format!("corrupted ninja file (invalid UTF-8) in {}", path.display()))?;
+    let text =
+        std::str::from_utf8(&bytes).with_context(|| format!("corrupted ninja file (invalid UTF-8) in {}", path.display()))?;
     let (mut cont, mut includes) = (String::new(), Vec::new());
-    for (idx, raw_line) in text.lines().chain(once("")).enumerate() {
+    for (idx, raw_line) in text.lines().chain(std::iter::once("")).enumerate() {
         let trimmed = raw_line.trim_end_matches('\r').trim_start_matches(' ');
         if cont.is_empty() && (trimmed.is_empty() || (!is_dep && trimmed.starts_with('#'))) {
             continue;
@@ -348,11 +364,11 @@ fn verify_ninja_file_recursive(
             trimmed.to_owned()
         } else {
             cont.push_str(trimmed);
-            take(&mut cont)
+            std::mem::take(&mut cont)
         };
-        if let Some(old) = scan.old_prefix.as_deref()
+        if let Some(old) = old_prefix
             && !old.is_empty()
-            && old != scan.new_prefix
+            && old != new_prefix
             && line.contains(old)
         {
             bail!("foreign absolute path '{old}' found in {}:{}", path.display(), idx + 1);
@@ -369,9 +385,9 @@ fn verify_ninja_file_recursive(
                             path,
                             Some(idx + 1),
                             &ctx.new_root,
-                            scan.old_prefix.as_deref(),
-                            &scan.new_prefix,
-                            Some(&scan.base),
+                            old_prefix,
+                            new_prefix,
+                            base_rel,
                             unbumpable,
                         )
                         .err();
@@ -406,16 +422,7 @@ fn verify_ninja_file_recursive(
                 rest.split(' ').filter(|s| !s.is_empty()).map(|s| s.trim_end_matches(':').to_owned()).collect()
             };
             for tok in words {
-                check_ninja_dep(
-                    &tok,
-                    path,
-                    Some(idx + 1),
-                    &ctx.new_root,
-                    scan.old_prefix.as_deref(),
-                    &scan.new_prefix,
-                    Some(&scan.base),
-                    unbumpable,
-                )?;
+                check_ninja_dep(&tok, path, Some(idx + 1), &ctx.new_root, old_prefix, new_prefix, base_rel, unbumpable)?;
                 if is_inc && !unbumpable.is_empty() {
                     includes.push(tok);
                 }
@@ -427,7 +434,7 @@ fn verify_ninja_file_recursive(
         if !inc_path.is_file() {
             bail!(MtimeUnavailable(format!("cannot verify ninja include '{inc}' for unbumpable input '{}'", unbumpable[0])));
         }
-        verify_ninja_file_recursive(&inc_path, ctx, unbumpable, scan, false)?;
+        verify_ninja_file_recursive(&inc_path, ctx, old_prefix, new_prefix, base_rel, unbumpable, scan, false)?;
     }
     Ok(())
 }

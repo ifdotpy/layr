@@ -96,36 +96,51 @@ impl NinjaDepsMap {
     }
 
     fn parse(raw: &[u8]) -> Option<Self> {
-        use crate::adapters::ninja::{le_u32, parse_ninja_deps_records};
-        let (mut nodes, mut by_out) = (Vec::new(), HashMap::new());
-        parse_ninja_deps_records(raw, false, |ver, is_deps, p| {
-            if !is_deps {
-                if le_u32(p, p.len() - 4) != !(nodes.len() as u32) {
-                    return Ok(false);
-                }
-                nodes.push(from_utf8(&p[..p.len() - 4])?.trim_end_matches('\0').to_owned());
-            } else {
-                let hw = if ver == 4 { 3 } else { 2 };
-                if p.len() / 4 < hw {
-                    return Ok(false);
-                }
-                let w = |k| le_u32(p, k * 4);
-                let dur = if ver == 4 {
-                    Duration::from_nanos((w(1) as u64) | ((w(2) as u64) << 32))
-                } else {
-                    Duration::from_secs(w(1) as u64)
-                };
-                let t = UNIX_EPOCH.checked_add(dur).context("mtime overflow")?;
-                by_out.insert(w(0), (t, (hw..p.len() / 4).map(w).collect::<Vec<_>>()));
+        let u32_at = |b: &[u8], i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+        if raw.len() < 16 || &raw[..12] != b"# ninjadeps\n" {
+            return None;
+        }
+        let version = u32_at(raw, 12);
+        if version != 3 && version != 4 {
+            return None;
+        }
+        let (mut nodes, mut by_out, mut pos) = (Vec::new(), HashMap::new(), 16);
+        while pos + 4 <= raw.len() {
+            let header = u32_at(raw, pos);
+            pos += 4;
+            let (is_deps, size) = ((header & 0x8000_0000) != 0, (header & 0x7fff_ffff) as usize);
+            if size == 0 || size % 4 != 0 || pos + size > raw.len() {
+                break;
             }
-            Ok(true)
-        })
-        .ok()?;
+            let payload = &raw[pos..pos + size];
+            pos += size;
+            if !is_deps {
+                if u32_at(payload, size - 4) != !(nodes.len() as u32) {
+                    break;
+                }
+                let Ok(s) = from_utf8(&payload[..size - 4]) else { break };
+                nodes.push(s.trim_end_matches('\0').to_string());
+            } else {
+                let (hdr_words, words) = (if version == 4 { 3 } else { 2 }, size / 4);
+                if words < hdr_words {
+                    break;
+                }
+                let word = |idx| u32_at(payload, idx * 4);
+                let out_id = word(0);
+                let mtime = UNIX_EPOCH.checked_add(if version == 4 {
+                    Duration::from_nanos((word(1) as u64) | ((word(2) as u64) << 32))
+                } else {
+                    Duration::from_secs(word(1) as u64)
+                })?;
+                by_out.insert(out_id, (mtime, (hdr_words..words).map(word).collect::<Vec<_>>()));
+            }
+        }
         let map = by_out
             .into_iter()
-            .filter_map(|(id, (recorded_mtime, ids))| {
-                let deps = ids.into_iter().map(|i| nodes.get(i as usize).cloned()).collect::<Option<Vec<_>>>()?;
-                Some((norm_rel(nodes.get(id as usize)?), NinjaDepsEntry { recorded_mtime, whole_sec: raw[12] == 3, deps }))
+            .filter_map(|(out_id, (recorded_mtime, dep_ids))| {
+                let out_path = nodes.get(out_id as usize)?;
+                let deps = dep_ids.into_iter().map(|id| nodes.get(id as usize).cloned()).collect::<Option<Vec<_>>>()?;
+                Some((norm_rel(out_path), NinjaDepsEntry { recorded_mtime, whole_sec: version == 3, deps }))
             })
             .collect();
         Some(Self(map))

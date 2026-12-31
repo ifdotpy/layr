@@ -12,19 +12,10 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::fs::{File, Metadata, canonicalize, read_link, read_to_string};
-use std::io::{
-    self,
-    ErrorKind::{self, InvalidInput, NotADirectory, NotFound},
-    Read,
-};
-use std::iter::{once, repeat_n};
-use std::mem::take;
-use std::ops::ControlFlow::{self, Break, Continue};
-use std::path::{
-    Component::{CurDir, Normal, ParentDir, Prefix, RootDir},
-    Path, PathBuf,
-};
+use std::fs;
+use std::io::{self, ErrorKind, Read};
+use std::ops::ControlFlow;
+use std::path::{Component, Path, PathBuf};
 
 /// Shared symlink hop bound across verification and floor tracing (inherited from floor walker).
 pub(crate) const MAX_SYMLINK_HOPS: usize = 32;
@@ -41,13 +32,13 @@ pub(crate) fn norm_os_path(p: &Path) -> String {
 }
 
 pub(crate) fn is_not_found_or_not_dir(e: &io::Error) -> bool {
-    matches!(e.kind(), NotFound | NotADirectory)
+    matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
 /// Open an existing lock file without creating it or following a link. `Ok(None)`: there is none.
 /// `InvalidInput`: something other than a regular file is there.
-pub(crate) fn open_lock_file(path: &Path, write: bool) -> io::Result<Option<File>> {
-    let regular = |m: Metadata| m.is_file().then_some(()).ok_or(io::Error::from(InvalidInput));
+pub(crate) fn open_lock_file(path: &Path, write: bool) -> io::Result<Option<fs::File>> {
+    let regular = |m: fs::Metadata| m.is_file().then_some(()).ok_or(io::Error::from(ErrorKind::InvalidInput));
     let Some(meta) = lstat_opt(path)? else { return Ok(None) };
     regular(meta)?;
     let file = opt_io(open_nofollow(path, write, false))?;
@@ -68,16 +59,16 @@ pub(crate) fn resolve_no_symlink(base: &Path, p: &str) -> std::result::Result<Op
     let mut cur = if Path::new(p).is_absolute() { PathBuf::new() } else { base.to_path_buf() };
     for c in Path::new(p).components() {
         match c {
-            Prefix(pr) => cur.push(pr.as_os_str()),
-            RootDir => cur.push(c.as_os_str()),
-            CurDir => {}
-            ParentDir => {
+            Component::Prefix(pr) => cur.push(pr.as_os_str()),
+            Component::RootDir => cur.push(c.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
                 if !cur.as_os_str().is_empty() && !check(&cur)? {
                     return Ok(None);
                 }
                 cur.pop();
             }
-            Normal(s) => {
+            Component::Normal(s) => {
                 cur.push(s);
                 if !check(&cur)? {
                     return Ok(None);
@@ -85,7 +76,7 @@ pub(crate) fn resolve_no_symlink(base: &Path, p: &str) -> std::result::Result<Op
             }
         }
     }
-    match canonicalize(&cur) {
+    match fs::canonicalize(&cur) {
         Ok(c) => Ok(Some(c)),
         Err(e) if is_not_found_or_not_dir(&e) => Ok(None),
         Err(_) => Err(()),
@@ -138,7 +129,7 @@ pub(crate) fn tokenize_makefile_prereqs(rest: &str, ninja: bool, mut on_tok: imp
             cur.pop();
         }
         if !cur.is_empty() {
-            on_tok(take(cur));
+            on_tok(std::mem::take(cur));
         }
     };
     while let Some(ch) = iter.next() {
@@ -149,7 +140,7 @@ pub(crate) fn tokenize_makefile_prereqs(rest: &str, ninja: bool, mut on_tok: imp
                     iter.next();
                     n += 1;
                 }
-                let push_bs = |cur: &mut String, k: usize| cur.extend(repeat_n('\\', k));
+                let push_bs = |cur: &mut String, k: usize| cur.extend(std::iter::repeat_n('\\', k));
                 match iter.as_str().chars().next() {
                     Some(' ') if n % 2 == 1 => {
                         push_bs(&mut cur, n / 2);
@@ -202,7 +193,7 @@ pub(crate) fn tokenize_makefile_prereqs(rest: &str, ninja: bool, mut on_tok: imp
 /// Iterate Makefile `.d` prerequisites across continuation-joined lines (stopping early when `f` returns `true`).
 pub(crate) fn for_each_makefile_prereq(text: &str, ninja: bool, first_rule_only: bool, mut f: impl FnMut(&str) -> bool) {
     let mut cont = String::new();
-    for raw_line in text.lines().chain(once("")) {
+    for raw_line in text.lines().chain(std::iter::once("")) {
         let trimmed = raw_line.trim_end_matches('\r');
         if let Some(stripped) = trimmed.strip_suffix('\\') {
             cont.push_str(stripped);
@@ -213,7 +204,7 @@ pub(crate) fn for_each_makefile_prereq(text: &str, ninja: bool, first_rule_only:
             trimmed.to_owned()
         } else {
             cont.push_str(trimmed);
-            take(&mut cont)
+            std::mem::take(&mut cont)
         };
         if line.trim_start().starts_with('#') {
             continue;
@@ -234,11 +225,11 @@ pub(crate) fn for_each_makefile_prereq(text: &str, ninja: bool, first_rule_only:
 pub(crate) fn push_path_components(p: &Path, base: &mut PathBuf, queue: &mut VecDeque<OsString>, keep_root: bool) {
     for c in p.components() {
         match c {
-            Prefix(pr) if keep_root => base.push(pr.as_os_str()),
-            RootDir if keep_root => base.push(c.as_os_str()),
-            Prefix(_) | RootDir | CurDir => {}
-            ParentDir => queue.push_back(OsString::from("..")),
-            Normal(s) => queue.push_back(s.to_os_string()),
+            Component::Prefix(pr) if keep_root => base.push(pr.as_os_str()),
+            Component::RootDir if keep_root => base.push(c.as_os_str()),
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => queue.push_back(OsString::from("..")),
+            Component::Normal(s) => queue.push_back(s.to_os_string()),
         }
     }
 }
@@ -300,7 +291,7 @@ pub(crate) fn walk_symlink_queue<T>(
     while let Some(seg) = queue.pop_front() {
         if seg == ".." {
             if let Some(v) = on_parent_escape(&cur) {
-                return Break(v);
+                return ControlFlow::Break(v);
             }
             cur.pop();
         } else {
@@ -312,10 +303,10 @@ pub(crate) fn walk_symlink_queue<T>(
                 on_step(&cur, queue.is_empty(), true)?;
                 hops += 1;
                 if hops > MAX_SYMLINK_HOPS {
-                    return Break(on_err());
+                    return ControlFlow::Break(on_err());
                 }
-                let Ok(target) = read_link(&cur) else {
-                    return Break(on_err());
+                let Ok(target) = fs::read_link(&cur) else {
+                    return ControlFlow::Break(on_err());
                 };
                 let mut next_base =
                     if target.is_absolute() { PathBuf::new() } else { cur.parent().unwrap_or(Path::new("/")).to_path_buf() };
@@ -328,10 +319,10 @@ pub(crate) fn walk_symlink_queue<T>(
             }
             Ok(_) => {}
             Err(e) if is_not_found_or_not_dir(&e) => on_missing(&cur, queue.is_empty(), e.kind())?,
-            Err(_) => return Break(on_err()),
+            Err(_) => return ControlFlow::Break(on_err()),
         }
     }
-    Continue(cur)
+    ControlFlow::Continue(cur)
 }
 
 /// Follow an on-disk path component-by-component (up to `MAX_SYMLINK_HOPS` symlink hops) checking
@@ -367,26 +358,26 @@ pub(crate) fn trace_symlink_queue(
         &|p| (fail_on_escape && p == canon_root).then(|| unbumpable.first().cloned()),
         &mut |p, at_end, is_link| {
             if is_link {
-                return Continue(());
+                return ControlFlow::Continue(());
             }
             if let Some(hit) = check_in_root(p, at_end) {
-                return Break(Some(hit));
+                return ControlFlow::Break(Some(hit));
             }
             if at_end && is_ignored_dir(p) {
-                return Break(None);
+                return ControlFlow::Break(None);
             }
-            Continue(())
+            ControlFlow::Continue(())
         },
         &|_, _, kind| {
-            if kind == NotFound { Continue(()) } else { Break(unbumpable.first().cloned()) }
+            if kind == ErrorKind::NotFound { ControlFlow::Continue(()) } else { ControlFlow::Break(unbumpable.first().cloned()) }
         },
         &|| unbumpable.first().cloned(),
     );
     match res {
-        Break(v) => v,
-        Continue(cur) if is_ignored_dir(&cur) => None,
-        Continue(cur) if cur.symlink_metadata().is_ok_and(|m| m.is_dir()) => on_terminal_dir(&cur),
-        Continue(_) => None,
+        ControlFlow::Break(v) => v,
+        ControlFlow::Continue(cur) if is_ignored_dir(&cur) => None,
+        ControlFlow::Continue(cur) if cur.symlink_metadata().is_ok_and(|m| m.is_dir()) => on_terminal_dir(&cur),
+        ControlFlow::Continue(_) => None,
     }
 }
 
@@ -394,7 +385,7 @@ pub(crate) fn symlink_chain_hits(root: &Path, start: &str, unbumpable: &[String]
     if unbumpable.is_empty() {
         return None;
     }
-    let canon_root = canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut queue = VecDeque::new();
     push_path_components(Path::new(start), &mut PathBuf::new(), &mut queue, false);
     trace_symlink_queue(&canon_root, queue, &canon_root, unbumpable, true, &|_| false, &mut |_| None)
@@ -518,7 +509,7 @@ impl ResponseFiles {
                 return None;
             }
             let mut text = String::new();
-            File::open(&path).ok()?.take(remaining + 1).read_to_string(&mut text).ok()?;
+            fs::File::open(&path).ok()?.take(remaining + 1).read_to_string(&mut text).ok()?;
             remaining = remaining.checked_sub(text.len() as u64)?;
             if text.starts_with('\u{feff}') || text.contains(['\0', '"', '\'', '\\', '\x0b', '\x0c']) {
                 return None;
@@ -563,7 +554,7 @@ pub(crate) fn touch_action_keys(db: &ProjectDb, keys: &[&str]) {
 
 pub(crate) fn is_native_executable_binary(path: &Path) -> bool {
     let mut magic = [0u8; 4];
-    if File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_err() {
+    if fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_err() {
         return false;
     }
     matches!(
@@ -583,7 +574,7 @@ pub(crate) fn write_output_file_atomic(path: &Path, bytes: &[u8], tag: &str) -> 
 }
 
 pub(crate) fn read_json_file<T: DeserializeOwned + Default>(path: &Path) -> T {
-    read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
 pub(crate) fn write_json_file<T: Serialize>(path: &Path, value: &T, tag: &str) {

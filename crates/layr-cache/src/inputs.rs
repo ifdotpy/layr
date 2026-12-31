@@ -7,14 +7,12 @@
 //! rewrites (`touch -r`, `cp -p`) while ignoring clean source lowerings from a prior restore.
 
 use crate::adapters::Stamp;
-use crate::store::SkipReason::{self, PendingInputs, Unknown};
-use layr_objects::cost::{Cost, add};
-use layr_objects::fsutil::open_nofollow;
+use crate::store::SkipReason;
 use layr_objects::{GitObjKind, GitOid, git_hash_with};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{Metadata, metadata, read_link};
-use std::io::{Error as IoError, ErrorKind::InvalidInput, Read, Result as IoResult};
+use std::fs::{self, Metadata};
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -105,10 +103,10 @@ fn dev_and_ctime(m: &Metadata) -> Option<(u64, Stamp)> {
     Some((0, stamp_of(m.modified().ok()?)))
 }
 
-fn read_regular_nofollow(path: &Path) -> IoResult<Vec<u8>> {
-    let mut f = open_nofollow(path, false, false)?;
+fn read_regular_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut f = layr_objects::fsutil::open_nofollow(path, false, false)?;
     if !f.metadata()?.is_file() {
-        return Err(IoError::from(InvalidInput));
+        return Err(std::io::Error::from(ErrorKind::InvalidInput));
     }
     let mut buf = Vec::new();
     f.read_to_end(&mut buf)?;
@@ -118,7 +116,7 @@ fn read_regular_nofollow(path: &Path) -> IoResult<Vec<u8>> {
 pub(crate) fn differs_from_head(path: &Path, oid: GitOid, is_link: bool) -> bool {
     let algo = oid.algo();
     if is_link {
-        read_link(path).ok().is_none_or(|t| git_hash_with(algo, GitObjKind::Blob, t.as_os_str().as_encoded_bytes()) != oid)
+        fs::read_link(path).ok().is_none_or(|t| git_hash_with(algo, GitObjKind::Blob, t.as_os_str().as_encoded_bytes()) != oid)
     } else {
         read_regular_nofollow(path).ok().is_none_or(|b| git_hash_with(algo, GitObjKind::Blob, &b) != oid)
     }
@@ -146,8 +144,8 @@ pub(crate) fn capture_obligations(
     verify_blobs: bool,
     max: usize,
 ) -> Result<BTreeMap<String, Stamp>, (SkipReason, String)> {
-    let unknown = |msg: String| (Unknown, msg);
-    let root_meta = metadata(root)
+    let unknown = |msg: String| (SkipReason::Unknown, msg);
+    let root_meta = fs::metadata(root)
         .ok()
         .filter(|m| m.is_dir())
         .ok_or_else(|| unknown("workspace root is missing or not a directory".into()))?;
@@ -162,14 +160,14 @@ pub(crate) fn capture_obligations(
     };
     let backdated = |mt: Stamp, ct: Stamp| run_start.is_some_and(|s| ct >= s && ct > mt);
 
-    let dirs: BTreeSet<_> = tracked.keys().flat_map(|rel| parent_dirs(rel)).collect();
-    add(Cost::FilesStat, (tracked.len() + dirs.len()) as u64);
+    let dirs: BTreeSet<&str> = tracked.keys().flat_map(|rel| parent_dirs(rel)).collect();
+    layr_objects::cost::add(layr_objects::cost::Cost::FilesStat, (tracked.len() + dirs.len()) as u64);
 
     // Check ancestor directories top-down (sorted by path so parents always precede children)
     // to prevent symlink traversal outside `root` and detect moved/swapped directories.
-    let mut bad_dirs = HashSet::new();
-    let mut dir_max_ct: HashMap<_, Stamp> = HashMap::with_capacity(dirs.len());
-    let mut backdated_dirs = HashSet::new();
+    let mut bad_dirs: HashSet<&str> = HashSet::new();
+    let mut dir_max_ct: HashMap<&str, Stamp> = HashMap::with_capacity(dirs.len());
+    let mut backdated_dirs: HashSet<&str> = HashSet::new();
     let mut out = BTreeMap::new();
     for d in dirs {
         let parent = d.rfind('/').map(|i| &d[..i]);
@@ -199,7 +197,7 @@ pub(crate) fn capture_obligations(
             out.insert(d.to_owned(), (0, 0));
         }
         if out.len() > max {
-            return Err((PendingInputs, format!("more than {max} inputs changed after build outputs")));
+            return Err((SkipReason::PendingInputs, format!("more than {max} inputs changed after build outputs")));
         }
     }
 
@@ -233,7 +231,7 @@ pub(crate) fn capture_obligations(
             None
         })
     };
-    let files: Vec<_> = tracked.iter().collect();
+    let files: Vec<(&String, &(GitOid, bool))> = tracked.iter().collect();
     let hits = files
         .par_iter()
         .map(|&(rel, &(oid, is_link))| Ok(owed(rel, oid, is_link)?.map(|stamp| (rel, stamp))))
@@ -241,7 +239,7 @@ pub(crate) fn capture_obligations(
     for (rel, stamp) in hits.into_iter().flatten() {
         out.insert(rel.clone(), stamp);
         if out.len() > max {
-            return Err((PendingInputs, format!("more than {max} inputs changed after build outputs")));
+            return Err((SkipReason::PendingInputs, format!("more than {max} inputs changed after build outputs")));
         }
     }
     Ok(out)
@@ -252,7 +250,7 @@ fn lstat_input(path: &Path, rel: &str) -> Result<Option<Metadata>, (SkipReason, 
     match path.symlink_metadata() {
         Ok(m) => Ok(Some(m)),
         Err(e) if crate::cache_common::is_not_found_or_not_dir(&e) => Ok(None),
-        Err(e) => Err((Unknown, format!("cannot stat input '{rel}': {}", e.kind()))),
+        Err(e) => Err((SkipReason::Unknown, format!("cannot stat input '{rel}': {}", e.kind()))),
     }
 }
 
@@ -260,7 +258,6 @@ fn lstat_input(path: &Path, rel: &str) -> Result<Option<Metadata>, (SkipReason, 
 mod tests {
     use super::*;
     use layr_objects::git_hash;
-    use std::fs;
     use std::time::Duration;
 
     struct Root(std::path::PathBuf);

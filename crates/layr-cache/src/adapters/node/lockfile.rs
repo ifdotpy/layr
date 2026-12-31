@@ -3,18 +3,14 @@
 //! installed lockfile that the package manager keeps in `node_modules`.
 
 use anyhow::{Context, Result, bail};
-use layr_objects::fsutil::{lstat_opt, normalize_rel_path};
-use layr_objects::{
-    GitHashAlgo::{self, Sha1},
-    GitObjKind, GitOid, git_hash_with,
-};
+use layr_objects::fsutil::lstat_opt;
+use layr_objects::{GitHashAlgo, GitObjKind, GitOid, git_hash_with};
 use serde_json::{Map, Value};
-use std::borrow::Cow::{self, Borrowed, Owned};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{canonicalize, read, read_link};
-use std::io::ErrorKind::NotFound;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
-use std::str::from_utf8;
 
 use crate::adapters::registry::cache_ancestor_dirs;
 use crate::adapters::{ORIGIN_VERSION, RelocateContext, legacy_rows_enabled};
@@ -23,7 +19,7 @@ use crate::adapters::{ORIGIN_VERSION, RelocateContext, legacy_rows_enabled};
 pub(crate) const NO_LOCKFILE_SENTINEL: &str = "none";
 
 fn read_regular_file(path: &Path) -> Option<Vec<u8>> {
-    path.symlink_metadata().ok().filter(|m| m.is_file()).and_then(|_| read(path).ok())
+    path.symlink_metadata().ok().filter(|m| m.is_file()).and_then(|_| fs::read(path).ok())
 }
 
 /// Read a `.layr-lockfile.blake3` sidecar (2.15.x reader parity; regular file only).
@@ -85,9 +81,9 @@ fn inputs(alias: &str, root: &Path, rel: Option<&Path>, algo: GitHashAlgo) -> Re
     let mut feed = |dir: &Path, prefix: &str, name: &str| {
         let (path, key) = (dir.join(name), format!("{prefix}{name}"));
         let bytes = match path.symlink_metadata() {
-            Ok(m) if m.is_file() => read(&path).with_context(|| format!("read {}", path.display()))?,
+            Ok(m) if m.is_file() => fs::read(&path).with_context(|| format!("read {}", path.display()))?,
             Ok(_) => bail!("{} is not a regular file", path.display()),
-            Err(e) if e.kind() == NotFound => {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
                 input_oids.insert(key, None);
                 return Ok(None);
             }
@@ -129,7 +125,7 @@ fn inputs(alias: &str, root: &Path, rel: Option<&Path>, algo: GitHashAlgo) -> Re
 
 #[cfg(test)]
 pub(crate) fn install_identity(alias: &str, root: &Path, rel: Option<&Path>) -> Result<String> {
-    Ok(inputs(alias, root, rel, Sha1)?.v3_id)
+    Ok(inputs(alias, root, rel, GitHashAlgo::Sha1)?.v3_id)
 }
 
 /// Record checks made in one save batch, by lockfile: the record beside a workspace root's
@@ -141,7 +137,7 @@ pub struct InstallChecks(HashMap<PathBuf, bool>);
 /// `(v3_id, legacy_id)` for the cache at `rel` when its package manager's install record matches
 /// the nearest lockfile.
 pub fn installed(alias: &str, root: &Path, rel: &Path, checks: &mut InstallChecks) -> Option<(String, String)> {
-    let parsed = inputs(alias, root, Some(rel), Sha1).ok()?;
+    let parsed = inputs(alias, root, Some(rel), GitHashAlgo::Sha1).ok()?;
     let Some(lock) = parsed.nearest else { return Some((parsed.v3_id, parsed.legacy_id)) };
     let path = lock.path.clone();
     checks.0.entry(path).or_insert_with(|| lock.recorded_in(None).is_some()).then_some((parsed.v3_id, parsed.legacy_id))
@@ -151,7 +147,7 @@ pub fn installed(alias: &str, root: &Path, rel: &Path, checks: &mut InstallCheck
 /// legacy 2.15.x row that lacks `ORIGIN_VERSION` evidence). Validates packages belonging to `rel`
 /// strictly inside `modules_dir`, and refuses lockless legacy rows when manifests exist.
 pub(crate) fn installed_at(alias: &str, root: &Path, rel: &Path, modules_dir: &Path) -> Option<StagedInstall> {
-    installed_at_with(alias, root, rel, modules_dir, Sha1)
+    installed_at_with(alias, root, rel, modules_dir, GitHashAlgo::Sha1)
 }
 
 pub(crate) fn installed_at_with(
@@ -168,7 +164,7 @@ pub(crate) fn installed_at_with(
     let lock_dir = lock.path.parent().unwrap_or(Path::new(""));
     let cache_abs = root.join(rel);
     let under_lock = cache_abs.strip_prefix(lock_dir).ok()?;
-    let cache_prefix = normalize_rel_path(under_lock, false)?;
+    let cache_prefix = layr_objects::fsutil::normalize_rel_path(under_lock, false)?;
     let self_verified = lock.recorded_in(Some((&cache_prefix, modules_dir)))?;
     Some(StagedInstall { inputs, self_verified })
 }
@@ -183,22 +179,21 @@ enum NotContained {
 /// Walk intermediate components of `rel` under `base` with `symlink_metadata`, rejecting any
 /// intermediate symlink or non-directory, and return the final leaf path.
 fn resolve_contained_path(base: &Path, rel: &str) -> Result<PathBuf, NotContained> {
-    use NotContained::*;
     if rel.contains('\0') {
-        return Err(Unsafe);
+        return Err(NotContained::Unsafe);
     }
     let comps: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
     if comps.iter().any(|&c| c == "." || c == "..") {
-        return Err(Unsafe);
+        return Err(NotContained::Unsafe);
     }
-    let Some((leaf, parents)) = comps.split_last() else { return Err(Unsafe) };
+    let Some((leaf, parents)) = comps.split_last() else { return Err(NotContained::Unsafe) };
     let mut cur = base.to_path_buf();
     for c in parents {
         cur.push(c);
         match cur.symlink_metadata() {
             Ok(m) if m.is_dir() => {}
-            Err(e) if e.kind() == NotFound => return Err(MissingParent),
-            _ => return Err(Unsafe),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Err(NotContained::MissingParent),
+            _ => return Err(NotContained::Unsafe),
         }
     }
     cur.push(leaf);
@@ -239,7 +234,7 @@ fn json(bytes: &[u8]) -> Option<Value> {
 /// those, followed by the main document; the record is the main one. Any other document boundary
 /// is refused. Line endings aside, the record must equal the main document.
 fn pnpm_installed(lock: &[u8], record: &[u8]) -> bool {
-    let (Ok(lock), Ok(record)) = (from_utf8(lock), from_utf8(record)) else { return false };
+    let (Ok(lock), Ok(record)) = (std::str::from_utf8(lock), std::str::from_utf8(record)) else { return false };
     let (lock, record) = (lf(lock), lf(record));
     let boundaries =
         lock.lines().filter(|l| l.strip_prefix("---").is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t']))).count();
@@ -262,7 +257,7 @@ fn pnpm_env_document(doc: &str) -> bool {
 
 /// `text` with CRLF line endings turned into LF, copied only when it has any.
 fn lf(text: &str) -> Cow<'_, str> {
-    if text.contains('\r') { Owned(text.replace("\r\n", "\n")) } else { Borrowed(text) }
+    if text.contains('\r') { Cow::Owned(text.replace("\r\n", "\n")) } else { Cow::Borrowed(text) }
 }
 
 fn split_node_modules(path: &str) -> Option<(&str, &str)> {
@@ -347,13 +342,16 @@ fn npm_package_installed(
         return at.symlink_metadata().is_ok_and(|m| m.is_dir()) && version(&at) == Some(got.get("version").cloned());
     }
     let (Some(target), Ok(link), Ok(canon_dir)) =
-        (got.get("resolved").and_then(Value::as_str), read_link(&at), canonicalize(dir))
+        (got.get("resolved").and_then(Value::as_str), fs::read_link(&at), fs::canonicalize(dir))
     else {
         return false;
     };
     let (actual, want) =
         (super::lexical_join(logical.parent().unwrap_or(dir), &link), super::lexical_join(dir, Path::new(target)));
-    let same = canonicalize(&actual).ok().zip(canonicalize(&want).ok()).is_some_and(|(a, w)| a == w && w.starts_with(&canon_dir));
+    let same = fs::canonicalize(&actual)
+        .ok()
+        .zip(fs::canonicalize(&want).ok())
+        .is_some_and(|(a, w)| a == w && w.starts_with(&canon_dir));
     same && version(&want).is_some_and(|v| lock.get(target).is_none_or(|t| t.get("version").cloned() == v))
 }
 
@@ -364,7 +362,7 @@ fn npm_package_installed(
 /// Returns `Some(true)` for Yarn 1 verified against `.yarn-integrity`, `Some(false)` for Yarn
 /// Berry (which keeps no comparable record), and `None` for invalid or mismatched lockfiles.
 fn yarn_installed(lock: &[u8], record: impl FnOnce() -> Option<Vec<u8>>) -> Option<bool> {
-    let Ok(lock) = from_utf8(lock) else { return None };
+    let Ok(lock) = std::str::from_utf8(lock) else { return None };
     let comment = |l: &&str| l.starts_with('#') || l.trim().is_empty();
     let classic = lock.lines().take_while(comment).any(|l| l == "# yarn lockfile v1");
     let mut body = lock.lines().skip_while(comment);
@@ -437,16 +435,16 @@ fn yarn_patterns(header: &str) -> Option<Vec<Cow<'_, str>>> {
 /// A Yarn 1 string: bare, or quoted with JSON escapes, decoded only when it has any. `None` for a
 /// quoted string that does not end at its closing quote.
 fn yarn_string(s: &str) -> Option<Cow<'_, str>> {
-    let Some(quoted) = s.strip_prefix('"') else { return Some(Borrowed(s)) };
+    let Some(quoted) = s.strip_prefix('"') else { return Some(Cow::Borrowed(s)) };
     match quoted.strip_suffix('"') {
-        Some(inner) if !inner.contains(['"', '\\']) => Some(Borrowed(inner)),
-        _ => serde_json::from_str(s).ok().map(Owned),
+        Some(inner) if !inner.contains(['"', '\\']) => Some(Cow::Borrowed(inner)),
+        _ => serde_json::from_str(s).ok().map(Cow::Owned),
     }
 }
 
 pub(super) fn verify_lockfile(alias: &str, ctx: &RelocateContext) -> Result<()> {
     let rel = (!ctx.cache_rel_path.is_empty()).then(|| Path::new(&ctx.cache_rel_path));
-    let want = inputs(alias, &ctx.new_root, rel, Sha1)?.v3_id;
+    let want = inputs(alias, &ctx.new_root, rel, GitHashAlgo::Sha1)?.v3_id;
     let meta = ctx.origin.as_ref();
     if !legacy_rows_enabled() && meta.is_some_and(|m| m.version < ORIGIN_VERSION) {
         bail!("node_modules lockfile stale: legacy cache disabled");

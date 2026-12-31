@@ -15,11 +15,11 @@ use rayon::prelude::*;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{File, canonicalize, metadata, read, read_dir, read_to_string, remove_dir_all, remove_file, write};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    LockResult, Mutex,
-    atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed},
+    Mutex,
+    atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
 };
 use std::time::SystemTime;
 
@@ -47,14 +47,10 @@ fn file_name_str(path: &Path) -> Option<&str> {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CargoAdapter;
 
-fn unpoison<T>(r: LockResult<T>) -> T {
-    r.unwrap_or_else(|e| e.into_inner())
-}
-
 fn remove_cargo_unit(cache_dir: &Path, unit: &Path, invalidated: &mut HashSet<PathBuf>) -> Result<String> {
     let name = unit.strip_prefix(cache_dir).unwrap_or(unit).display().to_string();
     if invalidated.insert(unit.to_path_buf()) {
-        remove_dir_all(unit).with_context(|| format!("invalidate Cargo unit {}", unit.display()))?;
+        fs::remove_dir_all(unit).with_context(|| format!("invalidate Cargo unit {}", unit.display()))?;
     }
     Ok(name)
 }
@@ -167,14 +163,13 @@ impl CacheAdapter for CargoAdapter {
     }
 
     fn relocate(&self, ctx: &RelocateContext) -> Result<RelocateReport> {
-        use CargoFileKind::*;
         if !ctx.cache_dir.is_dir() {
             bail!("cargo cache dir does not exist: {}", ctx.cache_dir.display());
         }
 
         let pairs = relocation_pairs(ctx.old_root.as_deref(), &ctx.new_root);
 
-        let mut work = Vec::new();
+        let mut work: Vec<(PathBuf, CargoFileKind)> = Vec::new();
         collect_cargo_metadata_files(&ctx.cache_dir, CargoDirState::Root, &mut work)?;
 
         let (rewritten, checked) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -191,54 +186,55 @@ impl CacheAdapter for CargoAdapter {
         let trim_paths_lock = Mutex::new(());
 
         work.par_iter().try_for_each(|(path, kind)| -> Result<()> {
-            let _trim_guard = (*kind == TrimPathsJson).then(|| unpoison(trim_paths_lock.lock()));
-            if !matches!(kind, Entry | Ignored) {
-                checked.fetch_add(1, Relaxed);
+            let _trim_guard =
+                (*kind == CargoFileKind::TrimPathsJson).then(|| trim_paths_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            if !matches!(kind, CargoFileKind::Entry | CargoFileKind::Ignored) {
+                checked.fetch_add(1, Ordering::Relaxed);
             }
             let secs = super::output_secs(path)?;
-            all_oldest.fetch_min(secs, Relaxed);
-            if !matches!(kind, Ignored | StaleBuildCache) {
-                oldest.fetch_min(secs, Relaxed);
-                has_comparison.store(true, Relaxed);
+            all_oldest.fetch_min(secs, Ordering::Relaxed);
+            if !matches!(kind, CargoFileKind::Ignored | CargoFileKind::StaleBuildCache) {
+                oldest.fetch_min(secs, Ordering::Relaxed);
+                has_comparison.store(true, Ordering::Relaxed);
             }
             let corrupt = |problem: String| {
-                unpoison(broken.lock()).push((path.clone(), *kind, problem));
+                broken.lock().unwrap_or_else(|e| e.into_inner()).push((path.clone(), *kind, problem));
                 false
             };
             let changed = match kind {
-                DepInfo => match relocate_dep_info_file(path, &pairs)? {
+                CargoFileKind::DepInfo => match relocate_dep_info_file(path, &pairs)? {
                     Ok(DepRelocate::Unchanged) => false,
                     Ok(DepRelocate::Rewritten) => true,
                     Ok(DepRelocate::StaleEnvDep { rewritten }) => {
-                        unpoison(stale_env_deps.lock()).push(path.clone());
+                        stale_env_deps.lock().unwrap_or_else(|e| e.into_inner()).push(path.clone());
                         rewritten
                     }
                     Err(problem) => corrupt(problem),
                 },
-                FingerprintJson => relocate_fingerprint_json(path, &pairs)?,
-                TrimPathsJson => relocate_trim_paths_json(path, &pairs)?,
-                RootOutput => relocate_plain_path_file(path, &pairs)?,
-                StaleBuildCache => {
+                CargoFileKind::FingerprintJson => relocate_fingerprint_json(path, &pairs)?,
+                CargoFileKind::TrimPathsJson => relocate_trim_paths_json(path, &pairs)?,
+                CargoFileKind::RootOutput => relocate_plain_path_file(path, &pairs)?,
+                CargoFileKind::StaleBuildCache => {
                     !pairs.is_empty()
-                        && read_to_string(path)
-                            .ok()
-                            .is_some_and(|t| pairs.iter().any(|(old, _)| t.contains(old.as_str())) && remove_file(path).is_ok())
+                        && fs::read_to_string(path).ok().is_some_and(|t| {
+                            pairs.iter().any(|(old, _)| t.contains(old.as_str())) && fs::remove_file(path).is_ok()
+                        })
                 }
-                Timestamp if !pairs.is_empty() && file_name_str(path).is_some_and(|n| n.starts_with("dep-")) => {
+                CargoFileKind::Timestamp if !pairs.is_empty() && file_name_str(path).is_some_and(|n| n.starts_with("dep-")) => {
                     relocate_cargo_binary_dep(path, &pairs)?.unwrap_or_else(corrupt)
                 }
-                Timestamp | Artifact | Entry | Ignored => false,
+                CargoFileKind::Timestamp | CargoFileKind::Artifact | CargoFileKind::Entry | CargoFileKind::Ignored => false,
             };
             if changed {
-                rewritten.fetch_add(1, Relaxed);
+                rewritten.fetch_add(1, Ordering::Relaxed);
             }
             Ok(())
         })?;
 
         let mut warnings = Vec::new();
-        let mut broken = unpoison(broken.into_inner());
+        let mut broken = broken.into_inner().unwrap_or_else(|e| e.into_inner());
         broken.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
-        let mut stale_env_deps = unpoison(stale_env_deps.into_inner());
+        let mut stale_env_deps = stale_env_deps.into_inner().unwrap_or_else(|e| e.into_inner());
         stale_env_deps.sort();
         let fp_map = (!broken.is_empty() || !stale_env_deps.is_empty()).then(|| index_classic_fingerprints(&work));
         let mut invalidated = HashSet::new();
@@ -246,7 +242,7 @@ impl CacheAdapter for CargoAdapter {
         let shown = |path: &Path| path.strip_prefix(&ctx.cache_dir).unwrap_or(path).display().to_string();
         for (path, kind, problem) in broken {
             let file = shown(&path);
-            let units = if kind == Timestamp {
+            let units = if kind == CargoFileKind::Timestamp {
                 path.parent().filter(|p| p.starts_with(&ctx.cache_dir)).map(|p| vec![p.to_path_buf()]).unwrap_or_default()
             } else {
                 cargo_unit_fingerprints(&ctx.cache_dir, &path, fp_map.as_ref().unwrap())
@@ -298,11 +294,11 @@ impl CacheAdapter for CargoAdapter {
             let noun = if env_invalidated == 1 { "unit" } else { "units" };
             notes.push(format!("invalidated {env_invalidated} {noun} with compile-time env-dep referencing old root"));
         }
-        let baseline = if has_comparison.load(Relaxed) { oldest.into_inner() } else { all_oldest.into_inner() };
+        let baseline = if has_comparison.load(Ordering::Relaxed) { oldest.into_inner() } else { all_oldest.into_inner() };
         notes.push(format!("sources at or before {baseline}"));
         Ok(RelocateReport {
-            rewritten_files: rewritten.load(Relaxed),
-            checked_files: checked.load(Relaxed),
+            rewritten_files: rewritten.load(Ordering::Relaxed),
+            checked_files: checked.load(Ordering::Relaxed),
             baseline_mtime: Some(baseline),
             notes,
             warnings,
@@ -310,7 +306,6 @@ impl CacheAdapter for CargoAdapter {
     }
 
     fn verify_unbumpable(&self, ctx: &RelocateContext, unbumpable: &[String], bumped_links: &[String]) -> Result<Vec<String>> {
-        use CargoFileKind::*;
         let mut all_links: Vec<String> = unbumpable.iter().chain(bumped_links).cloned().collect();
         all_links.sort();
         all_links.dedup();
@@ -325,8 +320,8 @@ impl CacheAdapter for CargoAdapter {
         }
         let old_prefix = ctx.old_root.as_deref().map(normalize_prefix);
         let new_prefix = normalize_prefix(&ctx.new_root);
-        let canon_root = canonicalize(&ctx.new_root).ok();
-        let canon_cache = canonicalize(&ctx.cache_dir).ok();
+        let canon_root = fs::canonicalize(&ctx.new_root).ok();
+        let canon_cache = fs::canonicalize(&ctx.cache_dir).ok();
         let ws_rel = cargo_workspace_rel(&ctx.new_root, &ctx.cache_rel_path);
         let mut work = Vec::new();
         collect_cargo_metadata_files(&ctx.cache_dir, CargoDirState::Root, &mut work)?;
@@ -344,7 +339,7 @@ impl CacheAdapter for CargoAdapter {
         let unit_roots = collect_cargo_unit_roots(&wctx, &ctx.cache_dir, &work, &fp_by_profile_hash);
         let mut dir_cache = DirHits::new();
         let mut checked_deps = 0usize;
-        let mut hits = Vec::new();
+        let mut hits: Vec<(Vec<PathBuf>, String, String, bool)> = Vec::new();
         for (path, kind) in &work {
             let fname = file_name_str(path).unwrap_or("");
             let unit_root = path.parent().and_then(|d| unit_roots.get(d));
@@ -359,9 +354,9 @@ impl CacheAdapter for CargoAdapter {
             };
             // The units to invalidate, the input, and whether the dep-info also names a bumped link's target.
             let hit = match kind {
-                DepInfo => {
+                CargoFileKind::DepInfo => {
                     checked_deps += 1;
-                    let text = read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+                    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
                     let hit = match dep_info_hits(&text, &wctx, unbumpable) {
                         Some(u) => Some((u, false)),
                         None => dep_info_hits(&text, &wctx, bumped_links).map(|u| (u, target_already_in_dep(&text, &wctx, u))),
@@ -370,16 +365,16 @@ impl CacheAdapter for CargoAdapter {
                         (cargo_unit_fingerprints(&ctx.cache_dir, path, &fp_by_profile_hash), u.to_owned(), target_in_dep)
                     })
                 }
-                FingerprintJson => {
-                    let raw = read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+                CargoFileKind::FingerprintJson => {
+                    let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
                     let val: Value = serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
                     let is_run_bs = fname.starts_with("run-build-script-");
                     fingerprint_json_hits(&val, &wctx, unit_root, is_run_bs, &mut dir_cache)
                         .map(|u| (own_units(is_run_bs), u, false))
                 }
-                Timestamp if fname.starts_with("dep-") => {
+                CargoFileKind::Timestamp if fname.starts_with("dep-") => {
                     checked_deps += 1;
-                    let data = read(path).with_context(|| format!("read {}", path.display()))?;
+                    let data = fs::read(path).with_context(|| format!("read {}", path.display()))?;
                     cargo_binary_dep_hits(&data, &wctx, unit_root, &mut dir_cache)
                         .unwrap_or_else(|_| Some(all_links[0].clone()))
                         .map(|u| (own_units(fname.starts_with("dep-build-script-")), u, false))
@@ -394,12 +389,12 @@ impl CacheAdapter for CargoAdapter {
             bail!(MtimeUnavailable(format!("cannot verify unbumpable input '{}' without Cargo dep-info", unbumpable[0])));
         }
         let mut invalidated = HashSet::new();
-        let mut counts_by_input = BTreeMap::new();
+        let mut counts_by_input: BTreeMap<String, usize> = BTreeMap::new();
         for (units, file, input, target_in_dep) in hits {
             let unbump_err = || {
                 MtimeUnavailable(format!("cannot mark changed input '{input}' newer than cached outputs (referenced in {file})"))
             };
-            let valid: Vec<_> = units.into_iter().filter(|u| u.starts_with(&ctx.cache_dir)).collect();
+            let valid: Vec<PathBuf> = units.into_iter().filter(|u| u.starts_with(&ctx.cache_dir)).collect();
             if valid.is_empty() {
                 if target_in_dep {
                     continue;
@@ -459,93 +454,99 @@ fn is_cargo_profile_dir(dir: &Path) -> bool {
 
 impl CargoDirState {
     fn is_ignored(self) -> bool {
-        use CargoDirState::*;
-        matches!(self, Incremental | Foreign)
+        matches!(self, Self::Incremental | Self::Foreign)
     }
 
     fn in_build(self) -> bool {
-        use CargoDirState::*;
-        matches!(self, BuildRoot | ClassicBuildUnit | BuildPkg | BuildHash { .. } | BuildUnitOut | RunDir | Foreign)
+        matches!(
+            self,
+            Self::BuildRoot
+                | Self::ClassicBuildUnit
+                | Self::BuildPkg
+                | Self::BuildHash { .. }
+                | Self::BuildUnitOut
+                | Self::RunDir
+                | Self::Foreign
+        )
     }
 
     fn enter(self, child: &Path, name: &str) -> Self {
-        use CargoDirState::*;
         match self {
-            Root => match name {
-                ".fingerprint" => Fingerprint,
-                "build" => BuildRoot,
-                "incremental" if !is_cargo_profile_dir(child) => Incremental,
-                _ => Profile { level: 1 },
+            Self::Root => match name {
+                ".fingerprint" => Self::Fingerprint,
+                "build" => Self::BuildRoot,
+                "incremental" if !is_cargo_profile_dir(child) => Self::Incremental,
+                _ => Self::Profile { level: 1 },
             },
-            Profile { level } => match name {
-                ".fingerprint" => Fingerprint,
-                "build" => BuildRoot,
-                "incremental" if level == 2 || !is_cargo_profile_dir(child) => Incremental,
-                "deps" | "examples" | "doc" | "package" | "tmp" => ProfileSub,
-                _ if level == 1 => Profile { level: 2 },
-                _ => ProfileSub,
+            Self::Profile { level } => match name {
+                ".fingerprint" => Self::Fingerprint,
+                "build" => Self::BuildRoot,
+                "incremental" if level == 2 || !is_cargo_profile_dir(child) => Self::Incremental,
+                "deps" | "examples" | "doc" | "package" | "tmp" => Self::ProfileSub,
+                _ if level == 1 => Self::Profile { level: 2 },
+                _ => Self::ProfileSub,
             },
-            ProfileSub => match name {
-                ".fingerprint" => Fingerprint,
-                "build" => BuildRoot,
-                _ => ProfileSub,
+            Self::ProfileSub => match name {
+                ".fingerprint" => Self::Fingerprint,
+                "build" => Self::BuildRoot,
+                _ => Self::ProfileSub,
             },
-            Fingerprint => Fingerprint,
-            BuildRoot => {
+            Self::Fingerprint => Self::Fingerprint,
+            Self::BuildRoot => {
                 if is_classic_unit(child) {
-                    ClassicBuildUnit
+                    Self::ClassicBuildUnit
                 } else {
-                    BuildPkg
+                    Self::BuildPkg
                 }
             }
-            ClassicBuildUnit => {
+            Self::ClassicBuildUnit => {
                 if is_cargo_unit_hash(name) {
                     let has_run = child.join("run").is_dir();
                     if has_run || child.join("fingerprint").is_dir() || child.join("out").is_dir() {
-                        return BuildHash { has_run };
+                        return Self::BuildHash { has_run };
                     }
                 }
-                Foreign
+                Self::Foreign
             }
-            BuildPkg => BuildHash { has_run: child.join("run").is_dir() },
-            BuildHash { has_run } => match name {
-                "fingerprint" => Fingerprint,
-                "run" => RunDir,
-                "out" if !has_run => BuildUnitOut,
-                _ => Foreign,
+            Self::BuildPkg => Self::BuildHash { has_run: child.join("run").is_dir() },
+            Self::BuildHash { has_run } => match name {
+                "fingerprint" => Self::Fingerprint,
+                "run" => Self::RunDir,
+                "out" if !has_run => Self::BuildUnitOut,
+                _ => Self::Foreign,
             },
-            BuildUnitOut | RunDir | Foreign => Foreign,
-            Incremental => Incremental,
+            Self::BuildUnitOut | Self::RunDir | Self::Foreign => Self::Foreign,
+            Self::Incremental => Self::Incremental,
         }
     }
 
     fn classify_file(self, path: &Path, fname: &str) -> CargoFileKind {
-        use CargoDirState::*;
-        use CargoFileKind::*;
         if self.in_build() && fname == "CMakeCache.txt" {
-            return StaleBuildCache;
+            return CargoFileKind::StaleBuildCache;
         }
         if self.is_ignored()
-            || (self == Root && matches!(fname, "CACHEDIR.TAG" | ".rustc_info.json" | ".cargo-lock"))
-            || (matches!(self, Root | Profile { .. } | ProfileSub)
+            || (self == Self::Root && matches!(fname, "CACHEDIR.TAG" | ".rustc_info.json" | ".cargo-lock"))
+            || (matches!(self, Self::Root | Self::Profile { .. } | Self::ProfileSub)
                 && matches!(fname, ".cargo-lock" | ".cargo-build-lock" | ".cargo-artifact-lock"))
         {
-            return Ignored;
+            return CargoFileKind::Ignored;
         }
         if path.extension().and_then(|e| e.to_str()) == Some("d") {
-            DepInfo
-        } else if self == Fingerprint && path.extension().and_then(|e| e.to_str()) == Some("json") {
-            FingerprintJson
-        } else if matches!(self, Root | Profile { .. } | ProfileSub | BuildUnitOut) && fname.ends_with(".trim-paths.json") {
-            TrimPathsJson
-        } else if matches!(self, RunDir | ClassicBuildUnit | BuildHash { .. })
+            CargoFileKind::DepInfo
+        } else if self == Self::Fingerprint && path.extension().and_then(|e| e.to_str()) == Some("json") {
+            CargoFileKind::FingerprintJson
+        } else if matches!(self, Self::Root | Self::Profile { .. } | Self::ProfileSub | Self::BuildUnitOut)
+            && fname.ends_with(".trim-paths.json")
+        {
+            CargoFileKind::TrimPathsJson
+        } else if matches!(self, Self::RunDir | Self::ClassicBuildUnit | Self::BuildHash { .. })
             && matches!(fname, "root-output" | "output" | "stdout")
         {
-            RootOutput
-        } else if self == Fingerprint || fname == "invoked.timestamp" {
-            Timestamp
+            CargoFileKind::RootOutput
+        } else if self == Self::Fingerprint || fname == "invoked.timestamp" {
+            CargoFileKind::Timestamp
         } else {
-            Artifact
+            CargoFileKind::Artifact
         }
     }
 }
@@ -570,15 +571,15 @@ pub(super) fn collect_cargo_metadata_files(
     state: CargoDirState,
     out: &mut Vec<(PathBuf, CargoFileKind)>,
 ) -> Result<()> {
-    use CargoFileKind::*;
-    for entry in read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
+    for entry in fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
         let entry = entry?;
         let path = entry.path();
         let ft = entry.file_type()?;
         if ft.is_symlink() {
             // A dangling link has no time a build tool reads.
             if path.exists() {
-                out.push((path, if state.is_ignored() { Ignored } else { Entry }));
+                let kind = if state.is_ignored() { CargoFileKind::Ignored } else { CargoFileKind::Entry };
+                out.push((path, kind));
             }
             continue;
         }
@@ -590,7 +591,8 @@ pub(super) fn collect_cargo_metadata_files(
         if ft.is_dir() {
             let next = state.enter(&path, &fname);
             collect_cargo_metadata_files(&path, next, out)?;
-            out.push((path, if next.is_ignored() { Ignored } else { Entry }));
+            let kind = if next.is_ignored() { CargoFileKind::Ignored } else { CargoFileKind::Entry };
+            out.push((path, kind));
         } else if ft.is_file() {
             out.push((path.clone(), state.classify_file(&path, &fname)));
         }
@@ -599,7 +601,7 @@ pub(super) fn collect_cargo_metadata_files(
 }
 
 pub(super) fn index_classic_fingerprints(work: &[(PathBuf, CargoFileKind)]) -> HashMap<(PathBuf, String), Vec<PathBuf>> {
-    let mut map: HashMap<_, Vec<_>> = HashMap::new();
+    let mut map: HashMap<(PathBuf, String), Vec<PathBuf>> = HashMap::new();
     for (path, kind) in work {
         if *kind == CargoFileKind::Entry
             && let Some(parent) = path.parent()
@@ -699,15 +701,15 @@ fn cargo_unit_fingerprints(
 }
 
 pub(super) fn read_with_mtime(path: &Path) -> Result<(Vec<u8>, SystemTime)> {
-    let orig_mtime = metadata(path).with_context(|| format!("stat {}", path.display()))?.modified()?;
-    let bytes = read(path).with_context(|| format!("read {}", path.display()))?;
+    let orig_mtime = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?.modified()?;
+    let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     Ok((bytes, orig_mtime))
 }
 
 /// Rewrite `path` in place and give it back its time, so Cargo compares it as before.
 pub(super) fn write_relocated(path: &Path, bytes: &[u8], orig_mtime: SystemTime) -> Result<bool> {
-    write(path, bytes).with_context(|| format!("write {}", path.display()))?;
-    layr_objects::fsutil::set_mtime(&File::open(path)?, orig_mtime)
+    fs::write(path, bytes).with_context(|| format!("write {}", path.display()))?;
+    layr_objects::fsutil::set_mtime(&fs::File::open(path)?, orig_mtime)
         .with_context(|| format!("set mtime of {}", path.display()))?;
     Ok(true)
 }
@@ -761,7 +763,7 @@ fn rewrite_json_strings(val: &mut Value, pairs: &[(String, String)]) -> bool {
 
 /// Rewrite a path only when it equals `old` or is a path-component descendant (`old/...`),
 /// preserving sibling paths sharing a string prefix (e.g. `../main-other`).
-pub(super) fn rewrite_path_prefix(s: &mut String, old: &str, new: &str) -> bool {
+fn rewrite_path_prefix(s: &mut String, old: &str, new: &str) -> bool {
     if old.is_empty() {
         return false;
     }
@@ -813,7 +815,7 @@ fn dep_info_hits<'a>(text: &str, wctx: &WatchCtx<'_>, unbumpable: &'a [String]) 
 }
 
 fn target_already_in_dep(text: &str, wctx: &WatchCtx<'_>, link_rel: &str) -> bool {
-    let Ok(raw) = std::fs::read_link(wctx.root.join(link_rel)) else {
+    let Ok(raw) = fs::read_link(wctx.root.join(link_rel)) else {
         return false;
     };
     let base = Path::new(link_rel).parent().unwrap_or(Path::new("")).join(raw);
@@ -851,7 +853,7 @@ fn package_fingerprint_dirs_in(cache_dir: &Path, profile: &Path, pkg: &str) -> V
     let norm = |s: &str| s.replace('-', "_");
     let want = norm(pkg);
     let mut found = Vec::new();
-    let entries = |dir: PathBuf| read_dir(dir).into_iter().flatten().flatten();
+    let entries = |dir: PathBuf| fs::read_dir(dir).into_iter().flatten().flatten();
     for entry in entries(profile.join("build")) {
         if norm(&entry.file_name().to_string_lossy()) == want {
             found.extend(entries(entry.path()).map(|h| h.path().join("fingerprint")));

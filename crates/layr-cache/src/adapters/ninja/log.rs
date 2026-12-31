@@ -16,11 +16,6 @@ const NINJA_DEPS_HEADER_LEN: usize = NINJA_DEPS_MAGIC.len() + NINJA_DEPS_U32_LEN
 const NINJA_DEPS_RECORD_DEPS_BIT: u32 = 0x8000_0000;
 const NINJA_DEPS_RECORD_SIZE_MASK: u32 = 0x7fff_ffff;
 
-pub(crate) fn ninja_log_v5_duration(raw: u64) -> (Duration, bool) {
-    let secs = raw < NINJA_LOG_V5_NANOS_THRESHOLD;
-    (if secs { Duration::from_secs(raw) } else { Duration::from_nanos(raw) }, secs)
-}
-
 /// Oldest `.ninja_log` restat time bounds `baseline`; future times are foreign.
 ///
 /// When `legacy_sec` is true (2.15.x whole-second pool trees) and the log mtime has 0 ns:
@@ -42,7 +37,10 @@ pub(crate) fn bound_by_ninja_log(
     let bad = |why: &str| MtimeUnavailable(format!("{why} in {}", path.display()));
     let sec_trunc = legacy_sec && w_dur.subsec_nanos() == 0;
     let unit: fn(u64) -> Duration = match text.lines().next() {
-        Some("# ninja log v5") => |v| ninja_log_v5_duration(v).0,
+        Some("# ninja log v5") => |v| {
+            // Ninja v5 wrote nanoseconds on Linux/macOS and whole seconds on older builds.
+            if v >= NINJA_LOG_V5_NANOS_THRESHOLD { Duration::from_nanos(v) } else { Duration::from_secs(v) }
+        },
         Some("# ninja log v6" | "# ninja log v7") => Duration::from_nanos,
         _ => bail!(bad("unknown Ninja log format")),
     };
@@ -95,42 +93,6 @@ pub(crate) fn bound_by_ninja_log(
     Ok(())
 }
 
-pub(crate) fn le_u32(b: &[u8], i: usize) -> u32 {
-    u32::from_le_bytes(b[i..i + NINJA_DEPS_U32_LEN].try_into().unwrap())
-}
-
-pub(crate) fn parse_ninja_deps_records(
-    raw: &[u8],
-    strict: bool,
-    mut on_rec: impl FnMut(u32, bool, &[u8]) -> Result<bool>,
-) -> Result<()> {
-    if raw.len() < NINJA_DEPS_HEADER_LEN || &raw[..NINJA_DEPS_MAGIC.len()] != NINJA_DEPS_MAGIC {
-        bail!("unsupported_format: corrupted .ninja_deps header");
-    }
-    let ver = le_u32(raw, NINJA_DEPS_MAGIC.len());
-    if !crate::adapters::registry::format_versions("ninja").contains(&ver) {
-        bail!("unsupported_format: unsupported .ninja_deps version {ver}");
-    }
-    let mut pos = NINJA_DEPS_HEADER_LEN;
-    while pos + NINJA_DEPS_U32_LEN <= raw.len() {
-        let hdr = le_u32(raw, pos);
-        pos += NINJA_DEPS_U32_LEN;
-        let (is_deps, size) = ((hdr & NINJA_DEPS_RECORD_DEPS_BIT) != 0, (hdr & NINJA_DEPS_RECORD_SIZE_MASK) as usize);
-        if size == 0 || pos + size > raw.len() || (!strict && size % NINJA_DEPS_U32_LEN != 0) {
-            if strict {
-                bail!("truncated .ninja_deps record at offset {pos}");
-            }
-            break;
-        }
-        let payload = &raw[pos..pos + size];
-        pos += size;
-        if !on_rec(ver, is_deps, payload)? {
-            break;
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn verify_ninja_deps(
     path: &Path,
     root: &Path,
@@ -140,7 +102,23 @@ pub(super) fn verify_ninja_deps(
     unbumpable: &[String],
 ) -> Result<()> {
     let raw = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    parse_ninja_deps_records(&raw, true, |_, is_deps, payload| {
+    if raw.len() < NINJA_DEPS_HEADER_LEN || &raw[..NINJA_DEPS_MAGIC.len()] != NINJA_DEPS_MAGIC {
+        bail!("unsupported_format: corrupted .ninja_deps header in {}", path.display());
+    }
+    let version = u32::from_le_bytes(raw[NINJA_DEPS_MAGIC.len()..NINJA_DEPS_HEADER_LEN].try_into()?);
+    if !crate::adapters::registry::format_versions("ninja").contains(&version) {
+        bail!("unsupported_format: unsupported .ninja_deps version {version} in {}", path.display());
+    }
+    let mut pos = NINJA_DEPS_HEADER_LEN;
+    while pos + NINJA_DEPS_U32_LEN <= raw.len() {
+        let header = u32::from_le_bytes(raw[pos..pos + NINJA_DEPS_U32_LEN].try_into()?);
+        pos += NINJA_DEPS_U32_LEN;
+        let (is_deps, size) = ((header & NINJA_DEPS_RECORD_DEPS_BIT) != 0, (header & NINJA_DEPS_RECORD_SIZE_MASK) as usize);
+        if size == 0 || pos + size > raw.len() {
+            bail!("truncated .ninja_deps record at offset {pos} in {}", path.display());
+        }
+        let payload = &raw[pos..pos + size];
+        pos += size;
         if !is_deps {
             let name = payload
                 .len()
@@ -152,7 +130,6 @@ pub(super) fn verify_ninja_deps(
                 .trim_end_matches('\0');
             check_ninja_dep(dep_path, path, None, root, old_prefix, new_prefix, base_rel, unbumpable)?;
         }
-        Ok(true)
-    })
-    .map_err(|e| if e.to_string().contains(" in ") { e } else { anyhow::anyhow!("{e} in {}", path.display()) })
+    }
+    Ok(())
 }
