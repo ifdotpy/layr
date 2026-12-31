@@ -1,15 +1,15 @@
 //! Ownership and reachability-based build cache GC (no arbitrary size cap required).
 
-use crate::adapters::{ORIGIN_VERSION, dir_disk_usage, raw_toolchain};
+use crate::adapters::{dir_disk_usage, raw_toolchain};
 use crate::cache_common::open_lock_file;
 use crate::store::{
-    CacheEntryRecord, CacheManager, ENTRY_COLUMNS, EVICT_PROTECT_RECENT_SECS, action_cache_totals, cache_entry_from_row,
-    delete_cache_key_if_stale_tx, is_real_dir, probe_unpacked_lock_noncreating, query_cache_entries, remove_path_any,
-    remove_unpacked_if_unused,
+    CacheEntryRecord, CacheManager, EVICT_PROTECT_RECENT_SECS, action_cache_totals, delete_cache_key_if_stale_tx,
+    find_warm_ancestor, is_real_dir, probe_unpacked_lock_noncreating, query_cache_entries, remove_path_any,
+    remove_unpacked_if_unused, validated_unpacked_root,
 };
 use anyhow::Result;
 use layr_core::{MAIN_LAYER, Repo, WORK_SLOTS_DIR, now_unix};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
@@ -56,10 +56,8 @@ struct DbReachPlan {
 }
 
 fn collect_root_commits(conn: &rusqlite::Connection) -> Result<(usize, BTreeSet<String>, HashSet<String>)> {
-    let mut root_commits: BTreeSet<String> = BTreeSet::new();
-    let mut rollback_heads: BTreeSet<String> = BTreeSet::new();
-    let mut active_storage_keys: HashSet<String> = HashSet::new();
-    let mut active_lines = 0usize;
+    let (mut root_commits, mut rollback_heads, mut active_storage_keys, mut active_lines) =
+        (BTreeSet::<String>::new(), BTreeSet::<String>::new(), HashSet::<String>::new(), 0);
 
     {
         let mut stmt = conn.prepare(
@@ -70,10 +68,17 @@ fn collect_root_commits(conn: &rusqlite::Connection) -> Result<(usize, BTreeSet<
                 json_extract(row_json, '$.pending_from_heads_json'), json_extract(row_json, '$.storage_id'), 1
              FROM archived_lines",
         )?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, i64>(4)? != 0)))?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)? != 0,
+            ))
+        })?;
         for row in rows {
-            let (name, heads_json, pending_json, storage_id, archived): (String, String, Option<String>, Option<String>, bool) =
-                row?;
+            let (name, heads_json, pending_json, storage_id, archived) = row?;
             if !archived {
                 active_lines += 1;
             }
@@ -124,9 +129,7 @@ fn plan_reachable_entries(
     let (ac_count, ac_bytes) = action_cache_totals(conn)?;
 
     let mut has_commit = conn.prepare("SELECT EXISTS(SELECT 1 FROM commits WHERE oid = ?1)")?;
-    let mut groups: BTreeSet<(String, String, String, String)> = BTreeSet::new();
-    let mut kept_keys: HashSet<EntryKey> = HashSet::new();
-    let mut leased_candidates: Vec<(EntryKey, String)> = Vec::new();
+    let (mut groups, mut kept_keys, mut leased_candidates) = (BTreeSet::new(), HashSet::new(), Vec::new());
     for r in &rows {
         let recent = recent_cutoff.is_some_and(|cut| r.last_used_at >= cut || r.created_at >= cut);
         // External `--workspace` caches (commits not in `commits`) are preserved by reachability GC.
@@ -145,23 +148,16 @@ fn plan_reachable_entries(
 
     // Keep the exact nearest warm ancestor `find_warm_cache` would resolve for every root commit
     // and every managed `(cache_name, os, arch, toolchain)` group candidate.
-    let mut lookup = conn.prepare(&format!(
-        "SELECT {ENTRY_COLUMNS} FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain IN (?5, ?6)
-         ORDER BY created_at DESC, (toolchain = ?6) DESC LIMIT 1",
-    ))?;
     for (cache_name, os, arch, raw_tc) in &groups {
-        let ver_tc = format!("v{ORIGIN_VERSION}/{raw_tc}");
         for root in &root_commits {
-            if let Some(rec) = Repo::find_ancestor(conn, root, 8192, |oid| {
-                Ok(lookup.query_row(params![oid, cache_name, os, arch, ver_tc, raw_tc], cache_entry_from_row).optional()?)
-            })? {
+            if let Some(rec) = find_warm_ancestor(conn, root, cache_name, os, arch, raw_tc)? {
                 kept_keys.insert(entry_key(&rec));
             }
         }
     }
 
     // Trees that only a lease keeps.
-    let leased_only: BTreeSet<String> =
+    let leased_only: BTreeSet<_> =
         leased_candidates.into_iter().filter_map(|(key, tree)| kept_keys.insert(key).then_some(tree)).collect();
 
     let mut report = ReachableGcReport {
@@ -189,9 +185,9 @@ fn plan_reachable_entries(
 }
 
 /// Finished trees in `_unpacked`, as `(tree id, path)`. Symlinks and `.tmp-` staging are left out.
-fn unpacked_trees(repo: &Repo) -> impl Iterator<Item = (String, PathBuf)> {
-    let root = repo.validated_caches_root().map(|caches| caches.join("_unpacked")).filter(|root| is_real_dir(root));
-    root.and_then(|root| fs::read_dir(root).ok())
+pub(crate) fn unpacked_trees(repo: &Repo) -> impl Iterator<Item = (String, PathBuf)> {
+    validated_unpacked_root(repo)
+        .and_then(|root| fs::read_dir(root).ok())
         .into_iter()
         .flatten()
         .flatten()
@@ -220,7 +216,7 @@ fn sweep_orphan_work_slots(
             .ok()
             .map(|paths| paths.into_iter().filter(|p| p.extension().is_some_and(|x| x == "lock")).collect::<BTreeSet<_>>())
     };
-    let (mut removed, mut freed) = (0usize, 0u64);
+    let (mut removed, mut freed) = (0, 0);
     for store in fs::read_dir(&slots_root).into_iter().flatten().flatten() {
         let key = store.file_name().to_string_lossy().into_owned();
         if active_storage_keys.contains(&key) || !store.file_type().is_ok_and(|ft| ft.is_dir()) {
@@ -288,7 +284,7 @@ impl CacheManager {
         if !dry_run && !plan.evicted.is_empty() {
             let (kept_back, kept_back_bytes, remaining) = repo.db.write(|tx| {
                 let (_, cur_roots, _) = collect_root_commits(tx)?;
-                let (mut n, mut b) = (0usize, 0u64);
+                let (mut n, mut b) = (0, 0);
                 let fresh_cutoff = cutoff();
                 let stale_ok = cur_roots.is_subset(&plan.root_commits);
                 for c in &plan.evicted {
@@ -345,7 +341,7 @@ pub(crate) fn sweep_orphan_line_cache_dirs(
     dry_run: bool,
     in_use_skipped: &mut Vec<String>,
 ) -> Result<(usize, u64)> {
-    let (mut removed_dirs, mut freed_bytes) = (0usize, 0u64);
+    let (mut removed_dirs, mut freed_bytes) = (0, 0);
     let Some(canon_caches) = repo.validated_caches_root() else {
         return Ok((0, 0));
     };

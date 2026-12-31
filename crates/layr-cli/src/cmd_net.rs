@@ -1504,12 +1504,17 @@ pub fn cmd_gc(ctx: &CliCtx, stats_only: bool, grace_secs: u64, max_cache_gb: Opt
             println!("Run state [{proj}]:");
             cmd_collab::print_run_state_sweep(&runs);
         }
-        if let Some(gb) = max_cache_gb {
-            let rep = CacheManager::evict_lru(&repo, 3, gb * GIB)?;
+        let print_skipped = |items: &[String]| {
             if !ctx.json {
-                for p in &rep.in_use_skipped {
+                for p in items {
                     println!("in use, skipped [{proj}]: {p}");
                 }
+            }
+        };
+        if let Some(gb) = max_cache_gb {
+            let rep = CacheManager::evict_lru(&repo, 3, gb * GIB)?;
+            print_skipped(&rep.in_use_skipped);
+            if !ctx.json {
                 println!(
                     "Cache LRU [{proj}]: evicted {} entries, freed {:.2} MiB",
                     rep.evicted_cache_entries,
@@ -1527,25 +1532,22 @@ pub fn cmd_gc(ctx: &CliCtx, stats_only: bool, grace_secs: u64, max_cache_gb: Opt
             }
         } else {
             let rep = CacheManager::gc_unreachable_with_grace(&repo, false, grace)?;
-            if !ctx.json {
-                for p in &rep.in_use_skipped {
-                    println!("in use, skipped [{proj}]: {p}");
-                }
-                if rep.evicted_cache_entries > 0
+            print_skipped(&rep.in_use_skipped);
+            if !ctx.json
+                && (rep.evicted_cache_entries > 0
                     || rep.cleaned_unpacked_dirs > 0
                     || rep.removed_orphan_line_dirs > 0
-                    || rep.removed_orphan_work_slots > 0
-                {
-                    println!(
-                        "Reachable cache GC [{proj}]: evicted {} entries ({:.2} MiB pool-eligible), cleaned {} unpacked, {} orphan line dirs, {} work slots, freed {:.2} MiB",
-                        rep.evicted_cache_entries,
-                        mib(rep.evicted_cache_bytes),
-                        rep.cleaned_unpacked_dirs,
-                        rep.removed_orphan_line_dirs,
-                        rep.removed_orphan_work_slots,
-                        mib(rep.freed_bytes)
-                    );
-                }
+                    || rep.removed_orphan_work_slots > 0)
+            {
+                println!(
+                    "Reachable cache GC [{proj}]: evicted {} entries ({:.2} MiB pool-eligible), cleaned {} unpacked, {} orphan line dirs, {} work slots, freed {:.2} MiB",
+                    rep.evicted_cache_entries,
+                    mib(rep.evicted_cache_bytes),
+                    rep.cleaned_unpacked_dirs,
+                    rep.removed_orphan_line_dirs,
+                    rep.removed_orphan_work_slots,
+                    mib(rep.freed_bytes)
+                );
             }
         }
     }

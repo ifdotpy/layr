@@ -376,10 +376,16 @@ Without per-cache limits, Layr runs automatic reachability GC for line-owned
 caches after saves without limits, during `layr sys gc`, and when the host
 reaper runs. Reachability GC keeps entries reachable from open or archived
 lines, `main`'s immediate parent commit (1-step rollback), active `_unpacked`
-leases, and entries created or used in the last 10 minutes. External
-`--workspace` caches (commits not in Layr's `commits` table) are preserved by
-automatic reachability GC and removed only by explicit per-cache limits,
-`--max-gb` / `--max-cache-gb`, or explicit prune/delete. Set explicit limits
+leases, and entries created or used within the grace period (`10 minutes`
+default for `layr cache save`, `layr cache gc`, and the host reaper; `1 hour`
+default `--grace-secs 3600` for `layr sys gc`). Because `cache_entries` has no
+separate external-origin column, reachability GC preserves entries whose commit
+OID is absent from Layr's `commits` table (the typical case for external
+`--workspace` saves from commits outside Layr), whereas a `--workspace` save
+for a commit already present in Layr's `commits` table follows the same
+reachability and grace-period rules as line-owned entries. Preserved entries
+are removed only by explicit per-cache limits, `--max-gb` / `--max-cache-gb`,
+or explicit prune/delete. Set explicit limits
 for a cache when you want history or size caps:
 
 ```toml

@@ -10,6 +10,7 @@ use crate::adapters::{
 use crate::inputs::{capture_obligations, lower_to, stamp_of};
 use anyhow::{Context, Result, anyhow, bail};
 use layr_core::{CacheDecl, LineRecord, Repo, RepoConfig, WORK_SLOTS_DIR, db::WarmCacheAttach, normalize_repo_path, now_unix};
+use layr_objects::cost::{Cost, inc};
 use layr_objects::fsutil::{self, FileStatKey};
 use layr_objects::reflink::{make_tree_removable, reflink_file_exact, reflink_workspace};
 use layr_objects::{EntryKind, GitHashAlgo, GitObjKind, GitOid, ObjectId, Tree, TreeEntry, git_hash_with, reflink_dir};
@@ -65,17 +66,10 @@ pub(crate) fn action_cache_totals(conn: &Connection) -> rusqlite::Result<(usize,
     Ok((count.max(0) as usize, bytes.max(0) as u64))
 }
 
-pub(crate) fn delete_cache_key_tx(
-    tx: &Transaction<'_>,
-    commit_oid: &str,
-    cache_name: &str,
-    os: &str,
-    arch: &str,
-    toolchain: &str,
-) -> rusqlite::Result<usize> {
+pub(crate) fn delete_cache_key_tx(tx: &Transaction<'_>, c: &CacheEntryRecord, toolchain: &str) -> rusqlite::Result<usize> {
     tx.execute(
         "DELETE FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain=?5",
-        params![commit_oid, cache_name, os, arch, toolchain],
+        params![c.commit_oid, c.cache_name, c.os, c.arch, toolchain],
     )
 }
 
@@ -101,6 +95,28 @@ pub(crate) fn delete_cache_key_if_stale_tx(
             fresh_cutoff
         ],
     )
+}
+
+pub(crate) fn find_warm_ancestor(
+    conn: &Connection,
+    root: &str,
+    cache_name: &str,
+    os: &str,
+    arch: &str,
+    raw_tc: &str,
+) -> Result<Option<CacheEntryRecord>> {
+    let ver_tc = format!("v{ORIGIN_VERSION}/{raw_tc}");
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {ENTRY_COLUMNS} FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain IN (?5, ?6)
+         ORDER BY created_at DESC, (toolchain = ?6) DESC LIMIT 1",
+    ))?;
+    Repo::find_ancestor(conn, root, 8192, |oid| {
+        Ok(stmt.query_row(params![oid, cache_name, os, arch, ver_tc, raw_tc], cache_entry_from_row).optional()?)
+    })
+}
+
+pub(crate) fn validated_unpacked_root(repo: &Repo) -> Option<PathBuf> {
+    repo.validated_caches_root().map(|c| c.join("_unpacked")).filter(|p| is_real_dir(p))
 }
 
 fn mk_relocate_ctx(
@@ -1157,7 +1173,7 @@ impl CacheManager {
             for rec in entries {
                 let raw = raw_toolchain(&rec.toolchain);
                 let sibling = if raw.len() == rec.toolchain.len() { format!("v{ORIGIN_VERSION}/{raw}") } else { raw.to_owned() };
-                delete_cache_key_tx(tx, &rec.commit_oid, &rec.cache_name, &rec.os, &rec.arch, &sibling)?;
+                delete_cache_key_tx(tx, rec, &sibling)?;
                 rec.warm_root().record_tx(tx, &rec.commit_oid, rec.created_at, rec.last_used_at)?;
             }
             Ok(())
@@ -1210,20 +1226,16 @@ impl CacheManager {
         }
         let raw_tc = platform.raw().toolchain;
         let ver_tc = platform.versioned_toolchain();
-        let found: Option<CacheEntryRecord> = repo.db.read(|conn| {
+        let found = repo.db.read(|conn| {
             let any: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM cache_entries WHERE cache_name=?1 AND os=?2 AND arch=?3 AND toolchain IN (?4, ?5))",
-                params![cache_name, platform.os, platform.arch, ver_tc, raw_tc], |r| r.get(0),
+                params![cache_name, platform.os, platform.arch, ver_tc, raw_tc],
+                |r| r.get(0),
             )?;
-            if !any { return Ok(None); }
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {ENTRY_COLUMNS} FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain IN (?5, ?6)
-                 ORDER BY created_at DESC, (toolchain = ?6) DESC LIMIT 1",
-            ))?;
-            Repo::find_ancestor(conn, commit_oid, 8192, |oid| {
-                Ok(stmt.query_row(params![oid, cache_name, platform.os, platform.arch, ver_tc, raw_tc],
-                    cache_entry_from_row).optional()?)
-            })
+            if !any {
+                return Ok(None);
+            }
+            find_warm_ancestor(conn, commit_oid, cache_name, &platform.os, &platform.arch, &raw_tc)
         })?;
 
         if let Some(mut rec) = found {
@@ -1303,7 +1315,7 @@ impl CacheManager {
         {
             return Ok(false);
         }
-        layr_objects::cost::inc(layr_objects::cost::Cost::CacheMiss);
+        inc(Cost::CacheMiss);
         fs::create_dir_all(&native_dir)?;
         if !physical {
             install_managed_symlink(&native_dir, &work_path)?;
@@ -1780,11 +1792,7 @@ impl CacheManager {
                     if uses_mtime { rep.replayed_obligations = batch.restored_graph(&entry.commit_oid, eff_baseline, newest); }
                     rep.warm_hit = true;
                     rep.exact_hit = entry.commit_oid == commit_oid;
-                    layr_objects::cost::inc(if rep.exact_hit {
-                        layr_objects::cost::Cost::CacheHitExact
-                    } else {
-                        layr_objects::cost::Cost::CacheHitAncestor
-                    });
+                    inc(if rep.exact_hit { Cost::CacheHitExact } else { Cost::CacheHitAncestor });
                     rep.inherited_from = Some(entry.commit_oid);
                     rep.tree_id = Some(entry.tree_id);
                     rep.baseline_mtime = Some(eff_baseline);
@@ -1816,7 +1824,7 @@ impl CacheManager {
         }
         // Any fallthrough past the warm-hit return above is a cache miss (empty,
         // incompatible toolchain, or failed relocation).
-        layr_objects::cost::inc(layr_objects::cost::Cost::CacheMiss);
+        inc(Cost::CacheMiss);
 
         // Never report an incompatible old build as usable on an explicit
         // warm. A newly forked line has already isolated rejected live copies.
@@ -1874,11 +1882,13 @@ impl CacheManager {
             repo.db.write(|tx| {
                 let rows = query_cache_entries(tx, "", [])?;
                 // ((last used, created, bytes), cache row or action key), the pool of the byte budget.
-                let mut pool: Vec<((i64, i64, u64), Result<CacheEntryRecord, String>)> = tx
+                let mut pool: Vec<_> = tx
                     .prepare("SELECT key, bytes, created_at, last_used_at FROM action_cache")?
-                    .query_map([], |r| Ok(((r.get(3)?, r.get(2)?, r.get::<_, i64>(1)?.max(0) as u64), Err(r.get(0)?))))?
+                    .query_map([], |r| {
+                        Ok(((r.get(3)?, r.get(2)?, r.get::<_, i64>(1)?.max(0) as u64), Err(r.get::<_, String>(0)?)))
+                    })?
                     .collect::<rusqlite::Result<_>>()?;
-                let mut groups: BTreeMap<(String, String, String, String), Vec<CacheEntryRecord>> = BTreeMap::new();
+                let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
                 for r in rows {
                     groups
                         .entry((r.cache_name.clone(), r.os.clone(), r.arch.clone(), raw_toolchain(&r.toolchain).to_owned()))
@@ -1914,15 +1924,14 @@ impl CacheManager {
                     }
                 }
                 for c in &evict {
-                    delete_cache_key_tx(tx, &c.commit_oid, &c.cache_name, &c.os, &c.arch, &c.toolchain)?;
+                    delete_cache_key_tx(tx, c, &c.toolchain)?;
                 }
                 Ok((evict.len(), actions, freed, total, remaining))
             })?;
 
-        let (mut cleaned_unpacked_dirs, mut in_use_skipped) = (0usize, Vec::new());
-        for e in fs::read_dir(unpacked_root(repo)).into_iter().flatten().flatten() {
-            let fname = e.file_name().to_string_lossy().to_string();
-            if !fname.starts_with(".tmp-") && !remaining_tree_ids.contains(&fname) && e.path().is_dir() {
+        let (mut cleaned_unpacked_dirs, mut in_use_skipped) = (0, Vec::new());
+        for (fname, _) in crate::gc::unpacked_trees(repo) {
+            if !remaining_tree_ids.contains(&fname) {
                 match remove_unpacked_if_unused(repo, &fname) {
                     Ok(true) => cleaned_unpacked_dirs += 1,
                     Ok(false) => in_use_skipped.push(format!("_unpacked/{fname}")),
@@ -2433,7 +2442,7 @@ pub(crate) fn try_lock_unpacked_exclusive(repo: &Repo, tree_hex: &str) -> Result
 /// concurrent builds/saves are never disrupted; with `shared_only = false`, tests exclusive lock
 /// to detect active shared restore leases. Returns `true` when the lock is currently held.
 pub(crate) fn probe_unpacked_lock_noncreating(repo: &Repo, tree_hex: &str, shared_only: bool) -> Result<bool> {
-    let Some(unpacked_root) = repo.validated_caches_root().map(|c| c.join("_unpacked")).filter(|p| is_real_dir(p)) else {
+    let Some(unpacked_root) = validated_unpacked_root(repo) else {
         return Ok(false);
     };
     let file = match crate::cache_common::open_lock_file(&unpacked_root.join(format!("{tree_hex}.lock")), !shared_only) {
@@ -2600,7 +2609,7 @@ impl CacheManager {
                 |r: &CacheEntryRecord| entry_key(r) == entry_key(saved) || r.last_used_at >= now - EVICT_PROTECT_RECENT_SECS;
             let mut evict: BTreeMap<_, (&CacheEntryRecord, &'static str)> = BTreeMap::new();
             if let Some(keep) = history {
-                let mut groups: BTreeMap<_, Vec<&CacheEntryRecord>> = BTreeMap::new();
+                let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
                 for r in &rows {
                     groups.entry((&r.os, &r.arch, raw_toolchain(&r.toolchain))).or_default().push(r);
                 }
@@ -2613,7 +2622,7 @@ impl CacheManager {
             }
             if let Some(gb) = limit_gb {
                 let limit = gb.saturating_mul(1024 * 1024 * 1024);
-                let mut left: Vec<&CacheEntryRecord> = rows.iter().filter(|r| !evict.contains_key(&entry_key(r))).collect();
+                let mut left: Vec<_> = rows.iter().filter(|r| !evict.contains_key(&entry_key(r))).collect();
                 let mut total: u64 = left.iter().map(|r| r.bytes).sum();
                 left.sort_by(|a, b| newest_first(b, a));
                 for r in left.into_iter().filter(|r| !protected(r)) {
@@ -2626,7 +2635,7 @@ impl CacheManager {
             }
             let mut trees = BTreeSet::new();
             for (r, reason) in evict.into_values() {
-                delete_cache_key_tx(tx, &r.commit_oid, &r.cache_name, &r.os, &r.arch, &r.toolchain)?;
+                delete_cache_key_tx(tx, r, &r.toolchain)?;
                 trees.insert(r.tree_id.to_hex());
                 out.freed_bytes += r.bytes;
                 out.evicted.push(EvictedEntry {
@@ -3723,7 +3732,7 @@ fn classify_sources(
             return Some(None);
         }
         let path = root.join(rel);
-        layr_objects::cost::inc(layr_objects::cost::Cost::FilesStat);
+        inc(Cost::FilesStat);
         Repo::validate_workspace_rel_path(root, rel).ok()?;
         let meta = path.symlink_metadata().ok()?;
         if is_link {

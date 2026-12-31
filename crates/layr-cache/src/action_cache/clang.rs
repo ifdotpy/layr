@@ -4,12 +4,14 @@
 //! same preprocessing invocation so system directories, `CPATH`/`C_INCLUDE_PATH`, quote-vs-angle
 //! ordering, `#include_next` root indices, directory collisions, and Apple frameworks stay exact.
 use super::probes::{IncludeProbe, hidden_probe_arg, suspicious_define_value};
+use layr_objects::fsutil::FileStatKey;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::str::from_utf8;
 
 pub(crate) fn supported(args: &[String]) -> bool {
     let mut prev_d = false;
@@ -26,6 +28,8 @@ pub(crate) fn supported(args: &[String]) -> bool {
 
 pub(crate) const TRACE_FLAGS: [&str; 2] = ["-v", "-dI"];
 
+use TraceErr::{Retryable, Uncacheable};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TraceErr {
     Uncacheable,
@@ -34,12 +38,12 @@ pub(crate) enum TraceErr {
 
 type Lookup<T> = Result<Option<T>, TraceErr>;
 
-fn io_trace_err(err: &std::io::Error) -> TraceErr {
-    if matches!(err.kind(), ErrorKind::NotADirectory | ErrorKind::InvalidInput) {
-        TraceErr::Uncacheable
-    } else {
-        TraceErr::Retryable
-    }
+fn unc<T>(o: Option<T>) -> Result<T, TraceErr> {
+    o.ok_or(Uncacheable)
+}
+
+fn io_trace_err(err: std::io::Error) -> TraceErr {
+    if matches!(err.kind(), ErrorKind::NotADirectory | ErrorKind::InvalidInput) { Uncacheable } else { Retryable }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -51,15 +55,19 @@ pub(crate) struct Search {
 }
 
 fn identity(meta: &fs::Metadata) -> (u64, u64) {
-    let key = layr_objects::fsutil::FileStatKey::of(meta);
+    let key = FileStatKey::of(meta);
     (key.dev, key.ino)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(test, derive(Debug))]
 pub(crate) struct Root {
     path: PathBuf,
     framework: bool,
     quote_only: bool,
+}
+
+fn is_plain_rel(path: &Path) -> bool {
+    path.components().all(|p| matches!(p, Component::Normal(_)))
 }
 
 /// Normalize `.` components lexically without resolving symlinks (e.g. `./gen/a.h` == `gen/a.h`).
@@ -68,7 +76,7 @@ pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
 }
 
 fn canon(path: &Path) -> Result<PathBuf, TraceErr> {
-    fs::canonicalize(path).map_err(|e| io_trace_err(&e))
+    fs::canonicalize(path).map_err(io_trace_err)
 }
 
 impl Search {
@@ -94,16 +102,16 @@ impl Search {
                 self.absent.insert(path.into());
                 Ok(None)
             }
-            Err(e) => Err(io_trace_err(&e)),
+            Err(e) => Err(io_trace_err(e)),
         }
     }
 
     fn pin_meta(&mut self, path: PathBuf, meta: &fs::Metadata, dir: bool) -> Result<(), TraceErr> {
         if let Some(&(_, _, was_dir)) = self.identities.get(&path) {
-            return if was_dir == dir { Ok(()) } else { Err(TraceErr::Uncacheable) };
+            return if was_dir == dir { Ok(()) } else { Err(Uncacheable) };
         }
         if if dir { !meta.is_dir() } else { !meta.is_file() } {
-            return Err(TraceErr::Uncacheable); // For example an Xcode header map in the search list.
+            return Err(Uncacheable); // For example an Xcode header map in the search list.
         }
         let (dev, ino) = identity(meta);
         self.identities.insert(path, (dev, ino, dir));
@@ -111,25 +119,25 @@ impl Search {
     }
 
     fn pin(&mut self, path: &Path, dir: bool) -> Result<(), TraceErr> {
-        let meta = self.stat(path)?.ok_or(TraceErr::Retryable)?;
+        let meta = self.stat(path)?.ok_or(Retryable)?;
         self.pin_meta(path.into(), &meta, dir)
     }
 
-    fn roots(&mut self, cwd: &Path, stderr: &str) -> Option<Vec<Root>> {
+    fn roots(&mut self, cwd: &Path, stderr: &str) -> Result<Vec<Root>, TraceErr> {
         let mut lines = stderr.lines();
         loop {
-            let line = lines.next()?;
+            let line = unc(lines.next())?;
             if line == "#include \"...\" search starts here:" {
                 break;
             }
             if let Some(name) = line.strip_prefix("ignoring nonexistent directory \"") {
-                self.absent.insert(cwd.join(name.strip_suffix('"')?));
-            } else if let Some(name) = line.strip_prefix("ignoring duplicate directory \"") {
-                self.pin(&cwd.join(name.strip_suffix('"')?), true).ok()?;
+                self.absent.insert(cwd.join(unc(name.strip_suffix('"'))?));
+            } else if let Some(name) = line.strip_prefix("ignoring duplicate directory \"").and_then(|r| r.strip_suffix('"')) {
+                self.pin(&cwd.join(name), true)?;
             } else if line.contains("duplicates a system directory") {
                 // In this case Clang reports the retained system name twice
                 // and omits the original, potentially symlinked user root.
-                return None;
+                return Err(Uncacheable);
             }
         }
         let mut roots = Vec::new();
@@ -137,20 +145,20 @@ impl Search {
         for line in lines {
             match line {
                 "#include <...> search starts here:" if quote_only => quote_only = false,
-                "End of search list." if !quote_only => return Some(roots),
+                "End of search list." if !quote_only => return Ok(roots),
                 _ => {
-                    let name = line.strip_prefix(' ')?;
+                    let name = unc(line.strip_prefix(' '))?;
                     let framework = name.strip_suffix(" (framework directory)");
-                    if framework.is_some() && cwd.join(name).try_exists().ok()? {
-                        return None; // A literal suffix in an ordinary -I path is ambiguous.
+                    if framework.is_some() && cwd.join(name).try_exists().map_err(io_trace_err)? {
+                        return Err(Uncacheable); // A literal suffix in an ordinary -I path is ambiguous.
                     }
                     let path = cwd.join(framework.unwrap_or(name));
-                    self.pin(&path, true).ok()?;
+                    self.pin(&path, true)?;
                     roots.push(Root { path, framework: framework.is_some(), quote_only });
                 }
             }
         }
-        None
+        Err(Uncacheable)
     }
 
     fn probe_dir(&mut self, path: &Path) -> Lookup<()> {
@@ -167,7 +175,7 @@ impl Search {
             let Some(meta) = self.stat(&path)? else { return Ok(None) };
             if parts.peek().is_some() {
                 if !meta.is_dir() {
-                    return Err(TraceErr::Uncacheable); // ENOTDIR (e.g. `<version/opt.h>`).
+                    return Err(Uncacheable); // ENOTDIR (e.g. `<version/opt.h>`).
                 }
             } else if meta.is_file() {
                 return Ok(Some(()));
@@ -177,7 +185,24 @@ impl Search {
                 return Ok(None);
             }
         }
-        Err(TraceErr::Uncacheable)
+        Err(Uncacheable)
+    }
+
+    fn probe_framework(&mut self, root: &Path, first: &str, tail: &Path) -> Lookup<Option<PathBuf>> {
+        let bundle = root.join(format!("{first}.framework"));
+        if self.probe_dir(&bundle)?.is_none() {
+            return Ok(None);
+        }
+        if self.stat(&bundle.join(".system_framework"))?.is_some() {
+            return Err(Uncacheable);
+        }
+        for sub in ["Headers", "PrivateHeaders"] {
+            let dir = bundle.join(sub);
+            if self.probe_dir(&dir)?.is_some() && self.has_header(&dir, tail)?.is_some() {
+                return Ok(Some(Some(dir.join(tail))));
+            }
+        }
+        Ok(Some(None))
     }
 
     fn resolve_from(
@@ -185,13 +210,14 @@ impl Search {
         roots: &[Root],
         start_idx: usize,
         origin: Option<&Path>,
+        includer: Option<&Path>,
         is_quoted: bool,
         name: &Path,
-    ) -> Lookup<(PathBuf, Option<usize>)> {
+    ) -> Lookup<(PathBuf, Option<i32>)> {
         if matches!(name.components().next(), Some(Component::RootDir | Component::Prefix(_))) {
-            return Err(TraceErr::Uncacheable);
+            return Err(Uncacheable);
         }
-        let is_plain = name.components().all(|p| matches!(p, Component::Normal(_)));
+        let is_plain = is_plain_rel(name);
         if let Some(dir) = origin
             && self.has_header(dir, name)?.is_some()
         {
@@ -200,6 +226,7 @@ impl Search {
         let mut parts = name.components();
         let first = is_plain.then(|| parts.next().and_then(|c| c.as_os_str().to_str())).flatten();
         let tail = parts.as_path();
+        let fw_target = first.filter(|_| !tail.as_os_str().is_empty());
         let mut bound = false;
         for (idx, root) in roots.iter().enumerate().skip(start_idx) {
             if root.quote_only && !is_quoted {
@@ -207,25 +234,28 @@ impl Search {
             }
             if !root.framework {
                 if self.has_header(&root.path, name)?.is_some() {
-                    return Ok(Some((root.path.join(name), Some(idx))));
+                    return Ok(Some((root.path.join(name), Some(idx as i32))));
                 }
-            } else if let Some(first) = first
+            } else if let Some(first) = fw_target
                 && !bound
-                && !tail.as_os_str().is_empty()
+                && let Some(hit) = self.probe_framework(&root.path, first, tail)?
             {
-                let bundle = root.path.join(format!("{first}.framework"));
-                if self.probe_dir(&bundle)?.is_none() {
-                    continue;
-                }
                 bound = true;
-                if self.stat(&bundle.join(".system_framework"))?.is_some() {
-                    return Err(TraceErr::Uncacheable);
+                if let Some(p) = hit {
+                    return Ok(Some((p, Some(idx as i32))));
                 }
-                for sub in ["Headers", "PrivateHeaders"] {
-                    let dir = bundle.join(sub);
-                    if self.probe_dir(&dir)?.is_some() && self.has_header(&dir, tail)?.is_some() {
-                        return Ok(Some((dir.join(tail), Some(idx))));
-                    }
+            }
+        }
+        if let (Some(inc), Some(first)) = (includer, fw_target) {
+            for anc in inc.ancestors().skip(1).filter(|a| a.extension() == Some(OsStr::new("framework"))) {
+                if self.stat(&anc.join(".system_framework"))?.is_some() {
+                    return Err(Uncacheable);
+                }
+                let fw_dir = anc.join("Frameworks");
+                if self.probe_dir(&fw_dir)?.is_some()
+                    && let Some(Some(p)) = self.probe_framework(&fw_dir, first, tail)?
+                {
+                    return Ok(Some((p, Some(-2))));
                 }
             }
         }
@@ -233,42 +263,36 @@ impl Search {
     }
 }
 
-/// Transient compiler search state carried from `Lookup` to `Store` so literal `__has_include`
-/// probes discovered while hashing dependencies can be resolved before finalizing `Search`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Transient compiler search state used during lookup to resolve literal `__has_include` probes
+/// and verify `-dI` vs `-MD` before finalizing `Search`.
+#[cfg_attr(test, derive(Debug))]
 pub(crate) struct TraceState {
     search: Search,
     roots: Vec<Root>,
     seen: BTreeSet<PathBuf>,
-    #[serde(default)]
     probed: BTreeSet<PathBuf>,
     dependencies: BTreeSet<PathBuf>,
-    #[serde(default)]
     header_roots: BTreeMap<PathBuf, i32>,
 }
 
 impl TraceState {
-    pub(crate) fn dependencies(&self) -> &BTreeSet<PathBuf> {
-        &self.dependencies
-    }
-
     /// Resolve one literal `__has_include` / `__has_include_next` probe from `file`, recording
     /// absent-path probes and any matched file in `probed` and `search`.
     pub(crate) fn record_probe(&mut self, file: &Path, probe: &IncludeProbe) -> Result<(), TraceErr> {
         let name = Path::new(&probe.name);
-        if name.components().any(|p| !matches!(p, Component::Normal(_))) {
-            return Err(TraceErr::Uncacheable);
+        if !is_plain_rel(name) {
+            return Err(Uncacheable);
         }
         let (start_idx, origin) = if probe.is_next {
             match self.header_roots.get(&canon(file)?).copied() {
                 Some(i) if i >= 0 => (i as usize + 1, None),
                 Some(-1) => (0, probe.is_quoted.then(|| file.parent()).flatten()),
-                _ => return Err(TraceErr::Uncacheable),
+                _ => return Err(Uncacheable),
             }
         } else {
-            (0, if probe.is_quoted { Some(file.parent().ok_or(TraceErr::Uncacheable)?) } else { None })
+            (0, if probe.is_quoted { Some(unc(file.parent())?) } else { None })
         };
-        if let Some((path, _)) = self.search.resolve_from(&self.roots, start_idx, origin, probe.is_quoted, name)? {
+        if let Some((path, _)) = self.search.resolve_from(&self.roots, start_idx, origin, Some(file), probe.is_quoted, name)? {
             self.search.pin(&path, false)?;
             self.probed.insert(normalize_lexical(&path));
         }
@@ -283,7 +307,7 @@ impl TraceState {
         let deps_canon = canon_set(&self.dependencies)?;
         let probed_canon = canon_set(&self.probed)?;
         if !seen_canon.is_subset(&deps_canon) || !deps_canon.iter().all(|d| seen_canon.contains(d) || probed_canon.contains(d)) {
-            return Err(TraceErr::Uncacheable);
+            return Err(Uncacheable);
         }
         for path in &self.dependencies {
             self.search.pin(path, false)?;
@@ -301,39 +325,44 @@ pub(crate) fn trace(
     sdk: Option<&str>,
     isysroot: Option<&Path>,
     content_paths: &[PathBuf],
-) -> Option<TraceState> {
+) -> Result<TraceState, TraceErr> {
     let mut search = Search::default();
     // An absent SDKROOT can be ignored without any diagnostic from the driver.
     if let Some(root) = sdk.map(Path::new).filter(|p| p.is_absolute()) {
-        search.probe_dir(root).ok()?;
+        search.probe_dir(root)?;
     }
-    let stderr_str = std::str::from_utf8(stderr).ok()?;
+    let stderr_str = from_utf8(stderr).map_err(|_| Uncacheable)?;
     let is_clang = stderr_str.contains("clang -cc1") || stderr_str.contains("clang version ");
     let roots = search.roots(cwd, stderr_str)?;
-    let dependencies: BTreeSet<PathBuf> = deps.iter().map(|p| normalize_lexical(&cwd.join(p))).collect();
-    let deps_canon: BTreeSet<PathBuf> = dependencies.iter().filter_map(|p| fs::canonicalize(p).ok()).collect();
+    let dependencies: BTreeSet<_> = deps.iter().map(|p| normalize_lexical(&cwd.join(p))).collect();
+    let deps_canon: BTreeSet<_> = dependencies.iter().map(|p| canon(p)).collect::<Result<_, _>>()?;
     let (mut seen, mut header_roots) = (BTreeSet::new(), BTreeMap::new());
     // Clang emits SDKSettings.json and content-flagged config files in `-MD` without `-dI` lines.
     // The SDK root may come from an explicit `-isysroot` flag or the driver's implicit `-cc1 -isysroot`.
     let mut toks = stderr_str.split_whitespace();
     let implicit_sysroot = toks.find(|&t| t == "-isysroot").and_then(|_| toks.next()).map(|s| cwd.join(s.trim_matches('"')));
-    for p in [isysroot.map(Path::to_path_buf), implicit_sysroot]
+    for p in isysroot
+        .map(PathBuf::from)
         .into_iter()
-        .flatten()
+        .chain(implicit_sysroot)
         .map(|s| s.join("SDKSettings.json"))
         .chain(content_paths.iter().cloned())
         .map(|p| normalize_lexical(&p))
     {
-        if fs::canonicalize(&p).is_ok_and(|c| deps_canon.contains(&c)) {
-            search.pin(&p, false).ok()?;
-            seen.insert(p);
+        match fs::canonicalize(&p) {
+            Ok(c) if deps_canon.contains(&c) => {
+                search.pin(&p, false)?;
+                seen.insert(p);
+            }
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(io_trace_err(e)),
+            _ => {}
         }
     }
-    let mut record_seen = |resolved: PathBuf, idx: Option<usize>| -> Option<PathBuf> {
+    let mut record_seen = |resolved: PathBuf, idx: Option<i32>| -> Result<PathBuf, TraceErr> {
         let norm = normalize_lexical(&resolved);
-        let code = idx.map_or(-1, |i| i as i32);
+        let code = idx.unwrap_or(-1);
         header_roots
-            .entry(fs::canonicalize(&norm).ok()?)
+            .entry(canon(&norm)?)
             .and_modify(|p| {
                 if *p != code {
                     *p = -2;
@@ -341,21 +370,21 @@ pub(crate) fn trace(
             })
             .or_insert(code);
         seen.insert(norm.clone());
-        Some(norm)
+        Ok(norm)
     };
     let main_input = record_seen(cwd.join(input), None)?;
 
     let is_virt = |s: &str| matches!(s, "<built-in>" | "<command line>" | "<command-line>");
-    let same = |a: &Path, b: &Path| a == b || fs::canonicalize(a).ok() == fs::canonicalize(b).ok();
+    let same = |a: &Path, b: &Path| -> Result<bool, TraceErr> { Ok(a == b || canon(a)? == canon(b)?) };
     let mut stack = vec![(main_input, None)];
-    let mut pending_root: Option<(PathBuf, Option<usize>)> = None;
-    for line in std::str::from_utf8(stdout).ok()?.lines() {
+    let mut pending_root: Option<(PathBuf, Option<i32>)> = None;
+    for line in from_utf8(stdout).map_err(|_| Uncacheable)?.lines() {
         let Some(directive) = line.strip_prefix('#') else { continue };
         if let Some(marker) = directive.strip_prefix(' ')
             && marker.starts_with(|c: char| c.is_ascii_digit())
         {
-            let (_, rest) = marker.split_once('"')?;
-            let (file, flags) = rest.split_once('"')?;
+            let (_, rest) = unc(marker.split_once('"'))?;
+            let (file, flags) = unc(rest.split_once('"'))?;
             let virt = is_virt(file);
             let fpath = if virt { PathBuf::from(file) } else { normalize_lexical(&cwd.join(file)) };
             match flags.split_whitespace().next() {
@@ -366,30 +395,33 @@ pub(crate) fn trace(
                         && fpath.file_name() == Some(OsStr::new("stdc-predef.h"))
                     {
                         let (resolved, idx) =
-                            search.resolve_from(&roots, 0, None, false, Path::new("stdc-predef.h")).ok().flatten()?;
-                        if !same(&resolved, &fpath) {
-                            return None;
+                            unc(search.resolve_from(&roots, 0, None, None, false, Path::new("stdc-predef.h"))?)?;
+                        if !same(&resolved, &fpath)? {
+                            return Err(Uncacheable);
                         }
                         record_seen(resolved, idx)?;
                         idx
                     } else if !virt {
-                        pending_root.take().filter(|p| same(&p.0, &fpath)).and_then(|p| p.1)
+                        match pending_root.take() {
+                            Some(p) if same(&p.0, &fpath)? => p.1,
+                            _ => None,
+                        }
                     } else {
                         None
                     };
                     stack.push((fpath.clone(), r_idx));
                 }
                 Some("2") => {
-                    stack.pop()?;
+                    unc(stack.pop())?;
                 }
                 _ => {}
             }
             if !is_clang && virt && stack.len() == 1 {
                 continue;
             }
-            let top = &stack.last()?.0;
-            if if virt { top != &fpath } else { !same(top, &fpath) } {
-                return None;
+            let top = &unc(stack.last())?.0;
+            if if virt { top != &fpath } else { !same(top, &fpath)? } {
+                return Err(Uncacheable);
             }
         } else if let Some(inc) = directive.strip_suffix(" /* clang -E -dI */").or_else(|| (!is_clang).then_some(directive)) {
             let (is_next, spelling) = if let Some(s) = inc.strip_prefix("include_next ") {
@@ -397,39 +429,44 @@ pub(crate) fn trace(
             } else if let Some(s) = inc.strip_prefix("include ").or_else(|| inc.strip_prefix("import ")) {
                 (false, s)
             } else if inc.starts_with("include") || inc.starts_with("import") {
-                return None;
+                return Err(Uncacheable);
             } else {
                 continue;
             };
             let (is_quoted, raw_name) = if let Some(n) = spelling.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
                 (false, n)
             } else {
-                (true, spelling.strip_prefix('"').and_then(|s| s.strip_suffix('"'))?)
+                (true, unc(spelling.strip_prefix('"').and_then(|s| s.strip_suffix('"')))?)
             };
-            let (parent_path, parent_idx) = stack.last()?;
-            let (start_idx, origin) = if parent_path.to_str().is_some_and(is_virt) {
+            let (parent_path, parent_idx) = unc(stack.last())?;
+            let parent_virt = parent_path.to_str().is_some_and(is_virt);
+            let (start_idx, origin) = if parent_virt {
                 (0, is_quoted.then_some(cwd))
             } else if is_next && let Some(i) = *parent_idx {
-                (i + 1, None)
+                if i < 0 {
+                    return Err(Uncacheable);
+                }
+                (i as usize + 1, None)
             } else {
-                if !is_next && is_quoted && !fs::canonicalize(parent_path).is_ok_and(|c| deps_canon.contains(&c)) {
-                    return None;
+                if !is_next && is_quoted && !deps_canon.contains(&canon(parent_path)?) {
+                    return Err(Uncacheable);
                 }
                 (0, is_quoted.then(|| parent_path.parent()).flatten())
             };
+            let includer = (!parent_virt).then_some(parent_path.as_path());
             let (resolved, root_idx) =
-                search.resolve_from(&roots, start_idx, origin, is_quoted, Path::new(raw_name)).ok().flatten()?;
+                unc(search.resolve_from(&roots, start_idx, origin, includer, is_quoted, Path::new(raw_name))?)?;
             let eff_root = root_idx.or(*parent_idx);
             let norm = record_seen(resolved, eff_root)?;
             pending_root = Some((norm, eff_root));
         } else if directive.starts_with("include") || directive.starts_with("import") {
-            return None;
+            return Err(Uncacheable);
         }
     }
     if stack.len() != 1 {
-        return None;
+        return Err(Uncacheable);
     }
-    Some(TraceState { search, roots, seen, probed: BTreeSet::new(), dependencies, header_roots })
+    Ok(TraceState { search, roots, seen, probed: BTreeSet::new(), dependencies, header_roots })
 }
 
 #[cfg(test)]
@@ -465,7 +502,7 @@ mod tests {
         }
         let input = Path::new("input.c");
         let run = |txt: &[u8], d: &[u8], sdk: Option<&str>| {
-            trace(&cwd, input, &deps, txt, d, sdk, None, &[]).and_then(|s| s.finish().ok())
+            trace(&cwd, input, &deps, txt, d, sdk, None, &[]).ok().and_then(|s| s.finish().ok())
         };
         let search = run(trace_text.as_bytes(), dirs, None).unwrap();
         assert_eq!(
@@ -520,6 +557,7 @@ mod tests {
         );
         let deps = vec!["input.cc".to_string(), "gen/stamp.h".to_string(), "r1/stdint.h".to_string(), "r3/stdint.h".to_string()];
         let search = trace(&cwd, Path::new("input.cc"), &deps, trace_text.as_bytes(), dirs, None, None, &[])
+            .ok()
             .and_then(|s| s.finish().ok())
             .expect("include_next + forced -include should trace cleanly");
         assert!(search.absent.contains(&cwd.join("r2/stdint.h")));
@@ -574,6 +612,7 @@ mod tests {
             concat!("# 1 \"input.cc\"\n", "#include <ios> /* clang -E -dI */\n", "# 1 \"r2/ios\" 1\n", "# 2 \"input.cc\" 2\n",);
         let deps = vec!["input.cc".to_string(), "r2/ios".to_string()];
         let mut search = trace(&cwd, Path::new("input.cc"), &deps, trace_text.as_bytes(), dirs, None, None, &[])
+            .ok()
             .and_then(|s| s.finish().ok())
             .expect("directory matching header name in r1 should continue to r2/ios");
         assert!(search.unchanged());
@@ -606,6 +645,7 @@ mod tests {
         );
         let deps = vec!["sub/input.cc".to_string(), "dir2/shared/cfg.h".to_string()];
         let search = trace(&cwd, Path::new("sub/input.cc"), &deps, trace_text.as_bytes(), dirs, None, None, &[])
+            .ok()
             .and_then(|s| s.finish().ok())
             .expect("relative ../ include should resolve across non-framework roots");
         assert!(search.unchanged());
@@ -650,6 +690,89 @@ mod tests {
         let ambig = IncludeProbe { is_next: true, is_quoted: false, name: "opt.h".into() };
         assert_eq!(st.record_probe(&cwd.join("inc/sub/h.h"), &ambig), Err(TraceErr::Uncacheable));
         assert!(st.finish().is_ok());
+        fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[test]
+    fn subframework_probes_and_nested_system_framework_and_retryable_io() {
+        assert!(!supported(&["-DT=__TIME__".into()]));
+        assert!(!supported(&["-D".into(), "T=__TIME__".into()]));
+        assert!(supported(&["-D__TIME__=".into()]));
+
+        let cwd = std::env::temp_dir().join(format!("layr-cc-subfw-{}", rand::random::<u64>()));
+        fs::create_dir_all(cwd.join("fw/Foo.framework/Headers")).unwrap();
+        fs::write(cwd.join("main.c"), []).unwrap();
+        let foo_h = cwd.join("fw/Foo.framework/Headers/Foo.h");
+        fs::write(&foo_h, []).unwrap();
+        let dirs = b"#include \"...\" search starts here:\n#include <...> search starts here:\n fw (framework directory)\nEnd of search list.\n";
+        let trace_text = concat!(
+            "# 1 \"main.c\"\n",
+            "#include <Foo/Foo.h> /* clang -E -dI */\n",
+            "# 1 \"fw/Foo.framework/Headers/Foo.h\" 1\n",
+            "# 2 \"main.c\" 2\n",
+        );
+        let deps = vec!["main.c".to_string(), "fw/Foo.framework/Headers/Foo.h".to_string()];
+        let probe = IncludeProbe { is_next: false, is_quoted: false, name: "Bar/opt.h".into() };
+
+        // Absent Foo.framework/Frameworks invalidates once subframework header is created.
+        let mut st = trace(&cwd, Path::new("main.c"), &deps, trace_text.as_bytes(), dirs, None, None, &[]).unwrap();
+        st.record_probe(&foo_h, &probe).unwrap();
+        let search = st.finish().unwrap();
+        assert!(search.unchanged());
+        fs::create_dir_all(cwd.join("fw/Foo.framework/Frameworks/Bar.framework/Headers")).unwrap();
+        assert!(!search.unchanged(), "creating Foo.framework/Frameworks must invalidate absent probe");
+
+        // Existing Frameworks dir without Bar.framework invalidates when Bar.framework is created.
+        fs::write(cwd.join("fw/Foo.framework/Frameworks/Bar.framework/Headers/opt.h"), []).unwrap();
+        let mut st2 = trace(&cwd, Path::new("main.c"), &deps, trace_text.as_bytes(), dirs, None, None, &[]).unwrap();
+        st2.record_probe(&foo_h, &probe).unwrap();
+        let s2 = st2.finish().unwrap();
+        assert!(s2.unchanged());
+
+        // .system_framework inside enclosing or subframework fails closed as Uncacheable.
+        fs::write(cwd.join("fw/Foo.framework/Frameworks/Bar.framework/.system_framework"), []).unwrap();
+        let mut st3 = trace(&cwd, Path::new("main.c"), &deps, trace_text.as_bytes(), dirs, None, None, &[]).unwrap();
+        assert_eq!(st3.record_probe(&foo_h, &probe), Err(TraceErr::Uncacheable));
+
+        // Nested A.framework/Frameworks/B.framework/Headers/B.h sees sibling C.framework.
+        fs::remove_file(cwd.join("fw/Foo.framework/Frameworks/Bar.framework/.system_framework")).unwrap();
+        fs::create_dir_all(cwd.join("fw/A.framework/Headers")).unwrap();
+        fs::create_dir_all(cwd.join("fw/A.framework/Frameworks/B.framework/Headers")).unwrap();
+        fs::create_dir_all(cwd.join("fw/A.framework/Frameworks/C.framework/Headers")).unwrap();
+        let a_h = cwd.join("fw/A.framework/Headers/A.h");
+        let b_h = cwd.join("fw/A.framework/Frameworks/B.framework/Headers/B.h");
+        let c_opt = cwd.join("fw/A.framework/Frameworks/C.framework/Headers/opt.h");
+        fs::write(&a_h, []).unwrap();
+        fs::write(&b_h, []).unwrap();
+        fs::write(&c_opt, []).unwrap();
+        let n_trace = concat!(
+            "# 1 \"main.c\"\n",
+            "#include <A/A.h> /* clang -E -dI */\n",
+            "# 1 \"fw/A.framework/Headers/A.h\" 1\n",
+            "#include <B/B.h> /* clang -E -dI */\n",
+            "# 1 \"fw/A.framework/Frameworks/B.framework/Headers/B.h\" 1\n",
+            "#include <C/opt.h> /* clang -E -dI */\n",
+            "# 1 \"fw/A.framework/Frameworks/C.framework/Headers/opt.h\" 1\n",
+            "# 2 \"fw/A.framework/Frameworks/B.framework/Headers/B.h\" 2\n",
+            "# 2 \"fw/A.framework/Headers/A.h\" 2\n",
+            "# 2 \"main.c\" 2\n",
+        );
+        let n_deps = vec![
+            "main.c".into(),
+            "fw/A.framework/Headers/A.h".into(),
+            "fw/A.framework/Frameworks/B.framework/Headers/B.h".into(),
+            "fw/A.framework/Frameworks/C.framework/Headers/opt.h".into(),
+        ];
+        let n_st = trace(&cwd, Path::new("main.c"), &n_deps, n_trace.as_bytes(), dirs, None, None, &[]).unwrap();
+        assert!(n_st.finish().unwrap().unchanged());
+
+        // P2-12: transient IO error inside trace returns Retryable, not Uncacheable.
+        let missing_deps = vec!["main.c".to_string(), "does/not/exist.h".to_string()];
+        assert_eq!(
+            trace(&cwd, Path::new("main.c"), &missing_deps, b"# 1 \"main.c\"\n", dirs, None, None, &[]).err(),
+            Some(TraceErr::Retryable)
+        );
+
         fs::remove_dir_all(cwd).unwrap();
     }
 }

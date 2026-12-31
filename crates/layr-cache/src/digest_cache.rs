@@ -23,16 +23,22 @@ use std::sync::{OnceLock, RwLock};
 const MAX_DIGEST_CACHE_ENTRIES: usize = 65_536;
 
 /// Hash a file's contents using BLAKE3 with a process-local, racy-safe stat memo on trusted
-/// local filesystems. Always hashes directly on FUSE/FSKit, non-Unix, or within the 1s racy window.
-pub(crate) fn hash_file_blake3_cached(path: &Path) -> Result<String> {
+/// local filesystems, consulting optional persistent memo hooks on a memory miss.
+pub(crate) fn hash_file_blake3_with_memo(
+    path: &Path,
+    on_miss: impl FnOnce(&FileStatKey) -> Option<String>,
+    on_store: impl FnOnce(&FileStatKey, &str),
+) -> Result<String> {
     static CACHE: OnceLock<RwLock<HashMap<PathBuf, (FileStatKey, String)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
 
-    let now = now_unix();
     let mut file = File::open(path)?;
     let meta_before = file.metadata()?;
+    if !meta_before.is_file() {
+        anyhow::bail!("not a regular file: {}", path.display());
+    }
     let key_before = FileStatKey::of(&meta_before);
-    let safe_before = key_before.trusted(&file, now);
+    let safe_before = key_before.trusted(&file, now_unix());
 
     if safe_before
         && let Ok(guard) = cache.read()
@@ -41,19 +47,31 @@ pub(crate) fn hash_file_blake3_cached(path: &Path) -> Result<String> {
     {
         return Ok(cached_hex.clone());
     }
-
-    let hex_digest = hash_open_file_blake3(&mut file)?;
-
-    if safe_before
-        && file.metadata().is_ok_and(|m| FileStatKey::of(&m) == key_before)
-        && let Ok(mut guard) = cache.write()
-    {
-        if guard.len() >= MAX_DIGEST_CACHE_ENTRIES {
-            guard.clear();
+    let remember = |hex: &str| {
+        if let Ok(mut guard) = cache.write() {
+            if guard.len() >= MAX_DIGEST_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(path.to_path_buf(), (key_before.clone(), hex.to_owned()));
         }
-        guard.insert(path.to_path_buf(), (key_before, hex_digest.clone()));
+    };
+    if safe_before && let Some(hex) = on_miss(&key_before) {
+        remember(&hex);
+        return Ok(hex);
     }
-    Ok(hex_digest)
+
+    let hex = hash_open_file_blake3(&mut file)?;
+    if safe_before && file.metadata().is_ok_and(|m| FileStatKey::of(&m) == key_before) {
+        remember(&hex);
+        on_store(&key_before, &hex);
+    }
+    Ok(hex)
+}
+
+/// Hash a file's contents using BLAKE3 with a process-local, racy-safe stat memo on trusted
+/// local filesystems. Always hashes directly on FUSE/FSKit, non-Unix, or within the 1s racy window.
+pub(crate) fn hash_file_blake3_cached(path: &Path) -> Result<String> {
+    hash_file_blake3_with_memo(path, |_| None, |_, _| {})
 }
 
 pub(crate) fn hash_file_blake3(path: &Path) -> Result<String> {
