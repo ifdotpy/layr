@@ -564,76 +564,12 @@ impl Repo {
         decode_git_algo(self.git_hash_algo.load(std::sync::atomic::Ordering::Acquire))
     }
 
-    pub fn git_objects_dir(&self) -> PathBuf {
-        self.pool.git_objects_dir_for(self.git_hash_algo())
+    pub(crate) fn set_cached_git_hash_algo(&self, algo: layr_objects::GitHashAlgo) {
+        self.git_hash_algo.store(encode_git_algo(algo), std::sync::atomic::Ordering::Release);
     }
 
-    /// Configure the project's canonical Git hash algorithm (`sha1` or `sha256`).
-    /// Allowed when the project already uses `algo`, or when no Git commits/refs exist yet.
-    pub fn configure_git_hash_algo(&self, algo: layr_objects::GitHashAlgo) -> Result<()> {
-        let current = self.git_hash_algo();
-        if current == algo {
-            let obj_dir = self.pool.git_objects_dir_for(algo);
-            if !obj_dir.is_dir() {
-                fs::create_dir_all(&obj_dir)?;
-            }
-            return Ok(());
-        }
-        let has_git_history: bool = self.db.read(|conn| {
-            let has_commit: bool = conn.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM commits c
-                    LEFT JOIN layers l ON l.name = c.layer
-                    WHERE c.layer = 'main' OR l.visibility IN ('public', 'git') OR c.on_base IS NOT NULL
-                )",
-                [],
-                |r| r.get(0),
-            )?;
-            if has_commit {
-                return Ok(true);
-            }
-            let has_ref: bool = conn.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM refs r
-                    LEFT JOIN layers l ON l.name = r.layer
-                    WHERE r.layer = 'main' OR l.visibility IN ('public', 'git')
-                )",
-                [],
-                |r| r.get(0),
-            )?;
-            Ok(has_ref)
-        })?;
-        if has_git_history {
-            bail!(
-                "cannot switch project '{}' from Git {current} to {algo}: repository already has Git commits or refs",
-                self.project
-            );
-        }
-        let common = self.common_git();
-        let cfg_path = common.join("config");
-        let raw = fs::read_to_string(&cfg_path).with_context(|| format!("read {}", cfg_path.display()))?;
-        let updated = git::set_git_config_object_format(&raw, algo);
-        layr_objects::fsutil::write_file_atomic(&cfg_path, updated.as_bytes(), "git-config", None, false)?;
-        let obj_dir = self.pool.git_objects_dir_for(algo);
-        fs::create_dir_all(&obj_dir)?;
-        git::write_alternates_atomic(&common.join("objects/info/alternates"), &format!("{}\n", obj_dir.display()))?;
-        // Remove any empty worktree index written under the previous hash algorithm so Git/Layr
-        // rebuilds it cleanly with the new checksum size.
-        if let Ok(entries) = fs::read_dir(common.join("worktrees")) {
-            for wt in entries.flatten() {
-                let wt_dir = wt.path();
-                let _ = fs::remove_file(wt_dir.join("index"));
-                if let Ok(files) = fs::read_dir(&wt_dir) {
-                    for f in files.flatten() {
-                        if f.file_name().to_str().is_some_and(|n| n.starts_with("sharedindex.")) {
-                            let _ = fs::remove_file(f.path());
-                        }
-                    }
-                }
-            }
-        }
-        self.git_hash_algo.store(encode_git_algo(algo), std::sync::atomic::Ordering::Release);
-        Ok(())
+    pub fn git_objects_dir(&self) -> PathBuf {
+        self.pool.git_objects_dir_for(self.git_hash_algo())
     }
 
     pub fn list_projects(home: impl AsRef<Path>) -> Result<Vec<String>> {
@@ -1204,10 +1140,23 @@ impl Repo {
     }
 
     fn insert_commit_row(&self, rec: &CommitRecord, msg_blob: &[u8], raw_git: Option<&[u8]>) -> Result<()> {
-        self.db.write(|tx| Self::insert_commit_row_tx(tx, rec, msg_blob, raw_git))
+        self.db.write(|tx| self.insert_commit_row_tx(tx, rec, msg_blob, raw_git))
     }
 
-    fn insert_commit_row_tx(tx: &Transaction<'_>, rec: &CommitRecord, msg_blob: &[u8], raw_git: Option<&[u8]>) -> Result<()> {
+    fn insert_commit_row_tx(
+        &self,
+        tx: &Transaction<'_>,
+        rec: &CommitRecord,
+        msg_blob: &[u8],
+        raw_git: Option<&[u8]>,
+    ) -> Result<()> {
+        if raw_git.is_some() || Self::is_git_layer_tx(tx, &rec.layer)? {
+            let oid = GitOid::from_hex(&rec.oid)?;
+            self.ensure_git_hash_algo_tx(tx, oid.algo(), false)?;
+        }
+        if let Some(base) = rec.on_base {
+            self.ensure_git_hash_algo_tx(tx, base.algo(), false)?;
+        }
         let parents_json = serde_json::to_string(&rec.parents)?;
         let on_base = rec.on_base.map(|g| g.to_hex());
         tx.execute(
@@ -1446,6 +1395,9 @@ impl Repo {
     fn set_ref_db(&self, layer: &str, name: &str, target_oid: &str, immutable: bool) -> Result<()> {
         let now = now_unix();
         self.write_op("ref_set", &format!("set {layer}:{name} -> {}", short_oid(target_oid)), |tx| {
+            if Self::is_git_layer_tx(tx, layer)? {
+                self.ensure_git_hash_algo_tx(tx, GitOid::from_hex(target_oid)?.algo(), false)?;
+            }
             Self::mutable_ref_target(tx, layer, name)?;
             Self::upsert_ref_tx(tx, layer, name, target_oid, immutable, now)
         })?;
@@ -3520,7 +3472,7 @@ impl Repo {
         self.write_op("commit", &format!("commit on {line_name}: {summary_msg}"), |tx| {
             for (index, raw, conflicts) in git_rows {
                 let rec = &created[index];
-                Self::insert_commit_row_tx(tx, rec, rec.message.as_bytes(), Some(&raw))?;
+                self.insert_commit_row_tx(tx, rec, rec.message.as_bytes(), Some(&raw))?;
                 Self::set_commit_conflict_paths_tx(tx, &rec.oid, &conflicts)?;
             }
             let changed = tx.execute(
@@ -5875,6 +5827,7 @@ impl Repo {
 
     fn record_git_ref(&self, layer: &str, name: &str, oid: &str, ff_only: bool) -> Result<()> {
         self.db.write(|tx| {
+            self.ensure_git_hash_algo_tx(tx, GitOid::from_hex(oid)?.algo(), false)?;
             let current = Self::mutable_ref_target(tx, layer, name)?;
             if let Some(ref old) = current
                 && (old == oid || (ff_only && !Self::is_ancestor_conn(tx, old, oid)?))
@@ -6307,6 +6260,7 @@ impl Repo {
             return Ok(0);
         }
         self.db.write(|tx| {
+            self.ensure_git_hash_algo_tx(tx, expected_algo, false)?;
             let mut stmt = tx.prepare(
                 "INSERT INTO commits(oid, layer, change_id, parents_json, tree_id, on_base, author, message_blob, has_conflicts, conflict_paths_json, timestamp, raw_git)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)

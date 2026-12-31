@@ -948,17 +948,14 @@ pub(crate) fn apply_project_meta_opts(
         }
     }
 
-    if let Some(algo) = crate::remote::infer_and_validate_git_algo(
+    let incoming_algo = crate::remote::infer_and_validate_git_algo(
         req.git_hash_algo.as_deref(),
         &layer_vis,
         &req.commits,
         &req.refs,
         req.expected_main_oid.as_deref(),
     )
-    .map_err(HttpError::bad_request)?
-    {
-        repo.configure_git_hash_algo(algo).map_err(|e| HttpError::bad_request(e.to_string()))?;
-    }
+    .map_err(HttpError::bad_request)?;
 
     let mut incoming_commits: BTreeMap<String, (&WireCommitRecord, Vec<u8>, Option<Vec<u8>>)> = BTreeMap::new();
     for c in &req.commits {
@@ -1017,6 +1014,9 @@ pub(crate) fn apply_project_meta_opts(
                     cur_main.as_deref().unwrap_or("<missing>")
                 );
             }
+        }
+        if let Some(algo) = incoming_algo {
+            repo.ensure_git_hash_algo_tx(tx, algo, true)?;
         }
 
         // Layers (shared trust-boundary merge: immutable visibility, preserve local remote_url & paths,
@@ -1171,6 +1171,7 @@ pub(crate) fn apply_project_meta_opts(
             HttpError::forbidden(msg)
         } else if msg.contains("invalid Git ref name")
             || msg.contains("refusing ")
+            || msg.contains("cannot switch project")
             || msg.contains("encrypted layer")
             || msg.contains("missing git object")
         {
