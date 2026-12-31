@@ -544,6 +544,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                 let reason = opt_str(&a.reason);
                 let repo = req_ctx.open_repo()?;
                 refuse_close_if_cwd_inside(&repo, std::env::current_dir().ok().as_deref(), &a.name)?;
+                refuse_close_if_cwd_inside(&repo, Some(&req_ctx.cwd), &a.name)?;
                 let (_, warning) = discard(&repo, &a.name, reason, || close_line_checked(&req_ctx, &repo, &a.name, a.force))?;
                 let note_warning = warning.map(|e| format!("line closed, but failed to record reason note: {e}"));
                 to_json(json!({ "closed": a.name, "force": a.force, "reason": reason, "warning": note_warning }))

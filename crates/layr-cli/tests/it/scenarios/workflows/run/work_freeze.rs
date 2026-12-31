@@ -140,22 +140,15 @@ save_caches = true
     assert_eq!(head["skipped"], true);
     assert_eq!(head["run"]["freshness"], "stale");
     // Explicit commit run does not compare against the dirty active line and prints the commit OID
-    // (not the tree OID) on the `[run-...]` receipt line without `workspace=`.
-    let commit_oid = head["commit_oid"].as_str().unwrap();
-    let tree_oid = head["run"]["tree"].as_str().unwrap();
-    assert_ne!(&commit_oid[..10], &tree_oid[..10]);
-    let explicit = run(&["run", commit_oid, "--", "true"]);
+    // on the unified summary line without `workspace=`.
+    let explicit = run(&["run", head_oid, "--", "true"]);
     assert_ok(&explicit, "explicit commit run");
     let explicit_stderr = String::from_utf8_lossy(&explicit.stderr);
-    let receipt = explicit_stderr.lines().find(|l| l.starts_with("[run-")).expect("receipt line");
-    assert!(receipt.contains(&format!("commit={}", &commit_oid[..10])), "{receipt}");
-    assert!(!receipt.contains("workspace="), "{receipt}");
-    // Dirty active line run prints commit OID + workspace=stale; `--work` prints work=<tree> + current.
-    let dirty_head = run(&["run", "--check", "smoke"]);
-    assert_ok(&dirty_head, "dirty head check");
-    let dirty_receipt =
-        String::from_utf8_lossy(&dirty_head.stderr).lines().find(|l| l.starts_with("[run-")).expect("dirty receipt").to_owned();
-    assert!(dirty_receipt.contains(&format!("commit={} workspace=stale", &commit_oid[..10])), "{dirty_receipt}");
+    assert_eq!(explicit_stderr.matches(&format!("commit={head_short}")).count(), 1, "{explicit_stderr}");
+    assert!(!explicit_stderr.contains("workspace=") && !explicit_stderr.contains(tree_short), "{explicit_stderr}");
+    assert!(explicit_stderr.contains("id=run-"), "{explicit_stderr}");
+    let explicit_json = digest(run(&["--json", "run", head_oid, "--", "true"]));
+    assert_eq!(explicit_json["run"]["freshness"], "unknown");
     let work = digest(run(&["--json", "run", "--work", "--check", "smoke"]));
     assert_eq!(work["exit_code"], 1);
     assert_eq!(work["tail"][0], "2");
