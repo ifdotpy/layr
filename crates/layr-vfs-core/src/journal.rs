@@ -9,11 +9,14 @@
 //! - Atomic `temp + sync_data + rename` compaction.
 
 use crate::types::{VfsError, VfsResult as Result};
+use layr_objects::fsutil::opt_io;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const JOURNAL_MAGIC: &[u8; 8] = b"LYRJ0002";
+/// Upper bound for a single `JournalOp` frame payload (only holds 1-2 paths + metadata).
+const MAX_FRAME_LEN: usize = 1024 * 1024;
 
 /// Journal operation tags.
 const TAG_WRITE: u8 = 1;
@@ -146,21 +149,31 @@ pub struct MetadataJournal {
 impl MetadataJournal {
     /// Open or create `path`, replay all valid CRC32-verified frames, and position
     /// the write handle at the exact end of the last valid frame.
+    ///
+    /// Only a crash-truncated tail (incomplete initial header prefix or incomplete trailing frame)
+    /// is truncated. A corrupt header or corrupt frame preserves a backup copy alongside `path`
+    /// without modifying `path` and returns an error.
     pub fn open_and_replay(path: impl AsRef<Path>) -> Result<(Self, Vec<JournalOp>)> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
 
-        let raw = match fs::read(&path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
-            read => read?,
-        };
-        // An empty file or a corrupt header resets cleanly rather than panicking.
-        let (ops, mut offset) = raw.strip_prefix(JOURNAL_MAGIC).map_or((Vec::new(), 0), |body| {
-            let (ops, valid) = decode_frames(body);
+        let raw = opt_io(fs::read(&path))?.unwrap_or_default();
+        let (ops, mut offset) = if raw.is_empty() {
+            (Vec::new(), 0)
+        } else if let Some(body) = raw.strip_prefix(JOURNAL_MAGIC) {
+            let (ops, valid, stop) = decode_frames(body);
+            if let FrameStop::Corrupt(reason) = stop {
+                return Err(preserve_corrupt_journal(&path, &raw, reason));
+            }
             (ops, (JOURNAL_MAGIC.len() + valid) as u64)
-        });
+        } else if raw.len() < JOURNAL_MAGIC.len() && JOURNAL_MAGIC.starts_with(&raw) {
+            // Crash during the initial header write before any frames existed.
+            (Vec::new(), 0)
+        } else {
+            return Err(preserve_corrupt_journal(&path, &raw, "corrupt journal header"));
+        };
 
         let mut file = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path)?;
 
@@ -204,8 +217,8 @@ impl MetadataJournal {
         let Some(body) = raw.strip_prefix(JOURNAL_MAGIC) else {
             return Err(VfsError::Io(format!("corrupt journal header in {}", path.display())));
         };
-        let (ops, valid) = decode_frames(body);
-        if valid != body.len() {
+        let (ops, valid, stop) = decode_frames(body);
+        if stop != FrameStop::Eof || valid != body.len() {
             return Err(VfsError::Io(format!("incomplete journal in {}", path.display())));
         }
         Ok(ops)
@@ -225,13 +238,7 @@ impl MetadataJournal {
             )));
         }
         self.scratch.clear();
-        self.scratch.resize(8, 0);
-        encode_op_into(op, &mut self.scratch);
-        let payload = &self.scratch[8..];
-        let len = payload.len() as u32;
-        let crc = crc32fast::hash(payload);
-        self.scratch[0..4].copy_from_slice(&len.to_le_bytes());
-        self.scratch[4..8].copy_from_slice(&crc.to_le_bytes());
+        encode_frame(op, &mut self.scratch);
         if let Err(e) = self.file.write_all(&self.scratch) {
             // A frame can be written in part (`EFBIG`, `ENOSPC`): cut it off, so later frames replay.
             self.torn = self.file.set_len(self.offset).and_then(|()| self.file.seek(SeekFrom::Start(self.offset))).is_err();
@@ -263,10 +270,12 @@ impl MetadataJournal {
 
         let mut total_bytes = JOURNAL_MAGIC.len() as u64;
         let mut tmp = OpenOptions::new().create_new(true).read(true).write(true).open(&tmp_path)?;
+        let mut frame = Vec::with_capacity(256);
         let res = (|| -> Result<()> {
             tmp.write_all(JOURNAL_MAGIC)?;
             for op in ops {
-                let frame = wrap_frame(&encode_op(op));
+                frame.clear();
+                encode_frame(op, &mut frame);
                 tmp.write_all(&frame)?;
                 total_bytes = total_bytes.saturating_add(frame.len() as u64);
             }
@@ -290,37 +299,67 @@ impl MetadataJournal {
     }
 }
 
-fn wrap_frame(payload: &[u8]) -> Vec<u8> {
-    let crc = crc32fast::hash(payload);
-    let len = payload.len() as u32;
-    let mut out = Vec::with_capacity(8 + payload.len());
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(payload);
-    out
+fn encode_frame(op: &JournalOp, buf: &mut Vec<u8>) {
+    buf.resize(8, 0);
+    encode_op_into(op, buf);
+    let (hdr, payload) = buf.split_at_mut(8);
+    hdr[..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    hdr[4..].copy_from_slice(&crc32fast::hash(payload).to_le_bytes());
 }
 
-/// Decode the valid frames at the start of `buf`, and the length of that prefix.
-fn decode_frames(buf: &[u8]) -> (Vec<JournalOp>, usize) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameStop {
+    Eof,
+    TruncatedTail,
+    Corrupt(&'static str),
+}
+
+fn preserve_corrupt_journal(path: &Path, raw: &[u8], reason: &str) -> VfsError {
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("journal.bin");
+    let backup = path.with_file_name(format!("{fname}.corrupt.{}.{}", std::process::id(), rand::random::<u32>()));
+    let note = match OpenOptions::new().create_new(true).write(true).open(&backup).and_then(|mut f| {
+        f.write_all(raw)?;
+        f.sync_data()
+    }) {
+        Ok(()) => format!("preserved copy at {}", backup.display()),
+        Err(e) => format!("failed to save backup copy at {}: {e}", backup.display()),
+    };
+    VfsError::Io(format!("corrupt journal {} ({reason}); {note}", path.display()))
+}
+
+/// Decode the valid frames at the start of `buf`, the byte length of that prefix,
+/// and why decoding stopped (clean EOF, crash-truncated tail, or corruption).
+fn decode_frames(buf: &[u8]) -> (Vec<JournalOp>, usize, FrameStop) {
     let mut ops = Vec::new();
     let mut rest = buf;
     let mut valid = 0;
-    while let Some(op) = decode_frame(&mut rest) {
+    while !rest.is_empty() {
+        if rest.len() < 8 {
+            return (ops, valid, FrameStop::TruncatedTail);
+        }
+        let len = u32::from_le_bytes(rest[0..4].try_into().unwrap()) as usize;
+        let expected_crc = u32::from_le_bytes(rest[4..8].try_into().unwrap());
+        let Some(frame_len) = (1..=MAX_FRAME_LEN).contains(&len).then(|| 8usize.checked_add(len)).flatten() else {
+            return (ops, valid, FrameStop::Corrupt("invalid frame length"));
+        };
+        if frame_len > rest.len() {
+            if rest.len() > 8 && !(TAG_WRITE..=TAG_DEMOTE).contains(&rest[8]) {
+                return (ops, valid, FrameStop::Corrupt("invalid frame tag"));
+            }
+            return (ops, valid, FrameStop::TruncatedTail);
+        }
+        let payload = &rest[8..frame_len];
+        if crc32fast::hash(payload) != expected_crc {
+            return (ops, valid, FrameStop::Corrupt("frame checksum mismatch"));
+        }
+        let Some(op) = decode_op(payload) else {
+            return (ops, valid, FrameStop::Corrupt("invalid frame payload"));
+        };
         ops.push(op);
+        rest = &rest[frame_len..];
         valid = buf.len() - rest.len();
     }
-    (ops, valid)
-}
-
-/// The next frame, or `None` at the end, on a torn crash frame, a checksum mismatch or an unknown record.
-fn decode_frame(c: &mut &[u8]) -> Option<JournalOp> {
-    let len = u32::decode_from(c)?;
-    let expected_crc = u32::decode_from(c)?;
-    let payload = c.split_off(..len as usize)?;
-    if crc32fast::hash(payload) != expected_crc {
-        return None;
-    }
-    decode_op(payload)
+    (ops, valid, FrameStop::Eof)
 }
 
 trait JournalField: Sized {
@@ -376,6 +415,7 @@ macro_rules! journal_op_codec {
             }
         }
 
+        #[cfg(test)]
         fn encode_op(op: &JournalOp) -> Vec<u8> {
             let mut out = Vec::with_capacity(64);
             encode_op_into(op, &mut out);
@@ -520,5 +560,91 @@ mod tests {
         let removed = |mtime_ns| Some(JournalOp::RemoveManagedLink { path: "l".into(), mtime_ns, whiteout: false });
         assert_eq!(decode_op(&full[..full.len() - 1]), removed(9));
         assert_eq!(decode_op(&full[..full.len() - 9]), removed(0));
+    }
+
+    #[test]
+    fn corrupt_header_and_mid_file_frame_preserve_backup_and_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("layr-journal-corrupt-{}-{}", std::process::id(), rand::random::<u32>()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let count_backups = |prefix: &str| -> Vec<PathBuf> {
+            fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(prefix)))
+                .collect()
+        };
+
+        // 1. Corrupt header (short and full-length) must NOT zero the file and must save a backup copy.
+        for (name, bytes) in [("bad_short.bin", b"BAD".as_slice()), ("bad_hdr.bin", b"NOTMAGIC12345678".as_slice())] {
+            let p = dir.join(name);
+            fs::write(&p, bytes).unwrap();
+            let err = MetadataJournal::open_and_replay(&p).unwrap_err();
+            assert!(err.to_string().contains("corrupt journal header"), "{err}");
+            assert_eq!(fs::read(&p).unwrap(), bytes, "original file must remain untouched");
+            let backups = count_backups(&format!("{name}.corrupt."));
+            assert_eq!(backups.len(), 1);
+            assert_eq!(fs::read(&backups[0]).unwrap(), bytes);
+        }
+
+        // 2. Truncated prefix of the initial magic header IS a torn tail and recovers cleanly.
+        let torn_hdr = dir.join("torn_hdr.bin");
+        fs::write(&torn_hdr, &JOURNAL_MAGIC[..4]).unwrap();
+        let (_j, ops) = MetadataJournal::open_and_replay(&torn_hdr).unwrap();
+        assert!(ops.is_empty());
+        assert_eq!(fs::read(&torn_hdr).unwrap(), JOURNAL_MAGIC);
+
+        // 3. Corrupt frame in the middle (followed by intact frames) must fail closed and keep a backup.
+        let mid = dir.join("mid.bin");
+        let ops_in = vec![
+            JournalOp::Demote { path: "first".into() },
+            JournalOp::Demote { path: "second".into() },
+            JournalOp::Demote { path: "third".into() },
+        ];
+        {
+            let (mut j, _) = MetadataJournal::open_and_replay(&mid).unwrap();
+            for op in &ops_in {
+                j.append(op).unwrap();
+            }
+        }
+        let mut raw_mid = fs::read(&mid).unwrap();
+        let frame0_end = JOURNAL_MAGIC.len() + 8 + encode_op(&ops_in[0]).len();
+        // Flip a byte in frame 1's payload; frame 2 after it is intact.
+        raw_mid[frame0_end + 8] ^= 0xFF;
+        fs::write(&mid, &raw_mid).unwrap();
+        let err = MetadataJournal::open_and_replay(&mid).unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"), "{err}");
+        assert_eq!(fs::read(&mid).unwrap(), raw_mid, "mid-file corruption must not truncate valid trailing frames");
+        let backups = count_backups("mid.bin.corrupt.");
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(&backups[0]).unwrap(), raw_mid);
+
+        // 4. Complete-length corrupt frame at EOF must also fail closed and keep a backup.
+        let mut raw_end = fs::read(&mid).unwrap();
+        raw_end[frame0_end + 8] ^= 0xFF; // restore frame 1
+        let last = raw_end.len() - 1;
+        raw_end[last] ^= 0x01; // corrupt final byte of frame 2
+        let end_bad = dir.join("end_bad.bin");
+        fs::write(&end_bad, &raw_end).unwrap();
+        let err = MetadataJournal::open_and_replay(&end_bad).unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"), "{err}");
+        assert_eq!(fs::read(&end_bad).unwrap(), raw_end);
+        assert_eq!(count_backups("end_bad.bin.corrupt.").len(), 1);
+
+        // 5. Partial frame at EOF (torn payload of a real frame) truncates cleanly.
+        let torn_tail = dir.join("torn_tail.bin");
+        let frame1_end = frame0_end + 8 + encode_op(&ops_in[1]).len();
+        let valid_all = {
+            let mut b = fs::read(&mid).unwrap();
+            b[frame0_end + 8] ^= 0xFF;
+            b
+        };
+        fs::write(&torn_tail, &valid_all[..frame1_end + 10]).unwrap();
+        let (_j, recovered) = MetadataJournal::open_and_replay(&torn_tail).unwrap();
+        assert_eq!(recovered, ops_in[..2]);
+        assert!(count_backups("torn_tail.bin.corrupt.").is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

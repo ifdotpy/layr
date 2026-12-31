@@ -1,7 +1,7 @@
 use anyhow::{Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use chacha20poly1305::{
-    ChaCha20Poly1305,
+    ChaCha20Poly1305, XChaCha20Poly1305,
     aead::{Aead, KeyInit, Payload},
 };
 use rand::{TryRng, rngs::SysRng};
@@ -31,14 +31,26 @@ fn random_bytes<const N: usize>() -> [u8; N] {
     bytes
 }
 
-/// ChaCha20-Poly1305 encryption of `msg` bound to `aad`, under a fresh random nonce.
+const ENVELOPE_V1: &[u8; 5] = b"LYRE1";
+const ENVELOPE_V2: &[u8; 5] = b"LYRE2";
+const AEAD_TAG_LEN: usize = 16;
+
+/// True iff `bytes` carries a structurally valid Layr AEAD envelope header (`LYRE2` XChaCha20-Poly1305
+/// or legacy `LYRE1` ChaCha20-Poly1305) with enough bytes for its nonce and 16-byte Poly1305 tag.
+pub fn is_encrypted_envelope(bytes: &[u8]) -> bool {
+    bytes.strip_prefix(ENVELOPE_V2).is_some_and(|r| r.len() >= 24 + AEAD_TAG_LEN)
+        || bytes.strip_prefix(ENVELOPE_V1).is_some_and(|r| r.len() >= 12 + AEAD_TAG_LEN)
+}
+
+/// ChaCha20-Poly1305 encryption of `msg` bound to `aad`, under a fresh random 12-byte nonce
+/// (used with single-use ephemeral X25519 KEKs in [`wrap_layer_key`]).
 fn seal(key: &[u8; 32], aad: &str, msg: &[u8]) -> Option<([u8; 12], Vec<u8>)> {
     let nonce = random_bytes();
     let ct = ChaCha20Poly1305::new(key.into()).encrypt((&nonce).into(), Payload { msg, aad: aad.as_bytes() }).ok()?;
     Some((nonce, ct))
 }
 
-/// Reverse [`seal`]. `None` for a wrong key, nonce or `aad`, or for tampered data.
+/// Reverse [`seal`] (also used to decrypt legacy `LYRE1` envelopes).
 fn unseal(key: &[u8; 32], nonce: &[u8; 12], aad: &str, msg: &[u8]) -> Option<Vec<u8>> {
     ChaCha20Poly1305::new(key.into()).decrypt(nonce.into(), Payload { msg, aad: aad.as_bytes() }).ok()
 }
@@ -66,25 +78,34 @@ impl LayerKey {
         Ok(Self(decode_b64_array(s.trim(), "layer key")?))
     }
 
-    /// AEAD encrypt plaintext bound to `(layer_name, object_kind)` via AAD.
-    /// Output format: `b"LYRE1" (5) || nonce (12) || ciphertext_with_tag`.
+    /// AEAD encrypt plaintext with XChaCha20-Poly1305 bound to `(layer_name, object_kind)` via AAD.
+    /// Output format: `b"LYRE2" (5) || nonce (24) || ciphertext_with_tag`.
     pub fn encrypt(&self, layer_name: &str, object_kind: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
-        let (nonce_bytes, ct) = seal(&self.0, &format!("layr:v2:{layer_name}:{object_kind}"), plaintext)
-            .ok_or_else(|| anyhow!("AEAD encryption failed"))?;
-        let mut out = Vec::with_capacity(5 + 12 + ct.len());
-        out.extend_from_slice(b"LYRE1");
-        out.extend_from_slice(&nonce_bytes);
+        let nonce: [u8; 24] = random_bytes();
+        let aad = format!("layr:v2:{layer_name}:{object_kind}");
+        let ct = XChaCha20Poly1305::new((&self.0).into())
+            .encrypt((&nonce).into(), Payload { msg: plaintext, aad: aad.as_bytes() })
+            .map_err(|_| anyhow!("AEAD encryption failed"))?;
+        let mut out = Vec::with_capacity(ENVELOPE_V2.len() + 24 + ct.len());
+        out.extend_from_slice(ENVELOPE_V2);
+        out.extend_from_slice(&nonce);
         out.extend_from_slice(&ct);
         Ok(out)
     }
 
     /// AEAD decrypt verifying `(layer_name, object_kind)` AAD binding.
+    /// Supports current `LYRE2` (XChaCha20-Poly1305, 24-byte nonce) and legacy `LYRE1`
+    /// (ChaCha20-Poly1305, 12-byte nonce) envelopes.
     pub fn decrypt(&self, layer_name: &str, object_kind: &str, envelope: &[u8]) -> Result<Vec<u8>> {
-        let Some((nonce_arr, ct)) = envelope.strip_prefix(b"LYRE1").and_then(|rest| rest.split_first_chunk::<12>()) else {
+        let aad = format!("layr:v2:{layer_name}:{object_kind}");
+        let plain = if let Some((nonce, ct)) = envelope.strip_prefix(ENVELOPE_V2).and_then(|r| r.split_first_chunk::<24>()) {
+            XChaCha20Poly1305::new((&self.0).into()).decrypt(nonce.into(), Payload { msg: ct, aad: aad.as_bytes() }).ok()
+        } else if let Some((nonce, ct)) = envelope.strip_prefix(ENVELOPE_V1).and_then(|r| r.split_first_chunk::<12>()) {
+            unseal(&self.0, nonce, &aad, ct)
+        } else {
             bail!("invalid encrypted layer object header");
         };
-        unseal(&self.0, nonce_arr, &format!("layr:v2:{layer_name}:{object_kind}"), ct)
-            .ok_or_else(|| anyhow!("AEAD decryption failed for layer '{layer_name}' (wrong key or tampered data)"))
+        plain.ok_or_else(|| anyhow!("AEAD decryption failed for layer '{layer_name}' (wrong key or tampered data)"))
     }
 }
 
@@ -202,14 +223,33 @@ mod tests {
         assert_eq!(dbg, format!("LayerKey(id={kid})"));
         assert!(!dbg.contains(&b64));
 
-        // Decrypt handles empty plaintext and rejects malformed/truncated headers cleanly.
+        // Decrypt handles empty plaintext (LYRE2 XChaCha20-Poly1305) and rejects malformed/truncated headers cleanly.
         let enc_empty = key.encrypt("priv", "blob", b"").unwrap();
+        assert!(enc_empty.starts_with(b"LYRE2"));
+        assert_eq!(enc_empty.len(), 5 + 24 + 16);
+        assert!(is_encrypted_envelope(&enc_empty));
         assert_eq!(key.decrypt("priv", "blob", &enc_empty).unwrap(), b"");
+        assert!(key.decrypt("priv", "other", &enc_empty).is_err());
+        assert!(key.decrypt("priv", "blob", b"LYRE2short").is_err());
+        assert!(key.decrypt("priv", "blob", &[b"LYRE2".as_slice(), &[0u8; 24], &[0u8; 15]].concat()).is_err());
+        assert!(!is_encrypted_envelope(&[b"LYRE2".as_slice(), &[0u8; 24], &[0u8; 15]].concat()));
         assert!(key.decrypt("priv", "blob", b"LYRE1short").is_err());
         assert!(key.decrypt("priv", "blob", &[b"LYRE1".as_slice(), &[0u8; 12], &[0u8; 15]].concat()).is_err());
+        assert!(!is_encrypted_envelope(&[b"LYRE1".as_slice(), &[0u8; 12], &[0u8; 15]].concat()));
         let mut bad_magic = enc_empty.clone();
         bad_magic[0] = b'X';
+        assert!(!is_encrypted_envelope(&bad_magic));
         assert!(key.decrypt("priv", "blob", &bad_magic).is_err());
+
+        // Legacy LYRE1 (12-byte ChaCha20-Poly1305) envelopes remain decryptable for backward compatibility.
+        let legacy_nonce = [0x55u8; 12];
+        let legacy_ct = ChaCha20Poly1305::new((&key.0).into())
+            .encrypt((&legacy_nonce).into(), Payload { msg: b"legacy-secret", aad: b"layr:v2:priv:blob" })
+            .unwrap();
+        let legacy_env = [b"LYRE1".as_slice(), &legacy_nonce, &legacy_ct].concat();
+        assert!(is_encrypted_envelope(&legacy_env));
+        assert_eq!(key.decrypt("priv", "blob", &legacy_env).unwrap(), b"legacy-secret");
+        assert!(key.decrypt("priv", "commit", &legacy_env).is_err());
 
         // WrappedLayerKey: is_signed, canonical payload, and key_epoch wire omission/inclusion.
         let mut wk = WrappedLayerKey {

@@ -11,7 +11,7 @@ pub mod pack;
 pub mod pool;
 pub mod reflink;
 
-pub use crypto::{LayerKey, WrappedLayerKey, decode_b64_array, unwrap_layer_key, wrap_layer_key};
+pub use crypto::{LayerKey, WrappedLayerKey, decode_b64_array, is_encrypted_envelope, unwrap_layer_key, wrap_layer_key};
 pub use git_codec::{
     GitCommitData, GitObjKind, GitTreeEntry, decode_git_commit, decode_git_tag, decode_git_tree_with, decode_loose_git_with,
     encode_git_commit, encode_git_tree, encode_loose_git_with, find_git_tree_entry_with, git_digest, git_hash, git_hash_with,
