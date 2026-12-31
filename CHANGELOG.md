@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.24.0](https://github.com/ifdotpy/layr/compare/v2.23.7...v2.24.0) (2026-12-31)
+
+
+### Features
+
+* **git:** add Git SHA-256 (objectFormat=sha256) support ([#605](https://github.com/ifdotpy/layr/issues/605)) ([4896f07](https://github.com/ifdotpy/layr/commit/4896f0776ea857e061dee9b61a538ef6e128ecfb))
+* **node:** add EIO peer retries, erofs-ro mounts, peer-wait-secs, and native cache action modes ([#607](https://github.com/ifdotpy/layr/issues/607)) ([8e4aeeb](https://github.com/ifdotpy/layr/commit/8e4aeebf9aa8e4db3f2b2925e494130fa833e68c))
+
 ## [2.23.7](https://github.com/ifdotpy/layr/compare/v2.23.6...v2.23.7) (2026-12-31)
 
 
