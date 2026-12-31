@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.24.2](https://github.com/ifdotpy/layr/compare/v2.24.1...v2.24.2) (2026-12-31)
+
+
+### Bug Fixes
+
+* harden peer auth, node daemon, git remotes, pack GC, merges, and VFS rollback ([#612](https://github.com/ifdotpy/layr/issues/612)) ([61ff7c1](https://github.com/ifdotpy/layr/commit/61ff7c1272449191603391512b2d11c7d1cee43e))
+* harden VFS journal, GC discovery, Git URLs, XChaCha20-Poly1305, and CRLF merge ([#608](https://github.com/ifdotpy/layr/issues/608)) ([a012f48](https://github.com/ifdotpy/layr/commit/a012f482f265bab26ad4e9a325286e9819e44682))
+
 ## [2.24.1](https://github.com/ifdotpy/layr/compare/v2.24.0...v2.24.1) (2026-12-31)
 
 
