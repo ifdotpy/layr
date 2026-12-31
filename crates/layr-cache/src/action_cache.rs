@@ -623,13 +623,24 @@ impl PreparedCompileMiss {
     ) -> Self {
         let frameworks = clang::frameworks(&parsed.canonical_args);
         let isysroot = extract_isysroot(&parsed.canonical_args, &ctx.cwd);
-        let content_paths: Vec<PathBuf> = parsed.content_paths.iter().filter_map(|flag| {
-            file_flag(CONTENT_FLAGS, flag).map(|(_, raw)| resolve_under(&ctx.cwd, Path::new(raw)))
-        }).collect();
+        let content_paths: Vec<PathBuf> = parsed
+            .content_paths
+            .iter()
+            .filter_map(|flag| file_flag(CONTENT_FLAGS, flag).map(|(_, raw)| resolve_under(&ctx.cwd, Path::new(raw))))
+            .collect();
         let framework_trace = if eligible && frameworks {
             let sdk = ctx.env.get("SDKROOT").map(String::as_str);
-            clang::trace(&ctx.cwd, &parsed.input_file, &pp.dependencies, &pp.stdout, &pp.stderr, sdk, isysroot.as_deref(), &content_paths)
-                .map(Box::new)
+            clang::trace(
+                &ctx.cwd,
+                &parsed.input_file,
+                &pp.dependencies,
+                &pp.stdout,
+                &pp.stderr,
+                sdk,
+                isysroot.as_deref(),
+                &content_paths,
+            )
+            .map(Box::new)
         } else {
             None
         };
@@ -1380,7 +1391,12 @@ fn mark_direct_uncacheable(direct_key: &str, action_key: &str) -> DirectStoreOut
     DirectStoreOutcome::Uncacheable
 }
 
-fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedCompileMiss, cap: Option<u64>) -> Result<DirectStoreOutcome> {
+fn store_direct_manifest(
+    pool: &ObjectPool,
+    db: &ProjectDb,
+    prepared: &PreparedCompileMiss,
+    cap: Option<u64>,
+) -> Result<DirectStoreOutcome> {
     // Response-file compiles omit `dep_paths` even though they share keys with plain commands;
     // never memoize them as uncacheable so the plain invocation can still populate `dm:`.
     let Some(dep_paths) = &prepared.dep_paths else {
@@ -1425,7 +1441,8 @@ fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedC
             }
         } else if !is_framework
             && prepared.framework_search.is_none()
-            && record_non_framework_probe(&abs_input, probe, &search_dirs, &mut headers, &mut seen_headers, &mut shadow_set).is_none()
+            && record_non_framework_probe(&abs_input, probe, &search_dirs, &mut headers, &mut seen_headers, &mut shadow_set)
+                .is_none()
         {
             return Ok(mark());
         }
@@ -1450,7 +1467,8 @@ fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedC
                 }
             } else if !is_framework
                 && prepared.framework_search.is_none()
-                && record_non_framework_probe(&abs, probe, &search_dirs, &mut headers, &mut seen_headers, &mut shadow_set).is_none()
+                && record_non_framework_probe(&abs, probe, &search_dirs, &mut headers, &mut seen_headers, &mut shadow_set)
+                    .is_none()
             {
                 return Ok(mark());
             }

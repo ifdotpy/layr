@@ -4,8 +4,8 @@
 use super::{
     ActionExecCtx, ParsedCompile, PreparedCompileMiss, action_row_bytes, bin_stem_lower, clang, compiler_version_fingerprint,
     compute_action_key, compute_direct_key, contains_time_macro, effective_action_cache_budget, encode_artifact,
-    env_action_cache_max_bytes, is_supported_cc_binary, load_valid_manifest, parse_cacheable_compile,
-    parse_makefile_deps, prune_action_budget, run_preprocessor, store_direct_manifest,
+    env_action_cache_max_bytes, is_supported_cc_binary, load_valid_manifest, parse_cacheable_compile, parse_makefile_deps,
+    prune_action_budget, run_preprocessor, store_direct_manifest,
 };
 use crate::cache_common::{lookup_action_oid, resolve_under, upsert_action_row};
 use anyhow::{Context, Result, bail};

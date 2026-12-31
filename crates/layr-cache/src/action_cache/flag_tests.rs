@@ -1903,14 +1903,8 @@ fn literal_has_include_and_collapsed_shadows_stay_sound() {
         "#define OPT_HDR \"opt.h\"\n#if __has_include(OPT_HDR)\nint g(void) { return 1; }\n#else\nint g(void) { return 2; }\n#endif\n",
     )
     .unwrap();
-    let margs: Vec<String> = vec![
-        "clang".into(),
-        "-c".into(),
-        "-I../../inc1".into(),
-        "../../src/macro_probe.c".into(),
-        "-o".into(),
-        "obj/m.o".into(),
-    ];
+    let margs: Vec<String> =
+        vec!["clang".into(), "-c".into(), "-I../../inc1".into(), "../../src/macro_probe.c".into(), "-o".into(), "obj/m.o".into()];
     let before_direct = ActionCache::stats(&co.repo.db).unwrap().direct_hits;
     assert_eq!(co.build(&cwd, &margs), Ok("miss"));
     assert_eq!(co.build(&cwd, &margs), Ok("hit"));
@@ -1948,14 +1942,8 @@ fn uncacheable_direct_manifest_is_memoized_and_recovers_after_header_edit() {
     fs::write(&hdr, "static const char kStamp[] = __DATE__;\n").unwrap();
     fs::write(co.root.join("src/u.c"), "#include \"stamp.h\"\nconst char *get_stamp(void) { return kStamp; }\n").unwrap();
     let cwd = co.out("A");
-    let args: Vec<String> = vec![
-        "clang".into(),
-        "-c".into(),
-        "-I../../inc".into(),
-        "../../src/u.c".into(),
-        "-o".into(),
-        "obj/u.o".into(),
-    ];
+    let args: Vec<String> =
+        vec!["clang".into(), "-c".into(), "-I../../inc".into(), "../../src/u.c".into(), "-o".into(), "obj/u.o".into()];
     let ctx = ActionExecCtx { cwd: cwd.clone(), ..ActionExecCtx::from_current_process() };
     let miss1 = match ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &args, &ctx, None).unwrap() {
         ActionLookupOutcome::Miss(m) => m,
@@ -1964,7 +1952,10 @@ fn uncacheable_direct_manifest_is_memoized_and_recovers_after_header_edit() {
     compile(&cwd, &args);
     ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &miss1).unwrap().expect("cc entry stored");
     let dm_count = |co: &Checkout| -> i64 {
-        co.repo.db.read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM action_cache WHERE key LIKE 'dm:%'", [], |r| r.get(0))?)).unwrap()
+        co.repo
+            .db
+            .read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM action_cache WHERE key LIKE 'dm:%'", [], |r| r.get(0))?))
+            .unwrap()
     };
     assert_eq!(dm_count(&co), 0);
     assert!(is_direct_uncacheable(&miss1.direct_key, &miss1.action_key));

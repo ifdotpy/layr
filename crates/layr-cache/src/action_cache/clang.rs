@@ -368,17 +368,15 @@ pub(crate) fn trace(
         } else if let Some(include) = directive.strip_suffix(" /* clang -E -dI */") {
             let (is_next, spelling) = if let Some(s) = include.strip_prefix("include_next ") {
                 (true, s)
-            } else if let Some(s) = include.strip_prefix("include ").or_else(|| include.strip_prefix("import ")) {
-                (false, s)
             } else {
-                return None;
+                let s = include.strip_prefix("include ").or_else(|| include.strip_prefix("import "))?;
+                (false, s)
             };
             let (is_quoted, raw_name) = if let Some(name) = spelling.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
                 (false, name)
-            } else if let Some(name) = spelling.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-                (true, name)
             } else {
-                return None;
+                let name = spelling.strip_prefix('"').and_then(|s| s.strip_suffix('"'))?;
+                (true, name)
             };
             let (parent_path, parent_idx) = stack.last()?.clone();
             let (resolved, root_idx) = if parent_path == Path::new("<built-in>") {
@@ -481,7 +479,8 @@ mod tests {
         fs::write(cwd.join("gen/stamp.h"), []).unwrap();
         fs::write(cwd.join("r1/stdint.h"), []).unwrap();
         fs::write(cwd.join("r3/stdint.h"), []).unwrap();
-        let dirs = b"#include \"...\" search starts here:\n#include <...> search starts here:\n r1\n r2\n r3\nEnd of search list.\n";
+        let dirs =
+            b"#include \"...\" search starts here:\n#include <...> search starts here:\n r1\n r2\n r3\nEnd of search list.\n";
         let trace_text = concat!(
             "# 1 \"input.cc\"\n",
             "# 1 \"<built-in>\" 1\n",
@@ -498,12 +497,7 @@ mod tests {
             "# 2 \"r1/stdint.h\" 2\n",
             "# 2 \"input.cc\" 2\n",
         );
-        let deps = vec![
-            "input.cc".to_string(),
-            "gen/stamp.h".to_string(),
-            "r1/stdint.h".to_string(),
-            "r3/stdint.h".to_string(),
-        ];
+        let deps = vec!["input.cc".to_string(), "gen/stamp.h".to_string(), "r1/stdint.h".to_string(), "r3/stdint.h".to_string()];
         let search = trace(&cwd, Path::new("input.cc"), &deps, trace_text.as_bytes(), dirs, None, None, &[])
             .and_then(TraceState::finish)
             .expect("include_next + forced -include should trace cleanly");
@@ -557,12 +551,8 @@ mod tests {
         fs::write(cwd.join("input.cc"), []).unwrap();
         fs::write(cwd.join("r2/ios"), []).unwrap();
         let dirs = b"#include \"...\" search starts here:\n#include <...> search starts here:\n r1\n r2\nEnd of search list.\n";
-        let trace_text = concat!(
-            "# 1 \"input.cc\"\n",
-            "#include <ios> /* clang -E -dI */\n",
-            "# 1 \"r2/ios\" 1\n",
-            "# 2 \"input.cc\" 2\n",
-        );
+        let trace_text =
+            concat!("# 1 \"input.cc\"\n", "#include <ios> /* clang -E -dI */\n", "# 1 \"r2/ios\" 1\n", "# 2 \"input.cc\" 2\n",);
         let deps = vec!["input.cc".to_string(), "r2/ios".to_string()];
         let search = trace(&cwd, Path::new("input.cc"), &deps, trace_text.as_bytes(), dirs, None, None, &[])
             .and_then(TraceState::finish)

@@ -271,11 +271,7 @@ fn scan_define_has_include(body: &str, probes: &mut Vec<IncludeProbe>) -> Option
     Some(())
 }
 
-fn scan_define_directive(
-    rest: &str,
-    probes: &mut Vec<IncludeProbe>,
-    warning_wrappers: &mut HashSet<String>,
-) -> Option<()> {
+fn scan_define_directive(rest: &str, probes: &mut Vec<IncludeProbe>, warning_wrappers: &mut HashSet<String>) -> Option<()> {
     let after_kw = rest.strip_prefix("define").unwrap_or("");
     let body_start = after_kw.trim_start();
     let bytes = body_start.as_bytes();
@@ -503,7 +499,9 @@ pub(crate) fn scan_include_probes(bytes: &[u8], require_line_marker_guard: bool)
         if rest.is_empty() {
             continue;
         }
-        if rest.as_bytes()[0].is_ascii_digit() || (rest.starts_with("line") && rest[4..].starts_with(|c: char| c.is_ascii_whitespace())) {
+        if rest.as_bytes()[0].is_ascii_digit()
+            || (rest.starts_with("line") && rest[4..].starts_with(|c: char| c.is_ascii_whitespace()))
+        {
             if require_line_marker_guard {
                 return None;
             }
@@ -533,7 +531,12 @@ pub(crate) fn scan_include_probes(bytes: &[u8], require_line_marker_guard: bool)
 
 /// Conservative check for compiler command-line arguments (such as `-D...` or `-include ...`).
 pub(crate) fn hidden_probe_arg(text: &str) -> bool {
-    if text.contains("__has_embed") || text.contains("__has_include") || text.contains("##") || text.contains("%:") || text.contains("??") {
+    if text.contains("__has_embed")
+        || text.contains("__has_include")
+        || text.contains("##")
+        || text.contains("%:")
+        || text.contains("??")
+    {
         return true;
     }
     text.split(['\r', '\n']).any(|line| {
