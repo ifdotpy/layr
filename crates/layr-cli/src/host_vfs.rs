@@ -353,6 +353,24 @@ fn lower_reaper_thread_priority() {
 #[cfg(not(target_os = "linux"))]
 fn lower_reaper_thread_priority() {}
 
+fn reap_unreachable_caches(home: &Path, stop: &AtomicBool) {
+    let Ok(projects) = Repo::list_projects(home) else {
+        return;
+    };
+    for proj in projects {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let Ok(repo) = Repo::open(home, &proj) else {
+            continue;
+        };
+        if repo.db.skip_for_sweep("trash reaper") {
+            continue;
+        }
+        let _ = layr_cache::CacheManager::gc_unreachable(&repo, false);
+    }
+}
+
 /// Bind and run the local-only VFS host control server (`127.0.0.1:<port>`).
 pub async fn bind_host_control_server(state: Arc<VfsHostState>) -> Result<(SocketAddr, oneshot::Sender<()>)> {
     let listener = TcpListener::bind("127.0.0.1:0").await.context("bind layr2 host control server on 127.0.0.1:0")?;
@@ -383,12 +401,16 @@ pub async fn bind_host_control_server(state: Arc<VfsHostState>) -> Result<(Socke
                 if r_sig.stop.load(Ordering::Acquire) {
                     break;
                 }
-                if *woken {
+                let was_woken = *woken;
+                if was_woken {
                     *woken = false;
                     failed.clear();
                 }
                 drop(woken);
                 let _ = Repo::sweep_all_projects_trash(&r_home, Some(&r_sig.stop), Some(&mut failed));
+                if was_woken && !r_sig.stop.load(Ordering::Acquire) {
+                    reap_unreachable_caches(&r_home, &r_sig.stop);
+                }
             }
         })
         .is_err()

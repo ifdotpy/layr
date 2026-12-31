@@ -20,6 +20,7 @@
 
 mod clang;
 mod flags;
+mod probes;
 pub mod seed;
 use crate::cache_common::{
     ResponseFiles, for_each_makefile_prereq, is_native_executable_binary, lookup_action_oid, read_json_file, resolve_under,
@@ -252,6 +253,8 @@ pub struct PreparedCompileMiss {
     pub dep_paths: Option<Vec<String>>,
     #[serde(default)]
     framework_search: Option<Box<clang::Search>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    framework_trace: Option<Box<clang::TraceState>>,
     #[serde(default)]
     depfile: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -351,8 +354,6 @@ impl ActionCache {
             return Ok(ActionLookupOutcome::Hit { key, object_id });
         }
 
-        // A depfile cannot list unsuccessful __has_include probes.
-        let eligible = direct && !has_include_probe(&raw_source, frameworks);
         // Keep the preprocessed key identical for response files and plain argv.
         let Some(pp) = run_preprocessor(compiler, &parsed, ctx, frameworks) else {
             return passthrough(db, vec!["preprocessor failed".into()]);
@@ -361,7 +362,7 @@ impl ActionCache {
             return passthrough(db, vec!["dependency list unreadable".into()]);
         };
         let dep_file = parsed.dep_file.clone();
-        let prepared = PreparedCompileMiss::new(parsed, pp, ctx, key.clone(), direct_key, eligible);
+        let prepared = PreparedCompileMiss::new(parsed, pp, ctx, key.clone(), direct_key, direct);
         let cap = effective_action_cache_budget(db, &ctx.cwd, ctx.action_cache_max_bytes);
         let restore = |obj_bytes: &[u8], store_local: bool| -> Result<()> {
             restore_cc_outputs(&ctx.cwd, dep_file.as_deref(), prepared.depfile.as_deref(), &prepared.output_file, obj_bytes)?;
@@ -507,12 +508,28 @@ fn load_action_cache_cfg(db: &ProjectDb, cwd: &Path) -> layr_core::config::Actio
     db.path().parent().map(|p| layr_core::RepoConfig::load_action_cache(p, cwd)).unwrap_or_default()
 }
 
+fn global_cache_unlimited(db: &ProjectDb) -> bool {
+    let Some(home) = db.path().parent().and_then(Path::parent).and_then(Path::parent) else {
+        return false;
+    };
+    let path = home.join("config.toml");
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    toml::from_str::<layr_core::GlobalConfig>(&text).is_ok_and(|cfg| cfg.defaults.cache_limit_gb == 0)
+}
+
 pub(super) fn effective_action_cache_budget(db: &ProjectDb, cwd: &Path, override_bytes: Option<u64>) -> Option<u64> {
     if let Some(bytes) = override_bytes {
         return (bytes > 0).then_some(bytes);
     }
-    let mb = load_action_cache_cfg(db, cwd).max_mb.unwrap_or(DEFAULT_ACTION_CACHE_MAX_MB);
-    (mb > 0).then(|| mb.saturating_mul(1024 * 1024))
+    if let Some(mb) = load_action_cache_cfg(db, cwd).max_mb {
+        return (mb > 0).then(|| mb.saturating_mul(1024 * 1024));
+    }
+    if global_cache_unlimited(db) {
+        return None;
+    }
+    Some(DEFAULT_ACTION_CACHE_MAX_MB.saturating_mul(1024 * 1024))
 }
 
 pub(super) fn action_row_bytes(db: &ProjectDb, key: &str) -> u64 {
@@ -599,9 +616,14 @@ impl PreparedCompileMiss {
         eligible: bool,
     ) -> Self {
         let frameworks = clang::frameworks(&parsed.canonical_args);
-        let framework_search = if eligible && frameworks {
+        let isysroot = extract_isysroot(&parsed.canonical_args, &ctx.cwd);
+        let content_paths: Vec<PathBuf> = parsed.content_paths.iter().filter_map(|flag| {
+            file_flag(CONTENT_FLAGS, flag).map(|(_, raw)| resolve_under(&ctx.cwd, Path::new(raw)))
+        }).collect();
+        let framework_trace = if eligible && frameworks {
             let sdk = ctx.env.get("SDKROOT").map(String::as_str);
-            clang::trace(&ctx.cwd, &parsed.input_file, &pp.dependencies, &pp.stdout, &pp.stderr, sdk).map(Box::new)
+            clang::trace(&ctx.cwd, &parsed.input_file, &pp.dependencies, &pp.stdout, &pp.stderr, sdk, isysroot.as_deref(), &content_paths)
+                .map(Box::new)
         } else {
             None
         };
@@ -613,8 +635,9 @@ impl PreparedCompileMiss {
             input_file: parsed.input_file,
             output_file: parsed.output_file,
             canonical_args: parsed.canonical_args,
-            dep_paths: (eligible && (!frameworks || framework_search.is_some())).then_some(pp.dependencies),
-            framework_search,
+            dep_paths: (eligible && (!frameworks || framework_trace.is_some())).then_some(pp.dependencies),
+            framework_search: None,
+            framework_trace,
             depfile: parsed.dep_file.is_some().then_some(pp.depfile),
             plugin_inputs: parsed
                 .plugin_args
@@ -1052,8 +1075,27 @@ fn contains_time_macro(bytes: &[u8]) -> bool {
     s.contains("__DATE__") || s.contains("__TIME__") || s.contains("__TIMESTAMP__")
 }
 
-fn has_include_probe(bytes: &[u8], frameworks: bool) -> bool {
-    std::str::from_utf8(bytes).map_or(true, |s| s.contains("__has_include") || (frameworks && clang::hidden_probe(s)))
+fn extract_isysroot(canonical_args: &[String], cwd: &Path) -> Option<PathBuf> {
+    let mut args = canonical_args.iter();
+    let mut found = None;
+    while let Some(arg) = args.next() {
+        if arg == "-isysroot" {
+            if let Some(next) = args.next() {
+                found = Some(resolve_under(cwd, Path::new(next)));
+            }
+        } else if let Some(rest) = arg.strip_prefix("--sysroot=") {
+            if !rest.is_empty() {
+                found = Some(resolve_under(cwd, Path::new(rest)));
+            }
+        } else if arg == "--sysroot" {
+            if let Some(next) = args.next() {
+                found = Some(resolve_under(cwd, Path::new(next)));
+            }
+        } else if matches!(arg.as_str(), "-mllvm" | "-Xclang") || flag_takes_separate_arg(arg) {
+            args.next();
+        }
+    }
+    found
 }
 
 fn run_preprocessor(compiler: &str, parsed: &ParsedCompile, ctx: &ActionExecCtx, trace: bool) -> Option<PreprocessResult> {
@@ -1254,11 +1296,65 @@ fn parse_makefile_deps(text: &str) -> Vec<String> {
     deps
 }
 
+fn insert_collapsed_absent_probe(shadow_set: &mut BTreeSet<String>, dir: &Path, relative: &Path) {
+    let mut cur = dir.to_path_buf();
+    for comp in relative.components() {
+        cur.push(comp);
+        if matches!(cur.try_exists(), Ok(false)) {
+            shadow_set.insert(cur.to_string_lossy().to_string());
+            return;
+        }
+    }
+    shadow_set.insert(cur.to_string_lossy().to_string());
+}
+
+fn record_non_framework_probe(
+    file: &Path,
+    probe: &probes::IncludeProbe,
+    search_dirs: &[PathBuf],
+    headers: &mut Vec<(String, String)>,
+    seen_headers: &mut BTreeSet<PathBuf>,
+    shadow_set: &mut BTreeSet<String>,
+) -> Option<()> {
+    let rel = Path::new(&probe.name);
+    let mut candidates: Vec<&Path> = Vec::new();
+    let start = if probe.is_next {
+        let idx = search_dirs.iter().position(|d| file.starts_with(d))?;
+        idx + 1
+    } else {
+        if probe.is_quoted
+            && let Some(parent) = file.parent()
+        {
+            candidates.push(parent);
+        }
+        0
+    };
+    for dir in search_dirs.iter().skip(start) {
+        candidates.push(dir.as_path());
+    }
+    for dir in candidates {
+        let cand = dir.join(rel);
+        if cand.is_file() {
+            if seen_headers.insert(cand.clone()) {
+                let bytes = fs::read(&cand).ok()?;
+                headers.push((cand.to_string_lossy().to_string(), blake3::hash(&bytes).to_hex().to_string()));
+            }
+            return Some(());
+        }
+        insert_collapsed_absent_probe(shadow_set, dir, rel);
+    }
+    Some(())
+}
+
 fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedCompileMiss, cap: Option<u64>) -> Result<u64> {
     let Some(dep_paths) = &prepared.dep_paths else { return Ok(0) };
     let cwd = &prepared.cwd;
     let abs_input = resolve_under(cwd, &prepared.input_file);
-    let search_dirs = if let Some(search) = &prepared.framework_search {
+    let mut trace = prepared.framework_trace.clone();
+    let is_framework = trace.is_some();
+    let search_dirs = if is_framework {
+        Vec::new()
+    } else if let Some(search) = &prepared.framework_search {
         if !search.unchanged() {
             return Ok(0);
         }
@@ -1268,7 +1364,26 @@ fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedC
     };
 
     let mut headers = Vec::new();
+    let mut seen_headers: BTreeSet<PathBuf> = BTreeSet::new();
     let mut shadow_set = BTreeSet::new();
+
+    // Scan the primary source file for literal `__has_include` probes or unsafe constructs.
+    let input_bytes = fs::read(&abs_input)?;
+    let Some(input_probes) = probes::scan_include_probes(&input_bytes, is_framework) else {
+        return Ok(0);
+    };
+    for probe in &input_probes {
+        if let Some(t) = trace.as_deref_mut() {
+            if t.record_probe(&abs_input, probe).is_none() {
+                return Ok(0);
+            }
+        } else if !is_framework
+            && prepared.framework_search.is_none()
+            && record_non_framework_probe(&abs_input, probe, &search_dirs, &mut headers, &mut seen_headers, &mut shadow_set).is_none()
+        {
+            return Ok(0);
+        }
+    }
 
     for dep in dep_paths {
         let abs = resolve_under(cwd, Path::new(dep));
@@ -1276,18 +1391,33 @@ fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedC
             continue;
         }
         let bytes = fs::read(&abs)?;
-        if has_include_probe(&bytes, prepared.framework_search.is_some()) || contains_time_macro(&bytes) {
+        if contains_time_macro(&bytes) {
             return Ok(0);
+        }
+        let Some(dep_probes) = probes::scan_include_probes(&bytes, is_framework) else {
+            return Ok(0);
+        };
+        for probe in &dep_probes {
+            if let Some(t) = trace.as_deref_mut() {
+                if t.record_probe(&abs, probe).is_none() {
+                    return Ok(0);
+                }
+            } else if !is_framework
+                && prepared.framework_search.is_none()
+                && record_non_framework_probe(&abs, probe, &search_dirs, &mut headers, &mut seen_headers, &mut shadow_set).is_none()
+            {
+                return Ok(0);
+            }
         }
         let digest = blake3::hash(&bytes).to_hex().to_string();
 
         // The compiler groups -I, -isystem, etc. independently of argv order.
-        // For each possible include spelling, check every alternative directory.
+        // For each possible include spelling, record a prefix-collapsed absent probe per dir.
         let mut probe = |relative: &Path| {
             for dir in &search_dirs {
                 let candidate = dir.join(relative);
                 if candidate != abs {
-                    shadow_set.insert(candidate.to_string_lossy().to_string());
+                    insert_collapsed_absent_probe(&mut shadow_set, dir, relative);
                 }
             }
         };
@@ -1302,14 +1432,28 @@ fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedC
             probe(Path::new(name));
         }
         // Re-open the compiler's spelling on hits so a retargeted symlink invalidates.
-        headers.push((abs.to_string_lossy().to_string(), digest));
+        if seen_headers.insert(abs.clone()) {
+            headers.push((abs.to_string_lossy().to_string(), digest));
+        }
     }
+
+    let framework_search = if let Some(t) = trace {
+        let Some(search) = t.finish() else {
+            return Ok(0);
+        };
+        if !search.unchanged() {
+            return Ok(0);
+        }
+        Some(Box::new(search))
+    } else {
+        prepared.framework_search.clone()
+    };
 
     let manifest = DirectManifest {
         action_key: prepared.action_key.clone(),
         headers,
         shadow_probes: shadow_set.into_iter().collect(),
-        framework_search: prepared.framework_search.clone(),
+        framework_search,
         depfile: prepared.depfile.clone(),
     };
     let bytes = serde_json::to_vec(&manifest)?;

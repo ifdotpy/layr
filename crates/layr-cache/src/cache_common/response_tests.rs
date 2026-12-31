@@ -255,7 +255,7 @@ fn cc_optional_header_appearance_invalidates_transitive_has_include() -> Result<
             assert_eq!(Command::new(cwd.join("result")).status()?.code(), Some(value));
         }
         let stats = ActionCache::stats(&repo.db)?;
-        assert_eq!((stats.misses, stats.hits, stats.direct_hits), (2, 1, 0));
+        assert_eq!((stats.misses, stats.hits, stats.direct_hits), (2, 1, u64::from(!response)));
         drop(repo);
         fs::remove_dir_all(cwd)?;
     }

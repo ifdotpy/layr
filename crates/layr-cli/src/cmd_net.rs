@@ -1499,6 +1499,11 @@ pub fn cmd_gc(ctx: &CliCtx, stats_only: bool, grace_secs: u64, max_cache_gb: Opt
         if repo.db.skip_for_sweep("sys gc") {
             continue;
         }
+        let runs = repo.sweep_orphan_run_state(grace, false)?;
+        if !ctx.json && (!runs.removed.is_empty() || !runs.skipped.is_empty()) {
+            println!("Run state [{proj}]:");
+            cmd_collab::print_run_state_sweep(&runs);
+        }
         if let Some(gb) = max_cache_gb {
             let rep = CacheManager::evict_lru(&repo, 3, gb * GIB)?;
             if !ctx.json {
@@ -1511,20 +1516,37 @@ pub fn cmd_gc(ctx: &CliCtx, stats_only: bool, grace_secs: u64, max_cache_gb: Opt
                     mib(rep.freed_bytes)
                 );
             }
-        }
-        let runs = repo.sweep_orphan_run_state(grace, false)?;
-        CacheManager::sweep_orphan_work_slots(&repo, false)?;
-        if !ctx.json && (!runs.removed.is_empty() || !runs.skipped.is_empty()) {
-            println!("Run state [{proj}]:");
-            cmd_collab::print_run_state_sweep(&runs);
-        }
-        let orphan = CacheManager::clean_orphaned_cache_dirs(&repo, grace)?;
-        if !ctx.json && orphan.removed_dirs > 0 {
-            println!(
-                "Orphaned cache dirs [{proj}]: removed {} dirs, freed {:.2} MiB",
-                orphan.removed_dirs,
-                mib(orphan.freed_bytes)
-            );
+            CacheManager::sweep_orphan_work_slots(&repo, false)?;
+            let orphan = CacheManager::clean_orphaned_cache_dirs(&repo, grace)?;
+            if !ctx.json && orphan.removed_dirs > 0 {
+                println!(
+                    "Orphaned cache dirs [{proj}]: removed {} dirs, freed {:.2} MiB",
+                    orphan.removed_dirs,
+                    mib(orphan.freed_bytes)
+                );
+            }
+        } else {
+            let rep = CacheManager::gc_unreachable_with_grace(&repo, false, grace)?;
+            if !ctx.json {
+                for p in &rep.in_use_skipped {
+                    println!("in use, skipped [{proj}]: {p}");
+                }
+                if rep.evicted_cache_entries > 0
+                    || rep.cleaned_unpacked_dirs > 0
+                    || rep.removed_orphan_line_dirs > 0
+                    || rep.removed_orphan_work_slots > 0
+                {
+                    println!(
+                        "Reachable cache GC [{proj}]: evicted {} entries ({:.2} MiB pool-eligible), cleaned {} unpacked, {} orphan line dirs, {} work slots, freed {:.2} MiB",
+                        rep.evicted_cache_entries,
+                        mib(rep.evicted_cache_bytes),
+                        rep.cleaned_unpacked_dirs,
+                        rep.removed_orphan_line_dirs,
+                        rep.removed_orphan_work_slots,
+                        mib(rep.freed_bytes)
+                    );
+                }
+            }
         }
     }
     let rep = Repo::gc_all_projects(&ctx.home, grace)?;

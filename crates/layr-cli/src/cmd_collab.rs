@@ -475,6 +475,7 @@ pub fn cmd_cache_save(
     let scope = (!external).then(|| ctx.active_line());
     check_cache_source(&repo, &root, scope.as_deref(), &rcfg, name.as_deref())?;
     let (mut results, mut skipped, mut missing, mut checks) = (vec![], vec![], vec![], InstallChecks::default());
+    let mut any_saved_unlimited = false;
     for (cname, decl) in rcfg.caches.iter().filter(|(c, _)| name.as_ref().is_none_or(|n| n == *c)) {
         let dir = CacheManager::declared_dir(&repo, &root, scope.as_deref(), cname, decl)?;
         if layr_cache::nothing_to_save(&decl.adapter, &dir)? {
@@ -556,6 +557,9 @@ pub fn cmd_cache_save(
             })
             .transpose()?;
         // Evict only after every part of this save succeeded; cleanup errors never fail a committed save.
+        if entry.is_some() && decl.history.is_none() && decl.limit_gb.is_none() {
+            any_saved_unlimited = true;
+        }
         let eviction = entry.as_ref().and_then(|e| match CacheManager::evict_after_save(&repo, e, decl.history, decl.limit_gb) {
             Ok(ev) => Some(ev),
             Err(err) => {
@@ -575,6 +579,9 @@ pub fn cmd_cache_save(
             "cache": cname, "commit": head, "bytes": src.map(|e| e.bytes), "tree": src.map(|e| e.tree_id.to_hex()),
             "image": image, "image_skipped": refused.then_some(SkipReason::Image), "eviction": eviction,
         }));
+    }
+    if any_saved_unlimited {
+        let _ = CacheManager::gc_unreachable(&repo, false);
     }
     let missing_json: Vec<_> = missing.iter().map(|(c, p)| json!({ "cache": c, "path": p })).collect();
     ctx.emit_or(&json!({ "saved": results, "skipped": skipped, "missing": missing_json }), || {

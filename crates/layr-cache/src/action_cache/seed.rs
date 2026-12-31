@@ -4,7 +4,7 @@
 use super::{
     ActionExecCtx, ParsedCompile, PreparedCompileMiss, action_row_bytes, bin_stem_lower, clang, compiler_version_fingerprint,
     compute_action_key, compute_direct_key, contains_time_macro, effective_action_cache_budget, encode_artifact,
-    env_action_cache_max_bytes, has_include_probe, is_supported_cc_binary, load_valid_manifest, parse_cacheable_compile,
+    env_action_cache_max_bytes, is_supported_cc_binary, load_valid_manifest, parse_cacheable_compile,
     parse_makefile_deps, prune_action_budget, run_preprocessor, store_direct_manifest,
 };
 use crate::cache_common::{lookup_action_oid, resolve_under, upsert_action_row};
@@ -524,7 +524,6 @@ fn seed_one(
         return EntryOutcome::AlreadyCached;
     }
 
-    let eligible = direct && !has_include_probe(&raw_source, frameworks);
     let Some(pp) = run_preprocessor(compiler, &parsed, &ctx, frameworks) else {
         return EntryOutcome::SkippedPassthrough("preprocessor failed".into());
     };
@@ -534,7 +533,7 @@ fn seed_one(
     let Some(action_key) = compute_action_key(&version, &parsed, &pp, &source_hash, &ctx) else {
         return EntryOutcome::SkippedPassthrough("dependency list unreadable".into());
     };
-    let prepared = PreparedCompileMiss::new(parsed, pp, &ctx, action_key, direct_key, eligible);
+    let prepared = PreparedCompileMiss::new(parsed, pp, &ctx, action_key, direct_key, direct);
     let cc_already = artifact_cached(pool, db, &prepared.action_key);
     let dm_needed = prepared.dep_paths.is_some()
         && !direct_manifest_valid_and_cached(pool, db, &prepared.canonical_args, &prepared.direct_key);

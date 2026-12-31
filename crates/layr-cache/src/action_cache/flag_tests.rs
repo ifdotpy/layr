@@ -1835,3 +1835,106 @@ fn allow_flags_denies_config_coverage_native_and_link_does_not_flood_reasons() {
     enforce_action_cache_budget(&repo.db, &main_dir, Some(u64::MAX), &[]);
     let _ = fs::remove_dir_all(&home);
 }
+
+#[test]
+fn literal_has_include_and_collapsed_shadows_stay_sound() {
+    let co = Checkout::new("probes-and-shadows");
+    fs::create_dir_all(co.root.join("inc1")).unwrap();
+    fs::create_dir_all(co.root.join("inc2/nested")).unwrap();
+    fs::write(co.root.join("inc2/nested/val.h"), "#define VAL 7\n").unwrap();
+    fs::write(
+        co.root.join("src/probe.c"),
+        "#if __has_include(\"opt.h\")\n#include \"opt.h\"\n#else\n#define OPT 1\n#endif\n#include \"nested/val.h\"\nint f(void) { return VAL + OPT; }\n",
+    )
+    .unwrap();
+    let args = |out: &str| -> Vec<String> {
+        vec![
+            "clang".into(),
+            "-c".into(),
+            "-I../../inc1".into(),
+            "-I../../inc2".into(),
+            "-MD".into(),
+            "-MF".into(),
+            format!("{out}.d"),
+            "../../src/probe.c".into(),
+            "-o".into(),
+            out.into(),
+        ]
+    };
+    let cwd = co.out("A");
+    assert_eq!(co.build(&cwd, &args("obj/p.o")), Ok("miss"));
+    assert_eq!(co.build(&cwd, &args("obj/p.o")), Ok("hit"));
+    assert_eq!(ActionCache::stats(&co.repo.db).unwrap().direct_hits, 1);
+
+    // Prefix-collapsed shadow probe must record `inc1/nested` rather than `inc1/nested/val.h`.
+    let dm_oid = co
+        .repo
+        .db
+        .query_opt("SELECT object_id FROM action_cache WHERE key LIKE 'dm:%' LIMIT 1", [], |r| r.get::<_, String>(0))
+        .unwrap()
+        .expect("direct manifest row must exist");
+    let raw = co.repo.pool.get_blob(&layr_objects::ObjectId::from_hex(&dm_oid).unwrap()).unwrap();
+    let manifest: DirectManifest = serde_json::from_slice(&raw).unwrap();
+    let collapsed = cwd.join("../../inc1/nested").to_string_lossy().to_string();
+    assert!(
+        manifest.shadow_probes.contains(&collapsed),
+        "expected collapsed probe {collapsed:?} in {:?}",
+        manifest.shadow_probes
+    );
+    assert!(
+        !manifest.shadow_probes.iter().any(|p| p.ends_with("inc1/nested/val.h")),
+        "uncollapsed leaf probe must not appear: {:?}",
+        manifest.shadow_probes
+    );
+
+    // Creating the previously absent `__has_include("opt.h")` file must invalidate Direct Mode.
+    fs::write(co.root.join("inc1/opt.h"), "#define OPT 9\n").unwrap();
+    assert_eq!(co.build(&cwd, &args("obj/p.o")), Ok("miss"));
+
+    // Creating a shadowing header under the collapsed `inc1/nested` directory must also invalidate.
+    assert_eq!(co.build(&cwd, &args("obj/p.o")), Ok("hit"));
+    fs::create_dir_all(co.root.join("inc1/nested")).unwrap();
+    fs::write(co.root.join("inc1/nested/val.h"), "#define VAL 99\n").unwrap();
+    assert_eq!(co.build(&cwd, &args("obj/p.o")), Ok("miss"));
+
+    // Macro-computed `__has_include(MACRO)` must fail closed (zero Direct Mode hits).
+    fs::write(
+        co.root.join("src/macro_probe.c"),
+        "#define OPT_HDR \"opt.h\"\n#if __has_include(OPT_HDR)\nint g(void) { return 1; }\n#else\nint g(void) { return 2; }\n#endif\n",
+    )
+    .unwrap();
+    let margs: Vec<String> = vec![
+        "clang".into(),
+        "-c".into(),
+        "-I../../inc1".into(),
+        "../../src/macro_probe.c".into(),
+        "-o".into(),
+        "obj/m.o".into(),
+    ];
+    let before_direct = ActionCache::stats(&co.repo.db).unwrap().direct_hits;
+    assert_eq!(co.build(&cwd, &margs), Ok("miss"));
+    assert_eq!(co.build(&cwd, &margs), Ok("hit"));
+    assert_eq!(ActionCache::stats(&co.repo.db).unwrap().direct_hits, before_direct);
+}
+
+#[test]
+fn defaults_cache_limit_gb_zero_makes_action_cache_unlimited() {
+    let co = Checkout::new("budget-zero");
+    let cwd = co.out("A");
+    let home = co.root.join("home");
+    let cfg_path = home.join("config.toml");
+    // Explicit `defaults.cache_limit_gb = 100` keeps the 4096 MiB action cache default.
+    let orig = fs::read_to_string(&cfg_path).unwrap();
+    let capped = orig.replace("cache_limit_gb = 0", "cache_limit_gb = 100");
+    assert!(capped.contains("cache_limit_gb = 100"));
+    fs::write(&cfg_path, &capped).unwrap();
+    assert_eq!(effective_action_cache_budget(&co.repo.db, &cwd, None), Some(DEFAULT_ACTION_CACHE_MAX_MB * 1024 * 1024));
+    // Explicit `defaults.cache_limit_gb = 0` disables the hardcoded 4096 MiB action cache cap.
+    let unlimited = capped.replace("cache_limit_gb = 100", "cache_limit_gb = 0");
+    assert!(unlimited.contains("cache_limit_gb = 0"));
+    fs::write(&cfg_path, &unlimited).unwrap();
+    assert_eq!(effective_action_cache_budget(&co.repo.db, &cwd, None), None);
+    // Explicit `[action_cache] max_mb` still takes precedence over global defaults.
+    fs::write(co.repo.project_dir.join("layr.toml"), "[action_cache]\nmax_mb = 512\n").unwrap();
+    assert_eq!(effective_action_cache_budget(&co.repo.db, &cwd, None), Some(512 * 1024 * 1024));
+}

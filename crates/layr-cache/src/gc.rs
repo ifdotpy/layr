@@ -329,8 +329,8 @@ pub(crate) fn sweep_orphan_line_cache_dirs(
     let Some(canon_caches) = repo.validated_caches_root() else {
         return Ok((0, 0));
     };
-    let referenced = repo.referenced_cache_scopes(dry_run)?;
     let now = SystemTime::now();
+    let mut candidates = Vec::new();
     for entry in fs::read_dir(&canon_caches).into_iter().flatten().flatten() {
         let path = entry.path();
         let Ok(meta) = path.symlink_metadata() else { continue };
@@ -338,10 +338,20 @@ pub(crate) fn sweep_orphan_line_cache_dirs(
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == "_unpacked" || name.starts_with('.') || name.starts_with("run-") || referenced.contains(&name) {
+        if name == "_unpacked" || name.starts_with('.') || name.starts_with("run-") {
             continue;
         }
         if !grace.is_zero() && !meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= grace) {
+            continue;
+        }
+        candidates.push((name, path));
+    }
+    if candidates.is_empty() {
+        return Ok((0, 0));
+    }
+    let referenced = repo.referenced_cache_scopes(dry_run)?;
+    for (name, path) in candidates {
+        if referenced.contains(&name) {
             continue;
         }
         let Ok(canon_target) = fs::canonicalize(&path) else { continue };
