@@ -31,7 +31,6 @@ pub fn cc_socket_path(home: &Path) -> PathBuf {
     std::env::temp_dir().join(format!("layr-cc-{tag}.sock"))
 }
 
-#[cfg(unix)]
 mod imp {
     use super::cc_socket_path;
     use anyhow::{Context, Result};
@@ -370,22 +369,6 @@ mod imp {
             emit_deg(degraded);
         }
         Some(exit_code)
-    }
-}
-
-#[cfg(not(unix))]
-mod imp {
-    use anyhow::Result;
-    use std::path::{Path, PathBuf};
-    use tokio::sync::oneshot;
-
-    pub fn spawn_cc_uds_server(home: PathBuf) -> Result<(PathBuf, oneshot::Sender<()>)> {
-        let (tx, _rx) = oneshot::channel();
-        Ok((super::cc_socket_path(&home), tx))
-    }
-
-    pub fn try_exec_via_cc_daemon(_home: &Path, _project: &str, _args: &[String]) -> Option<i32> {
-        None
     }
 }
 

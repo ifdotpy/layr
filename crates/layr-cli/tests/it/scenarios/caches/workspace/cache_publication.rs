@@ -304,12 +304,11 @@ fn cache_save_distinguishes_undeclared_caches_from_missing_dirs() -> anyhow::Res
     let unknown_err = String::from_utf8_lossy(&unknown.stderr);
     assert!(unknown_err.contains("no cache named 'nope'"), "{unknown_err}");
 
-    // 3. Empty cache directory (even with empty subdirs) is refused by `cache save`, and empty
-    //    install caches (`npm`) are skipped by `run --save-caches` instead of publishing 0-byte rows.
-    fs::create_dir_all(main.join("target/empty-sub"))?;
-    let empty_dir_json: serde_json::Value = serde_json::from_str(&run_fail(&["cache", "save", "--json"]))?;
-    assert_eq!(empty_dir_json["saved"], serde_json::json!([]));
-    assert_eq!(empty_dir_json["missing"], serde_json::json!([{ "cache": "cargo", "path": "target" }]));
+    // 3. `run --save-caches` does not publish 0-byte empty rows (for Cargo, npm, or `none`),
+    //    and never overwrites an existing warm cache with an empty directory.
+    let empty_cargo_run: serde_json::Value = serde_json::from_str(&run(&["--json", "run", "--save-caches", "--", "true"]))?;
+    assert!(empty_cargo_run.get("caches_saved").is_none(), "{empty_cargo_run}");
+    assert!(repo.db.cache_entries_summary()?.is_empty(), "run --save-caches must not store 0-byte empty cargo dir");
     fs::write(main.join("layr.toml"), "[caches.node]\npath = \"node_modules\"\nadapter = \"npm\"\n")?;
     fs::write(main.join("package-lock.json"), r#"{"lockfileVersion":3,"packages":{"":{"name":"demo"}}}"#)?;
     run(&["snap", "-m", "declare npm cache"]);
@@ -318,7 +317,8 @@ fn cache_save_distinguishes_undeclared_caches_from_missing_dirs() -> anyhow::Res
     assert_eq!(empty_nm_run["skipped_caches"].as_array().map(Vec::len), Some(1), "{empty_nm_run}");
     assert!(repo.db.cache_entries_summary()?.is_empty(), "run --save-caches must not store 0-byte empty npm cache dir");
 
-    // 4. After saving a non-empty cache, `cache list` / `cache ls` / `cache status` expose `local_caches`.
+    // 4. After saving a non-empty cache, `cache list` / `cache ls` / `cache status` expose `local_caches`,
+    //    an empty `run --save-caches` preserves the warm row, and invalid `-p` fails cleanly.
     fs::write(main.join("layr.toml"), "[caches.sdk]\npath = \"sdk\"\nadapter = \"none\"\n")?;
     run(&["snap", "-m", "declare noop sdk cache"]);
     fs::create_dir_all(main.join("sdk"))?;
@@ -326,6 +326,10 @@ fn cache_save_distinguishes_undeclared_caches_from_missing_dirs() -> anyhow::Res
     assert_eq!(empty_sdk["missing"], serde_json::json!([{ "cache": "sdk", "path": "sdk" }]));
     fs::write(main.join("sdk/tool.bin"), b"sdk-payload")?;
     run(&["cache", "save", "sdk"]);
+    run(&["--json", "run", "--save-caches", "--", "sh", "-c", "rm -rf sdk/*"]);
+    let after_empty_run = repo.db.cache_entries_summary()?;
+    assert_eq!(after_empty_run.len(), 1);
+    assert!(after_empty_run[0].4 > 0, "empty run --save-caches must not overwrite warm sdk row: {after_empty_run:?}");
     for sub in ["list", "ls", "status"] {
         let j: serde_json::Value = serde_json::from_str(&run(&["cache", sub, "--json"]))?;
         assert_eq!(j["local_entries"], serde_json::json!(1), "sub={sub}: {j}");
@@ -337,8 +341,17 @@ fn cache_save_distinguishes_undeclared_caches_from_missing_dirs() -> anyhow::Res
     }
     let list_human = run(&["cache", "list"]);
     assert!(list_human.contains("Local cache entries: 1") && list_human.contains("sdk ["), "{list_human}");
+    let bad_proj = Command::new(crate::support::layr_bin())
+        .current_dir(&main)
+        .arg("--home")
+        .arg(&home)
+        .args(["-p", "does-not-exist", "cache", "list"])
+        .output()
+        .unwrap();
+    assert!(!bad_proj.status.success(), "explicit nonexistent -p must fail `cache list`: {bad_proj:?}");
 
-    // 5. Auto-detect custom LAYR_HOME from cwd when LAYR_HOME/--home are unset, while `new` stays in default HOME/.layr.
+    // 5. Auto-detect custom LAYR_HOME from cwd when LAYR_HOME/--home are unset (or empty),
+    //    while explicit LAYR_HOME suppresses inference and home-wide commands stay on default HOME/.layr.
     let fake_user_home = std::env::temp_dir().join(format!("layr-user-home-{}", uuid::Uuid::now_v7()));
     fs::create_dir_all(&fake_user_home)?;
     let _default_proj = layr_core::Repo::init(fake_user_home.join(".layr"), "default-proj")?;
@@ -358,8 +371,35 @@ fn cache_save_distinguishes_undeclared_caches_from_missing_dirs() -> anyhow::Res
     };
     let inferred_list: serde_json::Value = serde_json::from_str(&run_no_home(&["cache", "list", "--json"]))?;
     assert_eq!(inferred_list["local_entries"], serde_json::json!(1), "{inferred_list}");
+    let blank_env_out = Command::new(crate::support::layr_bin())
+        .current_dir(&main)
+        .env("HOME", &fake_user_home)
+        .env("LAYR_HOME", "   ")
+        .env_remove("LAYR2_HOME")
+        .env_remove("LAYR_PROJECT")
+        .env_remove("LAYR_LINE")
+        .args(["cache", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(blank_env_out.status.success(), "blank LAYR_HOME should still infer: {blank_env_out:?}");
+    let blank_list: serde_json::Value = serde_json::from_str(&String::from_utf8(blank_env_out.stdout)?)?;
+    assert_eq!(blank_list["local_entries"], serde_json::json!(1), "{blank_list}");
+    let explicit_env_out = Command::new(crate::support::layr_bin())
+        .current_dir(&main)
+        .env("HOME", &fake_user_home)
+        .env("LAYR_HOME", fake_user_home.join(".layr"))
+        .env_remove("LAYR2_HOME")
+        .env_remove("LAYR_PROJECT")
+        .env_remove("LAYR_LINE")
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(!explicit_env_out.status.success(), "explicit LAYR_HOME must suppress custom-home inference: {explicit_env_out:?}");
     let default_status: serde_json::Value = serde_json::from_str(&run_no_home(&["-p", "default-proj", "status", "--json"]))?;
     assert_eq!(default_status["line"], "main");
+    let doctor_json: serde_json::Value = serde_json::from_str(&run_no_home(&["sys", "doctor", "--json"]))?;
+    let trust_id_json: serde_json::Value = serde_json::from_str(&run_no_home(&["trust", "id", "--json"]))?;
+    assert_eq!(doctor_json["peer_id"], trust_id_json["id"], "sys doctor and trust id must target the same default home");
     run_no_home(&["new", "created-in-default"]);
     assert!(fake_user_home.join(".layr/projects/created-in-default/meta.sqlite").is_file());
     assert!(!home.join("projects/created-in-default").exists(), "`layr new` must not write into inferred custom home");

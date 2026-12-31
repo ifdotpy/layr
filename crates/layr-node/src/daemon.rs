@@ -317,7 +317,6 @@ struct PodMount {
     pod_dir: PathBuf,
     devices: Vec<Arc<ChunkedBlockDevice>>,
     ro_keys: Vec<String>,
-    is_ro: bool,
     cow_dev: Option<AttachedBlockDevice>,
 }
 
@@ -583,7 +582,6 @@ impl DaemonState {
         let lease_holder = format!("pod:{}", req.pod_id);
         let ensure_ro =
             |id, cache| self.engine.ensure_shared_ro_erofs(id, peer_url, s3_url, Some(&req.project), cache, Some(&lease_holder));
-        let is_ro = req.mode == "erofs-ro";
         let finish_mount = |merged_path: PathBuf,
                             upper_path: Option<PathBuf>,
                             pod_dir: PathBuf,
@@ -607,10 +605,10 @@ impl DaemonState {
                 mode: req.mode.clone(),
                 mounted_at: layr_core::now_unix(),
             };
-            self.pod_mounts.lock().unwrap().insert(
-                req.pod_id.clone(),
-                PodMount { info, merged_path, upper_path, pod_dir, devices, ro_keys, is_ro, cow_dev },
-            );
+            self.pod_mounts
+                .lock()
+                .unwrap()
+                .insert(req.pod_id.clone(), PodMount { info, merged_path, upper_path, pod_dir, devices, ro_keys, cow_dev });
             MountResponse {
                 ok: true,
                 pod_id: req.pod_id.clone(),
@@ -627,7 +625,7 @@ impl DaemonState {
         };
 
         let base_cache = req.cache_name.as_deref().or(Some(crate::client::DEFAULT_CACHE_NAME));
-        if is_ro {
+        if req.mode == "erofs-ro" {
             let (ro, ro_hit, prefetched) = ensure_ro(tree_id, base_cache)?;
             return Ok(finish_mount(
                 ro.mount_point.clone(),
@@ -678,13 +676,15 @@ impl DaemonState {
             Ok(ro.mount_point.clone())
         };
 
-        let from_state_dir = match req.from_state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(state_id) => match self.resolve_from_state_erofs_tree_id(state_id, peer_url, s3_url)? {
-                Some(id) => Some(add_ro(id)?),
-                None => Some(self.resolve_from_state_dir(state_id, peer_url, s3_url)?),
-            },
-            None => None,
-        };
+        let from_state_dir = req
+            .from_state
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| match self.resolve_from_state_erofs_tree_id(s, peer_url, s3_url)? {
+                Some(id) => add_ro(id),
+                None => self.resolve_from_state_dir(s, peer_url, s3_url),
+            })
+            .transpose()?;
         let extra_lower_paths =
             req.extra_lower_trees.iter().rev().map(|h| add_ro(ObjectId::from_hex(h)?)).collect::<Result<Vec<_>>>()?;
         devices.push(base_ro.device.clone());
@@ -721,7 +721,7 @@ impl DaemonState {
         for dev in &pm.devices {
             let _ = if pm.cow_dev.is_some() { dev.flush_hotset() } else { dev.persist_hotset_snapshot() };
         }
-        if !pm.is_ro {
+        if pm.info.mode != "erofs-ro" {
             let _ = umount_lazy(&pm.merged_path);
             if let Some(ref mut dev) = pm.cow_dev {
                 dev.detach();
@@ -829,7 +829,6 @@ impl DaemonState {
                 pod_dir: PathBuf::new(),
                 devices: Vec::new(),
                 ro_keys: vec!["deadbeef".into()],
-                is_ro: true,
                 cow_dev: None,
             },
         );

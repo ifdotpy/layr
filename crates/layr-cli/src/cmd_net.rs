@@ -217,21 +217,13 @@ fn prewarm_object_pool_page_cache(home: &Path, stop: &AtomicBool) {
 }
 
 async fn wait_for_shutdown_signal() -> Result<()> {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut term = signal(SignalKind::terminate())?;
-        select! {
-            res = tokio::signal::ctrl_c() => { res?; }
-            _ = term.recv() => {}
-        }
-        Ok(())
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    select! {
+        res = tokio::signal::ctrl_c() => { res?; }
+        _ = term.recv() => {}
     }
-    #[cfg(not(unix))]
-    {
-        tokio::signal::ctrl_c().await?;
-        Ok(())
-    }
+    Ok(())
 }
 
 pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
@@ -995,15 +987,21 @@ pub fn cmd_clone(ctx: &CliCtx, source: String, project: String, lazy: bool, remo
             RemotePolicyConfig { url: url.to_string(), priority, layers: default_layers, ..Default::default() },
         );
         repo.save_repo_config(&rcfg)?;
-        repo.sync_all_line_git_remotes()?;
     }
     let mut rep = sync_pull(&repo, &rname, None)?;
     if let Some(mut line) = repo.get_line(MAIN_LAYER)? {
         let updates = collect_ff_layer_updates(&repo, &line, false, ctx.json)?;
         if !updates.is_empty() {
-            let _ws_lock = repo.lock_line_workspace(MAIN_LAYER)?;
             line.layer_heads.extend(updates);
-            repo.advance_clean_line_unlocked(&line, &BTreeMap::new(), true)?;
+            repo.db.write(|tx| {
+                tx.execute(
+                    "UPDATE lines SET layer_heads_json = ?1 WHERE name = ?2",
+                    rusqlite::params![serde_json::to_string(&line.layer_heads)?, MAIN_LAYER],
+                )?;
+                Ok(())
+            })?;
+            repo.materialize_line_layers(&line)?;
+            repo.refresh_line_git(MAIN_LAYER)?;
         }
     }
     pull_git_layers_into(&repo, MAIN_LAYER, &mut rep)?;
@@ -1351,7 +1349,6 @@ pub fn cmd_ref_import(ctx: &CliCtx, refs: Vec<String>, immutable: bool, dry_run:
     })
 }
 
-#[cfg(unix)]
 fn home_disk_space(home: &Path) -> Option<(u64, u64)> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -1363,11 +1360,6 @@ fn home_disk_space(home: &Path) -> Option<(u64, u64)> {
     }
     let fr = st.f_frsize as u64;
     Some(((st.f_bavail as u64).saturating_mul(fr), (st.f_blocks as u64).saturating_mul(fr)))
-}
-
-#[cfg(not(unix))]
-fn home_disk_space(_home: &Path) -> Option<(u64, u64)> {
-    None
 }
 
 pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {

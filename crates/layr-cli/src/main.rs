@@ -805,7 +805,7 @@ enum CacheCmd {
         socket: PathBuf,
     },
     /// Show local, node-lease, and optional remote peer cache status
-    #[command(alias = "list", alias = "ls")]
+    #[command(visible_alias = "list", alias = "ls")]
     Status {
         #[arg(long, alias = "remote")]
         peer: Option<String>,
@@ -1026,9 +1026,11 @@ layr sys stats      shows the top passthrough reasons of the project"
         _ => {}
     }
 
-    // Fast path: resolve `(home, project)` without opening SQLite when `LAYR_PROJECT` is set,
+    // Fast path: resolve `(home, project)` without opening SQLite when both home and `LAYR_PROJECT` are explicit,
     // and try the local compiler socket before opening the cache in this process.
-    let (home, project_opt) = if let Some(p) = env::var("LAYR_PROJECT").ok().filter(|s| !s.trim().is_empty()) {
+    let (home, project_opt) = if layr_core::layr_home_env().is_some()
+        && let Some(p) = env::var("LAYR_PROJECT").ok().filter(|s| !s.trim().is_empty())
+    {
         (layr_core::layr_home(), Some(p))
     } else {
         match CliCtx::resolve(None, None, None, false) {
@@ -1248,14 +1250,37 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
         }
         _ => {}
     }
-    let resolve = match cli.cmd {
+    let home_unset = cli.home.is_none();
+    let mut ctx = CliCtx::explicit(cli.home, cli.project, cli.line, cli.json, cwd)?;
+    let discover_mode = match &cli.cmd {
         Cmd::Daemon { sub: DaemonCmd::Status { .. } }
         | Cmd::Sys { sub: SysCmd::Doctor | SysCmd::Version }
         | Cmd::New { .. }
-        | Cmd::Clone { .. } => CliCtx::explicit,
-        _ => CliCtx::resolve_at,
+        | Cmd::Clone { .. } => None,
+        Cmd::Daemon { .. } | Cmd::Peer { .. } | Cmd::Sys { sub: SysCmd::Update(_) | SysCmd::Gc { .. } } => Some(false),
+        Cmd::Trust { sub }
+            if !matches!(
+                sub,
+                TrustCmd::Gate { .. }
+                    | TrustCmd::Remote {
+                        sub: RemoteCmd::List
+                            | RemoteCmd::Add(cmd_net::RemoteAddArgs { local: true, .. })
+                            | RemoteCmd::Remove { local: true, .. }
+                    }
+            ) =>
+        {
+            Some(false)
+        }
+        Cmd::Sys { sub: SysCmd::Config { sub: ConfigCmd::Get { key } | ConfigCmd::Set { key, .. } } }
+            if matches!(key.as_str(), "user.name" | "user.email") =>
+        {
+            Some(false)
+        }
+        _ => Some(home_unset && layr_core::layr_home_env().is_none()),
     };
-    let ctx = resolve(cli.home, cli.project, cli.line, cli.json, cwd)?;
+    if let Some(allow_infer) = discover_mode {
+        ctx.discover_from_cwd(allow_infer)?;
+    }
     let code = (|| -> Result<i32> {
         use crate::cmd_cache_seed::cmd_cache_seed_cc;
         use crate::cmd_cache_vol::{cmd_cache_mount, cmd_cache_publish, cmd_cache_status};

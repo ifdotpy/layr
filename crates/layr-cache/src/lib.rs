@@ -34,8 +34,8 @@ pub use promote::PromoteReport;
 pub use store::{
     CacheEntryRecord, CacheManager, CacheStats, CleanReport, ENTRY_COLUMNS, EVICT_PROTECT_RECENT_SECS, EvictReport, EvictedEntry,
     Evidence, FuseWarmCaches, MaterializeReport, PlatformKey, SaveEviction, SaveOutcome, SkipReason, SkippedSave, UnpackedLock,
-    WorkSlots, adapter_evidence, adapter_is_mtime_based, cache_entry_from_row, cache_native_dir, dir_missing_or_empty,
-    ensure_unpacked_tree, lock_unpacked_shared, prepare_fuse_caches, restore_order, restore_selected,
+    WorkSlots, adapter_evidence, adapter_is_mtime_based, cache_entry_from_row, cache_native_dir, dir_is_empty,
+    ensure_unpacked_tree, lock_unpacked_shared, nothing_to_save, prepare_fuse_caches, restore_order, restore_selected,
     sync_workspace_source_mtimes_from_git, verify_unbumpable_dir, work_slot_eligible,
 };
 

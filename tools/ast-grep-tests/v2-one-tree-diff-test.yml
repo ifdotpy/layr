@@ -4,4 +4,6 @@ valid:
     fn diff_it(repo: &Repo, a: &str, b: &str) { let _ = repo.changed_paths_between(a, b); }
 invalid:
   - |
-    fn custom_diff(body: &[u8]) { let _ = layr_objects::decode_git_tree(body); }
+    fn custom_diff(algo: GitHashAlgo, body: &[u8]) { let _ = layr_objects::decode_git_tree_with(algo, body); }
+  - |
+    fn custom_entries(algo: GitHashAlgo, body: &[u8]) { let _ = layr_objects::git_tree_entries_with(algo, body); }

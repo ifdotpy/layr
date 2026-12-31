@@ -87,13 +87,8 @@ pub fn open_nofollow(path: &Path, write: bool, dir: bool) -> std::io::Result<Fil
     if write {
         opts.write(true);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | if dir { libc::O_DIRECTORY } else { 0 });
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
+    use std::os::unix::fs::OpenOptionsExt;
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | if dir { libc::O_DIRECTORY } else { 0 });
     opts.open(path)
 }
 
@@ -222,12 +217,10 @@ pub fn set_mtime(file: &File, time: SystemTime) -> std::io::Result<()> {
 
 /// Set the `mtime` of the symlink `path` itself, never of its target. With `exact`, check the
 /// filesystem kept exactly that time.
-#[cfg(unix)]
 pub fn set_link_mtime(path: &Path, time: SystemTime) -> std::io::Result<()> {
     set_link_mtime_inner(path, time, true)
 }
 
-#[cfg(unix)]
 pub(crate) fn set_link_mtime_inner(path: &Path, time: SystemTime, exact: bool) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let (secs, nsec) = time_parts(time);
@@ -243,16 +236,6 @@ pub(crate) fn set_link_mtime_inner(path: &Path, time: SystemTime, exact: bool) -
     if exact && path.symlink_metadata()?.modified()? != time {
         return Err(std::io::Error::other("the filesystem did not keep the exact link time"));
     }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-pub fn set_link_mtime(_path: &Path, _time: SystemTime) -> std::io::Result<()> {
-    Ok(())
-}
-
-#[cfg(not(unix))]
-pub(crate) fn set_link_mtime_inner(_path: &Path, _time: SystemTime, _exact: bool) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -286,16 +269,17 @@ pub struct FileStatKey {
 
 impl FileStatKey {
     pub fn of(meta: &Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
         let (mtime_secs, mtime_nanos) = meta.modified().map_or((0, 0), time_parts);
-        // Without `ctime` the key is never trusted.
-        #[cfg(unix)]
-        let (dev, ino, ctime_secs, ctime_nanos) = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
-        };
-        #[cfg(not(unix))]
-        let (dev, ino, ctime_secs, ctime_nanos) = (0, 0, 0, 0);
-        Self { dev, ino, size: meta.len(), mtime_secs, mtime_nanos, ctime_secs, ctime_nanos }
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime_secs,
+            mtime_nanos,
+            ctime_secs: meta.ctime(),
+            ctime_nanos: meta.ctime_nsec(),
+        }
     }
 
     /// Whether this key of the open `file`, read no earlier than `now` (a clock read before the
@@ -379,13 +363,10 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8], tag: &str, mode: Option<u32>
     let pid = std::process::id();
     let mut opts = std::fs::OpenOptions::new();
     opts.create_new(true).write(true);
-    #[cfg(unix)]
     if let Some(m) = mode {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(m);
     }
-    #[cfg(not(unix))]
-    let _ = mode;
     let mut attempt = 0;
     let (tmp, mut file) = loop {
         attempt += 1;

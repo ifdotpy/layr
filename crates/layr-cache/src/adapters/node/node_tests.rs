@@ -1399,11 +1399,24 @@ fn empty_install_dir_is_refused_by_admission_and_dir_helper() {
     let head = repo.commit("main", CommitOptions { message: "init".into(), ..Default::default() }).unwrap()[0].oid.clone();
 
     let nm = ws.join("node_modules");
-    assert!(crate::dir_missing_or_empty(&nm).unwrap(), "missing dir is missing_or_empty");
+    assert!(crate::nothing_to_save("npm", &nm).unwrap(), "missing dir has nothing to save");
+    assert!(crate::nothing_to_save("cargo", &nm).unwrap(), "missing build-graph dir has nothing to save");
     fs::create_dir_all(nm.join(".bin")).unwrap();
-    assert!(crate::dir_missing_or_empty(&nm).unwrap(), "dir with only empty subdir is empty");
+    assert!(crate::nothing_to_save("npm", &nm).unwrap(), "empty install dir has nothing to save");
+    assert!(crate::nothing_to_save("none", &nm).unwrap(), "empty none dir has nothing to save");
+    assert!(!crate::nothing_to_save("cargo", &nm).unwrap(), "empty build-graph dir may be seeded");
     CacheOriginMeta::default().save(&nm).unwrap();
-    assert!(crate::dir_missing_or_empty(&nm).unwrap(), "dir with only sidecar meta is empty");
+    assert!(crate::nothing_to_save("npm", &nm).unwrap(), "dir with only sidecar meta is empty");
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        let fifo = nm.join("pipe");
+        let c = CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(crate::nothing_to_save("npm", &nm).unwrap(), "FIFO-only dir has no ingestible content");
+        fs::remove_file(&fifo).unwrap();
+    }
 
     let plat = PlatformKey::for_workspace("npm", &ws);
     let out = CacheManager::stage_cache(
@@ -1421,10 +1434,39 @@ fn empty_install_dir_is_refused_by_admission_and_dir_helper() {
     )
     .unwrap();
     assert!(
-        matches!(&out, SaveOutcome::Skipped(s) if s.reason == crate::SkipReason::Unknown && s.detail.as_deref().is_some_and(|d| d.contains("empty"))),
+        matches!(&out, SaveOutcome::Skipped(s) if s.reason == crate::SkipReason::Unverified && s.detail.as_deref().is_some_and(|d| d.contains("empty"))),
         "empty install dir must be skipped by admission, got: {out:?}"
     );
 
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } != 0 {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = nm.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(!crate::nothing_to_save("npm", &nm).unwrap(), "unreadable subdir defers to structured admission skip");
+        let unreadable = CacheManager::stage_cache(
+            &repo,
+            &head,
+            "node",
+            &nm,
+            "npm",
+            &plat,
+            Some(&ws),
+            Some(Path::new("node_modules")),
+            None,
+            None,
+            &mut InstallChecks::default(),
+        )
+        .unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(&locked).unwrap();
+        assert!(
+            matches!(&unreadable, SaveOutcome::Skipped(s) if s.reason == crate::SkipReason::Unknown),
+            "unreadable subdir must produce structured skip instead of aborting, got: {unreadable:?}"
+        );
+    }
+
     fs::write(nm.join("real.txt"), b"ok").unwrap();
-    assert!(!crate::dir_missing_or_empty(&nm).unwrap(), "dir with a file is non-empty");
+    assert!(!crate::nothing_to_save("npm", &nm).unwrap(), "dir with a file is non-empty");
 }

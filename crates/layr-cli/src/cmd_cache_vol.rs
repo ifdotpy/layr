@@ -107,8 +107,8 @@ pub struct CachePublishArgs {
     /// Seconds to wait for peer `/v2/health` readiness before pushing
     #[arg(long, default_value_t = 90)]
     pub peer_wait_secs: u64,
-    /// Node daemon Unix socket path for verifying active overlay mount leases
-    #[arg(long, default_value = DEFAULT_NODE_SOCKET)]
+    /// Deprecated no-op kept for CLI/action compatibility
+    #[arg(long, hide = true, default_value = DEFAULT_NODE_SOCKET)]
     pub socket: PathBuf,
 }
 
@@ -174,59 +174,59 @@ pub(crate) fn mount_workspace_context(workspace: Option<&Path>) -> Result<(Optio
     Ok((canon_ws, ancestors, head_oid))
 }
 
-pub(crate) fn mount_and_attach_volume(
+/// Sync source mtimes and link `into` to a mounted volume. On any failure, release the mount lease.
+pub(crate) fn attach_volume(
     socket: &Path,
-    req: &MountRequest,
+    rep: &layr_node::MountResponse,
     canon_ws: Option<&Path>,
     head_oid: Option<&str>,
     rel_target: &str,
     into: Option<&Path>,
     skip_git_mtime_sync: bool,
-) -> Result<layr_node::MountResponse> {
-    let rep = node_mount(socket, req)?;
-    if let Some(ws) = canon_ws
-        && !skip_git_mtime_sync
-        && rep.baseline_mtime > 0
-        && let (Some(head), Some(warm)) = (head_oid, rep.commit_oid.as_deref())
-        && let Err(e) = layr_cache::sync_workspace_source_mtimes_from_git(
-            ws,
-            rel_target,
-            None,
-            warm,
-            head,
-            rep.baseline_mtime,
-            None,
-            |unbumpable, bumped_links| {
-                layr_cache::verify_unbumpable_dir(
-                    Path::new(&rep.merged_path),
-                    ws,
-                    rel_target,
-                    None,
-                    rep.baseline_mtime,
-                    None,
-                    unbumpable,
-                    bumped_links,
-                )
-                .map(|_| ())
-            },
-        )
-    {
-        let _ = node_unmount(socket, &req.pod_id);
-        return Err(e);
-    }
-    if let Some(dst) = into {
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
+) -> Result<()> {
+    let run = || -> Result<()> {
+        if let Some(ws) = canon_ws
+            && !skip_git_mtime_sync
+            && rep.baseline_mtime > 0
+            && let (Some(head), Some(warm)) = (head_oid, rep.commit_oid.as_deref())
+        {
+            layr_cache::sync_workspace_source_mtimes_from_git(
+                ws,
+                rel_target,
+                None,
+                warm,
+                head,
+                rep.baseline_mtime,
+                None,
+                |unbumpable, bumped_links| {
+                    layr_cache::verify_unbumpable_dir(
+                        Path::new(&rep.merged_path),
+                        ws,
+                        rel_target,
+                        None,
+                        rep.baseline_mtime,
+                        None,
+                        unbumpable,
+                        bumped_links,
+                    )
+                    .map(|_| ())
+                },
+            )?;
         }
-        if let Ok(meta) = fs::symlink_metadata(dst) {
-            if meta.is_dir() { fs::remove_dir_all(dst)? } else { fs::remove_file(dst)? }
+        if let Some(dst) = into {
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if let Ok(meta) = fs::symlink_metadata(dst) {
+                if meta.is_dir() { fs::remove_dir_all(dst)? } else { fs::remove_file(dst)? }
+            }
+            std::os::unix::fs::symlink(&rep.merged_path, dst)?;
         }
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&rep.merged_path, dst)?;
-        #[cfg(not(unix))]
-        bail!("symlinking {} -> {} is only supported on Unix", dst.display(), rep.merged_path);
-    }
-    Ok(rep)
+        Ok(())
+    };
+    run().inspect_err(|_| {
+        let _ = node_unmount(socket, &rep.pod_id);
+    })
 }
 
 pub fn cmd_cache_mount(ctx: &CliCtx, args: CacheMountArgs) -> Result<()> {
@@ -281,23 +281,24 @@ pub fn cmd_cache_mount(ctx: &CliCtx, args: CacheMountArgs) -> Result<()> {
         ..Default::default()
     };
 
+    let rep = match node_mount(&args.socket, &req) {
+        Ok(rep) => rep,
+        Err(e) if args.if_available => return emit_miss(&format!("{e:#}")),
+        Err(e) => return Err(e),
+    };
     let rel_target = canon_ws
         .as_deref()
         .and_then(|ws| args.into.as_deref().map(|p| p.strip_prefix(ws).unwrap_or(p).to_string_lossy().into_owned()))
         .unwrap_or_else(|| args.name.clone());
-    let rep = match mount_and_attach_volume(
+    attach_volume(
         &args.socket,
-        &req,
+        &rep,
         canon_ws.as_deref(),
         head_oid.as_deref(),
         &rel_target,
         args.into.as_deref(),
         args.skip_git_mtime_sync,
-    ) {
-        Ok(rep) => rep,
-        Err(e) if args.if_available => return emit_miss(&format!("{e:#}")),
-        Err(e) => return Err(e),
-    };
+    )?;
 
     ctx.emit_or(
         &json!({
@@ -461,7 +462,8 @@ pub fn cmd_cache_publish(ctx: &CliCtx, args: CachePublishArgs) -> Result<()> {
 }
 
 pub(crate) fn print_cache_group(indent: &str, name: &str, fmt: &str, tc: &str, entries: usize, bytes: u64) {
-    println!("{indent}{name} [{fmt} / {tc}]: {entries} entries ({:.1} MiB)", mib(bytes));
+    let size = if bytes == 0 { "empty".to_owned() } else { format!("{:.1} MiB", mib(bytes)) };
+    println!("{indent}{name} [{fmt} / {tc}]: {entries} entries ({size})");
 }
 
 pub fn cmd_cache_status(ctx: &CliCtx, peer: Option<String>, socket: PathBuf) -> Result<()> {
@@ -469,7 +471,16 @@ pub fn cmd_cache_status(ctx: &CliCtx, peer: Option<String>, socket: PathBuf) -> 
     let node_health_val = has_sock.then(|| node_health(&socket).ok()).flatten();
     let leases = has_sock.then(|| node_leases(&socket).ok()).flatten().unwrap_or_default();
     let peer_status = peer.as_deref().map(|url| resolve_peer_client_url(&ctx.home, url)?.admin_status_blocking()).transpose()?;
-    let local_groups = ctx.open_repo().ok().and_then(|r| r.db.cache_entries_summary().ok()).unwrap_or_default();
+    let project = match ctx.require_project() {
+        Ok(p) => Some(p),
+        Err(_) if ctx.explicit_project.is_none() && (peer_status.is_some() || node_health_val.is_some()) => None,
+        Err(e) => return Err(e),
+    };
+    let local_groups = project
+        .as_deref()
+        .map(|p| layr_core::ProjectDb::cache_entries_summary_conn(&Repo::open_project_db_readonly(&ctx.home, p)?.1))
+        .transpose()?
+        .unwrap_or_default();
     let local_entries: usize = local_groups.iter().map(|g| g.3).sum();
     let local_caches: Vec<_> = local_groups
         .iter()

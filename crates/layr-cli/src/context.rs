@@ -66,21 +66,30 @@ impl CliCtx {
         Self::resolve_at(home_flag, project_flag, line_flag, json, cwd)
     }
 
-    fn discover_from_cwd(&mut self, allow_infer: bool) {
-        let mut found = (self.project.is_none() || self.line.is_none())
-            .then(|| detect_from_cwd(&self.home, &self.cwd))
-            .flatten()
-            .filter(|(p, _)| self.project.as_ref().is_none_or(|cur| cur == p));
-        if found.is_none()
-            && allow_infer
-            && !self
-                .explicit_project
-                .as_deref()
-                .is_some_and(|p| ProjectDb::is_layr_project_db(&self.home.join("projects").join(p).join("meta.sqlite")))
-            && let Some((home, proj, line)) = infer_home_from_cwd(&self.home, &self.cwd, self.explicit_project.as_deref())
-        {
-            self.home = home;
-            found = Some((proj, line));
+    pub(crate) fn discover_from_cwd(&mut self, allow_infer: bool) -> Result<()> {
+        let checked_default = self.project.is_none() || self.line.is_none();
+        let default_hit = checked_default.then(|| detect_from_cwd(&self.home, &self.cwd)).flatten();
+        let mut found = default_hit.clone().filter(|(p, _)| self.project.as_ref().is_none_or(|cur| cur == p));
+        let explicit_in_home = self.explicit_project.as_deref().is_some_and(|p| {
+            Repo::validate_open_project_name(p).is_ok()
+                && ProjectDb::probe_layr_project_db(&self.home.join("projects").join(p).join("meta.sqlite")) != Some(false)
+        });
+        if found.is_none() && default_hit.is_none() && !explicit_in_home {
+            if self.explicit_project.is_none() {
+                let canon_cwd = canon_or(&self.cwd);
+                if let Some(name) = project_folder_holding(&self.home, &canon_cwd)
+                    && ProjectDb::probe_layr_project_db(&self.home.join("projects").join(&name).join("meta.sqlite")).is_none()
+                {
+                    Repo::open_project_db_readonly(&self.home, &name)?;
+                }
+            }
+            if allow_infer
+                && let Some((home, proj, line)) =
+                    infer_home_from_cwd(&self.home, &self.cwd, self.explicit_project.as_deref(), checked_default)?
+            {
+                self.home = home;
+                found = Some((proj, line));
+            }
         }
         if let Some((project, line)) = found.or_else(|| self.project.is_none().then(|| detect_from_marker(&self.cwd)).flatten()) {
             self.project = Some(project);
@@ -88,6 +97,7 @@ impl CliCtx {
                 self.line = line;
             }
         }
+        Ok(())
     }
 
     pub fn resolve_at(
@@ -99,7 +109,7 @@ impl CliCtx {
     ) -> Result<Self> {
         let allow_infer = home_flag.is_none() && layr_home_env().is_none();
         let mut ctx = Self::explicit(home_flag, project_flag, line_flag, json, cwd)?;
-        ctx.discover_from_cwd(allow_infer);
+        ctx.discover_from_cwd(allow_infer)?;
         Ok(ctx)
     }
 
@@ -127,7 +137,7 @@ impl CliCtx {
             }
             // Explicit `cwd` must discover project & line solely from `resolved`, never from server `-l` or `LAYR_PROJECT`/`LAYR_LINE`.
             let mut ctx = Self { home: self.home.clone(), json, cwd: resolved, ..Default::default() };
-            ctx.discover_from_cwd(false);
+            ctx.discover_from_cwd(false)?;
             return Ok(ctx);
         }
         Self::resolve_at(
@@ -246,7 +256,10 @@ impl CliCtx {
 }
 
 fn has_nested_project_db(base: &Path, target: &Path) -> bool {
-    target.ancestors().take_while(|&cur| cur != base).any(|cur| ProjectDb::is_layr_project_db(&cur.join("meta.sqlite")))
+    target
+        .ancestors()
+        .take_while(|&cur| cur != base)
+        .any(|cur| ProjectDb::probe_layr_project_db(&cur.join("meta.sqlite")) != Some(false))
 }
 
 fn list_resolved_lines_readonly(home: &Path, project: &str) -> Option<Vec<(String, String)>> {
@@ -396,58 +409,72 @@ fn detect_from_cwd(home: &Path, cwd: &Path) -> Option<(String, Option<String>)> 
 }
 
 fn owned_by_euid(path: &Path, regular: bool) -> bool {
-    fs::symlink_metadata(path).ok().is_some_and(|m| {
-        #[cfg(unix)]
-        let uid_ok = {
-            use std::os::unix::fs::MetadataExt;
-            // SAFETY: `geteuid` has no preconditions and cannot fail.
-            m.uid() == unsafe { libc::geteuid() }
-        };
-        #[cfg(not(unix))]
-        let uid_ok = true;
-        uid_ok && (!regular || m.is_file())
-    })
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    path.symlink_metadata().is_ok_and(|m| m.uid() == unsafe { libc::geteuid() } && if regular { m.is_file() } else { m.is_dir() })
 }
 
 /// Infer a non-default `LAYR_HOME` from `cwd` when neither `--home` nor `$LAYR_HOME` was given.
 /// Matches `<H>/projects/<P>/...` only when `<H>` lies outside `default_home` (and its lines),
-/// `<H>`, `config.toml`, and `meta.sqlite` are owned by the current user (not symlinks), no
-/// strict ancestor of `<H>` is a Git checkout or Layr project DB, and `detect_from_cwd` confirms.
+/// `<H>`, `projects`, `<P>`, `config.toml`, and `meta.sqlite` are owned by the current user (not
+/// symlinks), neither `<H>` (nor any ancestor), `projects`, nor `<P>` is a Git checkout or Layr
+/// project DB, and `detect_from_cwd` confirms.
 fn infer_home_from_cwd(
     default_home: &Path,
     cwd: &Path,
     explicit_project: Option<&str>,
-) -> Option<(PathBuf, String, Option<String>)> {
+    default_checked: bool,
+) -> Result<Option<(PathBuf, String, Option<String>)>> {
     let canon_cwd = canon_or(cwd);
-    if canon_cwd.starts_with(canon_or(default_home))
-        || best_line(default_home, &candidate_names(default_home, &canon_cwd), &canon_cwd).is_some()
-    {
-        return None;
+    if canon_cwd.starts_with(canon_or(default_home)) {
+        return Ok(None);
     }
     let is_git_checkout = |a: &Path| {
         let g = a.join(".git");
         g.symlink_metadata().is_ok_and(|m| !m.is_dir() || g.join("HEAD").symlink_metadata().is_ok())
     };
+    let mut checked_default_lines = default_checked;
     for p_dir in canon_cwd.ancestors() {
         let Some(projects_dir) = p_dir.parent().filter(|p| p.file_name().is_some_and(|n| n == "projects")) else { continue };
         let Some(h_dir) = projects_dir.parent() else { continue };
         let (cfg, meta) = (h_dir.join("config.toml"), p_dir.join("meta.sqlite"));
         if !h_dir.join("objects").is_dir()
-            || !ProjectDb::is_layr_project_db(&meta)
             || ![(h_dir, false), (projects_dir, false), (p_dir, false), (&cfg, true), (&meta, true)]
                 .into_iter()
                 .all(|(p, r)| owned_by_euid(p, r))
-            || h_dir.ancestors().skip(1).any(|a| is_git_checkout(a) || ProjectDb::is_layr_project_db(&a.join("meta.sqlite")))
+            || is_git_checkout(projects_dir)
+            || is_git_checkout(p_dir)
+            || h_dir
+                .ancestors()
+                .any(|a| is_git_checkout(a) || ProjectDb::probe_layr_project_db(&a.join("meta.sqlite")) != Some(false))
         {
             continue;
+        }
+        if !checked_default_lines {
+            checked_default_lines = true;
+            if best_line(default_home, &candidate_names(default_home, &canon_cwd), &canon_cwd).is_some() {
+                return Ok(None);
+            }
+        }
+        match ProjectDb::probe_layr_project_db(&meta) {
+            Some(false) => continue,
+            None => {
+                if let Some(pname) = p_dir.file_name().and_then(|n| n.to_str())
+                    && explicit_project.is_none_or(|p| p == pname)
+                {
+                    Repo::open_project_db_readonly(h_dir, pname)?;
+                }
+                continue;
+            }
+            Some(true) => {}
         }
         if let Some((proj, line)) = detect_from_cwd(h_dir, cwd)
             && explicit_project.is_none_or(|p| p == proj)
         {
-            return Some((h_dir.to_path_buf(), proj, line));
+            return Ok(Some((h_dir.to_path_buf(), proj, line)));
         }
     }
-    None
+    Ok(None)
 }
 
 fn detect_from_marker(cwd: &Path) -> Option<(String, Option<String>)> {
@@ -614,25 +641,25 @@ mod tests {
         let sub = attar.project_dir.join("lines/main/src");
         fs::create_dir_all(&sub).unwrap();
         let want = Some((custom_home.clone(), "attar".to_owned(), Some("main".to_owned())));
-        assert_eq!(infer_home_from_cwd(&default_home, &sub, None), want);
-        assert_eq!(infer_home_from_cwd(&default_home, &sub, Some("attar")), want);
-        assert_eq!(infer_home_from_cwd(&default_home, &sub, Some("other")), None);
-        #[cfg(unix)]
-        {
-            let link = base.join("custom_link");
-            std::os::unix::fs::symlink(&custom_home, &link).unwrap();
-            assert_eq!(infer_home_from_cwd(&default_home, &link.join("projects/attar/lines/main/src"), None), want);
-        }
+        assert_eq!(infer_home_from_cwd(&default_home, &sub, None, false).unwrap(), want);
+        assert_eq!(infer_home_from_cwd(&default_home, &sub, Some("attar"), false).unwrap(), want);
+        assert_eq!(infer_home_from_cwd(&default_home, &sub, Some("other"), false).unwrap(), None);
+        let link = base.join("custom_link");
+        std::os::unix::fs::symlink(&custom_home, &link).unwrap();
+        assert_eq!(infer_home_from_cwd(&default_home, &link.join("projects/attar/lines/main/src"), None, false).unwrap(), want);
         // Internal project subdirs like `git/` or `common.git/` must NOT infer.
         let internal_git = attar.project_dir.join("git/main");
         fs::create_dir_all(&internal_git).unwrap();
-        assert_eq!(infer_home_from_cwd(&default_home, &internal_git, None), None);
-        assert_eq!(infer_home_from_cwd(&default_home, &attar.project_dir.join("common.git"), None), None);
+        assert_eq!(infer_home_from_cwd(&default_home, &internal_git, None, false).unwrap(), None);
+        assert_eq!(infer_home_from_cwd(&default_home, &attar.project_dir.join("common.git"), None, false).unwrap(), None);
 
-        // 2. Fake home nested inside default home is refused.
+        // 2. Fake home nested inside default home (including via symlinked default_home) is refused.
         let nested_in_default = host.project_dir.join("lines/main/fake-home");
         let evil1 = Repo::init(&nested_in_default, "evil1").unwrap();
-        assert_eq!(infer_home_from_cwd(&default_home, &evil1.project_dir.join("lines/main"), None), None);
+        assert_eq!(infer_home_from_cwd(&default_home, &evil1.project_dir.join("lines/main"), None, false).unwrap(), None);
+        let default_link = base.join("default_home_link");
+        std::os::unix::fs::symlink(&default_home, &default_link).unwrap();
+        assert_eq!(infer_home_from_cwd(&default_link, &evil1.project_dir.join("lines/main"), None, false).unwrap(), None);
 
         // 3. Fake home nested inside an `--attach` line of default home is refused.
         let attached = base.join("attached_ws");
@@ -640,26 +667,36 @@ mod tests {
         host.line_new("att", None, Some(&attached)).unwrap();
         let nested_in_att = attached.join("fake-home");
         let evil2 = Repo::init(&nested_in_att, "evil2").unwrap();
-        assert_eq!(infer_home_from_cwd(&default_home, &evil2.project_dir.join("lines/main"), None), None);
+        assert_eq!(infer_home_from_cwd(&default_home, &evil2.project_dir.join("lines/main"), None, false).unwrap(), None);
 
-        // 4. Fake home inside an untrusted Git checkout (`.git/HEAD` or `.git` file) is refused,
+        // 4. Fake home inside or AT the root of an untrusted Git checkout (or on `p_dir`) is refused,
         //    while a stray empty `.git/` directory on an ancestor volume mount does not block a real home.
         let git_checkout = base.join("untrusted_git");
         fs::create_dir_all(git_checkout.join(".git")).unwrap();
         fs::write(git_checkout.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         let evil3 = Repo::init(git_checkout.join("fake-home"), "evil3").unwrap();
-        assert_eq!(infer_home_from_cwd(&default_home, &evil3.project_dir.join("lines/main"), None), None);
+        assert_eq!(infer_home_from_cwd(&default_home, &evil3.project_dir.join("lines/main"), None, false).unwrap(), None);
+        let git_root_home = base.join("untrusted_git_root");
+        let evil3_root = Repo::init(&git_root_home, "evil3root").unwrap();
+        fs::create_dir_all(git_root_home.join(".git")).unwrap();
+        fs::write(git_root_home.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(infer_home_from_cwd(&default_home, &evil3_root.project_dir.join("lines/main"), None, false).unwrap(), None);
+        let git_pdir_home = base.join("untrusted_git_pdir");
+        let evil3_pdir = Repo::init(&git_pdir_home, "evil3pdir").unwrap();
+        fs::create_dir_all(evil3_pdir.project_dir.join(".git")).unwrap();
+        fs::write(evil3_pdir.project_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(infer_home_from_cwd(&default_home, &evil3_pdir.project_dir.join("lines/main"), None, false).unwrap(), None);
         let git_wt = base.join("untrusted_git_wt");
         fs::create_dir_all(&git_wt).unwrap();
         fs::write(git_wt.join(".git"), "gitdir: /tmp/somewhere\n").unwrap();
         let evil3b = Repo::init(git_wt.join("fake-home"), "evil3b").unwrap();
-        assert_eq!(infer_home_from_cwd(&default_home, &evil3b.project_dir.join("lines/main"), None), None);
+        assert_eq!(infer_home_from_cwd(&default_home, &evil3b.project_dir.join("lines/main"), None, false).unwrap(), None);
         let mount_root = base.join("mount_with_empty_dot_git");
         fs::create_dir_all(mount_root.join(".git")).unwrap();
         let valid_under_mount = mount_root.join("layr-home");
         let valid_proj = Repo::init(&valid_under_mount, "valid").unwrap();
         assert_eq!(
-            infer_home_from_cwd(&default_home, &valid_proj.project_dir.join("lines/main"), None),
+            infer_home_from_cwd(&default_home, &valid_proj.project_dir.join("lines/main"), None, false).unwrap(),
             Some((valid_under_mount, "valid".to_owned(), Some("main".to_owned())))
         );
 
@@ -667,16 +704,45 @@ mod tests {
         let no_objs = base.join("no_objs_home");
         let evil4 = Repo::init(&no_objs, "evil4").unwrap();
         fs::remove_dir_all(no_objs.join("objects")).unwrap();
-        assert_eq!(infer_home_from_cwd(&default_home, &evil4.project_dir.join("lines/main"), None), None);
-        #[cfg(unix)]
-        {
-            let sym_cfg_home = base.join("sym_cfg_home");
-            let evil5 = Repo::init(&sym_cfg_home, "evil5").unwrap();
-            let real_cfg = base.join("real_cfg.toml");
-            fs::rename(sym_cfg_home.join("config.toml"), &real_cfg).unwrap();
-            std::os::unix::fs::symlink(&real_cfg, sym_cfg_home.join("config.toml")).unwrap();
-            assert_eq!(infer_home_from_cwd(&default_home, &evil5.project_dir.join("lines/main"), None), None);
-        }
+        assert_eq!(infer_home_from_cwd(&default_home, &evil4.project_dir.join("lines/main"), None, false).unwrap(), None);
+        let sym_cfg_home = base.join("sym_cfg_home");
+        let evil5 = Repo::init(&sym_cfg_home, "evil5").unwrap();
+        let real_cfg = base.join("real_cfg.toml");
+        fs::rename(sym_cfg_home.join("config.toml"), &real_cfg).unwrap();
+        std::os::unix::fs::symlink(&real_cfg, sym_cfg_home.join("config.toml")).unwrap();
+        assert_eq!(infer_home_from_cwd(&default_home, &evil5.project_dir.join("lines/main"), None, false).unwrap(), None);
+
+        // 6. `.layr-project` marker inside a custom home does not override custom-home inference,
+        //    and an indeterminate SQLite DB (nonempty WAL without `-shm`) fails fast instead of
+        //    silently redirecting to the default home or switching homes on duplicate project names.
+        fs::write(sub.join(".layr-project"), "marker-proj:marker-line\n").unwrap();
+        let mut ctx_marker = CliCtx::explicit(Some(default_home.clone()), None, None, false, sub.clone()).unwrap();
+        ctx_marker.discover_from_cwd(true).unwrap();
+        assert_eq!(ctx_marker.home, custom_home);
+        assert_eq!(ctx_marker.project.as_deref(), Some("attar"));
+        assert_eq!(ctx_marker.line.as_deref(), Some("main"));
+
+        let wal_home = base.join("wal_custom_home");
+        let wal_proj = Repo::init(&wal_home, "walproj").unwrap();
+        let wal_main = wal_proj.project_dir.join("lines/main");
+        drop(wal_proj);
+        fs::write(wal_home.join("projects/walproj/meta.sqlite-wal"), vec![0u8; 4096]).unwrap();
+        let _ = fs::remove_file(wal_home.join("projects/walproj/meta.sqlite-shm"));
+        let mut ctx_wal = CliCtx::explicit(Some(default_home.clone()), None, None, false, wal_main.clone()).unwrap();
+        assert!(
+            ctx_wal.discover_from_cwd(true).is_err(),
+            "unreadable WAL custom DB must surface error instead of falling back to default home"
+        );
+        // Duplicate project name with nonempty WAL in default home must NOT switch to custom home.
+        let dup_def = Repo::init(&default_home, "dup").unwrap();
+        let dup_cus = Repo::init(&custom_home, "dup").unwrap();
+        let dup_cus_main = dup_cus.project_dir.join("lines/main");
+        drop((dup_def, dup_cus));
+        fs::write(default_home.join("projects/dup/meta.sqlite-wal"), vec![0u8; 4096]).unwrap();
+        let _ = fs::remove_file(default_home.join("projects/dup/meta.sqlite-shm"));
+        let mut ctx_dup = CliCtx::explicit(Some(default_home.clone()), Some("dup".into()), None, false, dup_cus_main).unwrap();
+        ctx_dup.discover_from_cwd(true).unwrap();
+        assert_eq!(ctx_dup.home, default_home, "indeterminate default-home project must not redirect -p dup to custom home");
 
         let _ = fs::remove_dir_all(&base);
     }

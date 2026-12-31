@@ -70,6 +70,12 @@ Implementation of the Layr v2 architecture ([`docs/adr/0001`–`0009`](adr/READM
   a project database written by a newer Layr alone: `layr sys gc` and peer GC
   skip it with a warning, and project commands such as `layr cache gc` and
   `layr cache sweep` refuse.
+- `layr cache list` (aliases `cache ls` and `cache status`) lists local cache
+  groups and byte sizes read-only alongside active node leases and optional peer
+  status. Project-scoped commands auto-detect a custom `LAYR_HOME` when run
+  inside an owned `<home>/projects/<project>/...` layout without `--home` or
+  `LAYR_HOME` set, while home-wide commands (`new`, `clone`, `daemon`, global
+  `trust`, `sys doctor`/`gc`/`update`) stay on the explicit or default home.
 - `fork --from-line` isolates managed build directories, including unsaved outputs.
   With `--mount all`, inspect `caches` in JSON for exact or ancestor hits, preserved
   builds, cold starts and missing declarations. A copied build must pass the

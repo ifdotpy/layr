@@ -363,10 +363,19 @@ fn mcp_in_process_tools_serve_show_blame_who_else_why_and_review() {
     assert_eq!(head_undone, head_before, "layr_undo did not restore head_before");
 
     // 11. Bare layr_snap (no message, no checkpoint, no artifact) returns an explicit error,
-    //     and explicit `cwd` overrides server `-l` line (N2).
+    //     empty/missing artifact dirs are refused, and explicit `cwd` overrides server `-l` line (N2).
     let bare_snap = mcp_call(24, json!({ "name": "layr_snap", "arguments": { "cwd": main_dir.to_string_lossy() } }));
     assert_eq!(bare_snap["result"]["isError"], true);
     assert!(bare_snap["result"]["content"][0]["text"].as_str().unwrap().contains("checkpoint"));
+
+    std::fs::write(main_dir.join("layr.toml"), "[caches.sdk]\npath = \"sdk\"\nadapter = \"none\"\n").unwrap();
+    std::fs::create_dir_all(main_dir.join("sdk")).unwrap();
+    let empty_art =
+        mcp_call(26, json!({ "name": "layr_snap", "arguments": { "cwd": main_dir.to_string_lossy(), "artifact": "sdk" } }));
+    assert_eq!(empty_art["result"]["isError"], true, "empty non-history artifact dir must be refused: {empty_art}");
+    assert!(empty_art["result"]["content"][0]["text"].as_str().unwrap().contains("missing or empty"));
+    let _ = std::fs::remove_dir_all(main_dir.join("sdk"));
+    let _ = std::fs::remove_file(main_dir.join("layr.toml"));
 
     let tmp_outside = std::env::temp_dir().join(format!("layr-mcp-outside-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&tmp_outside).unwrap();

@@ -1,7 +1,7 @@
 //! CLI handlers for `layr node ...` (Phase 1 EKS NodeDaemon CoW mounts, 32-byte job handoff,
 //! `PGDATA` block-CoW forks) and `layr cache save --erofs` / `save-ext4`.
 
-use crate::cmd_cache_vol::{check_by_name_mount, mount_and_attach_volume, mount_workspace_context, wait_peer_healthy};
+use crate::cmd_cache_vol::{attach_volume, check_by_name_mount, mount_workspace_context, wait_peer_healthy};
 use crate::cmd_surface::{ForkOptions, ImageSpecArgs, NodeServeArgs};
 use crate::context::{CliCtx, mib};
 use anyhow::Result;
@@ -12,8 +12,8 @@ use layr_node::client::{DEFAULT_CACHE_NAME, DEFAULT_NODE_SOCKET};
 use layr_node::{
     DEFAULT_CACHE_CHUNK_SIZE, DEFAULT_IMAGE_CHUNK_SIZE, DebugFreezeReport, DebugFreezeSpec, ErofsBuildReport, FreezeRequest,
     ImageComposeSpec, MemoRunReport, MemoRunSpec, MountRequest, SnapshotterConfig, build_erofs_tree_to_pool,
-    build_raw_ext4_tree_to_pool, compose_and_publish_image, debug_freeze, debug_restore, node_freeze, node_health, node_unmount,
-    run_memoized, run_node_daemon, run_snapshotter_server,
+    build_raw_ext4_tree_to_pool, compose_and_publish_image, debug_freeze, debug_restore, node_freeze, node_health, node_mount,
+    node_unmount, run_memoized, run_node_daemon, run_snapshotter_server,
 };
 use layr_objects::ObjectPool;
 use layr_run::{LEASE_TICKET_ENV, LeaseMode, MachineLease};
@@ -52,9 +52,10 @@ pub fn cmd_node_mount(ctx: &CliCtx, socket: PathBuf, pod_id: String, opts: ForkO
         ..Default::default()
     };
     let dst = canon_ws.as_ref().map(|ws| ws.join(&target_path));
-    let rep = mount_and_attach_volume(
+    let rep = node_mount(&socket, &req)?;
+    attach_volume(
         &socket,
-        &req,
+        &rep,
         canon_ws.as_deref(),
         head_oid.as_deref(),
         &target_path,

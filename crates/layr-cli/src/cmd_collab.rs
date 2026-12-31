@@ -477,7 +477,7 @@ pub fn cmd_cache_save(
     let (mut results, mut skipped, mut missing, mut checks) = (vec![], vec![], vec![], InstallChecks::default());
     for (cname, decl) in rcfg.caches.iter().filter(|(c, _)| name.as_ref().is_none_or(|n| n == *c)) {
         let dir = CacheManager::declared_dir(&repo, &root, scope.as_deref(), cname, decl)?;
-        if layr_cache::dir_missing_or_empty(&dir)? {
+        if layr_cache::nothing_to_save(&decl.adapter, &dir)? {
             missing.push((cname.as_str(), decl.path.as_str()));
             continue;
         }
