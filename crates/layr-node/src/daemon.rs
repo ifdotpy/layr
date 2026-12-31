@@ -498,6 +498,18 @@ impl DaemonState {
         Ok(clean)
     }
 
+    fn validate_pod_id(pod_id: &str) -> Result<()> {
+        if pod_id.is_empty()
+            || pod_id.len() > 128
+            || pod_id.starts_with('-')
+            || matches!(pod_id, "." | "..")
+            || !pod_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            bail!("invalid pod_id '{pod_id}'");
+        }
+        Ok(())
+    }
+
     fn resolve_from_state_target(
         &self,
         state_id: &str,
@@ -569,6 +581,7 @@ impl DaemonState {
     }
 
     fn handle_mount(&self, req: MountRequest) -> Result<MountResponse> {
+        Self::validate_pod_id(&req.pod_id)?;
         if self.is_draining() {
             bail!("node daemon is draining; refusing new mount for '{}'", req.pod_id);
         }
@@ -703,18 +716,19 @@ impl DaemonState {
         chown_path(&upper_dir, uid, gid);
         chown_path(&merged_path, uid, gid);
 
-        let opts = format!(
-            "lowerdir={},upperdir={},workdir={},index=off,metacopy=off",
-            lower_dirs.join(":"),
-            upper_dir.display(),
-            work_dir.display(),
-        );
+        let upper_s = upper_dir.to_string_lossy();
+        let work_s = work_dir.to_string_lossy();
+        if lower_dirs.iter().any(|d| d.contains([',', ':'])) || upper_s.contains([',', ':']) || work_s.contains([',', ':']) {
+            bail!("overlayfs mount path must not contain ',' or ':'");
+        }
+        let opts = format!("lowerdir={},upperdir={},workdir={},index=off,metacopy=off", lower_dirs.join(":"), upper_s, work_s,);
         mount_fs("overlay", Path::new("overlay"), &merged_path, &opts)?;
 
         Ok(finish_mount(merged_path, Some(upper_dir), pod_dir, devices, ro_keys, None, &base_ro.manifest, ro_hit, prefetched))
     }
 
     fn handle_unmount(&self, pod_id: &str) -> Result<bool> {
+        Self::validate_pod_id(pod_id)?;
         let Some(mut pm) = self.pod_mounts.lock().unwrap().remove(pod_id) else {
             return Ok(false);
         };
@@ -737,6 +751,7 @@ impl DaemonState {
     }
 
     fn handle_freeze(&self, req: FreezeRequest) -> Result<FreezeResponse> {
+        Self::validate_pod_id(&req.pod_id)?;
         let t0 = Instant::now();
         let (upper, devices, ro_keys) = {
             let guard = self.pod_mounts.lock().unwrap();
@@ -916,7 +931,7 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
 
     let listener =
         UnixListener::bind(&cfg.socket_path).with_context(|| format!("bind Unix socket {}", cfg.socket_path.display()))?;
-    let _ = fs::set_permissions(&cfg.socket_path, fs::Permissions::from_mode(0o666));
+    let _ = fs::set_permissions(&cfg.socket_path, fs::Permissions::from_mode(0o660));
 
     eprintln!(
         "Layr v2 NodeDaemon listening on unix://{} (nvme={}, mounts={}, drain={}s)",
@@ -981,6 +996,10 @@ fn json_resp<T: Serialize>(code: StatusCode, val: &T) -> Result<HttpReply> {
     Ok((code, "application/json", serde_json::to_vec(val)?))
 }
 
+fn json_ok<T: Serialize>(val: &T) -> Result<HttpReply> {
+    json_resp(StatusCode::OK, val)
+}
+
 fn json_err(code: StatusCode, msg: &str) -> Result<HttpReply> {
     json_resp(code, &serde_json::json!({ "error": msg }))
 }
@@ -1012,9 +1031,9 @@ async fn handle_http_inner(req: Request<Incoming>, state: Arc<DaemonState>) -> R
     let path = req.uri().path().to_string();
 
     match (method, path.as_str()) {
-        (Method::GET, "/v1/leases") => json_resp(StatusCode::OK, &state.list_leases()),
+        (Method::GET, "/v1/leases") => json_ok(&state.list_leases()),
         (Method::POST, "/v1/lease-info") => match state.find_lease(&read_json_body::<LeaseQueryRequest>(req).await?) {
-            Some(info) => json_resp(StatusCode::OK, &info),
+            Some(info) => json_ok(&info),
             None => json_err(StatusCode::NOT_FOUND, "lease not found"),
         },
         (Method::POST, "/v1/ro-acquire") => {
@@ -1023,14 +1042,14 @@ async fn handle_http_inner(req: Request<Incoming>, state: Arc<DaemonState>) -> R
             }
             let rreq: RoLeaseRequest = read_json_body(req).await?;
             let eng = state.engine().clone();
-            json_resp(StatusCode::OK, &run_blocking("ro-acquire", move || eng.acquire_ro_lease(&rreq)).await?)
+            json_ok(&run_blocking("ro-acquire", move || eng.acquire_ro_lease(&rreq)).await?)
         }
         (Method::POST, "/v1/ro-release") => {
             let rreq: RoReleaseRequest = read_json_body(req).await?;
             let eng = state.engine().clone();
             let released =
                 run_blocking("ro-release", move || Ok(eng.release_ro_lease(&rreq.holder_id, rreq.tree_id.as_deref()))).await?;
-            json_resp(StatusCode::OK, &serde_json::json!({ "ok": true, "released": released }))
+            json_ok(&serde_json::json!({ "ok": true, "released": released }))
         }
         (Method::POST, "/v1/mount") => {
             if state.is_draining() {
@@ -1038,18 +1057,18 @@ async fn handle_http_inner(req: Request<Incoming>, state: Arc<DaemonState>) -> R
             }
             let mreq: MountRequest = read_json_body(req).await?;
             let st = state.clone();
-            json_resp(StatusCode::OK, &run_blocking("mount", move || st.handle_mount(mreq)).await?)
+            json_ok(&run_blocking("mount", move || st.handle_mount(mreq)).await?)
         }
         (Method::POST, "/v1/unmount") => {
             let ureq: UnmountRequest = read_json_body(req).await?;
             let st = state.clone();
             let removed = run_blocking("unmount", move || st.handle_unmount(&ureq.pod_id)).await?;
-            json_resp(StatusCode::OK, &serde_json::json!({ "ok": true, "unmounted": removed }))
+            json_ok(&serde_json::json!({ "ok": true, "unmounted": removed }))
         }
         (Method::POST, "/v1/freeze") => {
             let freq: FreezeRequest = read_json_body(req).await?;
             let st = state.clone();
-            json_resp(StatusCode::OK, &run_blocking("freeze", move || st.handle_freeze(freq)).await?)
+            json_ok(&run_blocking("freeze", move || st.handle_freeze(freq)).await?)
         }
         (method, path) => observability_reply(&method, path, &state),
     }
@@ -1121,5 +1140,18 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = sigterm.recv() => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DaemonState;
+
+    #[test]
+    fn validate_pod_id_rejects_traversal_and_overlay_delimiters() {
+        for bad in ["", ".", "..", "../escape", "a/b", "a,b", "a:b", "-flag", &"a".repeat(129)] {
+            assert!(DaemonState::validate_pod_id(bad).is_err(), "must reject {bad:?}");
+        }
+        assert!(DaemonState::validate_pod_id("pod-123_a.b").is_ok());
     }
 }

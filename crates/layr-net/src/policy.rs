@@ -255,10 +255,7 @@ impl StorePolicy {
 }
 
 fn check_project_name(project: &str) -> Result<()> {
-    if project.is_empty() || project.contains("..") || project.contains('/') || project.contains('\\') {
-        bail!("invalid project name '{project}'");
-    }
-    Ok(())
+    Repo::validate_open_project_name(project)
 }
 
 pub fn delete_project_dir(home: &Path, project: &str) -> Result<usize> {
@@ -428,6 +425,7 @@ pub(crate) async fn handle_admin_endpoint(
     pool: &ObjectPool,
     gc: &Arc<GcCoordinator>,
     policy_state: &Arc<StorePolicyState>,
+    peer_caps: &[String],
 ) -> std::result::Result<Vec<u8>, AdminError> {
     match (method, subpath) {
         (&Method::GET, "status") => {
@@ -442,6 +440,9 @@ pub(crate) async fn handle_admin_endpoint(
         (&Method::POST, "prune") => {
             let req: AdminPruneRequest = serde_json::from_slice(body)
                 .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid AdminPruneRequest JSON: {e}")))?;
+            if req.delete_project && !peer_caps.iter().any(|c| c == "admin") {
+                return Err((StatusCode::FORBIDDEN, "delete_project requires 'admin' capability".into()));
+            }
             let (h, proj, cname, del_proj) =
                 (home.to_path_buf(), req.project.clone(), req.cache_name.clone(), req.delete_project);
             let pruned_entries = tokio::task::spawn_blocking(move || {

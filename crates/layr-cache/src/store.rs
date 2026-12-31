@@ -2890,9 +2890,16 @@ fn git_stdout(root: &Path, sub: layr_core::git::LocalGitSubcmd, args: &[&str]) -
     out.status.success().then(|| String::from_utf8(out.stdout).ok()).flatten()
 }
 
+fn safe_git_rev(rev: &str) -> bool {
+    !rev.is_empty() && !rev.starts_with('-') && !rev.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 /// Files and links of `rev` in the native Git checkout at `root`.
 fn git_tree(root: &Path, rev: &str) -> Option<Listing> {
-    let tree = git_stdout(root, layr_core::git::LocalGitSubcmd::LsTree, &["-r", "-z", rev])?;
+    if !safe_git_rev(rev) {
+        return None;
+    }
+    let tree = git_stdout(root, layr_core::git::LocalGitSubcmd::LsTree, &["-r", "-z", "--end-of-options", rev])?;
     tree.split_terminator('\0')
         .filter_map(|row| {
             let (header, path) = row.split_once('\t')?;
@@ -2997,8 +3004,16 @@ impl History<'_> {
         let paths = match self {
             Self::Layr(repo) => repo.changed_paths_between(from, to)?,
             Self::Git(root) => {
-                { git_stdout(root, layr_core::git::LocalGitSubcmd::Diff, &["--name-only", "--no-renames", "-z", from, to]) }
+                if !safe_git_rev(from) || !safe_git_rev(to) {
+                    None
+                } else {
+                    git_stdout(
+                        root,
+                        layr_core::git::LocalGitSubcmd::Diff,
+                        &["--name-only", "--no-renames", "-z", "--end-of-options", from, to, "--"],
+                    )
                     .map(|d| d.split_terminator('\0').map(str::to_owned).collect())
+                }
             }
         };
         Ok(paths.ok_or_else(|| anyhow!(no_history()))?.into_iter().collect())

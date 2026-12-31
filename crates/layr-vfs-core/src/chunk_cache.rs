@@ -1,7 +1,7 @@
 //! Bounded process-wide in-memory LRU chunk/blob cache for lower-layer reads.
 //!
 //! Avoids re-running zstd/zlib decompression, chunk manifest reassembly, or
-//! ChaCha20-Poly1305 AEAD decryption on repeated reads of immutable lower-layer
+//! XChaCha20-Poly1305 AEAD decryption on repeated reads of immutable lower-layer
 //! Git, Layr, and encrypted blobs.
 //!
 //! Never holds its mutex across disk I/O, decompression, decryption, or buffer drops.
