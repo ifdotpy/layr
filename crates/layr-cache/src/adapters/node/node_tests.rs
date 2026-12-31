@@ -243,18 +243,93 @@ fn v223_upgrade_shrinkwrap_removal_path_repoint_and_lockless() {
     let line_mono = repo.get_line("main").unwrap().unwrap();
     assert!(restore(&line_mono, "pkg_deps", &decl_a).warm_hit, "matching graph_path warms");
     let rep_b = restore(&line_mono, "pkg_deps", &decl_b);
-    assert!(rep_b.cold_fallback && !rep_b.warm_hit, "repointed v2.23.6 cache must go cold: {rep_b:?}");
+    assert!(
+        rep_b.cold_fallback && !rep_b.warm_hit && !rep_b.preserved,
+        "repointed v2.23.6 cache must go cold and not preserve A's backing dir: {rep_b:?}"
+    );
+    assert!(!rep_b.native_dir.join("dep/version").exists(), "B must not inherit A's dep/version");
+    assert!(!ws.join("packages/b/node_modules/dep/version").exists(), "B symlink must not expose A's dep/version");
+    // Save admission also rejects a directory marked with a different graph_path.
+    let save_repoint = CacheManager::stage_cache(
+        &repo,
+        &c_mono,
+        "pkg_deps",
+        &pkg_a_src,
+        "pnpm",
+        &pnpm_plat,
+        Some(&ws),
+        Some(Path::new("packages/b/node_modules")),
+        Some(&v2236_a_meta),
+        None,
+        &mut InstallChecks::default(),
+    )
+    .unwrap();
+    assert!(matches!(&save_repoint, SaveOutcome::Skipped(s) if s.reason == crate::SkipReason::Changed), "{save_repoint:?}");
     let v2235_a_meta = CacheOriginMeta { graph_path: None, install_identity: Some("deadbeef".repeat(8)), ..v2236_a_meta };
     publish_raw(&c_mono, "pkg_deps_old", &pkg_a_src, &pnpm_plat, &v2235_a_meta);
     let rep_b_old = restore(&line_mono, "pkg_deps_old", &decl_b);
     assert!(rep_b_old.cold_fallback && !rep_b_old.warm_hit, "repointed v2.23.5 cache must go cold: {rep_b_old:?}");
 
+    // Live fork adoption (`adopt_live`) of a restored npm workspace with a `link: true` package
+    // must preserve the warm install even after clone rewrote workspace links to the destination.
+    #[cfg(unix)]
+    {
+        let _ = fs::remove_dir_all(ws.join("node_modules"));
+        let _ = fs::remove_dir_all(ws.join("packages"));
+        let _ = fs::remove_file(ws.join("pnpm-lock.yaml"));
+        let _ = fs::remove_file(ws.join("pnpm-workspace.yaml"));
+        fs::create_dir_all(ws.join("packages/local-pkg")).unwrap();
+        fs::write(ws.join("packages/local-pkg/package.json"), r#"{"name":"local-pkg","version":"1.0.0"}"#).unwrap();
+        let ws_lock = br#"{"lockfileVersion":3,"packages":{"":{"name":"root"},"packages/local-pkg":{"name":"local-pkg","version":"1.0.0"},"node_modules/local-pkg":{"resolved":"packages/local-pkg","link":true}}}"#;
+        fs::write(ws.join("package-lock.json"), ws_lock).unwrap();
+        let c_link = snap("npm-link-ws");
+        let npm_plat = PlatformKey::for_workspace("npm", &ws);
+        let nm_src = dir.0.join("npm-link-src");
+        fs::create_dir_all(&nm_src).unwrap();
+        fs::write(nm_src.join(".package-lock.json"), ws_lock).unwrap();
+        std::os::unix::fs::symlink(ws.join("packages/local-pkg"), nm_src.join("local-pkg")).unwrap();
+        let staged = super::installed_at("npm", &ws, Path::new("node_modules"), &nm_src).unwrap();
+        let link_meta = CacheOriginMeta {
+            origin_root: Some(ws.to_string_lossy().to_string()),
+            install_identity: Some(staged.inputs.v3_id),
+            lockfile_hash: Some(staged.inputs.legacy_id),
+            ..CacheOriginMeta::verified(&c_link, "npm", &npm_plat, Path::new("node_modules"))
+        };
+        publish_raw(&c_link, "npm_ws", &nm_src, &npm_plat, &link_meta);
+        let decl_npm_ws =
+            layr_core::CacheDecl { path: "node_modules".into(), adapter: "npm".into(), history: None, limit_gb: None };
+        let line_a = repo.line_new("line-a", Some(&c_link), None).unwrap();
+        let rep_a = restore(&line_a, "npm_ws", &decl_npm_ws);
+        assert!(rep_a.warm_hit && !rep_a.cold_fallback, "restore into line-a must warm: {rep_a:?}");
+        let line_b = repo.line_new("line-b", Some(&c_link), None).unwrap();
+        let (a_root, b_root) = (PathBuf::from(&line_a.path), PathBuf::from(&line_b.path));
+        // Simulate native/FUSE live fork clone where copied workspace links point to `b_root`.
+        let b_clone = b_root.join("node_modules");
+        layr_objects::reflink::reflink_dir_no_replace(&rep_a.native_dir, &b_clone).unwrap();
+        fs::remove_file(b_clone.join("local-pkg")).unwrap();
+        std::os::unix::fs::symlink(b_root.join("packages/local-pkg"), b_clone.join("local-pkg")).unwrap();
+        let mut batch = crate::store::RestoreBatch::for_workspace(&line_a);
+        let rep_adopt = CacheManager::adopt_or_restore(
+            &repo,
+            "line-b",
+            "npm_ws",
+            &decl_npm_ws,
+            Some((&b_clone, &a_root)),
+            &b_root,
+            &mut batch,
+            None::<fn(&mut crate::store::RestoreBatch) -> anyhow::Result<crate::MaterializeReport>>,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(rep_adopt.preserved, "live fork of restored npm link:true workspace must preserve: {rep_adopt:?}");
+    }
+
     // 3. Deleting `npm-shrinkwrap.json` beside an unchanged `package-lock.json` must fail closed
     //    for both newly saved v2.23.6 rows and v2.23.5 rows (same-dir and recordless live donor).
     let _ = fs::remove_dir_all(ws.join("node_modules"));
     let _ = fs::remove_dir_all(ws.join("packages"));
-    fs::remove_file(ws.join("pnpm-lock.yaml")).unwrap();
-    fs::remove_file(ws.join("pnpm-workspace.yaml")).unwrap();
+    let _ = fs::remove_file(ws.join("pnpm-lock.yaml"));
+    let _ = fs::remove_file(ws.join("pnpm-workspace.yaml"));
     let npm_lock =
         |v: &str| format!(r#"{{"lockfileVersion":3,"packages":{{"":{{"name":"app"}},"node_modules/dep":{{"version":"{v}"}}}}}}"#);
     fs::write(ws.join("npm-shrinkwrap.json"), npm_lock("2.0.0")).unwrap();

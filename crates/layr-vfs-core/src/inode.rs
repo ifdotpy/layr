@@ -156,12 +156,12 @@ impl Inode {
         }
     }
 
-    /// Record a change: every mutation of content, size, mode, times, name or children calls this.
     #[inline]
     pub fn lock_state(&self) -> MutexGuard<'_, InodeState> {
         self.state.lock().unwrap()
     }
 
+    /// Record a change: every mutation of content, size, mode, times, name or children calls this.
     #[inline]
     pub fn touch(&self) {
         self.ctime_ns.store(wall_clock_ns(), Ordering::Release);

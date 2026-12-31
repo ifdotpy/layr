@@ -36,7 +36,7 @@ Layr no longer prunes Cargo `target` folders before a save.
 
 - Clean builds publish under unprefixed `<toolchain>` keys (directly shared with 2.15.x peers); partial builds with pending obligations publish under `v3/<toolchain>`.
 - Legacy 2.15.x rows warm automatically on upgrade when sound:
-  - Node installs are verified against the workspace lockfile, staged `node_modules` packages, and lockfile equality against the cached commit (legacy lockless installs with manifests and rows whose lockfiles or shrinkwrap changed go cold intentionally).
+  - Node installs are verified against the workspace lockfile, staged `node_modules` packages, and lockfile equality against the cached commit (legacy lockless installs and rows whose lockfiles or shrinkwrap changed go cold intentionally).
   - Multi-output Ninja/GN/Siso caches saved by 2.15.x are typically rebuilt once on upgrade because 2.15.x truncated output mtimes to whole seconds (any two outputs finishing in the same second with distinct nanoseconds collapse ordering and go cold so the cache re-saves with exact nanosecond timestamps; single-output or distinct-second graphs warm directly).
 - Set `LAYR_CACHE_LEGACY_ROWS=0` to require v3 sidecar evidence strictly.
 

@@ -149,7 +149,7 @@ pub fn installed(alias: &str, root: &Path, rel: &Path, checks: &mut InstallCheck
 pub(crate) fn installed_at(alias: &str, root: &Path, rel: &Path, modules_dir: &Path) -> Option<StagedInstall> {
     let inputs = inputs(alias, root, Some(rel)).ok()?;
     let Some(lock) = &inputs.nearest else {
-        return Some(StagedInstall { inputs, self_verified: false });
+        return inputs.input_oids.values().all(Option::is_none).then_some(StagedInstall { inputs, self_verified: false });
     };
     let lock_dir = lock.path.parent().unwrap_or(Path::new(""));
     let cache_abs = root.join(rel);
