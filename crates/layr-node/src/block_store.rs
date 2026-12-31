@@ -129,6 +129,57 @@ impl RemoteChunkFetcher {
 /// Raw object frames keyed by id, each with the remote tier that served it.
 pub type TieredFrames = HashMap<ObjectId, (Vec<u8>, FetchTier)>;
 
+const PEER_FETCH_MAX_ATTEMPTS: usize = 5;
+const PEER_FETCH_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
+
+fn is_retryable_peer_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    // Do not retry authoritative client/auth/not-found failures.
+    !(msg.contains("http 400")
+        || msg.contains("http 401")
+        || msg.contains("http 403")
+        || msg.contains("http 404")
+        || msg.contains("http 405")
+        || msg.contains("status 400")
+        || msg.contains("status 401")
+        || msg.contains("status 403")
+        || msg.contains("status 404")
+        || msg.contains("status 405")
+        || msg.contains("400 bad request")
+        || msg.contains("401 unauthorized")
+        || msg.contains("403 forbidden")
+        || msg.contains("404 not found")
+        || msg.contains("405 method not allowed"))
+}
+
+async fn retry_peer_op<T, F, Fut>(label: &str, mut op: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut backoff = PEER_FETCH_INITIAL_BACKOFF;
+    for attempt in 1..=PEER_FETCH_MAX_ATTEMPTS {
+        match op().await {
+            Ok(v) => return Ok(v),
+            Err(e) if attempt < PEER_FETCH_MAX_ATTEMPTS && is_retryable_peer_error(&e) => {
+                eprintln!(
+                    "layr-node: transient peer error during {label} (attempt {attempt}/{PEER_FETCH_MAX_ATTEMPTS}, retrying in {}ms): {e:#}",
+                    backoff.as_millis()
+                );
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(2));
+            }
+            Err(e) => {
+                if attempt > 1 {
+                    eprintln!("layr-node: peer error during {label} persisted after {attempt} attempts: {e:#}");
+                }
+                return Err(e);
+            }
+        }
+    }
+    unreachable!()
+}
+
 async fn fetch_peer_frames(peer: &PeerClient, ids: &[ObjectId]) -> Result<TieredFrames> {
     let mut out = HashMap::with_capacity(ids.len());
     let mut rem: Vec<ObjectId> = {
@@ -141,7 +192,7 @@ async fn fetch_peer_frames(peer: &PeerClient, ids: &[ObjectId]) -> Result<Tiered
         let mut next = Vec::new();
         let mut ok_all = true;
         for chunk in rem.chunks(csz) {
-            let Some((frames, absent)) = peer.batch_get(chunk, &[]).await? else {
+            let Some((frames, absent)) = retry_peer_op("batch_get", || peer.batch_get(chunk, &[])).await? else {
                 ok_all = false;
                 next.extend_from_slice(chunk);
                 continue;
@@ -171,7 +222,7 @@ async fn fetch_peer_frames(peer: &PeerClient, ids: &[ObjectId]) -> Result<Tiered
         csz = per_reply.min(csz);
     }
     for id in rem {
-        if let Some(frame) = peer.get_blob(&id).await? {
+        if let Some(frame) = retry_peer_op("get_blob", || peer.get_blob(&id)).await? {
             layr_objects::cost::inc(layr_objects::cost::Cost::NetObjectsReceived);
             out.insert(id, (frame, FetchTier::Peer));
         }

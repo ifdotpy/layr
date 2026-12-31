@@ -318,6 +318,7 @@ struct PodMount {
     devices: Vec<Arc<ChunkedBlockDevice>>,
     ro_keys: Vec<String>,
     is_cow: bool,
+    is_ro: bool,
     _cow_dev: Option<AttachedBlockDevice>,
 }
 
@@ -580,11 +581,6 @@ impl DaemonState {
 
         let _ = self.handle_unmount(&req.pod_id);
 
-        let pod_dir = self.cfg.data_root.join("pods").join(&req.pod_id);
-        let merged_path = self.cfg.mount_root.join("pods").join(&req.pod_id);
-        fs::create_dir_all(&pod_dir)?;
-        fs::create_dir_all(&merged_path)?;
-
         let lease_holder = format!("pod:{}", req.pod_id);
         let pod_id_for_finish = req.pod_id.clone();
         let finish_mount = |mut pod_mount: PodMount,
@@ -594,6 +590,7 @@ impl DaemonState {
                             shared_ro_hit: bool,
                             metadata_chunks_fetched: usize| {
             let baseline = if manifest_baseline > 0 { manifest_baseline } else { fallback_baseline };
+            let merged_str = pod_mount.merged_path.to_string_lossy().to_string();
             pod_mount.info.baseline_mtime = baseline;
             self.pod_mounts.lock().unwrap().insert(pod_id_for_finish.clone(), pod_mount);
             MountResponse {
@@ -601,7 +598,7 @@ impl DaemonState {
                 pod_id: pod_id_for_finish,
                 tree_id: tree_id.to_hex(),
                 commit_oid: matched_commit,
-                merged_path: merged_path.to_string_lossy().to_string(),
+                merged_path: merged_str,
                 upper_path,
                 baseline_mtime: baseline,
                 total_bytes,
@@ -611,17 +608,53 @@ impl DaemonState {
             }
         };
 
-        let base_info = |upper: Option<String>| MountLeaseInfo {
+        let make_info = |merged: &Path, upper: Option<String>| MountLeaseInfo {
             pod_id: req.pod_id.clone(),
             project: req.project.clone(),
             cache_name: req.cache_name.clone(),
-            merged_path: merged_path.to_string_lossy().to_string(),
+            merged_path: merged.to_string_lossy().to_string(),
             upper_path: upper,
             tree_id: tree_id.to_hex(),
             baseline_mtime: 0,
             mode: req.mode.clone(),
             mounted_at: layr_core::now_unix(),
         };
+
+        if req.mode == "erofs-ro" {
+            let base_cache_name = req.cache_name.as_deref().or(Some(crate::client::DEFAULT_CACHE_NAME));
+            let (base_ro, ro_hit, prefetched) = self.engine.ensure_shared_ro_erofs(
+                tree_id,
+                peer_url,
+                s3_url,
+                Some(&req.project),
+                base_cache_name,
+                Some(&lease_holder),
+            )?;
+            let ro_path = base_ro.mount_point.clone();
+            return Ok(finish_mount(
+                PodMount {
+                    info: make_info(&ro_path, None),
+                    merged_path: ro_path,
+                    upper_path: None,
+                    pod_dir: PathBuf::new(),
+                    devices: vec![base_ro.device.clone()],
+                    ro_keys: vec![tree_id.to_hex()],
+                    is_cow: false,
+                    is_ro: true,
+                    _cow_dev: None,
+                },
+                None,
+                base_ro.manifest.baseline_mtime,
+                base_ro.manifest.total_bytes,
+                ro_hit,
+                prefetched,
+            ));
+        }
+
+        let pod_dir = self.cfg.data_root.join("pods").join(&req.pod_id);
+        let merged_path = self.cfg.mount_root.join("pods").join(&req.pod_id);
+        fs::create_dir_all(&pod_dir)?;
+        fs::create_dir_all(&merged_path)?;
 
         if req.mode == "cow-block" {
             let (manifest, base_dev, prefetched) =
@@ -633,13 +666,14 @@ impl DaemonState {
             mount_fs("ext4", block_dev.dev_path(), &merged_path, "rw,noatime,nodiratime")?;
             return Ok(finish_mount(
                 PodMount {
-                    info: base_info(None),
+                    info: make_info(&merged_path, None),
                     merged_path: merged_path.clone(),
                     upper_path: None,
                     pod_dir,
                     devices: vec![base_dev],
                     ro_keys: Vec::new(),
                     is_cow: true,
+                    is_ro: false,
                     _cow_dev: Some(block_dev),
                 },
                 None,
@@ -721,13 +755,14 @@ impl DaemonState {
         let upper_str = Some(upper_dir.to_string_lossy().to_string());
         Ok(finish_mount(
             PodMount {
-                info: base_info(upper_str.clone()),
+                info: make_info(&merged_path, upper_str.clone()),
                 merged_path: merged_path.clone(),
                 upper_path: Some(upper_dir),
                 pod_dir,
                 devices,
                 ro_keys,
                 is_cow: false,
+                is_ro: false,
                 _cow_dev: None,
             },
             upper_str,
@@ -750,12 +785,14 @@ impl DaemonState {
                 let _ = dev.persist_hotset_snapshot();
             }
         }
-        let _ = umount_lazy(&pm.merged_path);
-        if let Some(ref mut dev) = pm._cow_dev {
-            dev.detach();
+        if !pm.is_ro {
+            let _ = umount_lazy(&pm.merged_path);
+            if let Some(ref mut dev) = pm._cow_dev {
+                dev.detach();
+            }
+            let _ = fs::remove_dir_all(&pm.merged_path);
+            let _ = fs::remove_dir_all(&pm.pod_dir);
         }
-        let _ = fs::remove_dir_all(&pm.merged_path);
-        let _ = fs::remove_dir_all(&pm.pod_dir);
         let lease_holder = format!("pod:{pod_id}");
         if !self.engine.release_ro_lease(&lease_holder, None) {
             self.engine.evict_idle_ro_mounts(MAX_IDLE_RO_MOUNTS);
@@ -833,6 +870,39 @@ impl DaemonState {
             draining,
             active_ro_leases: self.engine.active_ro_lease_count(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_ro_pod_mount(&self, pod_id: &str, ro_path: PathBuf) {
+        self.pod_mounts.lock().unwrap().insert(
+            pod_id.to_string(),
+            PodMount {
+                info: MountLeaseInfo {
+                    pod_id: pod_id.to_string(),
+                    project: "test".into(),
+                    cache_name: Some("cargo-registry-erofs".into()),
+                    merged_path: ro_path.to_string_lossy().to_string(),
+                    upper_path: None,
+                    tree_id: "deadbeef".into(),
+                    baseline_mtime: 0,
+                    mode: "erofs-ro".into(),
+                    mounted_at: 0,
+                },
+                merged_path: ro_path,
+                upper_path: None,
+                pod_dir: PathBuf::new(),
+                devices: Vec::new(),
+                ro_keys: vec!["deadbeef".into()],
+                is_cow: false,
+                is_ro: true,
+                _cow_dev: None,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unmount_for_test(&self, pod_id: &str) -> Result<bool> {
+        self.handle_unmount(pod_id)
     }
 }
 

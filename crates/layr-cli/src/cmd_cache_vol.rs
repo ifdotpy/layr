@@ -53,7 +53,7 @@ pub struct CacheMountArgs {
     /// Optional compatibility/toolchain key filter
     #[arg(long)]
     pub toolchain: Option<String>,
-    /// Mount mode: `erofs-overlay` (default) or `cow-block`
+    /// Mount mode: `erofs-overlay` (default), `erofs-ro`, or `cow-block`
     #[arg(long, default_value = "erofs-overlay")]
     pub mode: String,
     /// Optional explicit tree ID (bypasses metadata lookup)
@@ -68,6 +68,9 @@ pub struct CacheMountArgs {
     /// Skip workspace source mtime synchronization
     #[arg(long)]
     pub skip_git_mtime_sync: bool,
+    /// Seconds to wait for peer `/v2/health` readiness before mounting (0 = do not wait)
+    #[arg(long, default_value_t = 0)]
+    pub peer_wait_secs: u64,
     /// Exit 0 with `hit=false` when daemon/peer is unreachable or the cache misses
     #[arg(long)]
     pub if_available: bool,
@@ -155,7 +158,7 @@ fn peer_is_healthy(home: &Path, peer_url: &str) -> bool {
     rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), client.health()).await.ok().and_then(Result::ok).is_some() })
 }
 
-fn wait_peer_healthy(home: &Path, peer_url: &str, timeout_secs: u64) -> Result<()> {
+pub(crate) fn wait_peer_healthy(home: &Path, peer_url: &str, timeout_secs: u64) -> Result<()> {
     if timeout_secs == 0 {
         return Ok(());
     }
@@ -261,11 +264,13 @@ pub fn cmd_cache_mount(ctx: &CliCtx, args: CacheMountArgs) -> Result<()> {
         }
         bail!("node daemon socket {} does not exist", args.socket.display());
     }
-    if let Some(ref peer_url) = args.peer
-        && args.if_available
-        && !peer_is_healthy(&ctx.home, peer_url)
-    {
-        return emit_miss("peer unreachable");
+    if let Some(ref peer_url) = args.peer {
+        if args.peer_wait_secs > 0 {
+            let _ = wait_peer_healthy(&ctx.home, peer_url, args.peer_wait_secs);
+        }
+        if args.if_available && args.s3.is_none() && !peer_is_healthy(&ctx.home, peer_url) {
+            return emit_miss("peer unreachable");
+        }
     }
 
     let health = match node_health(&args.socket) {
@@ -639,6 +644,7 @@ mod tests {
                 from_state: None,
                 extra_lower: Vec::new(),
                 skip_git_mtime_sync: true,
+                peer_wait_secs: 0,
                 if_available: true,
             },
         )

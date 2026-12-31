@@ -7,7 +7,7 @@ branding:
 
 inputs:
   mode:
-    description: Operation mode (`mount`, `freeze`, `unmount`, `debug-freeze`, `save`, or `install`).
+    description: Operation mode (`mount`, `cache-mount`, `cache-publish`, `cache-unmount`, `freeze`, `unmount`, `debug-freeze`, `save`, or `install`).
     default: mount
   version:
     description: Layr release tag (e.g. v2.5.3) or "latest".
@@ -52,8 +52,29 @@ inputs:
     description: Unique pod/job identifier for node daemon CoW mounts.
     default: ${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
   peer-push-retries:
-    description: Retry count for pushing saved caches to the peer server (mode=save).
+    description: Retry count for pushing saved caches to the peer server (mode=save or cache-publish).
     default: "3"
+  peer-wait-secs:
+    description: Seconds to wait for peer `/v2/health` readiness before mounting or publishing (0 = no wait).
+    default: "0"
+  key-file:
+    description: Optional file whose BLAKE3 digest keys `mode=cache-mount` or `mode=cache-publish` (skips unchanged publishes).
+    default: ""
+  exact-key:
+    description: Require an exact `key-file` match on `mode=cache-mount` instead of falling back to newest image.
+    default: "false"
+  mount-mode:
+    description: Mount mode (`erofs-overlay`, `erofs-ro`, or `cow-block`) for `mode=mount` / `mode=cache-mount`.
+    default: erofs-overlay
+  skip-git-mtime-sync:
+    description: Skip workspace source mtime synchronization on `mode=cache-mount`.
+    default: "false"
+  max-size-gb:
+    description: Maximum source size in GiB allowed before refusing `mode=cache-publish` (0 = unlimited).
+    default: "0"
+  if-available:
+    description: Return `use-layr=false` cleanly instead of failing when daemon/peer is unreachable or cache misses (`mode=cache-mount`).
+    default: "true"
   keep-cache-entries:
     description: Number of cache entries retained on S3 during save (mode=save).
     default: "1"
@@ -89,6 +110,12 @@ outputs:
   restore-seconds:
     description: Wall-clock seconds spent in mount/warm.
     value: ${{ steps.run.outputs.restore-seconds }}
+  merged-path:
+    description: Mounted volume path returned by `mode=cache-mount`.
+    value: ${{ steps.run.outputs.merged-path }}
+  skipped:
+    description: '"true" when `mode=cache-publish` skipped an unchanged `--key-file`.'
+    value: ${{ steps.run.outputs.skipped }}
 
 runs:
   using: composite
@@ -183,6 +210,13 @@ runs:
         INPUT_NODE_SOCKET: ${{ inputs.node-socket }}
         INPUT_POD_ID: ${{ inputs.pod-id }}
         INPUT_PEER_PUSH_RETRIES: ${{ inputs.peer-push-retries }}
+        INPUT_PEER_WAIT_SECS: ${{ inputs.peer-wait-secs }}
+        INPUT_KEY_FILE: ${{ inputs.key-file }}
+        INPUT_EXACT_KEY: ${{ inputs.exact-key }}
+        INPUT_MOUNT_MODE: ${{ inputs.mount-mode }}
+        INPUT_SKIP_GIT_MTIME_SYNC: ${{ inputs.skip-git-mtime-sync }}
+        INPUT_MAX_SIZE_GB: ${{ inputs.max-size-gb }}
+        INPUT_IF_AVAILABLE: ${{ inputs.if-available }}
         INPUT_KEEP_CACHE_ENTRIES: ${{ inputs.keep-cache-entries }}
         INPUT_COMMAND: ${{ inputs.command }}
         INPUT_EXIT_CODE: ${{ inputs.exit-code }}
@@ -194,6 +228,8 @@ runs:
         STATE_ID="${INPUT_FROM_STATE}"
         USE_LAYR="false"
         BACKEND="none"
+        MERGED_PATH=""
+        SKIPPED="false"
         T0="$(date +%s)"
 
         peer_ok() {
@@ -206,6 +242,19 @@ runs:
           curl -fsS --connect-timeout 1 --max-time 2 "${http_url}/v2/health" >/dev/null 2>&1
         }
 
+        wait_peer_ok() {
+          local url="$1"
+          local wait_secs="${2:-0}"
+          if peer_ok "${url}"; then return 0; fi
+          if [ "${wait_secs}" -le 0 ] 2>/dev/null; then return 1; fi
+          local deadline=$(( $(date +%s) + wait_secs ))
+          while ! peer_ok "${url}"; do
+            if [ "$(date +%s)" -ge "${deadline}" ]; then return 1; fi
+            sleep 2
+          done
+          return 0
+        }
+
         PEER_URL=""
         S3_URL="${INPUT_S3}"
         WANT_REMOTE_PUSH="false"
@@ -213,7 +262,7 @@ runs:
         if [[ "${INPUT_REMOTE}" == s3://* ]]; then
           S3_URL="${S3_URL:-${INPUT_REMOTE}}"
         elif [ -n "${INPUT_REMOTE}" ]; then
-          if peer_ok "${INPUT_REMOTE}"; then
+          if wait_peer_ok "${INPUT_REMOTE}" "${INPUT_PEER_WAIT_SECS}"; then
             PEER_URL="${INPUT_REMOTE}"
           else
             echo "layr: peer ${INPUT_REMOTE} unreachable; falling back to S3 if configured" >&2
@@ -231,6 +280,9 @@ runs:
                   ARGS=(-p "${INPUT_PROJECT}" fork --socket "${INPUT_NODE_SOCKET}" --pod-id "${POD_ID}" --cache-name "${CACHE}" --workspace "${INPUT_WORKSPACE}")
                   if [ -n "${INPUT_TARGET_PATH}" ]; then ARGS+=(--target-path "${INPUT_TARGET_PATH}"); fi
                   if [ -n "${INPUT_FROM_STATE}" ]; then ARGS+=(--from-state "${INPUT_FROM_STATE}"); fi
+                  if [ -n "${INPUT_MOUNT_MODE}" ] && [ "${INPUT_MOUNT_MODE}" != "erofs-overlay" ]; then ARGS+=(--mode "${INPUT_MOUNT_MODE}"); fi
+                  if [ "${INPUT_SKIP_GIT_MTIME_SYNC}" = "true" ]; then ARGS+=(--skip-git-mtime-sync); fi
+                  if [ "${INPUT_PEER_WAIT_SECS}" -gt 0 ] 2>/dev/null; then ARGS+=(--peer-wait-secs "${INPUT_PEER_WAIT_SECS}"); fi
                   if [ -n "${PEER_URL}" ]; then ARGS+=(--remote "${PEER_URL}"); fi
                   if [ -n "${S3_URL}" ]; then ARGS+=(--s3 "${S3_URL}"); fi
                   if OUT="$("${LAYR_BIN}" "${ARGS[@]}" 2>&1)"; then
@@ -261,6 +313,55 @@ runs:
                   fi
                 fi
               done
+            fi
+            ;;
+
+          cache-mount)
+            CACHE_NAME="${INPUT_MOUNT:-target-erofs}"
+            ARGS=(-p "${INPUT_PROJECT}" --json cache mount "${CACHE_NAME}" --pod-id "${POD_ID}" --socket "${INPUT_NODE_SOCKET}" --mode "${INPUT_MOUNT_MODE}")
+            if [ -n "${INPUT_TARGET_PATH}" ]; then ARGS+=(--into "${INPUT_TARGET_PATH}"); fi
+            if [ -n "${INPUT_WORKSPACE}" ] && [ "${INPUT_SKIP_GIT_MTIME_SYNC}" != "true" ]; then ARGS+=(--workspace "${INPUT_WORKSPACE}"); fi
+            if [ "${INPUT_SKIP_GIT_MTIME_SYNC}" = "true" ]; then ARGS+=(--skip-git-mtime-sync); fi
+            if [ -n "${INPUT_KEY_FILE}" ]; then ARGS+=(--key-file "${INPUT_KEY_FILE}"); fi
+            if [ "${INPUT_EXACT_KEY}" = "true" ]; then ARGS+=(--exact-key); fi
+            if [ -n "${INPUT_FROM_STATE}" ]; then ARGS+=(--from-state "${INPUT_FROM_STATE}"); fi
+            if [ "${INPUT_PEER_WAIT_SECS}" -gt 0 ] 2>/dev/null; then ARGS+=(--peer-wait-secs "${INPUT_PEER_WAIT_SECS}"); fi
+            if [ "${INPUT_IF_AVAILABLE}" = "true" ]; then ARGS+=(--if-available); fi
+            if [ -n "${PEER_URL}" ]; then ARGS+=(--peer "${PEER_URL}"); elif [ -n "${INPUT_REMOTE}" ] && [[ "${INPUT_REMOTE}" != s3://* ]]; then ARGS+=(--peer "${INPUT_REMOTE}"); fi
+            if [ -n "${S3_URL}" ]; then ARGS+=(--s3 "${S3_URL}"); fi
+            MOUNT_JSON="$("${LAYR_BIN}" "${ARGS[@]}")"
+            echo "${MOUNT_JSON}"
+            if printf '%s' "${MOUNT_JSON}" | jq -e '.hit == true' >/dev/null 2>&1; then
+              USE_LAYR="true"
+              BACKEND="node-erofs"
+              MERGED_PATH="$(printf '%s' "${MOUNT_JSON}" | jq -r '.merged_path // empty')"
+              STATE_ID="$(printf '%s' "${MOUNT_JSON}" | jq -r '.tree_id // empty')"
+            fi
+            ;;
+
+          cache-publish)
+            CACHE_NAME="${INPUT_MOUNT:-target-erofs}"
+            FROM_PATH="${INPUT_TARGET_PATH:-${INPUT_WORKSPACE}/target}"
+            ARGS=(-p "${INPUT_PROJECT}" --json cache publish "${CACHE_NAME}" --from "${FROM_PATH}" --socket "${INPUT_NODE_SOCKET}" --retries "${INPUT_PEER_PUSH_RETRIES}")
+            if [ -n "${INPUT_WORKSPACE}" ]; then ARGS+=(--workspace "${INPUT_WORKSPACE}"); fi
+            if [ -n "${INPUT_KEY_FILE}" ]; then ARGS+=(--key-file "${INPUT_KEY_FILE}"); fi
+            if [ "${INPUT_PEER_WAIT_SECS}" -gt 0 ] 2>/dev/null; then ARGS+=(--peer-wait-secs "${INPUT_PEER_WAIT_SECS}"); fi
+            if [ "${INPUT_MAX_SIZE_GB}" -gt 0 ] 2>/dev/null; then ARGS+=(--max-size-gb "${INPUT_MAX_SIZE_GB}"); fi
+            if [ -n "${PEER_URL}" ]; then ARGS+=(--peer "${PEER_URL}"); elif [ -n "${INPUT_REMOTE}" ] && [[ "${INPUT_REMOTE}" != s3://* ]]; then ARGS+=(--peer "${INPUT_REMOTE}"); fi
+            PUB_JSON="$("${LAYR_BIN}" "${ARGS[@]}")"
+            echo "${PUB_JSON}"
+            USE_LAYR="true"
+            BACKEND="save"
+            if printf '%s' "${PUB_JSON}" | jq -e '.skipped == true' >/dev/null 2>&1; then
+              SKIPPED="true"
+            else
+              STATE_ID="$(printf '%s' "${PUB_JSON}" | jq -r '.tree // empty')"
+            fi
+            ;;
+
+          cache-unmount)
+            if [ -S "${INPUT_NODE_SOCKET}" ]; then
+              "${LAYR_BIN}" -p "${INPUT_PROJECT}" cache unmount --socket "${INPUT_NODE_SOCKET}" --pod-id "${POD_ID}" || true
             fi
             ;;
 
@@ -351,4 +452,6 @@ runs:
           echo "use-layr=${USE_LAYR}"
           echo "cache-backend=${BACKEND}"
           echo "restore-seconds=${RESTORE_S}"
+          echo "merged-path=${MERGED_PATH}"
+          echo "skipped=${SKIPPED}"
         } >> "${GITHUB_OUTPUT}"
