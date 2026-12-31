@@ -13,10 +13,9 @@ pub mod reflink;
 
 pub use crypto::{LayerKey, WrappedLayerKey, decode_b64_array, unwrap_layer_key, wrap_layer_key};
 pub use git_codec::{
-    GitCommitData, GitObjKind, GitTreeEntry, decode_git_commit, decode_git_tag, decode_git_tree, decode_git_tree_with,
-    decode_loose_git, decode_loose_git_with, encode_git_commit, encode_git_tree, encode_loose_git, encode_loose_git_with,
-    find_git_tree_entry, find_git_tree_entry_with, git_digest, git_hash, git_hash_with, git_tree_entries, git_tree_entries_with,
-    hash_git_blob_file, hash_git_blob_file_with, sha1_digest, sha256_digest,
+    GitCommitData, GitObjKind, GitTreeEntry, decode_git_commit, decode_git_tag, decode_git_tree_with, decode_loose_git_with,
+    encode_git_commit, encode_git_tree, encode_loose_git_with, find_git_tree_entry_with, git_digest, git_hash, git_hash_with,
+    git_tree_entries_with, hash_git_blob_file_with, sha1_digest, sha256_digest,
 };
 pub use id::{GitHashAlgo, GitOid, ObjectId};
 pub use pack::{
@@ -350,13 +349,13 @@ mod tests {
             e.write_all(raw).unwrap();
             e.finish().unwrap()
         };
-        assert!(decode_loose_git(&z(b"blob 1\0x")).is_ok());
-        assert!(decode_loose_git(&z(b"blob 0\0")).is_ok());
-        assert!(decode_loose_git(&z(b"blob 01\0x")).is_err(), "leading zero must fail");
-        assert!(decode_loose_git(&z(b"blob +1\0x")).is_err(), "plus sign must fail");
+        assert!(decode_loose_git_with(GitHashAlgo::Sha1, &z(b"blob 1\0x")).is_ok());
+        assert!(decode_loose_git_with(GitHashAlgo::Sha1, &z(b"blob 0\0")).is_ok());
+        assert!(decode_loose_git_with(GitHashAlgo::Sha1, &z(b"blob 01\0x")).is_err(), "leading zero must fail");
+        assert!(decode_loose_git_with(GitHashAlgo::Sha1, &z(b"blob +1\0x")).is_err(), "plus sign must fail");
         let mut with_junk = z(b"blob 1\0x");
         with_junk.extend_from_slice(b"trailing");
-        assert!(decode_loose_git(&with_junk).is_err(), "trailing zlib junk must fail");
+        assert!(decode_loose_git_with(GitHashAlgo::Sha1, &with_junk).is_err(), "trailing zlib junk must fail");
 
         let dup_tree = b"tree 1111111111111111111111111111111111111111\n\
                          tree 2222222222222222222222222222222222222222\n\

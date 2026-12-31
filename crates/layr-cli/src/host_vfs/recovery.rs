@@ -66,19 +66,14 @@ fn empty_mount_inode(point: &Path) -> Result<u64> {
     if !meta.is_dir() {
         bail!("not a directory or is a symlink: {}", point.display());
     }
-    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
-    #[cfg(unix)]
     if meta.dev() != point.parent().context("missing parent")?.metadata()?.dev() {
         bail!("already mounted: {}", point.display());
     }
     if fs::read_dir(point)?.next().is_some() {
         bail!("refusing to mount over nonempty directory {}", point.display());
     }
-    #[cfg(unix)]
-    return Ok(meta.ino());
-    #[cfg(not(unix))]
-    Ok(0)
+    Ok(meta.ino())
 }
 
 #[cfg(target_os = "linux")]

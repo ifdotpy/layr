@@ -888,11 +888,15 @@ fn run_local(
                         run_start,
                         &mut checks,
                     )
-                    .map(Some)
+                    .map(|out| Some((dir, out)))
                 });
                 match staged {
-                    Ok(Some(SaveOutcome::Published(rec))) => entries.push(rec),
-                    Ok(Some(SaveOutcome::Skipped(skip))) => {
+                    Ok(Some((dir, SaveOutcome::Published(rec)))) => {
+                        if rec.bytes > 0 || !layr_cache::dir_is_empty(&decl.adapter, &dir) {
+                            entries.push(rec);
+                        }
+                    }
+                    Ok(Some((_, SaveOutcome::Skipped(skip)))) => {
                         let detail = skip.detail.as_deref().map(|d| format!(" ({d})")).unwrap_or_default();
                         cache_warning(
                             job,

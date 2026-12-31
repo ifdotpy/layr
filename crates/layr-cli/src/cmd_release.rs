@@ -339,10 +339,6 @@ pub struct SelfUpdateArgs {
     pub quiet: bool,
 }
 
-pub fn cmd_self_update(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<()> {
-    self_update_install(ctx, args).map(|_| ())
-}
-
 fn emit_with_reloaded(ctx: &CliCtx, mut payload: Value, reloaded: Vec<String>, msg: String) -> Result<()> {
     if !reloaded.is_empty() {
         payload["reloaded_launch_agents"] = json!(reloaded);

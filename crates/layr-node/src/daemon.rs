@@ -9,8 +9,8 @@ use crate::engine::{
     AttachedBlockDevice, MAX_IDLE_RO_MOUNTS, NodeImageEngine, RoLeaseRequest, RoReleaseRequest, mount_fs, umount_lazy,
 };
 use crate::erofs::{
-    BlockImageKind, DEFAULT_IMAGE_CHUNK_SIZE, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_MANIFEST, build_erofs_tree_to_pool_filtered,
-    extract_erofs_bytes,
+    BlockImageKind, BlockImageManifest, DEFAULT_IMAGE_CHUNK_SIZE, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_MANIFEST,
+    build_erofs_tree_to_pool_filtered, extract_erofs_bytes,
 };
 use crate::ublk::{BlockBackendMode, resolve_block_backend};
 use anyhow::{Context, Result, anyhow, bail};
@@ -317,9 +317,7 @@ struct PodMount {
     pod_dir: PathBuf,
     devices: Vec<Arc<ChunkedBlockDevice>>,
     ro_keys: Vec<String>,
-    is_cow: bool,
-    is_ro: bool,
-    _cow_dev: Option<AttachedBlockDevice>,
+    cow_dev: Option<AttachedBlockDevice>,
 }
 
 const META_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -589,14 +587,11 @@ impl DaemonState {
                             pod_dir: PathBuf,
                             devices: Vec<Arc<ChunkedBlockDevice>>,
                             ro_keys: Vec<String>,
-                            is_cow: bool,
-                            is_ro: bool,
                             cow_dev: Option<AttachedBlockDevice>,
-                            manifest_baseline: i64,
-                            total_bytes: u64,
+                            manifest: &BlockImageManifest,
                             shared_ro_hit: bool,
                             metadata_chunks_fetched: usize| {
-            let baseline = if manifest_baseline > 0 { manifest_baseline } else { fallback_baseline };
+            let baseline = if manifest.baseline_mtime > 0 { manifest.baseline_mtime } else { fallback_baseline };
             let merged_str = merged_path.to_string_lossy().to_string();
             let upper_str = upper_path.as_ref().map(|p| p.to_string_lossy().to_string());
             let info = MountLeaseInfo {
@@ -610,10 +605,10 @@ impl DaemonState {
                 mode: req.mode.clone(),
                 mounted_at: layr_core::now_unix(),
             };
-            self.pod_mounts.lock().unwrap().insert(
-                req.pod_id.clone(),
-                PodMount { info, merged_path, upper_path, pod_dir, devices, ro_keys, is_cow, is_ro, _cow_dev: cow_dev },
-            );
+            self.pod_mounts
+                .lock()
+                .unwrap()
+                .insert(req.pod_id.clone(), PodMount { info, merged_path, upper_path, pod_dir, devices, ro_keys, cow_dev });
             MountResponse {
                 ok: true,
                 pod_id: req.pod_id.clone(),
@@ -622,7 +617,7 @@ impl DaemonState {
                 merged_path: merged_str,
                 upper_path: upper_str,
                 baseline_mtime: baseline,
-                total_bytes,
+                total_bytes: manifest.total_bytes,
                 shared_ro_hit,
                 metadata_chunks_fetched,
                 mount_ms: t0.elapsed().as_millis() as u64,
@@ -638,11 +633,8 @@ impl DaemonState {
                 PathBuf::new(),
                 vec![ro.device.clone()],
                 vec![tree_id.to_hex()],
-                false,
-                true,
                 None,
-                ro.manifest.baseline_mtime,
-                ro.manifest.total_bytes,
+                &ro.manifest,
                 ro_hit,
                 prefetched,
             ));
@@ -667,44 +659,34 @@ impl DaemonState {
                 pod_dir,
                 vec![base_dev],
                 Vec::new(),
-                true,
-                false,
                 Some(block_dev),
-                manifest.baseline_mtime,
-                manifest.total_bytes,
+                &manifest,
                 false,
                 prefetched,
             ));
         }
 
         let (base_ro, ro_hit, mut prefetched) = ensure_ro(tree_id, base_cache)?;
-        let mut devices: Vec<Arc<ChunkedBlockDevice>> = Vec::new();
-        let mut ro_keys: Vec<String> = vec![tree_id.to_hex()];
-
-        let from_state_dir = match req.from_state.as_deref() {
-            Some(state_id) if !state_id.trim().is_empty() => {
-                match self.resolve_from_state_erofs_tree_id(state_id, peer_url, s3_url)? {
-                    Some(state_erofs_id) => {
-                        let (state_ro, _, state_pf) = ensure_ro(state_erofs_id, None)?;
-                        prefetched += state_pf;
-                        devices.push(state_ro.device.clone());
-                        ro_keys.push(state_erofs_id.to_hex());
-                        Some(state_ro.mount_point.clone())
-                    }
-                    None => Some(self.resolve_from_state_dir(state_id, peer_url, s3_url)?),
-                }
-            }
-            _ => None,
+        let (mut devices, mut ro_keys) = (Vec::new(), vec![tree_id.to_hex()]);
+        let mut add_ro = |id: ObjectId| -> Result<PathBuf> {
+            let (ro, _, pf) = ensure_ro(id, None)?;
+            prefetched += pf;
+            devices.push(ro.device.clone());
+            ro_keys.push(id.to_hex());
+            Ok(ro.mount_point.clone())
         };
-        let mut extra_lower_paths: Vec<PathBuf> = Vec::new();
-        for extra_hex in req.extra_lower_trees.iter().rev() {
-            let extra_id = ObjectId::from_hex(extra_hex)?;
-            let (extra_ro, _, extra_pf) = ensure_ro(extra_id, None)?;
-            prefetched += extra_pf;
-            devices.push(extra_ro.device.clone());
-            ro_keys.push(extra_id.to_hex());
-            extra_lower_paths.push(extra_ro.mount_point.clone());
-        }
+
+        let from_state_dir = req
+            .from_state
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| match self.resolve_from_state_erofs_tree_id(s, peer_url, s3_url)? {
+                Some(id) => add_ro(id),
+                None => self.resolve_from_state_dir(s, peer_url, s3_url),
+            })
+            .transpose()?;
+        let extra_lower_paths =
+            req.extra_lower_trees.iter().rev().map(|h| add_ro(ObjectId::from_hex(h)?)).collect::<Result<Vec<_>>>()?;
         devices.push(base_ro.device.clone());
         let lower_dirs: Vec<String> =
             build_overlay_lowerdirs(&base_ro.mount_point, from_state_dir.as_deref(), &extra_lower_paths)
@@ -729,37 +711,19 @@ impl DaemonState {
         );
         mount_fs("overlay", Path::new("overlay"), &merged_path, &opts)?;
 
-        Ok(finish_mount(
-            merged_path,
-            Some(upper_dir),
-            pod_dir,
-            devices,
-            ro_keys,
-            false,
-            false,
-            None,
-            base_ro.manifest.baseline_mtime,
-            base_ro.manifest.total_bytes,
-            ro_hit,
-            prefetched,
-        ))
+        Ok(finish_mount(merged_path, Some(upper_dir), pod_dir, devices, ro_keys, None, &base_ro.manifest, ro_hit, prefetched))
     }
 
     fn handle_unmount(&self, pod_id: &str) -> Result<bool> {
-        let pm = self.pod_mounts.lock().unwrap().remove(pod_id);
-        let Some(mut pm) = pm else {
+        let Some(mut pm) = self.pod_mounts.lock().unwrap().remove(pod_id) else {
             return Ok(false);
         };
         for dev in &pm.devices {
-            if pm.is_cow {
-                let _ = dev.flush_hotset();
-            } else {
-                let _ = dev.persist_hotset_snapshot();
-            }
+            let _ = if pm.cow_dev.is_some() { dev.flush_hotset() } else { dev.persist_hotset_snapshot() };
         }
-        if !pm.is_ro {
+        if pm.info.mode != "erofs-ro" {
             let _ = umount_lazy(&pm.merged_path);
-            if let Some(ref mut dev) = pm._cow_dev {
+            if let Some(ref mut dev) = pm.cow_dev {
                 dev.detach();
             }
             let _ = fs::remove_dir_all(&pm.merged_path);
@@ -865,9 +829,7 @@ impl DaemonState {
                 pod_dir: PathBuf::new(),
                 devices: Vec::new(),
                 ro_keys: vec!["deadbeef".into()],
-                is_cow: false,
-                is_ro: true,
-                _cow_dev: None,
+                cow_dev: None,
             },
         );
     }

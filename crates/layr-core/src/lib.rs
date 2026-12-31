@@ -24,7 +24,7 @@ mod workspace_walk;
 
 pub use config::{
     AuthorConfig, CacheDecl, CacheSyncPolicy, CheckDecl, GitDecl, GlobalConfig, LayerDecl, LinesDecl, LocalPeerConfig,
-    ProtectDecl, RemotePolicyConfig, RepoConfig, SyncMode, layr_home, verify_peer_signature,
+    ProtectDecl, RemotePolicyConfig, RepoConfig, SyncMode, layr_home, layr_home_env, verify_peer_signature,
 };
 pub use conflict::{
     MergeOutcome, contains_conflict_markers, extract_conflict_hunks, merge_3way, merge_3way_for_path, merge_3way_union,
@@ -1618,7 +1618,10 @@ url = "git://example.com/repo.git"
         // 8b. `.git` tree entry rejected by decode_git_tree
         let bad_tree =
             layr_objects::encode_git_tree(&[layr_objects::GitTreeEntry { mode: 0o100644, name: ".git".into(), oid: sub_oid }]);
-        assert!(layr_objects::decode_git_tree(&bad_tree).is_err(), ".git tree entry must be rejected");
+        assert!(
+            layr_objects::decode_git_tree_with(layr_objects::GitHashAlgo::Sha1, &bad_tree).is_err(),
+            ".git tree entry must be rejected"
+        );
         // 8c. Adding a tracked file to `.gitignore` preserves local edits instead of deleting it!
         let gi_line = repo.line_new("gi-tracked", Some(&c2[0].oid), None).unwrap();
         let gi_dir = Path::new(&gi_line.path);

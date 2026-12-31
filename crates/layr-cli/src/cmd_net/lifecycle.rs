@@ -171,16 +171,8 @@ fn check_handoff(state: &VfsHostState, lease: &Lease) -> Result<Option<fs::File>
 }
 
 fn process_exists(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        (2..=i32::MAX as u32).contains(&pid)
-            && (unsafe { libc::kill(pid as i32, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        true
-    }
+    (2..=i32::MAX as u32).contains(&pid)
+        && (unsafe { libc::kill(pid as i32, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
 }
 
 pub(super) fn clear_owned_state(home: &Path) {
@@ -210,12 +202,9 @@ pub(super) fn stop(home: &Path, st: &HostStateFile) -> Result<()> {
     if !process_exists(st.pid) || !state_matches(home, st) {
         bail!("daemon changed before shutdown, leaving it untouched");
     }
-    #[cfg(unix)]
     if unsafe { libc::kill(st.pid as i32, libc::SIGTERM) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    #[cfg(not(unix))]
-    bail!("daemon stop is unsupported on this platform");
 
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
@@ -499,18 +488,10 @@ pub(super) fn exec_in_place(exe: &Path) -> Result<()> {
             );
         }
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
-        Err(layr_objects::fsutil::user_exec_cmd(exe).args(restart_args(&raw_args)).exec())
-            .with_context(|| format!("re-execing updated layr binary {}", exe.display()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = exe;
-        Ok(())
-    }
+    use std::os::unix::process::CommandExt;
+    let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
+    Err(layr_objects::fsutil::user_exec_cmd(exe).args(restart_args(&raw_args)).exec())
+        .with_context(|| format!("re-execing updated layr binary {}", exe.display()))
 }
 
 #[cfg(test)]

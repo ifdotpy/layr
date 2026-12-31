@@ -1,14 +1,14 @@
 //! CLI handlers for `layr node ...` (Phase 1 EKS NodeDaemon CoW mounts, 32-byte job handoff,
 //! `PGDATA` block-CoW forks) and `layr cache save --erofs` / `save-ext4`.
 
-use crate::cmd_cache_vol::{attach_symlink, check_by_name_mount, git_ancestors, sync_mounted_cache_mtimes, wait_peer_healthy};
-use crate::cmd_surface::{ImageSpecArgs, NodeServeArgs};
+use crate::cmd_cache_vol::{attach_volume, check_by_name_mount, mount_workspace_context, wait_peer_healthy};
+use crate::cmd_surface::{ForkOptions, ImageSpecArgs, NodeServeArgs};
 use crate::context::{CliCtx, mib};
 use anyhow::Result;
 use layr_cache::{CacheEntryRecord, CacheManager, PlatformKey};
 use layr_core::db::{CACHE_FORMAT_EROFS, CACHE_FORMAT_EXT4};
 use layr_core::{Repo, now_unix, short_oid};
-use layr_node::client::DEFAULT_NODE_SOCKET;
+use layr_node::client::{DEFAULT_CACHE_NAME, DEFAULT_NODE_SOCKET};
 use layr_node::{
     DEFAULT_CACHE_CHUNK_SIZE, DEFAULT_IMAGE_CHUNK_SIZE, DebugFreezeReport, DebugFreezeSpec, ErofsBuildReport, FreezeRequest,
     ImageComposeSpec, MemoRunReport, MemoRunSpec, MountRequest, SnapshotterConfig, build_erofs_tree_to_pool,
@@ -21,74 +21,47 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use tokio::runtime::Runtime;
 
-#[derive(Debug, Clone)]
-pub struct NodeMountArgs {
-    pub socket: PathBuf,
-    pub workspace: Option<PathBuf>,
-    pub cache_name: String,
-    pub target_path: String,
-    pub pod_id: String,
-    pub remote: Option<String>,
-    pub s3: Option<String>,
-    pub tree_id: Option<String>,
-    pub from_state: Option<String>,
-    pub extra_lower: Vec<String>,
-    pub mode: String,
-    pub skip_git_mtime_sync: bool,
-    pub peer_wait_secs: u64,
-}
-
 pub fn cmd_node_serve(ctx: &CliCtx, args: NodeServeArgs) -> Result<()> {
     Runtime::new()?.block_on(run_node_daemon(args.into_daemon_config(ctx.home.clone())?))
 }
 
-pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
-    let NodeMountArgs {
-        socket,
-        workspace,
-        cache_name,
-        target_path,
-        pod_id,
-        remote,
-        s3,
-        tree_id,
-        from_state,
-        extra_lower,
-        mode,
-        skip_git_mtime_sync,
-        peer_wait_secs,
-    } = args;
-    if let Some(ref peer_url) = remote
-        && peer_wait_secs > 0
+pub fn cmd_node_mount(ctx: &CliCtx, socket: PathBuf, pod_id: String, opts: ForkOptions) -> Result<()> {
+    if let Some(ref peer_url) = opts.remote
+        && opts.peer_wait_secs > 0
     {
-        let _ = wait_peer_healthy(&ctx.home, peer_url, peer_wait_secs);
+        let _ = wait_peer_healthy(&ctx.home, peer_url, opts.peer_wait_secs);
     }
-    let project = ctx.project_for_workspace(workspace.as_deref())?;
-    let canon_ws = workspace.as_ref().filter(|w| w.is_dir()).map(std::fs::canonicalize).transpose()?;
-    let (ancestors, head_oid) = canon_ws.as_deref().map(git_ancestors).unwrap_or_default();
-    if tree_id.is_none() {
+    let project = ctx.project_for_workspace(opts.workspace.as_deref())?;
+    let (canon_ws, ancestors, head_oid) = mount_workspace_context(opts.workspace.as_deref())?;
+    if opts.tree_id.is_none() {
         check_by_name_mount(None, &node_health(&socket)?)?;
     }
+    let cache_name = opts.cache_name.unwrap_or_else(|| DEFAULT_CACHE_NAME.into());
+    let target_path = opts.target_path.unwrap_or_else(|| "target".into());
     let req = MountRequest {
         project,
         pod_id,
-        tree_id,
+        tree_id: opts.tree_id,
         cache_name: Some(cache_name.clone()),
         ancestors,
-        from_state,
-        extra_lower_trees: extra_lower,
-        remote_url: remote,
-        s3_url: s3,
-        mode,
+        from_state: opts.from_state,
+        extra_lower_trees: opts.extra_lower,
+        remote_url: opts.remote,
+        s3_url: opts.s3,
+        mode: opts.mode.unwrap_or_else(|| "erofs-overlay".into()),
         ..Default::default()
     };
+    let dst = canon_ws.as_ref().map(|ws| ws.join(&target_path));
     let rep = node_mount(&socket, &req)?;
-
-    // Link `<workspace>/<target_path>` -> `rep.merged_path` if workspace was provided.
-    if let Some(ref ws) = canon_ws {
-        sync_mounted_cache_mtimes(ws, &target_path, head_oid.as_deref(), &rep, skip_git_mtime_sync, &socket, &req.pod_id)?;
-        attach_symlink(Path::new(&rep.merged_path), &ws.join(&target_path))?;
-    }
+    attach_volume(
+        &socket,
+        &rep,
+        canon_ws.as_deref(),
+        head_oid.as_deref(),
+        &target_path,
+        dst.as_deref(),
+        opts.skip_git_mtime_sync,
+    )?;
 
     ctx.emit_or(&rep, || {
         println!(
@@ -132,19 +105,24 @@ pub fn cmd_node_status(ctx: &CliCtx, socket: PathBuf) -> Result<()> {
     })
 }
 
-pub(crate) fn image_baseline() -> i64 {
-    now_unix().saturating_sub(2).max(1)
-}
-
-pub(crate) fn record_image_entry(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_and_record_image(
     repo: &Repo,
     commit_oid: &str,
     cache_name: &str,
+    src: &Path,
     plat: PlatformKey,
     format: &str,
-    baseline_mtime: i64,
-    rep: &ErofsBuildReport,
-) -> Result<CacheEntryRecord> {
+    origin_root: Option<String>,
+    chunk_size_kb: Option<usize>,
+) -> Result<(ErofsBuildReport, CacheEntryRecord)> {
+    let baseline = now_unix().saturating_sub(2).max(1);
+    let rep = if format == CACHE_FORMAT_EXT4 {
+        build_raw_ext4_tree_to_pool(src, baseline, DEFAULT_IMAGE_CHUNK_SIZE, &repo.pool)?
+    } else {
+        let chunk_size = chunk_size_kb.map_or(DEFAULT_CACHE_CHUNK_SIZE, |k| k * 1024);
+        build_erofs_tree_to_pool(src, baseline, 1001, 1001, chunk_size, origin_root, &repo.pool)?
+    };
     let now = now_unix();
     let entry = CacheEntryRecord {
         commit_oid: commit_oid.to_string(),
@@ -154,13 +132,13 @@ pub(crate) fn record_image_entry(
         toolchain: plat.toolchain,
         format: format.to_string(),
         tree_id: rep.tree_id,
-        baseline_mtime,
+        baseline_mtime: baseline,
         bytes: rep.manifest.total_bytes,
         created_at: now,
         last_used_at: now,
     };
     CacheManager::record_entry(repo, &entry)?;
-    Ok(entry)
+    Ok((rep, entry))
 }
 
 /// Compile `dir` into an EROFS v1 chunked CAS tree and register it in `cache_entries`
@@ -175,10 +153,8 @@ pub fn save_erofs_cache_entry(
     chunk_size_kb: Option<usize>,
     quiet: bool,
 ) -> Result<CacheEntryRecord> {
-    let baseline = image_baseline();
-    let chunk_size = chunk_size_kb.map_or(DEFAULT_CACHE_CHUNK_SIZE, |k| k * 1024);
-    let rep = build_erofs_tree_to_pool(dir, baseline, 1001, 1001, chunk_size, origin_root, &repo.pool)?;
-    let entry = record_image_entry(repo, commit_oid, cache_name, plat, CACHE_FORMAT_EROFS, baseline, &rep)?;
+    let (rep, entry) =
+        build_and_record_image(repo, commit_oid, cache_name, dir, plat, CACHE_FORMAT_EROFS, origin_root, chunk_size_kb)?;
     if !quiet {
         println!(
             "Saved EROFS cache '{cache_name}' for {} ({} bytes, {} chunks, {} meta_chunks, tree {})",
@@ -196,9 +172,16 @@ pub fn save_erofs_cache_entry(
 /// and register it in `cache_entries` under `cache_name` (e.g. `pgdata-ext4`).
 pub fn cmd_cache_save_ext4(ctx: &CliCtx, cache_name: String, image_path: PathBuf, workspace: PathBuf) -> Result<()> {
     let (repo, commit_oid) = crate::cmd_collab::open_external_workspace(ctx, &workspace)?;
-    let baseline = image_baseline();
-    let rep = build_raw_ext4_tree_to_pool(&image_path, baseline, DEFAULT_IMAGE_CHUNK_SIZE, &repo.pool)?;
-    record_image_entry(&repo, &commit_oid, &cache_name, PlatformKey::for_adapter("noop"), CACHE_FORMAT_EXT4, baseline, &rep)?;
+    let (rep, _) = build_and_record_image(
+        &repo,
+        &commit_oid,
+        &cache_name,
+        &image_path,
+        PlatformKey::for_adapter("noop"),
+        CACHE_FORMAT_EXT4,
+        None,
+        None,
+    )?;
     ctx.emit_or(&json!({ "cache": cache_name, "commit": commit_oid, "bytes": rep.manifest.total_bytes, "chunks": rep.chunk_count, "tree": rep.tree_id.to_hex() }), || {
         println!("Saved ext4 CoW image '{cache_name}' for {} ({} bytes, {} chunks, tree {})", short_oid(&commit_oid), rep.manifest.total_bytes, rep.chunk_count, short_oid(&rep.tree_id.to_hex()));
     })
@@ -272,12 +255,12 @@ impl MemoOptions {
     pub fn execute(
         mut self,
         ctx: &CliCtx,
-        project: String,
         name: String,
         command: Vec<String>,
         remote_url: Option<String>,
         mode: LeaseMode,
     ) -> Result<MemoRunReport> {
+        let project = ctx.project_or(Some(&self.workspace), "default");
         if !self.exclude.iter().any(|e| e == ".git") {
             self.exclude.push(".git".into());
         }
@@ -300,18 +283,6 @@ impl MemoOptions {
             },
         )
     }
-}
-
-pub(crate) fn exec_memo_report(
-    ctx: &CliCtx,
-    name: String,
-    options: MemoOptions,
-    remote: Option<String>,
-    mode: LeaseMode,
-    command: Vec<String>,
-) -> Result<MemoRunReport> {
-    let project = ctx.project_or(Some(&options.workspace), "default");
-    options.execute(ctx, project, name, command, remote, mode)
 }
 
 pub(crate) fn print_memo_report(rep: &MemoRunReport) {
@@ -347,7 +318,7 @@ pub fn cmd_memo_run(
     mode: LeaseMode,
     command: Vec<String>,
 ) -> Result<i32> {
-    let rep = exec_memo_report(ctx, name, options, remote, mode, command)?;
+    let rep = options.execute(ctx, name, command, remote, mode)?;
     ctx.emit_or(&rep, || print_memo_report(&rep))?;
     Ok(rep.exit_code)
 }

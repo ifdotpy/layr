@@ -6000,15 +6000,7 @@ impl Repo {
                 {
                     rcfg.remotes.insert(
                         "origin".into(),
-                        crate::RemotePolicyConfig {
-                            url: u,
-                            priority: 50,
-                            layers: vec![MAIN_LAYER.into()],
-                            caches: crate::CacheSyncPolicy::Never,
-                            peer_id: None,
-                            auth_token: None,
-                            sync: crate::SyncMode::Manual,
-                        },
+                        crate::RemotePolicyConfig { url: u, caches: crate::CacheSyncPolicy::Never, ..Default::default() },
                     );
                     self.save_repo_config(&rcfg)?;
                 } else {

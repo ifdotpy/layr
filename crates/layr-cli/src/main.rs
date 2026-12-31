@@ -805,6 +805,7 @@ enum CacheCmd {
         socket: PathBuf,
     },
     /// Show local, node-lease, and optional remote peer cache status
+    #[command(visible_alias = "list", alias = "ls")]
     Status {
         #[arg(long, alias = "remote")]
         peer: Option<String>,
@@ -1025,9 +1026,11 @@ layr sys stats      shows the top passthrough reasons of the project"
         _ => {}
     }
 
-    // Fast path: resolve `(home, project)` without opening SQLite when `LAYR_PROJECT` is set,
+    // Fast path: resolve `(home, project)` without opening SQLite when both home and `LAYR_PROJECT` are explicit,
     // and try the local compiler socket before opening the cache in this process.
-    let (home, project_opt) = if let Some(p) = env::var("LAYR_PROJECT").ok().filter(|s| !s.trim().is_empty()) {
+    let (home, project_opt) = if layr_core::layr_home_env().is_some()
+        && let Some(p) = env::var("LAYR_PROJECT").ok().filter(|s| !s.trim().is_empty())
+    {
         (layr_core::layr_home(), Some(p))
     } else {
         match CliCtx::resolve(None, None, None, false) {
@@ -1035,10 +1038,8 @@ layr sys stats      shows the top passthrough reasons of the project"
                 let p = c.require_project().ok();
                 (c.home, p)
             }
-            Err(e) => {
-                eprintln!("{bin_name}: {e}");
-                return Some(ExitCode::from(1));
-            }
+            // Never break builds if project discovery hits an unreadable/corrupt DB: pass through cleanly.
+            Err(_) => (layr_core::layr_home(), None),
         }
     };
 
@@ -1247,18 +1248,47 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
         }
         _ => {}
     }
-    let resolve = match cli.cmd {
-        Cmd::Daemon { sub: DaemonCmd::Status { .. } } | Cmd::Sys { sub: SysCmd::Doctor | SysCmd::Version } => CliCtx::explicit,
-        _ => CliCtx::resolve_at,
+    let home_unset = cli.home.is_none();
+    let mut ctx = CliCtx::explicit(cli.home, cli.project, cli.line, cli.json, cwd)?;
+    let discover_mode = match &cli.cmd {
+        Cmd::Daemon { sub: DaemonCmd::Status { .. } }
+        | Cmd::Sys { sub: SysCmd::Doctor | SysCmd::Version }
+        | Cmd::New { .. }
+        | Cmd::Clone { .. } => None,
+        Cmd::Daemon { .. } | Cmd::Peer { .. } | Cmd::Sys { sub: SysCmd::Update(_) | SysCmd::Gc { .. } } => Some((false, true)),
+        Cmd::Trust { sub }
+            if !matches!(
+                sub,
+                TrustCmd::Gate { .. }
+                    | TrustCmd::Remote {
+                        sub: RemoteCmd::List
+                            | RemoteCmd::Add(cmd_net::RemoteAddArgs { local: true, .. })
+                            | RemoteCmd::Remove { local: true, .. }
+                    }
+            ) =>
+        {
+            Some((false, true))
+        }
+        Cmd::Sys { sub: SysCmd::Config { sub: ConfigCmd::Get { key } | ConfigCmd::Set { key, .. } } }
+            if cmd_vcs::author_config_field(key).is_some() =>
+        {
+            Some((false, true))
+        }
+        _ => Some((home_unset && layr_core::layr_home_env().is_none(), false)),
     };
-    let ctx = resolve(cli.home, cli.project, cli.line, cli.json, cwd)?;
+    if let Some((allow_infer, ignore_err)) = discover_mode {
+        let res = ctx.discover_from_cwd(allow_infer);
+        if !ignore_err {
+            res?;
+        }
+    }
     let code = (|| -> Result<i32> {
         use crate::cmd_cache_seed::cmd_cache_seed_cc;
         use crate::cmd_cache_vol::{cmd_cache_mount, cmd_cache_publish, cmd_cache_status};
         use crate::cmd_collab::*;
         use crate::cmd_net::*;
         use crate::cmd_node::*;
-        use crate::cmd_release::{cmd_release_publish, cmd_self_update};
+        use crate::cmd_release::{cmd_release_publish, self_update_install};
         use crate::cmd_vcs::*;
         use Cmd::*;
         let ctx = &ctx;
@@ -1392,7 +1422,9 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
                             List => cmd_config_list(ctx)?,
                         }
                     }
-                    Update(args) => cmd_self_update(ctx, args)?,
+                    Update(args) => {
+                        self_update_install(ctx, args)?;
+                    }
                     Version => print_version(ctx)?,
                     Watch { once, interval_ms } => cmd_watch(ctx, once, interval_ms)?,
                 }
@@ -1424,8 +1456,12 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
                         }
                     }
                     Rebase { onto, stop } => cmd_rebase(ctx, onto, stop.choice())?,
-                    CherryPick { rev, stop } => cmd_cherry_pick(ctx, rev, stop.choice())?,
-                    Revert { rev, stop } => cmd_revert(ctx, rev, stop.choice())?,
+                    CherryPick { rev, stop } => {
+                        run_single_commit_op(ctx, &rev, "Cherry-picked", stop.choice(), layr_core::Repo::cherry_pick_with)?
+                    }
+                    Revert { rev, stop } => {
+                        run_single_commit_op(ctx, &rev, "Reverted", stop.choice(), layr_core::Repo::revert_with)?
+                    }
                 }
             }
             Why { path, rev, lines, layer } => cmd_why(ctx, path, rev, lines, layer)?,
@@ -1442,7 +1478,10 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
                     LandExtra { allow_conflicts: true, ..Default::default() },
                 );
             }
-            Line { sub: LineCmd::Fork { dst, from_line } } => cmd_line_fork(ctx, dst, from_line, &[])?,
+            Line { sub: LineCmd::Fork { dst, from_line } } => {
+                let repo = ctx.open_repo()?;
+                fork_line(&repo, dst, from_line.unwrap_or_else(|| ctx.active_line()), &[])?.emit(ctx, &repo, "Forked")?;
+            }
             Checkpoint { sub: CheckpointCmd::Rollback { epoch } } => cmd_checkpoint_rollback(ctx, epoch, None)?,
             Cache { sub } => {
                 use CacheCmd::*;
@@ -1465,7 +1504,7 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
                     SeedCc(args) => cmd_cache_seed_cc(ctx, args)?,
                 }
             }
-            Bisect { good, bad, on_peer, command } => cmd_bisect(ctx, good, bad, on_peer, command)?,
+            Bisect { good, bad, on_peer, command } => print_bisect(ctx, &execute_bisect(ctx, &good, &bad, on_peer, command)?)?,
             Queue { sub: QueueCmd::Add { change_id, expect } } => cmd_queue_add(ctx, change_id, expect)?,
             Node { sub: NodeCmd::Freeze { socket, pod_id, remote, push } } => cmd_node_freeze(ctx, socket, pod_id, remote, push)?,
             Image { sub: ImageCmd::Compose { layers, img } } => cmd_image_compose(ctx, layers, img)?,

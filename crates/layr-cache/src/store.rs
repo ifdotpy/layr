@@ -618,19 +618,45 @@ enum Admission {
 /// The most pending inputs a published graph carries. A longer history skips the save; it is never cut.
 pub(crate) const MAX_OBLIGATIONS: usize = 20_000;
 
-/// Cheap early-exit check: true when `dir` holds no file or symlink other than the root sidecar.
-pub(crate) fn graph_is_empty(dir: &Path) -> Result<bool> {
-    fn walk(dir: &Path, root: bool) -> io::Result<bool> {
+fn graph_is_empty_with(dir: &Path, skip_dir: &dyn Fn(&Path) -> bool) -> Result<bool> {
+    fn walk(dir: &Path, root: bool, skip_dir: &dyn Fn(&Path) -> bool) -> io::Result<bool> {
         for e in fs::read_dir(dir)? {
             let e = e?;
-            let empty = if e.file_type()?.is_dir() { walk(&e.path(), false)? } else { root && e.file_name() == CACHE_META_FILE };
+            let ft = e.file_type()?;
+            let empty = if ft.is_dir() {
+                let p = e.path();
+                skip_dir(&p) || walk(&p, false, skip_dir)?
+            } else if ft.is_file() || ft.is_symlink() {
+                root && e.file_name() == CACHE_META_FILE
+            } else {
+                true
+            };
             if !empty {
                 return Ok(false);
             }
         }
         Ok(true)
     }
-    walk(dir, true).with_context(|| format!("read {}", dir.display()))
+    walk(dir, true, skip_dir).with_context(|| format!("read {}", dir.display()))
+}
+
+/// Cheap early-exit check: true when `dir` holds no ingestible file or symlink other than the root sidecar.
+pub(crate) fn graph_is_empty(dir: &Path) -> Result<bool> {
+    graph_is_empty_with(dir, &|_| false)
+}
+
+/// True when `dir` is a provably empty cache directory for `adapter` (no ingestible files or
+/// symlinks other than the root sidecar and adapter-excluded directories such as Cargo `incremental/`).
+/// Unreadable subtrees return `false` so admission can report a structured skip.
+pub fn dir_is_empty(adapter: &str, dir: &Path) -> bool {
+    let handler = adapter_for_name(adapter);
+    dir.is_dir() && graph_is_empty_with(dir, &|p| handler.skip_dir(p)).unwrap_or(false)
+}
+
+/// True when `dir` is missing, or empty for an adapter other than a build graph. Saving an empty
+/// graph is valid: it records when the build starts.
+pub fn nothing_to_save(adapter: &str, dir: &Path) -> Result<bool> {
+    Ok(!dir.try_exists()? || (adapter_evidence(adapter) != Evidence::History && dir_is_empty(adapter, dir)))
 }
 
 /// Exact oldest comparison time across outputs in `dir`: every file, symlink (own + target), and
@@ -711,6 +737,11 @@ impl CacheManager {
             return Ok(Admission::Publish(None, BTreeMap::new()));
         }
         if evidence == Evidence::Install {
+            match graph_is_empty(dir) {
+                Ok(true) => return skip(SkipReason::Unverified, "cache directory is empty"),
+                Ok(false) => {}
+                Err(e) => return skip(SkipReason::Unknown, &format!("cannot read cache directory '{}': {e:#}", rel.display())),
+            }
             if let Some(o) = origin {
                 if o.check_path(rel).is_err() {
                     return skip(SkipReason::Changed, "saved install path differs from current declaration");
@@ -2850,19 +2881,7 @@ pub(crate) fn remove_path_any(path: &Path) -> Result<()> {
             }
             Err(e) => Err(e.into()),
         },
-        Ok(_) => match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            #[cfg(not(unix))]
-            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-                if let Ok(m) = path.symlink_metadata() {
-                    let mut perms = m.permissions();
-                    perms.set_readonly(false);
-                    let _ = fs::set_permissions(path, perms);
-                }
-                Ok(fs::remove_file(path)?)
-            }
-            Err(e) => Err(e.into()),
-        },
+        Ok(_) => Ok(fs::remove_file(path)?),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }
@@ -2874,33 +2893,28 @@ pub(crate) fn install_managed_symlink(native_dir: &Path, symlink_path: &Path) ->
     if fs::read_link(symlink_path).ok().as_deref() == Some(native_dir) {
         return Ok(());
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, symlink};
-        let parent = symlink_path.parent().context("missing cache link parent")?;
-        fs::create_dir_all(parent)?;
-        match symlink(native_dir, symlink_path) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
-        }
-        // An attached workspace may be on another filesystem. Rename only within one device.
-        let local = parent.metadata()?.dev() != native_dir.metadata()?.dev();
-        let staged = tmp_sibling(if local { symlink_path } else { native_dir }, "link")?;
-        let directory = symlink_path.symlink_metadata()?.is_dir();
-        symlink(native_dir, &staged)?;
-        let result = if directory {
-            replace_dir(&staged, symlink_path, |_| Ok(()))
-        } else {
-            fs::rename(&staged, symlink_path).map_err(Into::into)
-        };
-        if result.is_err() {
-            let _ = fs::remove_file(staged);
-        }
-        result.with_context(|| format!("link {}", symlink_path.display()))
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let parent = symlink_path.parent().context("missing cache link parent")?;
+    fs::create_dir_all(parent)?;
+    match symlink(native_dir, symlink_path) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
     }
-    #[cfg(not(unix))]
-    bail!("managed cache symlinks require Unix")
+    // An attached workspace may be on another filesystem. Rename only within one device.
+    let local = parent.metadata()?.dev() != native_dir.metadata()?.dev();
+    let staged = tmp_sibling(if local { symlink_path } else { native_dir }, "link")?;
+    let directory = symlink_path.symlink_metadata()?.is_dir();
+    symlink(native_dir, &staged)?;
+    let result = if directory {
+        replace_dir(&staged, symlink_path, |_| Ok(()))
+    } else {
+        fs::rename(&staged, symlink_path).map_err(Into::into)
+    };
+    if result.is_err() {
+        let _ = fs::remove_file(staged);
+    }
+    result.with_context(|| format!("link {}", symlink_path.display()))
 }
 
 fn unlink_managed_symlinks_in(dir: &Path, line_caches_dir: &Path, depth: usize, removed: &mut usize) -> Result<()> {
@@ -3928,23 +3942,8 @@ impl RootDir {
     }
 }
 
-#[cfg(not(unix))]
-struct RootDir(PathBuf);
-
-#[cfg(not(unix))]
-impl RootDir {
-    fn open(root: &Path) -> io::Result<Self> {
-        Ok(Self(root.to_path_buf()))
-    }
-
-    fn file(&self) -> io::Result<fs::File> {
-        fs::File::open(&self.0)
-    }
-}
-
 /// Walk all parent directories of `rel` under `root` via `openat(..., O_DIRECTORY | O_NOFOLLOW)`,
 /// returning `(parent_dir_fd_or_none_for_root, leaf_component)` or `None` if an ancestor is missing.
-#[cfg(unix)]
 fn open_parent_dir(root: &RootDir, rel: &Path) -> io::Result<Option<(Option<std::os::fd::OwnedFd>, std::ffi::CString)>> {
     use std::ffi::CString;
     use std::os::fd::{FromRawFd, OwnedFd};
@@ -3990,7 +3989,6 @@ fn open_parent_dir(root: &RootDir, rel: &Path) -> io::Result<Option<(Option<std:
     Ok(Some((owned_dir, leaf)))
 }
 
-#[cfg(unix)]
 fn read_link_nofollow(root: &RootDir, rel: &Path) -> io::Result<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     let Some((owned_dir, leaf)) = open_parent_dir(root, rel)? else { return Err(ErrorKind::NotFound.into()) };
@@ -4011,14 +4009,8 @@ fn read_link_nofollow(root: &RootDir, rel: &Path) -> io::Result<PathBuf> {
     }
 }
 
-#[cfg(not(unix))]
-fn read_link_nofollow(root: &RootDir, rel: &Path) -> io::Result<PathBuf> {
-    fs::read_link(root.0.join(rel))
-}
-
 /// Pin `rel` under `root` via step-by-step `openat(..., O_NOFOLLOW)` so swapping an ancestor or
 /// leaf component cannot escape the workspace or race with the expected-mtime check.
-#[cfg(unix)]
 fn open_regular_nofollow(root: &RootDir, rel: &Path) -> io::Result<OpenRegular> {
     use std::os::fd::FromRawFd;
     let Some((owned_dir, leaf)) = open_parent_dir(root, rel)? else { return Ok(OpenRegular::Skipped) };
@@ -4037,18 +4029,6 @@ fn open_regular_nofollow(root: &RootDir, rel: &Path) -> io::Result<OpenRegular> 
     }
     // SAFETY: `fd` is a newly opened descriptor owned exclusively by this `File`.
     Ok(OpenRegular::File(unsafe { fs::File::from_raw_fd(fd) }))
-}
-
-#[cfg(not(unix))]
-fn open_regular_nofollow(root: &RootDir, rel: &Path) -> io::Result<OpenRegular> {
-    let p = root.0.join(rel);
-    match p.symlink_metadata() {
-        Ok(m) if m.is_symlink() => Ok(OpenRegular::Symlink),
-        Ok(m) if m.is_file() => Ok(OpenRegular::File(fs::File::open(p)?)),
-        Ok(_) => Ok(OpenRegular::Skipped),
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(OpenRegular::Skipped),
-        Err(e) => Err(e),
-    }
 }
 
 fn try_lower_mtime(
@@ -4108,10 +4088,7 @@ fn set_regular_file_mtime(
     let Some(after) = try_lower_mtime(&file, current, target, expected)? else {
         return Ok(SetMtime::Skipped);
     };
-    #[cfg(unix)]
     let mode = std::os::unix::fs::PermissionsExt::mode(&after.permissions()) & 0o777;
-    #[cfg(not(unix))]
-    let mode = 0o644;
     Ok(SetMtime::Updated(Some((FileStatKey::of(&meta), FileStatKey::of(&after), mode))))
 }
 

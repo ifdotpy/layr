@@ -1063,12 +1063,9 @@ fn fskit_try_json<Req: Serialize, Resp: DeserializeOwned>(
     path_and_query: &str,
     body: Option<&Req>,
 ) -> Option<Resp> {
-    #[cfg(unix)]
     if let Some(sock) = fskit_control(home, project) {
         return unix_http_status_json(&sock, method, path_and_query, body)?.1;
     }
-    #[cfg(not(unix))]
-    let _ = (home, project, method, path_and_query, body);
     None
 }
 

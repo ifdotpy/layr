@@ -809,8 +809,17 @@ fn managed_cache_symlinks_excluded_and_snap_lists_files() {
     assert!(Command::new("git").args(["init", "--bare", "-q", file_bare.to_str().unwrap()]).status().unwrap().success());
     layr_ok(&home, Some(&main_dir), &["trust", "remote", "add", "--local", "fb", file_bare.to_str().unwrap()]);
     layr_ok(&home, Some(&main_dir), &["push", "fb"]);
-    let file_clone = run_layr(&home, None, &["new", "--full", &format!("file://{}", file_bare.display())]);
+    let file_url = format!("file://{}", file_bare.display());
+    let file_clone = run_layr(&home, None, &["new", "--full", &file_url]);
     assert!(file_clone.status.success(), "file_clone failed: {}", String::from_utf8_lossy(&file_clone.stderr));
+    let cloned_proj = file_bare.file_name().unwrap().to_str().unwrap();
+    let origin_out = Command::new("git")
+        .current_dir(home.join("projects").join(cloned_proj).join("lines/main"))
+        .args(["remote", "get-url", "origin"])
+        .output()
+        .unwrap();
+    assert!(origin_out.status.success(), "git remote get-url origin failed: {origin_out:?}");
+    assert_eq!(String::from_utf8_lossy(&origin_out.stdout).trim(), file_url);
     let _ = fs::remove_dir_all(&file_bare);
 
     let _ = fs::remove_dir_all(&home);

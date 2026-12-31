@@ -27,16 +27,16 @@ pub use action_cache::{
 pub use adapters::node::InstallChecks;
 pub use adapters::{
     CACHE_META_FILE, CacheAdapter, CacheOriginMeta, CargoAdapter, NinjaAdapter, NodeAdapter, NoopAdapter, RelocateContext,
-    RelocateReport, adapter_for_name, clamp_baseline_mtime, raw_toolchain,
+    RelocateReport, adapter_for_name, clamp_baseline_mtime, dir_disk_usage, raw_toolchain,
 };
 pub use gc::ReachableGcReport;
 pub use promote::PromoteReport;
 pub use store::{
     CacheEntryRecord, CacheManager, CacheStats, CleanReport, ENTRY_COLUMNS, EVICT_PROTECT_RECENT_SECS, EvictReport, EvictedEntry,
     Evidence, FuseWarmCaches, MaterializeReport, PlatformKey, SaveEviction, SaveOutcome, SkipReason, SkippedSave, UnpackedLock,
-    WorkSlots, adapter_evidence, adapter_is_mtime_based, cache_entry_from_row, cache_native_dir, ensure_unpacked_tree,
-    lock_unpacked_shared, prepare_fuse_caches, restore_order, restore_selected, sync_workspace_source_mtimes_from_git,
-    verify_unbumpable_dir, work_slot_eligible,
+    WorkSlots, adapter_evidence, adapter_is_mtime_based, cache_entry_from_row, cache_native_dir, dir_is_empty,
+    ensure_unpacked_tree, lock_unpacked_shared, nothing_to_save, prepare_fuse_caches, restore_order, restore_selected,
+    sync_workspace_source_mtimes_from_git, verify_unbumpable_dir, work_slot_eligible,
 };
 
 #[cfg(test)]

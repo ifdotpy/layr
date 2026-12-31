@@ -19,7 +19,7 @@ use crate::util::run_blocking;
 use anyhow::{Context, Result, anyhow, bail};
 use http::{Method, StatusCode};
 use layr_core::{
-    CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo, SyncMode,
+    CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo,
     git::{GitPushOutcome, PushMode, git_push_public_outcome, push_tracked},
 };
 use layr_objects::cost::{self, Cost};
@@ -1203,15 +1203,7 @@ pub fn lazy_clone_project(
     let clone_guard = layr_core::CloneProjectGuard::reserve(home, project)?;
     let cfg = GlobalConfig::load_or_init(home)?;
     let policy = if let Some(url) = remote_url_opt {
-        let mut p = RemotePolicyConfig {
-            url: url.to_string(),
-            priority,
-            caches: CacheSyncPolicy::OnDemand,
-            layers: vec!["*".to_string()],
-            peer_id: None,
-            auth_token: None,
-            sync: SyncMode::Manual,
-        };
+        let mut p = RemotePolicyConfig { url: url.to_string(), priority, layers: vec!["*".into()], ..Default::default() };
         inherit_credentials(&mut p, cfg.remotes.get(remote_name));
         p
     } else {

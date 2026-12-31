@@ -789,15 +789,22 @@ impl ProjectDb {
     }
 
     /// Return `(cache_name, format, toolchain, entry_count, total_bytes)` groups for admin/status inspection.
-    pub fn cache_entries_summary(&self) -> Result<Vec<(String, String, String, usize, u64)>> {
-        self.query_vec(
+    pub fn cache_entries_summary_conn(conn: &Connection) -> Result<Vec<(String, String, String, usize, u64)>> {
+        let mut stmt = conn.prepare(
             "SELECT cache_name, format, toolchain, COUNT(*), COALESCE(SUM(bytes), 0)
              FROM cache_entries
              GROUP BY cache_name, format, toolchain
              ORDER BY cache_name ASC, format ASC, toolchain ASC",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)?.max(0) as usize, r.get::<_, i64>(4)?.max(0) as u64)),
-        )
+        )?;
+        stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)?.max(0) as usize, r.get::<_, i64>(4)?.max(0) as u64))
+        })?
+        .map(|r| r.map_err(Into::into))
+        .collect()
+    }
+
+    pub fn cache_entries_summary(&self) -> Result<Vec<(String, String, String, usize, u64)>> {
+        self.read(Self::cache_entries_summary_conn)
     }
 
     /// Total recorded cache bytes (`cache_entries` + `action_cache`) for this project.

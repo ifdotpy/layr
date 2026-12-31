@@ -1388,3 +1388,94 @@ fn legacy_npm_and_pnpm_self_verified_without_lockfile_hash() {
         "hashless Bun cache must fail closed even on unchanged lockfile"
     );
 }
+
+#[test]
+fn empty_install_dir_is_refused_by_admission_and_dir_helper() {
+    let dir = TempDirGuard::new("empty-install-admit");
+    let repo = Repo::init(dir.0.join("home"), "app").unwrap();
+    let ws = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+    fs::write(ws.join("package.json"), r#"{"name":"app","version":"1.0.0"}"#).unwrap();
+    fs::write(ws.join("package-lock.json"), r#"{"lockfileVersion":3,"packages":{"":{"name":"app"}}}"#).unwrap();
+    let head = repo.commit("main", CommitOptions { message: "init".into(), ..Default::default() }).unwrap()[0].oid.clone();
+
+    let nm = ws.join("node_modules");
+    assert!(crate::nothing_to_save("npm", &nm).unwrap(), "missing dir has nothing to save");
+    assert!(crate::nothing_to_save("cargo", &nm).unwrap(), "missing build-graph dir has nothing to save");
+    fs::create_dir_all(nm.join(".bin")).unwrap();
+    assert!(crate::nothing_to_save("npm", &nm).unwrap(), "empty install dir has nothing to save");
+    assert!(crate::nothing_to_save("none", &nm).unwrap(), "empty none dir has nothing to save");
+    assert!(!crate::nothing_to_save("cargo", &nm).unwrap(), "empty build-graph dir may be seeded");
+    CacheOriginMeta::default().save(&nm).unwrap();
+    assert!(crate::nothing_to_save("npm", &nm).unwrap(), "dir with only sidecar meta is empty");
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        let fifo = nm.join("pipe");
+        let c = CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(crate::nothing_to_save("npm", &nm).unwrap(), "FIFO-only dir has no ingestible content");
+        fs::remove_file(&fifo).unwrap();
+    }
+
+    let plat = PlatformKey::for_workspace("npm", &ws);
+    let out = CacheManager::stage_cache(
+        &repo,
+        &head,
+        "node",
+        &nm,
+        "npm",
+        &plat,
+        Some(&ws),
+        Some(Path::new("node_modules")),
+        None,
+        None,
+        &mut InstallChecks::default(),
+    )
+    .unwrap();
+    assert!(
+        matches!(&out, SaveOutcome::Skipped(s) if s.reason == crate::SkipReason::Unverified && s.detail.as_deref().is_some_and(|d| d.contains("empty"))),
+        "empty install dir must be skipped by admission, got: {out:?}"
+    );
+
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } != 0 {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = nm.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(!crate::nothing_to_save("npm", &nm).unwrap(), "unreadable subdir defers to structured admission skip");
+        let unreadable = CacheManager::stage_cache(
+            &repo,
+            &head,
+            "node",
+            &nm,
+            "npm",
+            &plat,
+            Some(&ws),
+            Some(Path::new("node_modules")),
+            None,
+            None,
+            &mut InstallChecks::default(),
+        )
+        .unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(&locked).unwrap();
+        assert!(
+            matches!(&unreadable, SaveOutcome::Skipped(s) if s.reason == crate::SkipReason::Unknown),
+            "unreadable subdir must produce structured skip instead of aborting, got: {unreadable:?}"
+        );
+    }
+
+    fs::write(nm.join("real.txt"), b"ok").unwrap();
+    assert!(!crate::nothing_to_save("npm", &nm).unwrap(), "dir with a file is non-empty");
+
+    // Adapter-excluded subdirectories (such as Cargo `incremental/` beside `.fingerprint/`) count as empty.
+    let cargo_dir = ws.join("target");
+    fs::create_dir_all(cargo_dir.join("debug/.fingerprint")).unwrap();
+    fs::create_dir_all(cargo_dir.join("debug/incremental/crate-1")).unwrap();
+    fs::write(cargo_dir.join("debug/incremental/crate-1/dep-graph.bin"), b"ignored").unwrap();
+    assert!(crate::dir_is_empty("cargo", &cargo_dir), "cargo dir with only excluded incremental/ files is empty");
+    fs::write(cargo_dir.join("debug/.fingerprint/marker"), b"ok").unwrap();
+    assert!(!crate::dir_is_empty("cargo", &cargo_dir), "cargo dir with non-excluded file is non-empty");
+}

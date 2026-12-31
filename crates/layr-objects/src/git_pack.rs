@@ -167,11 +167,13 @@ fn idx_offset(idx: &[u8], oid_len: usize, count: usize, i: usize) -> Option<u64>
 
 impl GitPack {
     /// Open `<name>.idx` and its `<name>.pack` (SHA-1).
+    #[cfg(test)]
     pub fn open(idx_path: &Path) -> Result<Self> {
         Self::open_with(idx_path, GitHashAlgo::Sha1, MAX_PACKED_OBJECT)
     }
 
     /// [`Self::open`] with a different in-memory limit for reads (SHA-1).
+    #[cfg(test)]
     pub fn open_limited(idx_path: &Path, limit: usize) -> Result<Self> {
         Self::open_with(idx_path, GitHashAlgo::Sha1, limit)
     }
@@ -756,6 +758,7 @@ pub struct GitPackSet {
 }
 
 impl GitPackSet {
+    #[cfg(test)]
     pub fn new(dir: PathBuf) -> Self {
         Self::new_with(dir, GitHashAlgo::Sha1)
     }
@@ -1012,6 +1015,7 @@ pub enum PackWrite {
 
 impl GitPackWriter {
     /// `count` is the number of objects the caller expects to append (SHA-1).
+    #[cfg(test)]
     pub fn create(tmp_dir: &Path, count: u32) -> Result<Self> {
         Self::create_with(tmp_dir, GitHashAlgo::Sha1, count)
     }
@@ -1250,6 +1254,7 @@ pub struct SourceGitObjects {
 
 impl SourceGitObjects {
     /// Open `objects_dir` (SHA-1) and up to five levels of `info/alternates`.
+    #[cfg(test)]
     pub fn open(objects_dir: &Path, limit: usize) -> Result<Self> {
         Self::open_with(objects_dir, GitHashAlgo::Sha1, limit)
     }
@@ -1353,7 +1358,7 @@ impl SourceGitObjects {
 mod tests {
     use super::*;
     use crate::ObjectPool;
-    use crate::git_codec::decode_loose_git;
+    use crate::git_codec::decode_loose_git_with;
     use crate::git_codec::git_hash;
     use sha1::{Digest, Sha1};
     use std::process::Command;
@@ -1504,7 +1509,7 @@ mod tests {
             assert_eq!(header, format!("{oid} {} {size}", kind.as_str()));
             assert_eq!(body, &rest[nl + 1..nl + 1 + size], "{oid}");
             rest = &rest[nl + 2 + size..];
-            let (_, again, _) = decode_loose_git(&pool.get_git_raw(oid).unwrap()).unwrap();
+            let (_, again, _) = decode_loose_git_with(GitHashAlgo::Sha1, &pool.get_git_raw(oid).unwrap()).unwrap();
             assert_eq!(again, *oid);
         }
         // A packed object is not written again as a loose file.

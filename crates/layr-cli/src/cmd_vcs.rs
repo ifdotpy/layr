@@ -1578,7 +1578,7 @@ pub fn cmd_stash_list(ctx: &CliCtx) -> Result<()> {
     })
 }
 
-fn run_single_commit_op(
+pub(crate) fn run_single_commit_op(
     ctx: &CliCtx,
     rev: &str,
     verb: &str,
@@ -1595,14 +1595,6 @@ fn run_single_commit_op(
             println!("{verb} {rev} -> {} (conflicts={})", short_oid(&res.commit_oid), res.has_conflicts);
         },
     )
-}
-
-pub fn cmd_cherry_pick(ctx: &CliCtx, rev: String, stop_on_conflicts: Option<bool>) -> Result<()> {
-    run_single_commit_op(ctx, &rev, "Cherry-picked", stop_on_conflicts, Repo::cherry_pick_with)
-}
-
-pub fn cmd_revert(ctx: &CliCtx, rev: String, stop_on_conflicts: Option<bool>) -> Result<()> {
-    run_single_commit_op(ctx, &rev, "Reverted", stop_on_conflicts, Repo::revert_with)
 }
 
 // Only public paths may be included in signed notes sent to peers.
@@ -1804,17 +1796,6 @@ impl CreatedLine {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct LineNewArgs {
-    pub name: String,
-    pub from: Option<String>,
-    pub attach: Option<PathBuf>,
-    pub no_private: bool,
-    pub read_only: bool,
-    pub allow_write: Vec<String>,
-    pub deny_write: Vec<String>,
-}
-
 /// A name for a new line. The words that list workspaces are refused here only: older lines can have them.
 fn validate_new_line_name(name: &str) -> Result<()> {
     if matches!(name, "ls" | "list" | "lines") {
@@ -1823,34 +1804,37 @@ fn validate_new_line_name(name: &str) -> Result<()> {
     Repo::validate_line_name(name)
 }
 
-pub(crate) fn create_line_with_policy(repo: &Repo, mounts: &[String], args: LineNewArgs) -> Result<CreatedLine> {
-    let LineNewArgs { name, from, attach: attach_path, no_private, read_only, allow_write, deny_write } = args;
+pub(crate) fn create_line_with_policy(repo: &Repo, name: String, opts: crate::cmd_surface::ForkOptions) -> Result<CreatedLine> {
     validate_new_line_name(&name)?;
-    let has_write_policy = read_only || !allow_write.is_empty() || !deny_write.is_empty();
-    let write_policy = WritePolicy { read_only, allow_write, deny_write };
+    let has_write_policy = opts.read_only || !opts.allow_write.is_empty() || !opts.deny_write.is_empty();
+    let write_policy = WritePolicy { read_only: opts.read_only, allow_write: opts.allow_write, deny_write: opts.deny_write };
     // Retained work is restored into a local native copy on every platform.
-    let replay = from.as_deref().is_some_and(|r| r.starts_with("run:"));
+    let replay = opts.from.as_deref().is_some_and(|r| r.starts_with("run:"));
     if replay && has_write_policy {
         bail!("run inputs cannot be combined with write-policy flags");
     }
-    if !replay && attach_path.is_none() {
+    if !replay && opts.attach.is_none() {
         #[cfg(target_os = "macos")]
         host_vfs::ensure_fskit_manifest(repo)?;
         let volume = fskit_volume(repo)?;
         if volume.is_some() || host_health(&repo.home).is_some_and(|h| h.vfs_backend.starts_with("linux-fuse3")) {
-            let heads = repo.initial_line_heads(&name, from.as_deref(), !no_private)?;
-            return create_live_line(repo, name, heads, None, mounts, write_policy, volume);
+            let heads = repo.initial_line_heads(&name, opts.from.as_deref(), !opts.no_private)?;
+            return create_live_line(repo, name, heads, None, &opts.mount, write_policy, volume);
         }
     }
     if has_write_policy {
         bail!("write policy requires a live LayrFS host (Linux FUSE3 or a mounted macOS FSKit project)");
     }
-    let fresh_checkout = attach_path.is_none() && !replay;
-    let (line, mut caches) =
-        repo.create_native_line_prepared(&name, from.as_deref(), attach_path.as_deref(), !no_private, None, |line, lowered| {
-            warm_line_mode(repo, line, mounts, None, false, fresh_checkout, from.as_deref(), Some(lowered))
-        })?;
-    report_missing(&mut caches, mounts);
+    let fresh_checkout = opts.attach.is_none() && !replay;
+    let (line, mut caches) = repo.create_native_line_prepared(
+        &name,
+        opts.from.as_deref(),
+        opts.attach.as_deref(),
+        !opts.no_private,
+        None,
+        |line, lowered| warm_line_mode(repo, line, &opts.mount, None, false, fresh_checkout, opts.from.as_deref(), Some(lowered)),
+    )?;
+    report_missing(&mut caches, &opts.mount);
     Ok(CreatedLine { line, caches })
 }
 
@@ -2224,12 +2208,6 @@ fn create_live_line(
     let mut caches = warm.reports.iter().map(|r| (r.cache_name.clone(), cache_outcome(r))).collect();
     report_missing(&mut caches, mounts);
     Ok(CreatedLine { line, caches })
-}
-
-pub fn cmd_line_fork(ctx: &CliCtx, dst: String, from_line: Option<String>, mounts: &[String]) -> Result<()> {
-    let repo = ctx.open_repo()?;
-    let name = from_line.unwrap_or_else(|| ctx.active_line());
-    fork_line(&repo, dst, name, mounts)?.emit(ctx, &repo, "Forked")
 }
 
 pub(crate) fn fork_line(repo: &Repo, dst: String, name: String, mounts: &[String]) -> Result<CreatedLine> {
@@ -3016,7 +2994,7 @@ pub fn cmd_config_list(ctx: &CliCtx) -> Result<()> {
 const ARCHIVE_AFTER_DAYS_KEY: &str = "lines.archive_after_days";
 
 /// `user.name` / `user.email` live in the machine config (`~/.layr/config.toml`, `[author]`).
-fn author_config_field(key: &str) -> Option<&'static str> {
+pub(crate) fn author_config_field(key: &str) -> Option<&'static str> {
     match key {
         "user.name" | "author.name" => Some("name"),
         "user.email" | "author.email" => Some("email"),
