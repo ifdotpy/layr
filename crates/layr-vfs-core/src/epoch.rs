@@ -207,7 +207,12 @@ impl EpochManager {
         self.ensure_epoch_dir(new_active)
     }
 
-    fn take_target_and_prune_stale(&mut self, target_epoch: u64, remove_dirs: bool) -> VfsResult<OverlaySnapshot> {
+    fn take_target_and_prune_stale(
+        &mut self,
+        target_epoch: u64,
+        remove_dirs: bool,
+        keep_epochs: &HashSet<u64>,
+    ) -> VfsResult<OverlaySnapshot> {
         let snap = self
             .snapshots
             .get(&target_epoch)
@@ -217,7 +222,7 @@ impl EpochManager {
         for e in stale {
             self.snapshots.remove(&e);
             self.frozen_epochs.remove(&e);
-            if remove_dirs {
+            if remove_dirs && !keep_epochs.contains(&e) {
                 let _ = fs::remove_dir_all(self.epochs_dir.join(format!("e_{e}")));
             }
         }
@@ -252,11 +257,12 @@ impl EpochManager {
 
     /// Roll back to `target_epoch`, discarding snapshots newer than `target_epoch` and
     /// opening a fresh writable epoch on top (while keeping `target_epoch` frozen so it
-    /// can be rolled back to again!).
-    pub fn rollback(&mut self, target_epoch: u64) -> VfsResult<()> {
-        self.take_target_and_prune_stale(target_epoch, true)?;
+    /// can be rolled back to again!). Never removes epoch directories still referenced by
+    /// `keep_epochs` (e.g. detached open inodes).
+    pub fn rollback(&mut self, target_epoch: u64, keep_epochs: &HashSet<u64>) -> VfsResult<()> {
+        self.take_target_and_prune_stale(target_epoch, true, keep_epochs)?;
         let old_active = self.active_epoch;
-        if old_active > target_epoch && !self.frozen_epochs.contains(&old_active) {
+        if old_active > target_epoch && !self.frozen_epochs.contains(&old_active) && !keep_epochs.contains(&old_active) {
             let _ = fs::remove_dir_all(self.epochs_dir.join(format!("e_{old_active}")));
         }
         self.activate_epoch(self.next_epoch_id)
@@ -273,7 +279,7 @@ impl EpochManager {
 
     /// Replay a journaled `EpochRollback` deterministically.
     pub fn replay_rollback(&mut self, target_epoch: u64, new_active_epoch: u64) -> VfsResult<OverlaySnapshot> {
-        let snap = self.take_target_and_prune_stale(target_epoch, false)?;
+        let snap = self.take_target_and_prune_stale(target_epoch, false, &HashSet::new())?;
         self.activate_epoch(new_active_epoch)?;
         Ok(snap)
     }

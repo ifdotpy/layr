@@ -4329,7 +4329,31 @@ mod tests {
         assert_eq!(demo_after.total_cache_bytes, 0);
         assert!(st_after.last_gc.is_some());
 
-        // 4. POST /v2/admin/prune with delete_project=true removes the retired project directory!
+        // 4a. Non-admin peer cannot delete a project, and invalid project names like "." are rejected.
+        let forbidden = client
+            .admin_prune(&AdminPruneRequest { project: "demo".into(), cache_name: None, run_gc: false, delete_project: true })
+            .await
+            .unwrap_err();
+        assert!(forbidden.to_string().contains("403") || forbidden.to_string().contains("admin"), "{forbidden:#}");
+        let bad_proj = client
+            .admin_prune(&AdminPruneRequest { project: ".".into(), cache_name: None, run_gc: false, delete_project: false })
+            .await
+            .unwrap_err();
+        assert!(bad_proj.to_string().contains("400") || bad_proj.to_string().contains("invalid"), "{bad_proj:#}");
+
+        // 4b. Admin peer with delete_project=true removes the retired project directory!
+        register_peer(
+            &srv_peers_db,
+            &PeerRecord {
+                peer_id: cfg_cli.peer.id.clone(),
+                name: cfg_cli.peer.name.clone(),
+                pub_sign: cfg_cli.peer.sign_public_b64.clone(),
+                pub_box: cfg_cli.peer.box_public_b64.clone(),
+                caps: vec!["read".into(), "write".into(), "admin".into(), "layer:*".into()],
+                added_at: now_unix(),
+            },
+        )
+        .unwrap();
         let del = client
             .admin_prune(&AdminPruneRequest { project: "demo".into(), cache_name: None, run_gc: true, delete_project: true })
             .await
@@ -6066,5 +6090,124 @@ mod tests {
             assert_unmixed(&home, "race");
             let _ = fs::remove_dir_all(&home);
         }
+    }
+
+    #[test]
+    fn apply_project_meta_rejects_forged_git_commit_conflict_markers_and_bad_layer_fields() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+        use layr_core::{LayerRecord, LayerVisibility, RefRecord};
+        let home = std::env::temp_dir().join(format!("layr-net-meta-harden-{}", rand::random::<u64>()));
+        let _ = fs::remove_dir_all(&home);
+        let repo = Repo::init(&home, "demo").unwrap();
+
+        // 1. Forged WireCommitRecord parents/tree mismatch against real Git commit is rejected.
+        let empty_tree = repo.pool.put_git_object(GitObjKind::Tree, b"").unwrap();
+        let raw_commit = layr_objects::encode_git_commit(&layr_objects::GitCommitData {
+            tree: empty_tree,
+            parents: vec![],
+            author_name: "t".into(),
+            author_email: "t@e".into(),
+            timestamp: 100,
+            tz_offset: "+0000".into(),
+            change_id: None,
+            message: "clean\n".into(),
+        });
+        let real_oid = repo.pool.put_git_object(GitObjKind::Commit, &raw_commit).unwrap();
+        let forged_req = ProjectPushRequest {
+            commits: vec![WireCommitRecord {
+                oid: real_oid.to_hex(),
+                layer: "main".into(),
+                change_id: "chg1".into(),
+                parents: vec!["1111111111111111111111111111111111111111".into()],
+                tree_id: empty_tree.to_hex(),
+                on_base: None,
+                author: "t <t@e>".into(),
+                message_blob_b64: B64.encode(b"clean\n"),
+                has_conflicts: false,
+                conflict_paths: vec![],
+                timestamp: 100,
+                raw_git_b64: Some(B64.encode(&raw_commit)),
+            }],
+            ..Default::default()
+        };
+        assert!(protocol::apply_project_meta_checked(&repo, &forged_req, None, "test").is_err());
+
+        // 2. Protected ref rejects commit with conflict markers in tree even when wire has_conflicts == false.
+        repo.protect_ref("refs/heads/main", vec![], false).unwrap();
+        let bad_blob = repo.pool.put_git_object(GitObjKind::Blob, b"<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n").unwrap();
+        let bad_tree = repo
+            .pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &layr_objects::encode_git_tree(&[layr_objects::GitTreeEntry {
+                    mode: 0o100644,
+                    name: "f.txt".into(),
+                    oid: bad_blob,
+                }]),
+            )
+            .unwrap();
+        let bad_raw = layr_objects::encode_git_commit(&layr_objects::GitCommitData {
+            tree: bad_tree,
+            parents: vec![],
+            author_name: "t".into(),
+            author_email: "t@e".into(),
+            timestamp: 101,
+            tz_offset: "+0000".into(),
+            change_id: None,
+            message: "spoofed clean\n".into(),
+        });
+        let bad_oid = repo.pool.put_git_object(GitObjKind::Commit, &bad_raw).unwrap();
+        let spoof_req = ProjectPushRequest {
+            commits: vec![WireCommitRecord {
+                oid: bad_oid.to_hex(),
+                layer: "main".into(),
+                change_id: "chg2".into(),
+                parents: vec![],
+                tree_id: bad_tree.to_hex(),
+                on_base: None,
+                author: "t <t@e>".into(),
+                message_blob_b64: B64.encode(b"spoofed clean\n"),
+                has_conflicts: false,
+                conflict_paths: vec![],
+                timestamp: 101,
+                raw_git_b64: Some(B64.encode(&bad_raw)),
+            }],
+            refs: vec![RefRecord {
+                layer: "main".into(),
+                name: "refs/heads/main".into(),
+                target_oid: bad_oid.to_hex(),
+                immutable: false,
+                updated_at: 101,
+            }],
+            ..Default::default()
+        };
+        assert!(protocol::apply_project_meta_checked(&repo, &spoof_req, None, "test").is_err());
+
+        // 3. NUL in layer path and invalid key_id are rejected.
+        for bad_layer in [
+            LayerRecord {
+                name: "sec".into(),
+                visibility: LayerVisibility::Private,
+                key_id: Some("0123456789abcdef".into()),
+                wrapped_keys: vec![],
+                paths: vec!["sec\0/**".into()],
+                remote_url: None,
+                created_at: 1,
+            },
+            LayerRecord {
+                name: "sec".into(),
+                visibility: LayerVisibility::Private,
+                key_id: Some("bad:kid".into()),
+                wrapped_keys: vec![],
+                paths: vec!["sec/**".into()],
+                remote_url: None,
+                created_at: 1,
+            },
+        ] {
+            let req = ProjectPushRequest { layers: vec![bad_layer], ..Default::default() };
+            assert!(protocol::apply_project_meta_checked(&repo, &req, None, "test").is_err());
+        }
+
+        let _ = fs::remove_dir_all(&home);
     }
 }

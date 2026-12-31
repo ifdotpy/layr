@@ -512,6 +512,16 @@ fn is_node_overlay_mount_accepts_daemon_pods_layout_and_rejects_arbitrary_dirs()
     let _ = fs::remove_dir_all(&base);
 }
 
+#[test]
+fn history_git_rejects_dash_prefixed_revisions() {
+    let root = tmp_ws("git-rev-opt-inject");
+    let h = History::Git(&root);
+    assert!(h.listing("--output=/tmp/evil").is_err());
+    assert!(h.diff("--output=/tmp/evil", "HEAD").is_err());
+    assert!(h.diff("HEAD", "--output=/tmp/evil").is_err());
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[cfg(unix)]
 #[test]
 fn multi_cache_restore_preserves_dir_mtimes_and_rejects_future_outputs() {

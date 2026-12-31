@@ -75,7 +75,9 @@ fn git_net_cmd(git_dir: &Path, op: layr_objects::cost::NetOp, remote_url: &str) 
     if is_network_git_url(remote_url) {
         layr_objects::cost::record_net_subprocess(op, remote_url.len() as u64, 0);
     }
-    git_in(git_dir)
+    let mut cmd = git_in(git_dir);
+    cmd.args(["-c", "protocol.ext.allow=never"]);
+    cmd
 }
 
 fn git_output_checked(cmd: &mut Command, label: &str) -> Result<Vec<u8>> {
@@ -947,10 +949,14 @@ pub(crate) fn sync_index(
     Ok(())
 }
 
-/// Reject empty, leading-`-`, or control-character Git remote URLs so an untrusted URL
-/// can never be interpreted as a Git CLI option (such as `--upload-pack=...`).
+/// Reject empty, leading-`-`, control-character, or remote-helper Git URLs so an untrusted URL
+/// can never be interpreted as a Git CLI option or invoke an external helper (`ext::`, `fd::`).
 pub fn validate_git_remote_url(url: &str) -> Result<()> {
-    if url.is_empty() || url.starts_with('-') || url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if url.is_empty()
+        || url.starts_with('-')
+        || url.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || crate::git_remotes::is_git_remote_helper(url)
+    {
         bail!("invalid Git remote URL '{url}'");
     }
     Ok(())
@@ -1062,7 +1068,7 @@ pub(crate) fn push_ref(
     fs::write(tmp.join("objects/info/alternates"), format!("{}\n", pool.git_objects_dir_for(algo).display()))?;
     write_git_ref_checked(&tmp, remote_ref, &local_oid.to_hex())?;
     let mut cmd = git_in(&tmp);
-    cmd.arg("push");
+    cmd.args(["-c", "protocol.ext.allow=never", "push"]);
     if let Some(lock) = lock {
         // Noninteractive push reads EOF. Using the empty branch lock as stdin
         // keeps the lock in Git even if Layr dies before receive-pack finishes.
@@ -1988,5 +1994,15 @@ mod fsmonitor_valid_tests {
         assert!(back_1.contains("worktreeConfig = true"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_git_remote_url_rejects_options_helpers_and_control_chars() {
+        for bad in ["", "-u", "--upload-pack=sh -c id", "ext::sh -c id", "fd::3", "https://a.test/r.git\n"] {
+            assert!(super::validate_git_remote_url(bad).is_err(), "must reject {bad:?}");
+        }
+        for ok in ["https://github.com/org/repo.git", "git@github.com:org/repo.git", "/tmp/bare.git", "ssh://[::1]/repo.git"] {
+            assert!(super::validate_git_remote_url(ok).is_ok(), "must accept {ok:?}");
+        }
     }
 }

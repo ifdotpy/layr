@@ -34,6 +34,7 @@ struct PackFile {
     file: Arc<File>,
     size_bytes: u64,
     mtime: SystemTime,
+    entries: Vec<(ObjectId, u64, u32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -49,7 +50,7 @@ pub struct PackGcCandidate {
 #[derive(Default)]
 struct PackState {
     dir_mtime: Option<SystemTime>,
-    idx_count: usize,
+    idx_names: Vec<String>,
     packs: Vec<PackFile>,
     index: HashMap<ObjectId, PackLoc>,
     total_bytes: u64,
@@ -101,7 +102,8 @@ impl PackStore {
         let mut idx_files: Vec<PathBuf> =
             rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "idx")).collect();
         idx_files.sort();
-        let idx_count = idx_files.len();
+        let idx_names: Vec<String> =
+            idx_files.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
         for idx_path in idx_files {
             let Some(stem) = idx_path.file_stem().and_then(|s| s.to_str()) else { continue };
             let pack_path = self.root.join(format!("{stem}.pack"));
@@ -124,35 +126,50 @@ impl PackStore {
                 if (len as u64) < MIN_BLOB_FRAME_LEN || offset.saturating_add(len as u64) > pack_len {
                     break;
                 }
-                entries.push((id, PackLoc { pack_idx, offset, len }));
+                entries.push((id, offset, len));
             }
             if entries.len() != recs.len() {
                 continue;
+            }
+            for &(id, offset, len) in &entries {
+                index.entry(id).or_insert(PackLoc { pack_idx, offset, len });
             }
             packs.push(PackFile {
                 name: stem.to_string(),
                 file: Arc::new(file),
                 size_bytes: pack_len,
                 mtime: meta.modified().unwrap_or(UNIX_EPOCH),
+                entries,
             });
             total_bytes += pack_len;
-            for (id, loc) in entries {
-                index.entry(id).or_insert(loc);
-            }
         }
-        *self.state.write().unwrap_or_else(|e| e.into_inner()) = PackState { dir_mtime, idx_count, packs, index, total_bytes };
+        *self.state.write().unwrap_or_else(|e| e.into_inner()) = PackState { dir_mtime, idx_names, packs, index, total_bytes };
+    }
+
+    fn read_state(&self) -> std::sync::RwLockReadGuard<'_, PackState> {
+        self.state.read().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn refresh_if_changed(&self) -> bool {
         let cur = fs::metadata(&self.root).ok().and_then(|m| m.modified().ok());
-        let (prev_mtime, prev_count) = {
-            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-            (st.dir_mtime, st.idx_count)
+        let cur_names = match fs::read_dir(&self.root) {
+            Ok(rd) => {
+                let mut names: Vec<String> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "idx"))
+                    .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .collect();
+                names.sort();
+                Some(names)
+            }
+            Err(_) => None,
         };
-        let cur_count = fs::read_dir(&self.root)
-            .map(|rd| rd.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "idx")).count())
-            .unwrap_or(prev_count);
-        if prev_mtime == cur && prev_count == cur_count {
+        let unchanged = {
+            let st = self.read_state();
+            st.dir_mtime == cur && cur_names.as_deref() == Some(st.idx_names.as_slice())
+        };
+        if unchanged {
             return false;
         }
         self.reload();
@@ -160,18 +177,21 @@ impl PackStore {
     }
 
     pub fn contains(&self, id: &ObjectId) -> bool {
-        self.state.read().unwrap_or_else(|e| e.into_inner()).index.contains_key(id)
+        self.read_state().index.contains_key(id)
     }
 
     /// Refresh the backing `.pack` file's mtime when `id` is already packed, so concurrent GC
     /// sees the pack as freshly referenced. Reloads and returns `false` if the pack vanished.
     pub fn touch_pack_if_contains(&self, id: &ObjectId) -> bool {
-        let path = {
-            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-            st.index.get(id).map(|loc| self.root.join(format!("{}.pack", st.packs[loc.pack_idx].name)))
+        let paths = {
+            let st = self.read_state();
+            st.index.get(id).map(|loc| {
+                let name = &st.packs[loc.pack_idx].name;
+                (self.root.join(format!("{name}.idx")), self.root.join(format!("{name}.pack")))
+            })
         };
-        let Some(p) = path else { return false };
-        let touched = crate::pool::touch_mtime(&p);
+        let Some((idx_p, pack_p)) = paths else { return false };
+        let touched = idx_p.is_file() && crate::pool::touch_mtime(&pack_p);
         if !touched {
             self.reload();
         }
@@ -179,17 +199,17 @@ impl PackStore {
     }
 
     pub fn stats(&self) -> (u64, u64) {
-        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let st = self.read_state();
         (st.index.len() as u64, st.total_bytes)
     }
 
     pub fn all_ids(&self) -> HashSet<ObjectId> {
-        self.state.read().unwrap_or_else(|e| e.into_inner()).index.keys().copied().collect()
+        self.read_state().index.keys().copied().collect()
     }
 
     pub fn read_frame(&self, id: &ObjectId) -> Option<Result<Vec<u8>>> {
         let (file, offset, len) = {
-            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let st = self.read_state();
             let loc = *st.index.get(id)?;
             (st.packs[loc.pack_idx].file.clone(), loc.offset, loc.len as usize)
         };
@@ -239,6 +259,7 @@ impl PackStore {
             }
             return Err(e.into());
         }
+        crate::git_pack::sync_dir(&self.root)?;
         self.reload();
         Ok(stem)
     }
@@ -256,7 +277,7 @@ impl PackStore {
         let mut candidates: Vec<(ObjectId, PathBuf, u64)> = Vec::new();
         let mut total_cand_bytes = 0u64;
         {
-            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let st = self.read_state();
             for &id in live_blobs {
                 if st.index.contains_key(&id) {
                     continue;
@@ -337,18 +358,14 @@ impl PackStore {
     ) -> (PackGcReport, Vec<PackGcCandidate>) {
         self.refresh_if_changed();
         let threshold = cutoff.checked_sub(grace);
-        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let mut by_pack: Vec<Vec<(ObjectId, u64, u32)>> = vec![Vec::new(); st.packs.len()];
-        for (&id, &loc) in &st.index {
-            by_pack[loc.pack_idx].push((id, loc.offset, loc.len));
-        }
+        let st = self.read_state();
         let mut report = PackGcReport::default();
         let mut candidates = Vec::new();
-        for (i, p) in st.packs.iter().enumerate() {
+        for p in &st.packs {
             let mtime = fs::metadata(self.root.join(format!("{}.pack", p.name))).and_then(|m| m.modified()).unwrap_or(p.mtime);
             let old_enough = threshold.is_some_and(|t| mtime < t);
             let (mut surviving, mut dead_ids, mut dead_b) = (Vec::new(), Vec::new(), 0u64);
-            for (id, off, len) in by_pack[i].drain(..) {
+            for &(id, off, len) in &p.entries {
                 if live_blobs.contains(&id) {
                     surviving.push((id, off, len));
                 } else {
@@ -456,4 +473,50 @@ fn read_exact_at_file(file: &File, offset: u64, len: usize) -> Result<Vec<u8>> {
         f.read_exact(&mut buf)?;
     }
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pool::encode_blob_frame;
+
+    #[test]
+    fn refresh_detects_same_count_repack_and_gc_handles_duplicate_packs_and_missing_idx() {
+        let dir = std::env::temp_dir().join(format!("layr-pack-hardening-{}", rand::random::<u64>()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = PackStore::open(dir.join("packs"), dir.join("tmp")).unwrap();
+        let frame_a = encode_blob_frame(b"RAW1", b"alpha-payload").unwrap();
+        let id_a = ObjectId::hash_tagged(b"RAW1", b"alpha-payload");
+        let frame_b = encode_blob_frame(b"RAW1", b"beta-payload").unwrap();
+        let id_b = ObjectId::hash_tagged(b"RAW1", b"beta-payload");
+
+        let stem1 = store.write_pack(&[(id_a, frame_a.clone())]).unwrap();
+        // Write a second pack containing the same live object id_a.
+        let stem2 = store.write_pack(&[(id_a, frame_a.clone())]).unwrap();
+        assert_ne!(stem1, stem2);
+        // Duplicate pack with live id_a must NOT be planned as 100%-dead.
+        let live: HashSet<ObjectId> = [id_a].into_iter().collect();
+        let (_, cands) = store.plan_gc_packs_at(&live, SystemTime::now() + Duration::from_secs(60), Duration::ZERO);
+        assert!(cands.is_empty(), "live duplicate pack must not be dropped as dead: {cands:?}");
+
+        // If .idx disappears while .pack still exists, touch_pack_if_contains must return false and reload.
+        fs::remove_file(dir.join("packs").join(format!("{stem1}.idx"))).unwrap();
+        fs::remove_file(dir.join("packs").join(format!("{stem2}.idx"))).unwrap();
+        assert!(!store.touch_pack_if_contains(&id_a));
+        let _ = fs::remove_file(dir.join("packs").join(format!("{stem1}.pack")));
+        let _ = fs::remove_file(dir.join("packs").join(format!("{stem2}.pack")));
+
+        // Replace one pack with a differently named pack (same idx count) and verify refresh_if_changed detects it.
+        let p1 = store.write_pack(&[(id_a, frame_a)]).unwrap();
+        let reader = PackStore::open_readonly(dir.join("packs"), dir.join("tmp"));
+        assert!(reader.contains(&id_a));
+        let p2 = store.write_pack(&[(id_b, frame_b)]).unwrap();
+        fs::remove_file(dir.join("packs").join(format!("{p1}.idx"))).unwrap();
+        fs::remove_file(dir.join("packs").join(format!("{p1}.pack"))).unwrap();
+        assert_ne!(p1, p2);
+        assert!(reader.refresh_if_changed());
+        assert!(reader.contains(&id_b));
+        assert!(!reader.contains(&id_a));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

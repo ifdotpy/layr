@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -534,7 +534,7 @@ impl ObjectPool {
         match fs::symlink_metadata(&git_dir) {
             Ok(m) if m.is_dir() => {}
             Ok(_) => bail!("{} is a symlink or not a directory", git_dir.display()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e.into()),
         }
         let packs = self.git_packs_for(algo);
@@ -717,6 +717,7 @@ impl ObjectPool {
     /// Check whether `id` exists locally and refresh its mtime (`UTIME_NOW`) so concurrent GC
     /// cannot collect it when reused without rewriting. Returns `false` if missing or untouchable.
     pub fn touch_blob_if_present(&self, id: &ObjectId) -> bool {
+        let _pin = self.lock_gc_shared().ok();
         self.packs.touch_pack_if_contains(id)
             || touch_existing_file(&self.blob_path(id), MIN_BLOB_FRAME_LEN)
             || (self.packs.refresh_if_changed() && self.packs.touch_pack_if_contains(id))
@@ -754,6 +755,7 @@ impl ObjectPool {
     /// Whether a new write of blob `id` can reuse the stored copy: a pack (never for a private
     /// blob) or the loose file at `path` (ensuring mode 0600 when `private`).
     fn reuse_blob(&self, id: &ObjectId, path: &Path, private: bool) -> Result<bool> {
+        let _pin = self.lock_gc_shared().ok();
         if !private && self.packs.touch_pack_if_contains(id) {
             return Ok(deduped(true));
         }
@@ -943,7 +945,14 @@ impl ObjectPool {
     fn get_blob_raw_frame_inner(&self, id: &ObjectId, private: bool) -> Result<Vec<u8>> {
         let loose = || {
             let path = self.blob_path(id);
-            is_valid_existing_file(&path, MIN_BLOB_FRAME_LEN).then(|| Ok(fs::read(&path)?))
+            if !is_valid_existing_file(&path, MIN_BLOB_FRAME_LEN) {
+                return None;
+            }
+            match fs::read(&path) {
+                Ok(b) => Some(Ok(b)),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => Some(Err(e.into())),
+            }
         };
         let new_pack = || self.packs.refresh_if_changed().then(|| self.packs.read_frame(id)).flatten();
         if let Some(frame) = self.packs.read_frame(id).or_else(loose).or_else(new_pack) {
@@ -1174,7 +1183,7 @@ impl ObjectPool {
                 }
                 Ok(self.get_git_object(oid)?.1.len() as u64)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
                 if pack_err.is_none()
                     && let Ok(Some(sz)) = packs.size(oid)
                 {
@@ -1238,7 +1247,7 @@ impl ObjectPool {
             other => {
                 let truncated = other.is_ok();
                 if let Err(ref e) = other
-                    && e.kind() != std::io::ErrorKind::NotFound
+                    && e.kind() != ErrorKind::NotFound
                 {
                     return Err(other.unwrap_err().into());
                 }
@@ -1917,7 +1926,7 @@ impl ObjectPool {
             match fs::symlink_metadata(&path) {
                 Ok(m) if m.is_dir() => {}
                 Ok(_) => bail!("{} is a symlink or not a directory", path.display()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
                 Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
             }
         }
@@ -2064,11 +2073,7 @@ impl ObjectPool {
                 kept(rep, &pack, 0, "its files changed after GC planned (an import reused it)".into());
                 continue;
             }
-            match pack
-                .files
-                .iter()
-                .position(|(p, ..)| fs::remove_file(p).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound))
-            {
+            match pack.files.iter().position(|(p, ..)| fs::remove_file(p).is_err_and(|e| e.kind() != ErrorKind::NotFound)) {
                 None => {
                     rep.git_packs_removed += 1;
                     rep.deleted_objects += pack.objects;

@@ -5283,4 +5283,68 @@ url = "git://example.com/repo.git"
         assert_eq!(fs::read_to_string(chk_dir.join("docs").join("back\\slash.txt")).unwrap(), "bs\n");
         assert!(!chk_dir.join("docs/back/slash.txt").exists(), "backslash must not split into a subdirectory on Unix");
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_divergent_symlinks_and_modify_delete_preserve_content() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let home = tmp_home("merge-sym-moddel");
+        let repo = Repo::init(&home, "app").unwrap();
+        let main_dir = std::path::PathBuf::from(&repo.get_line("main").unwrap().unwrap().path);
+
+        symlink("target-base", main_dir.join("link")).unwrap();
+        fs::write(main_dir.join("chmod.sh"), "echo hello\n").unwrap();
+        fs::write(main_dir.join("append.txt"), "line1\n").unwrap();
+        snap_msg(&repo, "main", "base");
+
+        let side = repo.line_fork("main", "side").unwrap();
+        let side_dir = std::path::PathBuf::from(&side.path);
+
+        // main: change symlink -> target-ours, chmod +x chmod.sh (same content), append to append.txt
+        fs::remove_file(main_dir.join("link")).unwrap();
+        symlink("target-ours", main_dir.join("link")).unwrap();
+        fs::set_permissions(main_dir.join("chmod.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(main_dir.join("append.txt"), "line1\nline2-added\n").unwrap();
+        snap_msg(&repo, "main", "ours edits");
+
+        // side: change symlink -> target-theirs, delete chmod.sh and append.txt
+        fs::remove_file(side_dir.join("link")).unwrap();
+        symlink("target-theirs", side_dir.join("link")).unwrap();
+        fs::remove_file(side_dir.join("chmod.sh")).unwrap();
+        fs::remove_file(side_dir.join("append.txt")).unwrap();
+        let side_cs = snap_msg(&repo, "side", "theirs edits");
+
+        let res = repo.merge("main", &side_cs[0].oid).unwrap();
+        assert!(res.has_conflicts);
+        assert!(res.conflicted_paths.contains(&"link".to_string()));
+        assert!(res.conflicted_paths.contains(&"chmod.sh".to_string()));
+        assert!(res.conflicted_paths.contains(&"append.txt".to_string()));
+        assert_eq!(fs::read_link(main_dir.join("link")).unwrap(), Path::new("target-ours"));
+        assert_eq!(fs::read_to_string(main_dir.join("chmod.sh")).unwrap(), "echo hello\n");
+        let app = fs::read_to_string(main_dir.join("append.txt")).unwrap();
+        assert!(app.contains("<<<<<<<") && app.contains("line2-added"), "append vs delete must keep markers + content: {app:?}");
+    }
+
+    #[test]
+    fn sha256_git_visibility_layer_get_commit_returns_plaintext_message() {
+        let home = tmp_home("sha256-git-layer-msg");
+        let repo = Repo::init(&home, "app256").unwrap();
+        repo.configure_git_hash_algo(layr_objects::GitHashAlgo::Sha256).unwrap();
+        let main_dir = std::path::PathBuf::from(&repo.get_line("main").unwrap().unwrap().path);
+        fs::write(main_dir.join("a.txt"), "root\n").unwrap();
+        snap_msg(&repo, "main", "init");
+
+        repo.create_git_layer("ext", vec!["ext/**".into()], None).unwrap();
+        fs::create_dir_all(main_dir.join("ext")).unwrap();
+        fs::write(main_dir.join("ext/x.txt"), "hello\n").unwrap();
+        let cs = repo
+            .commit(
+                "main",
+                CommitOptions { message: "ext sha256 plaintext".into(), layer: Some("ext".into()), ..Default::default() },
+            )
+            .unwrap();
+        let ext_c = cs.iter().find(|c| c.layer == "ext").unwrap();
+        let loaded = repo.get_commit(&ext_c.oid).unwrap().unwrap();
+        assert!(loaded.message.contains("ext sha256 plaintext"), "got {:?}", loaded.message);
+    }
 }

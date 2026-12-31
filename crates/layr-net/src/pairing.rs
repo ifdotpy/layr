@@ -381,7 +381,7 @@ pub async fn pair_with_peer_async(
         pub_sign: cfg.peer.sign_public_b64.clone(),
         pub_box: cfg.peer.box_public_b64.clone(),
         project: project_opt.map(str::to_string),
-        requested_layers,
+        requested_layers: requested_layers.clone(),
     };
 
     let client = MeteredHttpClient::default_client()?;
@@ -410,12 +410,24 @@ pub async fn pair_with_peer_async(
     let mut unlocked_layers = Vec::new();
 
     for gl in &pair_resp.granted_layers {
-        // Cryptographically verify we can actually unwrap the key!
-        let _unwrapped = unwrap_layer_key(&gl.wrapped_key, &gl.layer_name, &my_box_sec)
+        layr_core::layer::validate_non_main_layer_name(&gl.layer_name)?;
+        if !requested_layers.is_empty() && !requested_layers.contains(&gl.layer_name) {
+            bail!("server granted unrequested layer '{}'", gl.layer_name);
+        }
+        // Cryptographically verify we can actually unwrap the key and match declared key_id!
+        let unwrapped = unwrap_layer_key(&gl.wrapped_key, &gl.layer_name, &my_box_sec)
             .with_context(|| format!("unwrap granted private layer '{}'", gl.layer_name))?;
+        if let Some(ref kid) = gl.key_id
+            && unwrapped.key_id() != *kid
+        {
+            bail!("granted layer '{}' key_id '{kid}' does not match unwrapped key", gl.layer_name);
+        }
 
         let target_proj = project_opt.unwrap_or(&gl.project);
         if !target_proj.is_empty() {
+            if project_opt.is_none() {
+                Repo::validate_open_project_name(target_proj)?;
+            }
             let exists = project_db_path(home, target_proj).is_file();
             let repo = if exists { Repo::open(home, target_proj)? } else { Repo::init(home, target_proj)? };
             upsert_wrapped_layer(&repo, gl)?;
@@ -426,11 +438,10 @@ pub async fn pair_with_peer_async(
         }
     }
 
-    // Also include any layer:<name> capabilities returned by server (e.g. zero-knowledge sync)
+    // Also include any valid layer:<name> capabilities returned by server (e.g. zero-knowledge sync)
     for cap in &pair_resp.granted_caps {
         if let Some(lname) = cap.strip_prefix("layer:")
-            && !lname.is_empty()
-            && lname != "*"
+            && (lname == layr_core::MAIN_LAYER || layr_core::layer::validate_non_main_layer_name(lname).is_ok())
         {
             layers_allowed.insert(lname.to_string());
         }
@@ -438,24 +449,27 @@ pub async fn pair_with_peer_async(
 
     // Save the remote into `~/.layr/config.toml` with symmetric LAN defaults.
     let remote_name = sanitize_remote_name(&pair_resp.name, &pair_resp.peer_id);
+    let remote_layers: Vec<String> = layers_allowed.into_iter().collect();
     let remote_policy = RemotePolicyConfig {
         url: remote_url,
         priority: 10,
         caches: CacheSyncPolicy::Auto,
-        layers: layers_allowed.into_iter().collect(),
+        layers: remote_layers.clone(),
         peer_id: Some(pair_resp.peer_id.clone()),
         ..Default::default()
     };
     cfg.remotes.insert(remote_name.clone(), remote_policy.clone());
     cfg.save(home)?;
 
-    // Register server peer locally for mutual trust.
+    // Register server peer locally with bounded sync capabilities (never trust server-chosen admin/run/wildcard caps).
+    let mut local_caps = vec!["read".to_string(), "write".to_string()];
+    local_caps.extend(remote_layers.iter().map(|l| format!("layer:{l}")));
     let server_peer = PeerRecord {
         peer_id: pair_resp.peer_id.clone(),
         name: pair_resp.name.clone(),
         pub_sign: pair_resp.pub_sign.clone(),
         pub_box: pair_resp.pub_box.clone(),
-        caps: pair_resp.granted_caps.clone(),
+        caps: local_caps,
         added_at: now_unix(),
     };
     register_peer_in_home(home, project_opt, &server_peer)?;
@@ -497,14 +511,8 @@ fn upsert_wrapped_layer(repo: &Repo, gl: &PairGrantedLayer) -> Result<()> {
             repo.verify_layer_routing_preserved(&existing, &candidate)?;
         }
     }
-    if let Some(ex) = existing.iter().find(|l| l.name == rec.name)
-        && ex.key_id != rec.key_id
-        && let Ok(active) = repo.layer_keys()
-        && let Some(old_key) = active.get(&rec.name)
-    {
-        repo.archive_layer_key(&rec.name, old_key)?;
-    }
-    repo.db.write(|tx| Repo::merge_wire_layer_tx(tx, &rec, true, false, false))
+    let allow_key_update = existing.iter().find(|l| l.name == rec.name).is_none_or(|ex| ex.key_id.is_none());
+    repo.db.write(|tx| Repo::merge_wire_layer_tx(tx, &rec, allow_key_update, false, false))
 }
 
 fn sanitize_remote_name(name: &str, fallback_id: &str) -> String {
@@ -557,5 +565,52 @@ mod tests {
         assert!(handle_pair_request(&home_a, &ps, req).is_err(), "revoked peer must not re-pair with same code");
         assert!(crate::peer::find_peer_in_home(&home_a, None, &cfg_b.peer.id).unwrap().is_none());
         let _ = (std::fs::remove_dir_all(&home_a), std::fs::remove_dir_all(&home_b));
+    }
+
+    #[tokio::test]
+    async fn pairing_bounds_server_caps_and_prevents_key_overwrite() {
+        let home_srv = std::env::temp_dir().join(format!("layr-pair-cap-srv-{}", rand::random::<u64>()));
+        let home_cli = std::env::temp_dir().join(format!("layr-pair-cap-cli-{}", rand::random::<u64>()));
+        let _ = (std::fs::remove_dir_all(&home_srv), std::fs::remove_dir_all(&home_cli));
+        let _ = GlobalConfig::load_or_init(&home_srv).unwrap();
+        let _ = GlobalConfig::load_or_init(&home_cli).unwrap();
+        let repo_srv = Repo::init(&home_srv, "demo").unwrap();
+        repo_srv.create_private_layer("sec", vec!["sec/**".into()]).unwrap();
+
+        let ps = std::sync::Arc::new(PeerPairState::with_code_and_caps(
+            "CAP1-CAP2",
+            600,
+            vec!["read".into(), "write".into(), "admin".into(), "run".into(), "layer:*".into()],
+            vec!["sec".into()],
+            Some("demo".into()),
+        ));
+        let srv = crate::PeerServer::bind(&home_srv, "127.0.0.1:0", Some(ps), None).await.unwrap();
+        let out = pair_with_peer_async(&home_cli, Some("demo"), &srv.http_url(), "CAP1-CAP2", vec!["sec".into()]).await.unwrap();
+        for forbidden in ["admin", "run", "layer:*"] {
+            assert!(!out.server_peer.caps.iter().any(|c| c == forbidden), "must not trust server cap '{forbidden}'");
+        }
+        assert!(out.server_peer.caps.iter().any(|c| c == "layer:sec"));
+
+        // Re-upserting an existing layer with a different key must NOT overwrite its established key_id.
+        let repo_cli = Repo::open(&home_cli, "demo").unwrap();
+        let orig_kid = repo_cli.get_layer("sec").unwrap().unwrap().key_id.clone().unwrap();
+        let cfg_cli = GlobalConfig::load_or_init(&home_cli).unwrap();
+        let rogue_key = layr_objects::LayerKey::generate();
+        let pub_box = decode_box_public(&cfg_cli.peer.box_public_b64).unwrap();
+        let rogue_wk = layr_objects::wrap_layer_key(&rogue_key, "sec", &cfg_cli.peer.id, &pub_box).unwrap();
+        upsert_wrapped_layer(
+            &repo_cli,
+            &PairGrantedLayer {
+                project: "demo".into(),
+                layer_name: "sec".into(),
+                visibility: layr_core::LayerVisibility::Private,
+                key_id: Some(rogue_key.key_id()),
+                paths: vec!["sec/**".into()],
+                wrapped_key: rogue_wk,
+            },
+        )
+        .unwrap();
+        assert_eq!(repo_cli.get_layer("sec").unwrap().unwrap().key_id.as_deref(), Some(orig_kid.as_str()));
+        let _ = (std::fs::remove_dir_all(&home_srv), std::fs::remove_dir_all(&home_cli));
     }
 }
