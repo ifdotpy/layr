@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use layr_objects::fsutil::write_file_atomic;
-use layr_objects::{GitObjKind, GitOid, ObjectPool};
+use layr_objects::{GitHashAlgo, GitObjKind, GitOid, ObjectPool};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -233,6 +233,86 @@ pub(crate) fn clean_git_in(dot_git_dir: &Path) -> Command {
     cmd
 }
 
+/// Detect `extensions.objectFormat` from `<git_dir>/config` (or its `commondir/config`).
+/// Fails closed on unreadable/corrupt config or unknown `objectFormat`, falling back to
+/// `git rev-parse --show-object-format` for complex configs (`[include]`, escapes, BOM).
+pub(crate) fn detect_git_hash_algo_from_config(git_dir: &Path) -> Result<GitHashAlgo> {
+    let common = resolve_commondir(git_dir).ok_or_else(|| anyhow!("cannot resolve Git commondir for {}", git_dir.display()))?;
+    let cfg_path = common.join("config");
+    let raw = fs::read_to_string(&cfg_path).with_context(|| format!("read Git config {}", cfg_path.display()))?;
+    let mut algo = GitHashAlgo::Sha1;
+    let mut unknown: Option<String> = None;
+    let ok = crate::git_remotes::scan_simple_git_config(&raw, |sec, key, val| {
+        if sec == "extensions" && key == "objectformat" {
+            let Some(stripped) = val.and_then(crate::git_remotes::strip_git_cfg_val) else {
+                return false;
+            };
+            match GitHashAlgo::from_str_opt(&stripped) {
+                Some(a) => algo = a,
+                None => {
+                    unknown = Some(stripped);
+                    return false;
+                }
+            }
+        }
+        true
+    });
+    if let Some(bad) = unknown {
+        bail!("unsupported Git extensions.objectFormat '{bad}' in {}", cfg_path.display());
+    }
+    if ok {
+        return Ok(algo);
+    }
+    let out = clean_git_in(git_dir)
+        .args(["rev-parse", "--show-object-format"])
+        .output()
+        .with_context(|| format!("git rev-parse --show-object-format in {}", git_dir.display()))?;
+    if !out.status.success() {
+        bail!("failed to detect Git objectFormat in {}: {}", git_dir.display(), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let fmt = String::from_utf8_lossy(&out.stdout);
+    GitHashAlgo::from_str_opt(fmt.trim())
+        .ok_or_else(|| anyhow!("unsupported Git objectFormat '{}' in {}", fmt.trim(), git_dir.display()))
+}
+
+/// Update `extensions.objectFormat` in a Git INI config string so on-disk config always matches
+/// `algo` (`Sha256` writes `objectFormat = sha256` under `[extensions]`; `Sha1` removes it).
+pub(crate) fn set_git_config_object_format(raw: &str, algo: GitHashAlgo) -> String {
+    let mut out = String::with_capacity(raw.len() + 32);
+    let mut in_ext = false;
+    let mut inserted = false;
+    for line in raw.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if in_ext && algo == GitHashAlgo::Sha256 && !inserted {
+                out.push_str("\tobjectFormat = sha256\n");
+                inserted = true;
+            }
+            in_ext = inner.trim().eq_ignore_ascii_case("extensions");
+            out.push_str(line);
+            continue;
+        }
+        if in_ext
+            && !trimmed.is_empty()
+            && !trimmed.starts_with(['#', ';'])
+            && trimmed.split_once('=').map_or(trimmed, |(k, _)| k).trim().eq_ignore_ascii_case("objectformat")
+        {
+            continue;
+        }
+        out.push_str(line);
+    }
+    if algo == GitHashAlgo::Sha256 && !inserted {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !in_ext {
+            out.push_str("[extensions]\n");
+        }
+        out.push_str("\tobjectFormat = sha256\n");
+    }
+    out
+}
+
 fn resolve_commondir(dot_git_dir: &Path) -> Option<PathBuf> {
     match fs::read_to_string(dot_git_dir.join("commondir")) {
         Ok(raw) => {
@@ -272,10 +352,10 @@ fn resolve_loose_or_packed_ref(dot_git_dir: &Path, ref_name: &str) -> Option<Str
                     cur = target.trim().to_owned();
                     continue;
                 }
-                return (trimmed.len() == 40)
+                return (trimmed.len() == 40 || trimmed.len() == 64)
                     .then(|| GitOid::from_hex(trimmed).ok())
                     .flatten()
-                    .filter(|o| *o != GitOid::ZERO)
+                    .filter(|o| !o.is_zero())
                     .map(|o| o.to_hex());
             }
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::IsADirectory) => {}
@@ -287,9 +367,9 @@ fn resolve_loose_or_packed_ref(dot_git_dir: &Path, ref_name: &str) -> Option<Str
         let packed = fs::read_to_string(common.join("packed-refs")).ok()?;
         for (oid, name) in packed_ref_entries(&packed) {
             if name == cur
-                && oid.len() == 40
+                && (oid.len() == 40 || oid.len() == 64)
                 && let Ok(parsed) = GitOid::from_hex(oid)
-                && parsed != GitOid::ZERO
+                && !parsed.is_zero()
             {
                 return Some(parsed.to_hex());
             }
@@ -424,7 +504,7 @@ pub(crate) fn read_synced_index_head_checked(dot_git_dir: &Path) -> Result<Optio
             let trimmed = raw.trim();
             let oid = GitOid::from_hex(trimmed)
                 .ok()
-                .filter(|o| *o != GitOid::ZERO)
+                .filter(|o| !o.is_zero())
                 .ok_or_else(|| anyhow!("corrupt {} in {}", INDEX_SYNCED_MARKER, dot_git_dir.display()))?;
             Ok(Some(oid.to_hex()))
         }
@@ -433,15 +513,15 @@ pub(crate) fn read_synced_index_head_checked(dot_git_dir: &Path) -> Result<Optio
     }
 }
 
-/// Read the optional persisted verified index SHA-1 from sibling `<dot_git_dir>/layr-index-verified`
+/// Read the optional persisted verified index hash from sibling `<dot_git_dir>/layr-index-verified`
 /// (kept separate from `layr-index-synced` for strict backwards compatibility with older binaries).
-pub(crate) fn read_verified_index_sha(dot_git_dir: &Path, head_oid: &str) -> Option<[u8; 20]> {
+pub(crate) fn read_verified_index_sha(dot_git_dir: &Path, head_oid: &str) -> Option<GitOid> {
     let raw = fs::read_to_string(dot_git_dir.join(INDEX_VERIFIED_MARKER)).ok()?;
     let mut parts = raw.split_whitespace();
     let (h, sha, None) = (parts.next()?, parts.next()?, parts.next()) else {
         return None;
     };
-    (h == head_oid).then(|| GitOid::from_hex(sha).ok().map(|o| o.0)).flatten()
+    (h == head_oid).then(|| GitOid::from_hex(sha).ok()).flatten()
 }
 
 /// Path-safety validation for Layr ref names stored in SQLite or synced over the wire.
@@ -493,7 +573,8 @@ fn update_branch_ref_cas(dot_git_dir: &Path, ref_name: &str, new_oid: &str, expe
     let mut cmd = clean_git_in(dot_git_dir);
     cmd.args(["-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", ref_name, new_oid]);
     if ref_name != "HEAD" || expected_old.is_some() {
-        cmd.arg(expected_old.map(str::to_string).unwrap_or_else(|| GitOid::ZERO.to_string()));
+        let zero = GitOid::from_hex(new_oid).map_or(GitHashAlgo::Sha1, |o| o.algo()).zero();
+        cmd.arg(expected_old.map(str::to_string).unwrap_or_else(|| zero.to_string()));
     }
     let out = cmd.output().with_context(|| format!("spawn git update-ref {ref_name} in {}", dot_git_dir.display()))?;
     if !out.status.success() {
@@ -579,8 +660,15 @@ pub(crate) fn sync_line_dot_git_cas(
 
     // Point alternates directly at the canonical public-only Git object store plus any
     // existing extra alternate object/pack directories.
+    let algo = match head_oid.map(GitOid::algo).or_else(|| all_main_refs.values().next().map(GitOid::algo)) {
+        Some(a) => a,
+        None if dot_git_dir.join("config").is_file() || dot_git_dir.join("commondir").is_file() => {
+            detect_git_hash_algo_from_config(dot_git_dir)?
+        }
+        None => GitHashAlgo::Sha1,
+    };
     let alt_path = dot_git_dir.join("objects/info/alternates");
-    let primary = pool.git_objects_dir();
+    let primary = pool.git_objects_dir_for(algo);
     let mut alt_lines = vec![primary.display().to_string()];
     for extra in extra_alternates {
         if extra.is_dir() && *extra != primary {
@@ -593,7 +681,14 @@ pub(crate) fn sync_line_dot_git_cas(
     // Fast git config per ADR-0005 / benchmarks (`core.splitIndex`, `core.checkStat=minimal`).
     let cfg_path = dot_git_dir.join("config");
     if !cfg_path.is_file() {
-        let cfg = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tcheckStat = minimal\n\tsplitIndex = true\n";
+        let cfg = match algo {
+            GitHashAlgo::Sha1 => {
+                "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tcheckStat = minimal\n\tsplitIndex = true\n"
+            }
+            GitHashAlgo::Sha256 => {
+                "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = false\n\tcheckStat = minimal\n\tsplitIndex = true\n[extensions]\n\tobjectFormat = sha256\n"
+            }
+        };
         fs::write(&cfg_path, cfg)?;
     }
 
@@ -703,7 +798,7 @@ pub(crate) fn sync_index(
     publish: bool,
     fsmonitor: Option<&str>,
     pool: Option<&ObjectPool>,
-    verified_prev: Option<(&str, Option<GitOid>, [u8; 20], bool)>,
+    verified_prev: Option<(&str, Option<GitOid>, GitOid, bool)>,
     new_tree_hint: Option<GitOid>,
     stat_hint: Option<&HashMap<String, crate::stat_cache::StatEntry>>,
     tree_hint: Option<&BTreeMap<String, crate::repo_merge::GitTreeLeaf>>,
@@ -829,7 +924,7 @@ pub(crate) fn sync_index(
             && (prev_oid.as_deref() != Some(oid_hex.as_str())
                 || prev_synced_oid.as_deref() != Some(oid_hex.as_str())
                 || !index_exists);
-        let mut synced_index_sha: Option<[u8; 20]> = None;
+        let mut synced_index_sha: Option<GitOid> = None;
         if needs_index_sync {
             let hook = fsmonitor.filter(|_| line_dir != dot_git_dir);
             if !skip_read_tree
@@ -925,7 +1020,7 @@ pub(crate) fn sync_index(
                 Some(sha) => {
                     let _ = write_file_atomic(
                         &verified_marker,
-                        format!("{oid_hex} {}\n", GitOid(sha)).as_bytes(),
+                        format!("{oid_hex} {sha}\n").as_bytes(),
                         "index-verified",
                         None,
                         false,
@@ -960,7 +1055,7 @@ pub(crate) fn sync_index(
 
 /// Query the current OID of `remote_ref` on a Git remote via `git ls-remote`.
 pub fn git_ls_remote_oid(_pool: &ObjectPool, remote_url: &str, remote_ref: &str) -> Result<Option<GitOid>> {
-    let tmp = make_temp_git_bridge()?;
+    let tmp = make_temp_git_bridge(GitHashAlgo::Sha1)?;
     let _guard = TempDirGuard(tmp.clone());
     git_ls_remote_oid_in_bridge(&tmp, remote_url, remote_ref)
 }
@@ -1044,9 +1139,10 @@ pub(crate) fn push_ref(
 ) -> Result<GitPushOutcome> {
     let count_commits = lock.is_some();
     validate_strict_git_ref_name(remote_ref)?;
-    let tmp = make_temp_git_bridge()?;
+    let algo = local_oid.algo();
+    let tmp = make_temp_git_bridge(algo)?;
     let _guard = TempDirGuard(tmp.clone());
-    fs::write(tmp.join("objects/info/alternates"), format!("{}\n", pool.git_objects_dir().display()))?;
+    fs::write(tmp.join("objects/info/alternates"), format!("{}\n", pool.git_objects_dir_for(algo).display()))?;
     write_git_ref_checked(&tmp, remote_ref, &local_oid.to_hex())?;
     let mut cmd = git_in(&tmp);
     cmd.arg("push");
@@ -1185,14 +1281,19 @@ pub fn git_fetch_public_with_have(
     remote_ref: &str,
     known_tips: &[GitOid],
 ) -> Result<(GitOid, GitImport)> {
-    let tmp = make_temp_git_bridge()?;
+    let algo = if let Some(first) = known_tips.first() {
+        first.algo()
+    } else {
+        git_ls_remote_oid(pool, remote_url, remote_ref)?.map_or(GitHashAlgo::Sha1, |o| o.algo())
+    };
+    let tmp = make_temp_git_bridge(algo)?;
     let _guard = TempDirGuard(tmp.clone());
 
     let mut seen = HashSet::new();
     let valid_tips: Vec<GitOid> = known_tips
         .iter()
         .copied()
-        .filter(|oid| seen.insert(*oid))
+        .filter(|oid| oid.algo() == algo && seen.insert(*oid))
         .filter(|oid| pool.get_git_commit(oid).ok().is_some_and(|c| pool.has_git(&c.tree)))
         .take(64)
         .collect();
@@ -1200,7 +1301,10 @@ pub fn git_fetch_public_with_have(
     let mut pin = None;
     if !valid_tips.is_empty() {
         pin = Some(pool.import_pin()?);
-        write_alternates_atomic(&tmp.join("objects/info/alternates"), &format!("{}\n", pool.git_objects_dir().display()))?;
+        write_alternates_atomic(
+            &tmp.join("objects/info/alternates"),
+            &format!("{}\n", pool.git_objects_dir_for(algo).display()),
+        )?;
         let mut packed = String::from("# pack-refs with: peeled fully-peeled sorted\n");
         for (i, oid) in valid_tips.iter().enumerate() {
             packed.push_str(&format!("{oid} refs/layr-have/{i:04x}\n"));
@@ -1324,7 +1428,7 @@ fn require_imported_accepts_objects_stored_by_another_process() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("layr-require-imported-{}", uuid::Uuid::now_v7()));
     let pool = ObjectPool::open(&dir)?;
     let stored = pool.put_git_object(GitObjKind::Blob, b"stored elsewhere\n")?;
-    let lost = GitOid([9; 20]);
+    let lost = GitOid::Sha1([9; 20]);
     require_imported(&dir, &pool, &[stored], &[])?;
     assert!(format!("{:#}", require_imported(&dir, &pool, &[stored, lost], &[]).unwrap_err()).contains(&lost.to_string()));
     #[cfg(unix)]
@@ -1398,9 +1502,9 @@ pub fn import_git_objects_batch(git_dir: &Path, pool: &ObjectPool, oids: &[GitOi
     let flush_batch =
         |batch: &mut Vec<(GitOid, GitObjKind, Vec<u8>)>, batch_bytes: &mut usize, imported: &mut Vec<GitOid>| -> Result<()> {
             batch.par_iter().try_for_each(|(oid, kind, data)| -> Result<()> {
-                let stored = pool.put_git_object(*kind, data)?;
+                let stored = pool.put_git_object_with(oid.algo(), *kind, data)?;
                 if stored != *oid {
-                    bail!("canonical Git SHA mismatch on import: git={oid}, layr={stored}");
+                    bail!("canonical Git {} mismatch on import: git={oid}, layr={stored}", oid.algo());
                 }
                 Ok(())
             })?;
@@ -1457,12 +1561,16 @@ pub fn import_git_objects_batch(git_dir: &Path, pool: &ObjectPool, oids: &[GitOi
     Ok(imported)
 }
 
-fn make_temp_git_bridge() -> Result<PathBuf> {
+fn make_temp_git_bridge(algo: GitHashAlgo) -> Result<PathBuf> {
     let tmp = std::env::temp_dir().join(format!("layr2-gitbridge-{}-{}", std::process::id(), rand::random::<u32>()));
     fs::create_dir_all(tmp.join("objects/info"))?;
     fs::create_dir_all(tmp.join("refs/heads"))?;
     fs::write(tmp.join("HEAD"), "ref: refs/heads/main\n")?;
-    fs::write(tmp.join("config"), "[core]\n\trepositoryformatversion = 0\n\tbare = true\n")?;
+    let cfg = match algo {
+        GitHashAlgo::Sha1 => "[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
+        GitHashAlgo::Sha256 => "[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tobjectFormat = sha256\n",
+    };
+    fs::write(tmp.join("config"), cfg)?;
     Ok(tmp)
 }
 
@@ -1577,8 +1685,9 @@ fn update_refs_inner<'a>(
         if fs::read_to_string(dg.join(name)).is_ok_and(|v| v.starts_with("ref:")) {
             bail!("symbolic ref {name}");
         }
-        let old = if old.is_empty() && new.is_some() { GitOid::ZERO } else { GitOid::from_hex(old)? };
-        let new = new.map(GitOid::from_hex).transpose()?.unwrap_or(GitOid::ZERO);
+        let zero = detect_git_hash_algo_from_config(dg)?.zero();
+        let old = if old.is_empty() && new.is_some() { zero } else { GitOid::from_hex(old)? };
+        let new = new.map(GitOid::from_hex).transpose()?.unwrap_or(zero);
         Ok(format!("update {name} {new} {old}\n"))
     }
 
@@ -1914,6 +2023,40 @@ mod fsmonitor_valid_tests {
             )
             .is_err()
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detect_and_set_git_hash_algo_config_edge_cases() {
+        use super::{detect_git_hash_algo_from_config, set_git_config_object_format};
+        use layr_objects::GitHashAlgo;
+        let base = std::env::temp_dir().join(format!("layr-git-algo-cfg-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&base).unwrap();
+        // Missing config fails closed.
+        assert!(detect_git_hash_algo_from_config(&base).is_err());
+
+        // Quoted value with inline comment parses as SHA-256 without spawning Git.
+        let cfg = base.join("config");
+        std::fs::write(&cfg, "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectFormat = \"sha256\" ; note\n")
+            .unwrap();
+        assert_eq!(detect_git_hash_algo_from_config(&base).unwrap(), GitHashAlgo::Sha256);
+
+        // Unknown objectFormat fails closed.
+        std::fs::write(&cfg, "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectFormat = blake99\n").unwrap();
+        assert!(detect_git_hash_algo_from_config(&base).is_err());
+
+        // set_git_config_object_format toggles cleanly in both directions, including over explicit sha1.
+        let with_sha1 = "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n\tobjectFormat = sha1\n";
+        let as_256 = set_git_config_object_format(with_sha1, GitHashAlgo::Sha256);
+        std::fs::write(&cfg, &as_256).unwrap();
+        assert_eq!(detect_git_hash_algo_from_config(&base).unwrap(), GitHashAlgo::Sha256);
+        assert!(as_256.contains("worktreeConfig = true"));
+        let back_1 = set_git_config_object_format(&as_256, GitHashAlgo::Sha1);
+        std::fs::write(&cfg, &back_1).unwrap();
+        assert_eq!(detect_git_hash_algo_from_config(&base).unwrap(), GitHashAlgo::Sha1);
+        assert!(!back_1.contains("objectFormat"));
+        assert!(back_1.contains("worktreeConfig = true"));
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -158,7 +158,7 @@ fn prewarm_object_pool_page_cache(home: &Path, stop: &AtomicBool) {
     let started = Instant::now();
     let max_bytes = prewarm_memory_budget_bytes();
     let mut files = vec![];
-    for sub in ["objects/packs", "objects/blobs", "objects/git"] {
+    for sub in ["objects/packs", "objects/blobs", "objects/git", "objects/git-sha256"] {
         let root = home.join(sub);
         if !root.is_dir() {
             continue;
@@ -1316,7 +1316,9 @@ pub fn cmd_host_stop(ctx: &CliCtx) -> Result<()> {
 
 fn pool_object_stats(home: &Path) -> ((u64, u64), (u64, u64)) {
     let obj_root = home.join("objects");
-    (ObjectPool::subdir_stats_readonly(&obj_root, "blobs"), ObjectPool::subdir_stats_readonly(&obj_root, "git"))
+    let (g1_c, g1_b) = ObjectPool::subdir_stats_readonly(&obj_root, "git");
+    let (g2_c, g2_b) = ObjectPool::subdir_stats_readonly(&obj_root, "git-sha256");
+    (ObjectPool::subdir_stats_readonly(&obj_root, "blobs"), (g1_c + g2_c, g1_b + g2_b))
 }
 
 pub fn cmd_ref_native(ctx: &CliCtx, line_name: Option<String>) -> Result<()> {

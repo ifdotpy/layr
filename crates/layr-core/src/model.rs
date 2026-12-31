@@ -35,8 +35,9 @@ impl LayerVisibility {
         matches!(self, Self::Private | Self::Asset)
     }
 
-    /// True if this layer stores canonical Git SHA-1 commits/trees/blobs in `~/.layr/objects/git/`
-    /// (`Public` base `main` or `Git`-backed stacked access layers per ADR-0009).
+    /// True if this layer stores canonical Git commits/trees/blobs (`~/.layr/objects/git/` for SHA-1
+    /// or `~/.layr/objects/git-sha256/` for SHA-256; `Public` base `main` or `Git`-backed stacked
+    /// access layers per ADR-0009).
     pub fn is_git_backed(&self) -> bool {
         matches!(self, Self::Public | Self::Git)
     }
@@ -57,7 +58,7 @@ pub struct LayerRecord {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CommitRecord {
-    /// Canonical 40-char Git SHA-1 for `Layer("main")`, or 64-char BLAKE3 ObjectId for private layers.
+    /// Canonical Git commit OID (40-char SHA-1 or 64-char SHA-256) for git-backed layers, or 64-char BLAKE3 ObjectId for private layers.
     pub oid: String,
     pub layer: String,
     pub change_id: String,

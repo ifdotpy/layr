@@ -2,7 +2,8 @@
 //! The workspace is never authoritative for the location of writable Git metadata.
 use crate::{LineRecord, Repo, git};
 use anyhow::{Context, Result, bail};
-use layr_objects::GitOid;
+use layr_objects::{GitHashAlgo, GitOid};
+use rusqlite::OptionalExtension;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
@@ -160,10 +161,6 @@ impl Repo {
         Ok(())
     }
 
-    pub(crate) fn require_common_git(&self) -> Result<()> {
-        Self::require_common_git_dir(&self.project_dir, &self.project)
-    }
-
     pub(crate) fn init_common_git(&self) -> Result<()> {
         let dir = self.common_git();
         fs::create_dir(&dir)?;
@@ -171,19 +168,107 @@ impl Repo {
     }
 
     pub(crate) fn init_git_store_at(&self, dir: &Path) -> Result<()> {
+        let algo = self.git_hash_algo();
         for p in ["objects/info", "refs/heads", "refs/tags", "logs/refs", "worktrees", "info"] {
             fs::create_dir_all(dir.join(p))?;
         }
         fs::write(dir.join("HEAD"), "ref: refs/heads/main\n")?;
+        let ext_fmt = match algo {
+            GitHashAlgo::Sha1 => "",
+            GitHashAlgo::Sha256 => "\tobjectFormat = sha256\n",
+        };
         fs::write(
             dir.join("config"),
-            "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tcheckStat = minimal\n\tsplitIndex = true\n\tlogAllRefUpdates = true\n[extensions]\n\tworktreeConfig = true\n",
+            format!(
+                "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tcheckStat = minimal\n\tsplitIndex = true\n\tlogAllRefUpdates = true\n[extensions]\n\tworktreeConfig = true\n{ext_fmt}"
+            ),
         )?;
         fs::write(dir.join("config.worktree"), "[core]\n\tbare = true\n")?;
-        git::write_alternates_atomic(
-            &dir.join("objects/info/alternates"),
-            &format!("{}\n", self.pool.git_objects_dir().display()),
-        )
+        let obj_dir = self.pool.git_objects_dir_for(algo);
+        fs::create_dir_all(&obj_dir)?;
+        git::write_alternates_atomic(&dir.join("objects/info/alternates"), &format!("{}\n", obj_dir.display()))
+    }
+
+    pub(crate) fn is_git_layer_tx(tx: &rusqlite::Connection, layer: &str) -> Result<bool> {
+        if layer == crate::MAIN_LAYER {
+            return Ok(true);
+        }
+        let vis: Option<String> =
+            tx.query_row("SELECT visibility FROM layers WHERE name = ?1", rusqlite::params![layer], |r| r.get(0)).optional()?;
+        Ok(matches!(vis.as_deref(), Some("public" | "git")))
+    }
+
+    /// Enforce that this project's on-disk Git hash algorithm matches `algo` while holding the
+    /// SQLite write lock `tx`. Always re-reads `common.git/config` so stale `Repo` handles cannot
+    /// race concurrent switches. When `allow_switch` is true and no Git commits/refs exist yet,
+    /// switches `common.git` atomically under the write lock.
+    pub fn ensure_git_hash_algo_tx(&self, tx: &rusqlite::Connection, algo: GitHashAlgo, allow_switch: bool) -> Result<()> {
+        let common = self.common_git();
+        let current = git::detect_git_hash_algo_from_config(&common)?;
+        self.set_cached_git_hash_algo(current);
+        if current == algo {
+            let obj_dir = self.pool.git_objects_dir_for(algo);
+            if !obj_dir.is_dir() {
+                fs::create_dir_all(&obj_dir)?;
+            }
+            return Ok(());
+        }
+        if !allow_switch {
+            bail!("refusing Git {algo} write: project '{}' uses Git {current}", self.project);
+        }
+        let has_commit: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM commits c
+                LEFT JOIN layers l ON l.name = c.layer
+                WHERE c.layer = 'main' OR l.visibility IN ('public', 'git') OR c.on_base IS NOT NULL
+            )",
+            [],
+            |r| r.get(0),
+        )?;
+        let has_ref: bool = !has_commit
+            && tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM refs r
+                    LEFT JOIN layers l ON l.name = r.layer
+                    WHERE r.layer = 'main' OR l.visibility IN ('public', 'git')
+                )",
+                [],
+                |r| r.get(0),
+            )?;
+        if has_commit || has_ref {
+            bail!(
+                "cannot switch project '{}' from Git {current} to {algo}: repository already has Git commits or refs",
+                self.project
+            );
+        }
+        let cfg_path = common.join("config");
+        let raw = fs::read_to_string(&cfg_path).with_context(|| format!("read {}", cfg_path.display()))?;
+        let updated = git::set_git_config_object_format(&raw, algo);
+        layr_objects::fsutil::write_file_atomic(&cfg_path, updated.as_bytes(), "git-config", None, false)?;
+        let obj_dir = self.pool.git_objects_dir_for(algo);
+        fs::create_dir_all(&obj_dir)?;
+        git::write_alternates_atomic(&common.join("objects/info/alternates"), &format!("{}\n", obj_dir.display()))?;
+        if let Ok(entries) = fs::read_dir(common.join("worktrees")) {
+            for wt in entries.flatten() {
+                let wt_dir = wt.path();
+                let _ = fs::remove_file(wt_dir.join("index"));
+                if let Ok(files) = fs::read_dir(&wt_dir) {
+                    for f in files.flatten() {
+                        if f.file_name().to_str().is_some_and(|n| n.starts_with("sharedindex.")) {
+                            let _ = fs::remove_file(f.path());
+                        }
+                    }
+                }
+            }
+        }
+        self.set_cached_git_hash_algo(algo);
+        Ok(())
+    }
+
+    /// Configure the project's canonical Git hash algorithm (`sha1` or `sha256`).
+    /// Allowed when the project already uses `algo`, or when no Git commits/refs exist yet.
+    pub fn configure_git_hash_algo(&self, algo: GitHashAlgo) -> Result<()> {
+        self.db.write(|tx| self.ensure_git_hash_algo_tx(tx, algo, true))
     }
 
     pub fn line_git_dir(&self, line: &LineRecord) -> PathBuf {
@@ -659,7 +744,7 @@ pub(crate) fn parse_worktree_head(raw: &str) -> Result<Option<&str>> {
         git::validate_strict_git_ref_name(name)?;
         return Ok(Some(name));
     }
-    if value.len() != 40 || GitOid::from_hex(value)? == GitOid::ZERO {
+    if !(value.len() == 40 || value.len() == 64) || GitOid::from_hex(value)?.is_zero() {
         bail!("invalid worktree HEAD");
     }
     Ok(None)

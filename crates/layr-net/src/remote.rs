@@ -916,6 +916,9 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
                     }
                     let s3 = Arc::new(S3Store::from_transport(&transport, policy.auth_token.clone())?);
                     let preflight_meta = s3.get_project_meta(&repo.project)?;
+                    if let Some(ref ex) = preflight_meta {
+                        ensure_snapshot_matches_repo_algo(repo, ex, remote_name)?;
+                    }
                     prepare_push_snapshot(repo, remote_name, preflight_meta.as_ref(), &mut snapshot)?;
                     let (blobs, git_oids, _, _) = collect_push_objects(repo, &snapshot, include_caches, &[], &HashSet::new())?;
                     let objects = block_on_net(push_objects_s3(repo.pool.clone(), s3.clone(), blobs, git_oids))?;
@@ -924,6 +927,9 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
                     for _ in 0..4 {
                         let (existing_meta, etag) =
                             s3.get_project_meta_with_etag(&repo.project)?.map_or((None, None), |(m, e)| (Some(m), e));
+                        if let Some(ref ex) = existing_meta {
+                            ensure_snapshot_matches_repo_algo(repo, ex, remote_name)?;
+                        }
                         let cond = match (&existing_meta, etag.as_deref()) {
                             (None, _) => Some("*"),
                             (Some(_), Some(tag)) => Some(tag),
@@ -1287,7 +1293,80 @@ fn snapshot_to_push_req(snap: ProjectMetaSnapshot) -> ProjectPushRequest {
         attachments: snap.attachments,
         expected_main_oid: None,
         delta: false,
+        git_hash_algo: snap.git_hash_algo,
     }
+}
+
+fn snapshot_layer_vis(repo: &Repo, snap: &ProjectMetaSnapshot) -> std::collections::BTreeMap<String, layr_core::LayerVisibility> {
+    let mut vis: std::collections::BTreeMap<String, layr_core::LayerVisibility> =
+        repo.list_layers().unwrap_or_default().into_iter().map(|l| (l.name, l.visibility)).collect();
+    for l in &snap.layers {
+        vis.entry(l.name.clone()).or_insert_with(|| l.visibility.clone());
+    }
+    vis
+}
+
+pub(crate) fn infer_and_validate_git_algo(
+    declared: Option<&str>,
+    layer_vis: &BTreeMap<String, layr_core::LayerVisibility>,
+    commits: &[crate::protocol::WireCommitRecord],
+    refs: &[layr_core::RefRecord],
+    expected_main_oid: Option<&str>,
+) -> std::result::Result<Option<layr_objects::GitHashAlgo>, String> {
+    let mut algo = match declared {
+        Some(s) => Some(layr_objects::GitHashAlgo::from_str_opt(s).ok_or_else(|| format!("unsupported git_hash_algo '{s}'"))?),
+        None => None,
+    };
+    let mut note = |hex: &str, ctx: &str| -> std::result::Result<(), String> {
+        let oid = GitOid::from_hex(hex).map_err(|_| format!("invalid Git OID '{hex}' in {ctx}"))?;
+        if let Some(prev) = algo
+            && prev != oid.algo()
+        {
+            return Err(format!("mixed Git hash algorithms ({prev} vs {}) in {ctx}", oid.algo()));
+        }
+        algo = Some(oid.algo());
+        Ok(())
+    };
+    let is_git_layer = |layer: &str| {
+        layer == layr_core::MAIN_LAYER || layer_vis.get(layer).is_some_and(layr_core::LayerVisibility::is_git_backed)
+    };
+    if let Some(exp) = expected_main_oid {
+        note(exp, "expected_main_oid")?;
+    }
+    for c in commits {
+        if is_git_layer(&c.layer) {
+            note(&c.oid, &format!("commit '{}' on layer '{}'", c.oid, c.layer))?;
+            note(&c.tree_id, &format!("tree '{}' on layer '{}'", c.tree_id, c.layer))?;
+            for p in &c.parents {
+                note(p, &format!("parent '{p}' of commit '{}'", c.oid))?;
+            }
+        }
+        if let Some(ref b) = c.on_base {
+            note(b, &format!("on_base '{b}' of commit '{}'", c.oid))?;
+        }
+    }
+    for r in refs {
+        if is_git_layer(&r.layer) {
+            note(&r.target_oid, &format!("ref '{}' on layer '{}'", r.name, r.layer))?;
+        }
+    }
+    Ok(algo)
+}
+
+fn ensure_snapshot_matches_repo_algo(repo: &Repo, snap: &ProjectMetaSnapshot, remote_name: &str) -> Result<()> {
+    let vis = snapshot_layer_vis(repo, snap);
+    let remote_algo = infer_and_validate_git_algo(snap.git_hash_algo.as_deref(), &vis, &snap.commits, &snap.refs, None)
+        .map_err(|e| anyhow!("invalid metadata on remote '{remote_name}': {e}"))?;
+    if let Some(ra) = remote_algo
+        && ra != repo.git_hash_algo()
+    {
+        bail!(
+            "refusing to mix Git hash algorithms: project '{}' uses Git {}, remote '{remote_name}' uses Git {ra}",
+            repo.project,
+            repo.git_hash_algo()
+        );
+    }
+    Ok(())
 }
 
 fn main_head_ref(snap: &ProjectMetaSnapshot) -> Option<&layr_core::RefRecord> {
@@ -1361,6 +1440,19 @@ fn apply_pulled_snapshot(
                 r.name = format!("refs/layers/{}/remotes/{remote_name}/{rest}", r.layer);
             }
         }
+    }
+    let vis = snapshot_layer_vis(repo, &filtered_snap);
+    if let Some(incoming_algo) = infer_and_validate_git_algo(
+        filtered_snap.git_hash_algo.as_deref(),
+        &vis,
+        &filtered_snap.commits,
+        &filtered_snap.refs,
+        None,
+    )
+    .map_err(|e| anyhow!("invalid Git metadata on {transport_label} pull from '{remote_name}': {e}"))?
+    {
+        repo.configure_git_hash_algo(incoming_algo)
+            .with_context(|| format!("configure Git {incoming_algo} on {transport_label} pull from '{remote_name}'"))?;
     }
     let keys_before: BTreeMap<String, String> =
         repo.layer_keys().unwrap_or_default().into_iter().map(|(l, k)| (l, k.key_id())).collect();
@@ -1436,6 +1528,7 @@ fn filter_snapshot_by_layers(
         changes: snap.changes.clone(),
         attachments: snap.attachments.clone(),
         common: snap.common.clone(),
+        git_hash_algo: snap.git_hash_algo.clone(),
     };
     let disallowed_ref_names: HashSet<String> = snap.refs.iter().filter(|r| !ok(&r.layer)).map(|r| r.name.clone()).collect();
     crate::protocol::filter_attachments_to_snapshot_with_known(

@@ -4,7 +4,7 @@
 
 use anyhow::{Context, Result, bail};
 use layr_objects::fsutil::lstat_opt;
-use layr_objects::{GitObjKind, GitOid, git_hash};
+use layr_objects::{GitHashAlgo, GitObjKind, GitOid, git_hash_with};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -73,7 +73,7 @@ pub(crate) struct StagedInstall {
 /// Compute install identity from ancestor lockfiles (or ancestor manifests when no lockfile
 /// exists). Fails when an input is not a regular file, or when one directory holds the lockfiles
 /// of two managers.
-fn inputs(alias: &str, root: &Path, rel: Option<&Path>) -> Result<NodeInputs> {
+fn inputs(alias: &str, root: &Path, rel: Option<&Path>, algo: GitHashAlgo) -> Result<NodeInputs> {
     let dirs = cache_ancestor_dirs(root, rel)?;
     let mut hasher = blake3::Hasher::new();
     let mut nearest = None;
@@ -90,7 +90,7 @@ fn inputs(alias: &str, root: &Path, rel: Option<&Path>) -> Result<NodeInputs> {
             Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
         };
         hasher.update(key.as_bytes()).update(&[0]).update(&(bytes.len() as u64).to_le_bytes()).update(&bytes);
-        input_oids.insert(key, Some(git_hash(GitObjKind::Blob, &bytes)));
+        input_oids.insert(key, Some(git_hash_with(algo, GitObjKind::Blob, &bytes)));
         Ok(Some((path, bytes)))
     };
     for (prefix, dir) in &dirs {
@@ -125,7 +125,7 @@ fn inputs(alias: &str, root: &Path, rel: Option<&Path>) -> Result<NodeInputs> {
 
 #[cfg(test)]
 pub(crate) fn install_identity(alias: &str, root: &Path, rel: Option<&Path>) -> Result<String> {
-    Ok(inputs(alias, root, rel)?.v3_id)
+    Ok(inputs(alias, root, rel, GitHashAlgo::Sha1)?.v3_id)
 }
 
 /// Record checks made in one save batch, by lockfile: the record beside a workspace root's
@@ -137,7 +137,7 @@ pub struct InstallChecks(HashMap<PathBuf, bool>);
 /// `(v3_id, legacy_id)` for the cache at `rel` when its package manager's install record matches
 /// the nearest lockfile.
 pub fn installed(alias: &str, root: &Path, rel: &Path, checks: &mut InstallChecks) -> Option<(String, String)> {
-    let parsed = inputs(alias, root, Some(rel)).ok()?;
+    let parsed = inputs(alias, root, Some(rel), GitHashAlgo::Sha1).ok()?;
     let Some(lock) = parsed.nearest else { return Some((parsed.v3_id, parsed.legacy_id)) };
     let path = lock.path.clone();
     checks.0.entry(path).or_insert_with(|| lock.recorded_in(None).is_some()).then_some((parsed.v3_id, parsed.legacy_id))
@@ -147,7 +147,17 @@ pub fn installed(alias: &str, root: &Path, rel: &Path, checks: &mut InstallCheck
 /// legacy 2.15.x row that lacks `ORIGIN_VERSION` evidence). Validates packages belonging to `rel`
 /// strictly inside `modules_dir`, and refuses lockless legacy rows when manifests exist.
 pub(crate) fn installed_at(alias: &str, root: &Path, rel: &Path, modules_dir: &Path) -> Option<StagedInstall> {
-    let inputs = inputs(alias, root, Some(rel)).ok()?;
+    installed_at_with(alias, root, rel, modules_dir, GitHashAlgo::Sha1)
+}
+
+pub(crate) fn installed_at_with(
+    alias: &str,
+    root: &Path,
+    rel: &Path,
+    modules_dir: &Path,
+    algo: GitHashAlgo,
+) -> Option<StagedInstall> {
+    let inputs = inputs(alias, root, Some(rel), algo).ok()?;
     let Some(lock) = &inputs.nearest else {
         return inputs.input_oids.values().all(Option::is_none).then_some(StagedInstall { inputs, self_verified: false });
     };
@@ -434,7 +444,7 @@ fn yarn_string(s: &str) -> Option<Cow<'_, str>> {
 
 pub(super) fn verify_lockfile(alias: &str, ctx: &RelocateContext) -> Result<()> {
     let rel = (!ctx.cache_rel_path.is_empty()).then(|| Path::new(&ctx.cache_rel_path));
-    let want = inputs(alias, &ctx.new_root, rel)?.v3_id;
+    let want = inputs(alias, &ctx.new_root, rel, GitHashAlgo::Sha1)?.v3_id;
     let meta = ctx.origin.as_ref();
     if !legacy_rows_enabled() && meta.is_some_and(|m| m.version < ORIGIN_VERSION) {
         bail!("node_modules lockfile stale: legacy cache disabled");

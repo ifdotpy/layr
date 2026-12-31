@@ -1,11 +1,11 @@
 use crate::cost::{self, Cost};
 use crate::crypto::LayerKey;
 use crate::fsutil::{FileStatKey, StatAt, ctime_marker, has_trusted_ctime, time_parts};
-use crate::git_codec::{GitObjKind, decode_loose_git, encode_loose_git};
+use crate::git_codec::{GitObjKind, decode_loose_git_with, encode_loose_git_with, git_hash_with};
 use crate::git_pack::{
     GitPackSet, GitPackWriter, MAX_PACKED_OBJECT, ObjectTooLarge, PackWrite, SourceGitObjects, encode_pack_entry,
 };
-use crate::id::{GitOid, ObjectId};
+use crate::id::{GitHashAlgo, GitOid, ObjectId};
 use crate::pack::{PackCompactReport, PackGcCandidate, PackGcReport, PackStore};
 use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
@@ -279,14 +279,16 @@ pub(crate) const PACK_IMPORT_BUFFER: usize = 256 << 20;
 ///
 /// Layout:
 /// - `blobs/<xx>/<blake3>`: zstd-compressed blobs, trees, chunk manifests, encrypted private objects, caches
-/// - `git/<xx>/<sha1>`: canonical zlib-compressed Git loose objects for `Layer("main")` ONLY
+/// - `git/<xx>/<sha1>`: canonical zlib-compressed SHA-1 Git loose objects for `Layer("main")` ONLY
 ///   (physically separated so `.git/objects/info/alternates` can point straight here with zero leak!)
-/// - `git/pack/pack-<sha1>.{pack,idx}`: the same kind of objects in Git packs (bulk imports)
+/// - `git/pack/pack-<sha1>.{pack,idx}`: the same kind of objects in SHA-1 Git packs (bulk imports)
+/// - `git-sha256/<xx>/<sha256>` & `git-sha256/pack/`: canonical SHA-256 Git objects/packs (`extensions.objectFormat = sha256`)
 #[derive(Clone)]
 pub struct ObjectPool {
     root: PathBuf,
     packs: Arc<PackStore>,
     git_packs: Arc<GitPackSet>,
+    git_sha256_packs: Arc<GitPackSet>,
     fetcher: Option<Arc<dyn ReadThroughFetcher>>,
 }
 
@@ -295,6 +297,7 @@ pub struct ObjectPool {
 /// borrowed across scoped Rayon parallel reads that finish before the guard drops).
 pub struct GitPackPinGuard {
     packs: Arc<GitPackSet>,
+    packs_sha256: Arc<GitPackSet>,
     _lock: fs::File,
     _not_send: std::marker::PhantomData<std::sync::MutexGuard<'static, ()>>,
 }
@@ -302,6 +305,7 @@ pub struct GitPackPinGuard {
 impl Drop for GitPackPinGuard {
     fn drop(&mut self) {
         self.packs.pin_exit();
+        self.packs_sha256.pin_exit();
     }
 }
 
@@ -318,16 +322,18 @@ impl ObjectPool {
         fs::create_dir_all(root.join("git"))?;
         fs::create_dir_all(root.join("tmp"))?;
         let packs = Arc::new(PackStore::open(root.join("packs"), root.join("tmp"))?);
-        let git_packs = Arc::new(GitPackSet::new(root.join("git").join("pack")));
-        Ok(Self { root, packs, git_packs, fetcher: None })
+        let git_packs = Arc::new(GitPackSet::new_with(root.join("git").join("pack"), GitHashAlgo::Sha1));
+        let git_sha256_packs = Arc::new(GitPackSet::new_with(root.join("git-sha256").join("pack"), GitHashAlgo::Sha256));
+        Ok(Self { root, packs, git_packs, git_sha256_packs, fetcher: None })
     }
 
     /// Open an existing object pool strictly read-only without creating directories.
     pub fn open_readonly(root: impl AsRef<Path>) -> Self {
         let root = root.as_ref().to_path_buf();
         let packs = Arc::new(PackStore::open_readonly(root.join("packs"), root.join("tmp")));
-        let git_packs = Arc::new(GitPackSet::new(root.join("git").join("pack")));
-        Self { root, packs, git_packs, fetcher: None }
+        let git_packs = Arc::new(GitPackSet::new_with(root.join("git").join("pack"), GitHashAlgo::Sha1));
+        let git_sha256_packs = Arc::new(GitPackSet::new_with(root.join("git-sha256").join("pack"), GitHashAlgo::Sha256));
+        Self { root, packs, git_packs, git_sha256_packs, fetcher: None }
     }
 
     /// Follow a chain of `GitObjKind::Tag` objects starting at `start`, returning all visited tag
@@ -365,10 +371,12 @@ impl ObjectPool {
     pub fn reload_packs(&self) {
         self.packs.reload();
         self.git_packs.reload();
+        self.git_sha256_packs.reload();
     }
 
     pub fn reload_git_packs_if_changed(&self) {
         self.git_packs.reload_if_changed();
+        self.git_sha256_packs.reload_if_changed();
     }
 
     pub fn compact_loose_raw_blobs(
@@ -425,7 +433,13 @@ impl ObjectPool {
             res => res?,
         }
         self.git_packs.pin_enter();
-        Ok(Some(GitPackPinGuard { packs: Arc::clone(&self.git_packs), _lock: file, _not_send: std::marker::PhantomData }))
+        self.git_sha256_packs.pin_enter();
+        Ok(Some(GitPackPinGuard {
+            packs: Arc::clone(&self.git_packs),
+            packs_sha256: Arc::clone(&self.git_sha256_packs),
+            _lock: file,
+            _not_send: std::marker::PhantomData,
+        }))
     }
 
     /// Sample the filesystem's own mtime clock via a fresh 0-byte file in `objects/tmp/`.
@@ -468,9 +482,24 @@ impl ObjectPool {
         &self.root
     }
 
-    /// Directory usable directly in `.git/objects/info/alternates` for zero-copy Git reads.
+    /// Directory usable directly in `.git/objects/info/alternates` for zero-copy SHA-1 Git reads.
     pub fn git_objects_dir(&self) -> PathBuf {
-        self.root.join("git")
+        self.git_objects_dir_for(GitHashAlgo::Sha1)
+    }
+
+    /// Directory usable directly in `.git/objects/info/alternates` for the given Git hash algorithm.
+    pub fn git_objects_dir_for(&self, algo: GitHashAlgo) -> PathBuf {
+        match algo {
+            GitHashAlgo::Sha1 => self.root.join("git"),
+            GitHashAlgo::Sha256 => self.root.join("git-sha256"),
+        }
+    }
+
+    fn git_packs_for(&self, algo: GitHashAlgo) -> &GitPackSet {
+        match algo {
+            GitHashAlgo::Sha1 => &self.git_packs,
+            GitHashAlgo::Sha256 => &self.git_sha256_packs,
+        }
     }
 
     pub fn blob_path(&self, id: &ObjectId) -> PathBuf {
@@ -479,7 +508,7 @@ impl ObjectPool {
 
     pub fn git_path(&self, oid: &GitOid) -> PathBuf {
         let hex = oid.to_hex();
-        self.root.join("git").join(&hex[..2]).join(&hex[2..])
+        self.git_objects_dir_for(oid.algo()).join(&hex[..2]).join(&hex[2..])
     }
 
     pub fn has_blob(&self, id: &ObjectId) -> bool {
@@ -491,20 +520,27 @@ impl ObjectPool {
     /// An unreadable pack counts as not holding `oid`: callers fetch or import it again, and a
     /// read of it fails (see [`GitPackSet`]).
     pub fn has_git(&self, oid: &GitOid) -> bool {
-        is_valid_existing_file(&self.git_path(oid), MIN_GIT_OBJECT_LEN) || self.git_packs.contains(oid).unwrap_or(false)
+        is_valid_existing_file(&self.git_path(oid), MIN_GIT_OBJECT_LEN)
+            || self.git_packs_for(oid.algo()).contains(oid).unwrap_or(false)
     }
 
     // A write can skip its loose copy only if GC will give the pack a new grace period.
     fn freshen_packed_git(&self, oid: &GitOid) -> Result<bool> {
+        let algo = oid.algo();
+        let git_dir = self.git_objects_dir_for(algo);
         // A linked git directory would redirect the loose fallback too.
-        if !fs::symlink_metadata(self.git_objects_dir())?.is_dir() {
-            bail!("{} is a symlink or not a directory", self.git_objects_dir().display());
+        match fs::symlink_metadata(&git_dir) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => bail!("{} is a symlink or not a directory", git_dir.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
         }
-        if !fs::symlink_metadata(self.git_packs.dir()).is_ok_and(|m| m.is_dir()) {
+        let packs = self.git_packs_for(algo);
+        if !fs::symlink_metadata(packs.dir()).is_ok_and(|m| m.is_dir()) {
             return Ok(false);
         }
         let Ok(_pin) = self.import_pin() else { return Ok(false) };
-        let Ok(Some((pack, _))) = self.git_packs.lookup(oid) else { return Ok(false) };
+        let Ok(Some((pack, _))) = packs.lookup(oid) else { return Ok(false) };
         Ok(crate::git_pack::freshen_pack(pack.path()).is_ok())
     }
 
@@ -515,6 +551,7 @@ impl ObjectPool {
         }
         let _pin = self.import_pin()?;
         self.git_packs.reload_if_changed();
+        self.git_sha256_packs.reload_if_changed();
         Ok(oids.par_iter().copied().filter(self.needs_git_write()).collect())
     }
 
@@ -522,12 +559,19 @@ impl ObjectPool {
     /// Call while holding [`Self::import_pin`] and keep the pin until a ref reaches the objects.
     pub fn missing_git(&self, oids: &[GitOid]) -> Vec<GitOid> {
         self.git_packs.reload();
+        self.git_sha256_packs.reload();
         oids.par_iter().copied().filter(self.needs_git_write()).collect()
     }
 
     fn needs_git_write(&self) -> impl Fn(&GitOid) -> bool + Sync + '_ {
         // Share one freshening result per pack across workers, without allocating a path per object.
-        let packs: Vec<_> = self.git_packs.loaded_packs().into_iter().map(|p| (p, std::sync::OnceLock::new())).collect();
+        let packs: Vec<_> = self
+            .git_packs
+            .loaded_packs()
+            .into_iter()
+            .chain(self.git_sha256_packs.loaded_packs())
+            .map(|p| (p, std::sync::OnceLock::new()))
+            .collect();
         move |oid| {
             let packed = packs.iter().any(|(pack, fresh)| {
                 pack.find(oid).is_some() && *fresh.get_or_init(|| crate::git_pack::freshen_pack(pack.path()).is_ok())
@@ -549,7 +593,7 @@ impl ObjectPool {
     /// Whether any copy of `oid` exists, even a damaged loose file that `has_git` rejects. Fails
     /// when it is in no readable pack and a pack could not be opened.
     pub fn git_object_exists(&self, oid: &GitOid) -> Result<bool> {
-        Ok(self.git_path(oid).try_exists()? || self.git_packs.contains(oid)?)
+        Ok(self.git_path(oid).try_exists()? || self.git_packs_for(oid.algo()).contains(oid)?)
     }
 
     /// Copy `oids` from another repository's objects directory (and its alternates) into one new
@@ -574,12 +618,13 @@ impl ObjectPool {
     }
 
     fn finish_git_pack(&self, writer: GitPackWriter, count: usize) -> Result<bool> {
-        let written = matches!(writer.finish(self.git_packs.dir())?, PackWrite::Written(_));
+        let packs = self.git_packs_for(writer.algo());
+        let written = matches!(writer.finish(packs.dir())?, PackWrite::Written(_));
         if written {
             cost::inc(Cost::GitPacksWritten);
             cost::add(Cost::GitObjectsPacked, count as u64);
         }
-        self.git_packs.reload();
+        packs.reload();
         Ok(written)
     }
 
@@ -594,9 +639,13 @@ impl ObjectPool {
         if oids.is_empty() {
             return Ok(PackedImport::default());
         }
+        let algo = oids[0].algo();
+        if oids.iter().any(|o| o.algo() != algo) {
+            bail!("mixed Git hash algorithms in packed import batch");
+        }
         let limit = limit.min(MAX_PACKED_OBJECT);
-        let src = SourceGitObjects::open(objects_dir, limit)?;
-        let mut writer = GitPackWriter::create(&self.root.join("tmp"), u32::try_from(oids.len())?)?;
+        let src = SourceGitObjects::open_with(objects_dir, algo, limit)?;
+        let mut writer = GitPackWriter::create_with(&self.root.join("tmp"), algo, u32::try_from(oids.len())?)?;
         let mut out = PackedImport::default();
         enum Fetched {
             Packed(Vec<u8>, bool),
@@ -992,24 +1041,29 @@ impl ObjectPool {
         key.decrypt(layer_name, kind, &ct)
     }
 
-    /// Store a canonical Git object (`Layer("main")` ONLY) in `objects/git/<xx>/<sha1>`.
+    /// Store a canonical SHA-1 Git object (`Layer("main")` ONLY) in `objects/git/<xx>/<sha1>`.
     pub fn put_git_object(&self, kind: GitObjKind, body: &[u8]) -> Result<GitOid> {
+        self.put_git_object_with(GitHashAlgo::Sha1, kind, body)
+    }
+
+    /// Store a canonical Git object using `algo` in `objects/git` (SHA-1) or `objects/git-sha256` (SHA-256).
+    pub fn put_git_object_with(&self, algo: GitHashAlgo, kind: GitObjKind, body: &[u8]) -> Result<GitOid> {
         // Hash first: an object already stored needs no compression.
-        let oid = crate::git_codec::git_hash(kind, body);
+        let oid = git_hash_with(algo, kind, body);
         let path = self.git_path(&oid);
         if deduped(self.freshen_packed_git(&oid)? || touch_existing_file(&path, MIN_GIT_OBJECT_LEN)) {
             return Ok(oid);
         }
-        let (_, compressed) = encode_loose_git(kind, body)?;
+        let (_, compressed) = encode_loose_git_with(algo, kind, body)?;
         self.atomic_write(&path, &compressed, false, MIN_GIT_OBJECT_LEN)?;
         Ok(oid)
     }
 
-    /// Store raw compressed Git loose bytes received from a remote peer/Git bridge (verifying SHA-1).
+    /// Store raw compressed Git loose bytes received from a remote peer/Git bridge (verifying digest).
     pub fn put_git_raw(&self, expected_oid: &GitOid, compressed: &[u8]) -> Result<()> {
-        let (_kind, actual, _body) = decode_loose_git(compressed)?;
+        let (_kind, actual, _body) = decode_loose_git_with(expected_oid.algo(), compressed)?;
         if actual != *expected_oid {
-            bail!("git object SHA-1 mismatch: expected {expected_oid}, got {actual}");
+            bail!("git object {} mismatch: expected {expected_oid}, got {actual}", expected_oid.algo());
         }
         if deduped(self.freshen_packed_git(expected_oid)?) {
             return Ok(());
@@ -1026,35 +1080,38 @@ impl ObjectPool {
             return Ok(0);
         }
         to_store.par_iter().try_for_each(|(exp, k, b)| {
-            let act = crate::git_codec::git_hash(*k, b);
+            let act = git_hash_with(exp.algo(), *k, b);
             if act != *exp {
-                bail!("git object SHA-1 mismatch: expected {exp}, got {act}");
+                bail!("git object {} mismatch: expected {exp}, got {act}", exp.algo());
             }
             Ok(())
         })?;
         let (packable, mut loose): (Vec<_>, Vec<_>) = to_store.into_iter().partition(|(_, _, b)| b.len() <= MAX_PACKED_OBJECT);
-        if packable.len() < 100 {
-            loose.extend(packable);
-        } else {
-            let encoded: Vec<_> = packable
-                .par_iter()
-                .map(|(o, k, b)| {
-                    cost::add(Cost::ObjectBytesTranscoded, b.len() as u64);
-                    Ok((*o, encode_pack_entry(*k, b)?))
-                })
-                .collect::<Result<_>>()?;
-            let mut w = GitPackWriter::create(&self.root.join("tmp"), u32::try_from(encoded.len())?)?;
-            let mut bytes = 0u64;
-            for (o, e) in &encoded {
-                w.append(*o, e)?;
-                bytes += e.len() as u64;
-            }
-            if self.finish_git_pack(w, encoded.len())? {
-                cost::add(Cost::ObjectsWritten, encoded.len() as u64);
-                cost::add(Cost::ObjectBytesWritten, bytes);
+        for algo in [GitHashAlgo::Sha1, GitHashAlgo::Sha256] {
+            let subset: Vec<_> = packable.iter().copied().filter(|(o, _, _)| o.algo() == algo).collect();
+            if subset.len() < 100 {
+                loose.extend(subset);
+            } else {
+                let encoded: Vec<_> = subset
+                    .par_iter()
+                    .map(|(o, k, b)| {
+                        cost::add(Cost::ObjectBytesTranscoded, b.len() as u64);
+                        Ok((*o, encode_pack_entry(*k, b)?))
+                    })
+                    .collect::<Result<_>>()?;
+                let mut w = GitPackWriter::create_with(&self.root.join("tmp"), algo, u32::try_from(encoded.len())?)?;
+                let mut bytes = 0u64;
+                for (o, e) in &encoded {
+                    w.append(*o, e)?;
+                    bytes += e.len() as u64;
+                }
+                if self.finish_git_pack(w, encoded.len())? {
+                    cost::add(Cost::ObjectsWritten, encoded.len() as u64);
+                    cost::add(Cost::ObjectBytesWritten, bytes);
+                }
             }
         }
-        loose.par_iter().try_for_each(|(_, k, b)| self.put_git_object(*k, b).map(|_| ()))?;
+        loose.par_iter().try_for_each(|(o, k, b)| self.put_git_object_with(o.algo(), *k, b).map(|_| ()))?;
         Ok(missing.len())
     }
 
@@ -1067,7 +1124,7 @@ impl ObjectPool {
             return Ok(bytes);
         }
         let (kind, body) = self.get_git_object_inner(oid, false)?;
-        Ok(encode_loose_git(kind, &body)?.1)
+        Ok(encode_loose_git_with(oid.algo(), kind, &body)?.1)
     }
 
     pub fn get_git_commit(&self, oid: &GitOid) -> Result<crate::GitCommitData> {
@@ -1084,8 +1141,9 @@ impl ObjectPool {
 
     /// Return the uncompressed byte length of a Git object without inflating the full payload.
     pub fn git_object_size(&self, oid: &GitOid) -> Result<u64> {
+        let packs = self.git_packs_for(oid.algo());
         let mut pack_err = None;
-        match self.git_packs.size_if_loaded(oid) {
+        match packs.size_if_loaded(oid) {
             Ok(Some(sz)) => return Ok(sz),
             Ok(None) => {}
             Err(e) => pack_err = Some(e),
@@ -1116,7 +1174,7 @@ impl ObjectPool {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if pack_err.is_none()
-                    && let Ok(Some(sz)) = self.git_packs.size(oid)
+                    && let Ok(Some(sz)) = packs.size(oid)
                 {
                     return Ok(sz);
                 }
@@ -1159,8 +1217,9 @@ impl ObjectPool {
     }
 
     fn get_git_object_inner(&self, oid: &GitOid, pinned: bool) -> Result<(GitObjKind, Vec<u8>)> {
+        let packs = self.git_packs_for(oid.algo());
         let mut pack_err = None;
-        match self.git_packs.read_if_loaded(oid, pinned) {
+        match packs.read_if_loaded(oid, pinned) {
             Ok(Some(packed)) => {
                 cost::inc(Cost::ObjectReads);
                 return Ok(packed);
@@ -1184,7 +1243,7 @@ impl ObjectPool {
                 if let Some(err) = pack_err {
                     return Err(err);
                 }
-                if let Some(packed) = self.git_packs.read(oid)? {
+                if let Some(packed) = packs.read(oid)? {
                     cost::inc(Cost::ObjectReads);
                     return Ok(packed);
                 }
@@ -1200,7 +1259,7 @@ impl ObjectPool {
                 }
             }
         };
-        let (kind, actual, body) = decode_loose_git(&raw)?;
+        let (kind, actual, body) = decode_loose_git_with(oid.algo(), &raw)?;
         if actual != *oid {
             bail!("git object integrity failure for {oid}");
         }
@@ -1820,35 +1879,39 @@ impl ObjectPool {
                 }
             }
         }
-        if sweep_git
-            && let Some((sc, kp, _, dead_git)) = self.scan_bucket_dir(
-                "git",
-                true,
-                0,
-                threshold,
-                &|pfx, name| {
-                    if pfx.len() != 2 || name.len() != 38 {
-                        return None;
-                    }
-                    let mut hex_buf = [0u8; 40];
-                    hex_buf[..2].copy_from_slice(pfx.as_bytes());
-                    hex_buf[2..].copy_from_slice(name.as_bytes());
-                    std::str::from_utf8(&hex_buf).ok().and_then(|s| GitOid::from_hex(s).ok())
-                },
-                &|oid| live_git.contains(oid),
-            )
-        {
-            plan.scanned_objects += sc;
-            plan.kept_bytes += kp;
-            plan.dead_git = dead_git;
+        if sweep_git {
+            for (subdir, rest_len) in [("git", 38usize), ("git-sha256", 62usize)] {
+                if let Some((sc, kp, _, dead_git)) = self.scan_bucket_dir(
+                    subdir,
+                    true,
+                    0,
+                    threshold,
+                    &|pfx, name| {
+                        if pfx.len() != 2 || name.len() != rest_len {
+                            return None;
+                        }
+                        let mut hex_buf = [0u8; 64];
+                        let total = 2 + rest_len;
+                        hex_buf[..2].copy_from_slice(pfx.as_bytes());
+                        hex_buf[2..total].copy_from_slice(name.as_bytes());
+                        std::str::from_utf8(&hex_buf[..total]).ok().and_then(|s| GitOid::from_hex(s).ok())
+                    },
+                    &|oid| live_git.contains(oid),
+                ) {
+                    plan.scanned_objects += sc;
+                    plan.kept_bytes += kp;
+                    plan.dead_git.extend(dead_git);
+                }
+            }
         }
         Ok(plan)
     }
 
     /// Recheck both parent directories and the complete listing before unlinking anything.
-    fn git_pack_files(&self) -> Result<Vec<String>> {
-        let dir = self.git_packs.dir();
-        for path in [self.root.join("git"), dir.to_owned()] {
+    fn git_pack_files_for(&self, algo: GitHashAlgo) -> Result<Vec<String>> {
+        let dir = self.git_packs_for(algo).dir();
+        let hex_len = algo.hex_len();
+        for path in [self.git_objects_dir_for(algo), dir.to_owned()] {
             match fs::symlink_metadata(&path) {
                 Ok(m) if m.is_dir() => {}
                 Ok(_) => bail!("{} is a symlink or not a directory", path.display()),
@@ -1863,7 +1926,7 @@ impl ObjectPool {
                 bail!("{name} exists, and GC does not handle packs it may cover");
             }
             let hash = name.strip_prefix("pack-").and_then(|rest| rest.split_once('.')).map(|(hash, _)| hash);
-            if !hash.is_some_and(|h| h.len() == 40 && h.bytes().all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))) {
+            if !hash.is_some_and(|h| h.len() == hex_len && h.bytes().all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))) {
                 bail!("unknown file in the pack directory: {name}");
             }
             names.push(name);
@@ -1871,21 +1934,28 @@ impl ObjectPool {
         Ok(names)
     }
 
-    /// Plan removal of `git/pack/` packs (bulk Git imports). A pack is dead only when it is older
-    /// than `grace`, has both `.pack` and `.idx` and no files other than `.rev`, `.bitmap` and
-    /// `.mtimes`, its index opens and matches its pack, and not one object it lists is in
-    /// `live_git`. Anything else keeps the pack; packs kept for a reason other than age or live
-    /// objects are listed with that reason. A symlinked or unexpected layout keeps every pack.
+    /// Plan removal of `git/pack/` and `git-sha256/pack/` packs (bulk Git imports).
     fn plan_git_pack_gc(&self, live_git: &HashSet<GitOid>, grace: Duration) -> GitPackGcPlan {
         let mut plan = GitPackGcPlan::default();
+        for algo in [GitHashAlgo::Sha1, GitHashAlgo::Sha256] {
+            self.plan_git_pack_gc_for(algo, live_git, grace, &mut plan);
+        }
+        plan
+    }
+
+    fn plan_git_pack_gc_for(&self, algo: GitHashAlgo, live_git: &HashSet<GitOid>, grace: Duration, plan: &mut GitPackGcPlan) {
         let keep =
             |plan: &mut GitPackGcPlan, name: &str, reason: String| plan.kept.push(KeptGitPack { name: name.to_owned(), reason });
-        let dir = self.git_packs.dir();
-        let names = match self.git_pack_files() {
+        let dir = self.git_packs_for(algo).dir();
+        let label = match algo {
+            GitHashAlgo::Sha1 => "git/pack",
+            GitHashAlgo::Sha256 => "git-sha256/pack",
+        };
+        let names = match self.git_pack_files_for(algo) {
             Ok(names) => names,
             Err(e) => {
-                keep(&mut plan, "git/pack", format!("{e:#}"));
-                return plan;
+                keep(plan, label, format!("{e:#}"));
+                return;
             }
         };
         let mut groups: BTreeMap<String, PackGroup> = BTreeMap::new();
@@ -1932,7 +2002,8 @@ impl ObjectPool {
                     files.iter().find(|f| f.0 == ext).map(|f| &f.1).ok_or_else(missing)
                 };
                 let (idx_path, _) = (file("idx")?, file("pack")?);
-                let pack = crate::git_pack::GitPack::open(idx_path).map_err(|e| Some(format!("{e:#}")))?;
+                let pack =
+                    crate::git_pack::GitPack::open_with(idx_path, algo, MAX_PACKED_OBJECT).map_err(|e| Some(format!("{e:#}")))?;
                 plan.scanned_objects += pack.len() as u64;
                 if pack.oids().any(|oid| live_git.contains(&oid)) { Err(None) } else { Ok(pack.len() as u64) }
             })();
@@ -1953,12 +2024,11 @@ impl ObjectPool {
                 Err(reason) => {
                     plan.kept_bytes += bytes;
                     if let Some(reason) = reason {
-                        keep(&mut plan, &name, reason);
+                        keep(plan, &name, reason);
                     }
                 }
             }
         }
-        plan
     }
 
     /// Remove packs that [`Self::plan_git_pack_gc`] found dead, under the exclusive snapshot
@@ -1972,16 +2042,17 @@ impl ObjectPool {
             rep.kept_bytes += pack.files[from..].iter().map(|f| f.1).sum::<u64>();
             rep.git_packs_kept.push(KeptGitPack { name: pack.name.clone(), reason });
         };
-        let listed = match self.git_pack_files() {
-            Ok(names) => names,
-            Err(e) => {
-                for pack in &dead {
-                    kept(rep, pack, 0, format!("{e:#}"));
-                }
-                return;
-            }
-        };
+        let listed_sha1 = self.git_pack_files_for(GitHashAlgo::Sha1);
+        let listed_sha256 = self.git_pack_files_for(GitHashAlgo::Sha256);
         for pack in dead {
+            let is_sha256 = pack.name.len() == "pack-".len() + 64;
+            let listed = match if is_sha256 { &listed_sha256 } else { &listed_sha1 } {
+                Ok(names) => names,
+                Err(e) => {
+                    kept(rep, &pack, 0, format!("{e:#}"));
+                    continue;
+                }
+            };
             let prefix = format!("{}.", pack.name);
             let unchanged = listed.iter().filter(|n| n.starts_with(&prefix)).count() == pack.files.len()
                 && pack.files.iter().all(|(p, len, t)| {
@@ -2008,6 +2079,7 @@ impl ObjectPool {
             }
         }
         self.git_packs.reload();
+        self.git_sha256_packs.reload();
     }
 
     /// Hold the exclusive barrier from the first root through Git-pack deletion and cutoff capture.
@@ -2560,7 +2632,9 @@ mod git_pack_gc_tests {
 
     #[test]
     fn put_git_raw_refreshes_old_pack() {
-        check_pack_reuse(|pool, oid, kind, body| pool.put_git_raw(&oid, &encode_loose_git(kind, body).unwrap().1).unwrap());
+        check_pack_reuse(|pool, oid, kind, body| {
+            pool.put_git_raw(&oid, &crate::encode_loose_git(kind, body).unwrap().1).unwrap()
+        });
     }
 
     #[cfg(unix)]

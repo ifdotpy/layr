@@ -336,6 +336,21 @@ pub struct Repo {
     pub pool: ObjectPool,
     pub db: ProjectDb,
     pub global_cfg: GlobalConfig,
+    git_hash_algo: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+fn encode_git_algo(algo: layr_objects::GitHashAlgo) -> u8 {
+    match algo {
+        layr_objects::GitHashAlgo::Sha1 => 0,
+        layr_objects::GitHashAlgo::Sha256 => 1,
+    }
+}
+
+fn decode_git_algo(v: u8) -> layr_objects::GitHashAlgo {
+    match v {
+        1 => layr_objects::GitHashAlgo::Sha256,
+        _ => layr_objects::GitHashAlgo::Sha1,
+    }
 }
 
 // Test hook: runs inside `collect_referenced_cache_scopes` after the workspaces are listed and
@@ -442,7 +457,17 @@ impl Repo {
                 params![global_cfg.peer.id, global_cfg.peer.name, global_cfg.peer.sign_public_b64, global_cfg.peer.box_public_b64, serde_json::to_string(&["read", "write", "admin", "run"])?, now])?;
             Ok(())
         })?;
-        let repo = Self { home, project: project.to_string(), project_dir, pool, db, global_cfg };
+        let repo = Self {
+            home,
+            project: project.to_string(),
+            project_dir,
+            pool,
+            db,
+            global_cfg,
+            git_hash_algo: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(encode_git_algo(
+                layr_objects::GitHashAlgo::Sha1,
+            ))),
+        };
         repo.init_common_git()?;
         repo.ensure_main_line()?;
         Ok(repo)
@@ -521,9 +546,30 @@ impl Repo {
         let pool = ObjectPool::open(home.join("objects"))?;
         let db = ProjectDb::open_existing(&db_path)?;
         Self::ensure_project_not_cloning(&project_dir, &project)?;
-        let repo = Self { home: home.to_path_buf(), project, project_dir, pool, db, global_cfg };
-        repo.require_common_git()?;
+        Self::require_common_git_dir(&project_dir, &project)?;
+        let algo = git::detect_git_hash_algo_from_config(&project_dir.join("common.git"))?;
+        let repo = Self {
+            home: home.to_path_buf(),
+            project,
+            project_dir,
+            pool,
+            db,
+            global_cfg,
+            git_hash_algo: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(encode_git_algo(algo))),
+        };
         Ok(repo)
+    }
+
+    pub fn git_hash_algo(&self) -> layr_objects::GitHashAlgo {
+        decode_git_algo(self.git_hash_algo.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    pub(crate) fn set_cached_git_hash_algo(&self, algo: layr_objects::GitHashAlgo) {
+        self.git_hash_algo.store(encode_git_algo(algo), std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn git_objects_dir(&self) -> PathBuf {
+        self.pool.git_objects_dir_for(self.git_hash_algo())
     }
 
     pub fn list_projects(home: impl AsRef<Path>) -> Result<Vec<String>> {
@@ -927,7 +973,7 @@ impl Repo {
     pub fn write_git_tree_from_flat(&self, files: &BTreeMap<String, FlatFile>) -> Result<GitOid> {
         let mut entries = BTreeMap::new();
         for (path, file) in files {
-            let oid = self.pool.put_git_object(GitObjKind::Blob, &file.bytes)?;
+            let oid = self.pool.put_git_object_with(self.git_hash_algo(), GitObjKind::Blob, &file.bytes)?;
             let mode = if file.symlink { 0o120000 } else { file.mode & 0o777 };
             entries.insert(path.clone(), GitTreeLeaf::from_git_mode(mode, oid));
         }
@@ -1069,7 +1115,10 @@ impl Repo {
 
     pub fn get_commit(&self, oid: &str) -> Result<Option<CommitRecord>> {
         // A Git OID always identifies a plaintext commit. Only private commits need keys.
-        let (git_layers, keys) = if oid.len() == 40 { Default::default() } else { self.commit_decode_ctx() };
+        let is_git_fast = oid.len() == 40
+            || (self.git_hash_algo() == layr_objects::GitHashAlgo::Sha256
+                && GitOid::from_hex(oid).is_ok_and(|g| self.pool.has_git(&g)));
+        let (git_layers, keys) = if is_git_fast { Default::default() } else { self.commit_decode_ctx() };
         self.db.query_opt(&format!("SELECT {} FROM commits WHERE oid = ?1", Self::COMMIT_COLS), params![oid], |r| {
             Self::commit_from_row(r, &git_layers, &keys)
         })
@@ -1091,10 +1140,23 @@ impl Repo {
     }
 
     fn insert_commit_row(&self, rec: &CommitRecord, msg_blob: &[u8], raw_git: Option<&[u8]>) -> Result<()> {
-        self.db.write(|tx| Self::insert_commit_row_tx(tx, rec, msg_blob, raw_git))
+        self.db.write(|tx| self.insert_commit_row_tx(tx, rec, msg_blob, raw_git))
     }
 
-    fn insert_commit_row_tx(tx: &Transaction<'_>, rec: &CommitRecord, msg_blob: &[u8], raw_git: Option<&[u8]>) -> Result<()> {
+    fn insert_commit_row_tx(
+        &self,
+        tx: &Transaction<'_>,
+        rec: &CommitRecord,
+        msg_blob: &[u8],
+        raw_git: Option<&[u8]>,
+    ) -> Result<()> {
+        if raw_git.is_some() || Self::is_git_layer_tx(tx, &rec.layer)? {
+            let oid = GitOid::from_hex(&rec.oid)?;
+            self.ensure_git_hash_algo_tx(tx, oid.algo(), false)?;
+        }
+        if let Some(base) = rec.on_base {
+            self.ensure_git_hash_algo_tx(tx, base.algo(), false)?;
+        }
         let parents_json = serde_json::to_string(&rec.parents)?;
         let on_base = rec.on_base.map(|g| g.to_hex());
         tx.execute(
@@ -1149,6 +1211,16 @@ impl Repo {
         timestamp: Option<i64>,
         has_conflicts: bool,
     ) -> Result<(CommitRecord, Vec<u8>)> {
+        let expected_algo = self.git_hash_algo();
+        if tree_oid.algo() != expected_algo
+            || parents.iter().any(|p| p.algo() != expected_algo)
+            || on_base.is_some_and(|b| b.algo() != expected_algo)
+        {
+            bail!(
+                "refusing Git commit on layer '{layer_name}' with mixed hash algorithm (project '{}' uses Git {expected_algo})",
+                self.project
+            );
+        }
         let (ts, cid) = (timestamp.unwrap_or_else(now_unix), change_id.unwrap_or_else(new_change_id));
         let effective_on_base = if layer_name == "main" { None } else { on_base };
         let git_message = match effective_on_base {
@@ -1167,7 +1239,7 @@ impl Repo {
             message: git_message.clone(),
             change_id: Some(cid.clone()),
         });
-        let oid = self.pool.put_git_object(GitObjKind::Commit, &raw_git)?;
+        let oid = self.pool.put_git_object_with(tree_oid.algo(), GitObjKind::Commit, &raw_git)?;
         let rec = CommitRecord {
             oid: oid.to_hex(),
             layer: layer_name.to_string(),
@@ -1228,6 +1300,16 @@ impl Repo {
     ) -> Result<CommitRecord> {
         if layer_name == "main" {
             bail!("use create_main_commit for public layer 'main'");
+        }
+        let expected_algo = self.git_hash_algo();
+        if let Some(base) = on_base
+            && base.algo() != expected_algo
+        {
+            bail!(
+                "refusing private commit with {} on_base {base}: project '{}' uses Git {expected_algo}",
+                base.algo(),
+                self.project
+            );
         }
         let keys = self.layer_keys()?;
         let key = keys.get(layer_name).ok_or_else(|| anyhow!("local peer does not hold key for private layer '{layer_name}'"))?;
@@ -1313,6 +1395,9 @@ impl Repo {
     fn set_ref_db(&self, layer: &str, name: &str, target_oid: &str, immutable: bool) -> Result<()> {
         let now = now_unix();
         self.write_op("ref_set", &format!("set {layer}:{name} -> {}", short_oid(target_oid)), |tx| {
+            if Self::is_git_layer_tx(tx, layer)? {
+                self.ensure_git_hash_algo_tx(tx, GitOid::from_hex(target_oid)?.algo(), false)?;
+            }
             Self::mutable_ref_target(tx, layer, name)?;
             Self::upsert_ref_tx(tx, layer, name, target_oid, immutable, now)
         })?;
@@ -2899,7 +2984,11 @@ impl Repo {
             } else {
                 let (leaf, bytes) = &scan.git[layer][path];
                 if !leaf.is_gitlink() {
-                    self.pool.put_git_object(GitObjKind::Blob, &leaf.disk_bytes(root, path, bytes)?)?;
+                    self.pool.put_git_object_with(
+                        self.git_hash_algo(),
+                        GitObjKind::Blob,
+                        &leaf.disk_bytes(root, path, bytes)?,
+                    )?;
                 }
                 delta.push((path.as_str(), Some(leaf)));
             }
@@ -3383,7 +3472,7 @@ impl Repo {
         self.write_op("commit", &format!("commit on {line_name}: {summary_msg}"), |tx| {
             for (index, raw, conflicts) in git_rows {
                 let rec = &created[index];
-                Self::insert_commit_row_tx(tx, rec, rec.message.as_bytes(), Some(&raw))?;
+                self.insert_commit_row_tx(tx, rec, rec.message.as_bytes(), Some(&raw))?;
                 Self::set_commit_conflict_paths_tx(tx, &rec.oid, &conflicts)?;
             }
             let changed = tx.execute(
@@ -5718,6 +5807,7 @@ impl Repo {
         };
         let fetch = || {
             let (tip, import) = git_fetch_public_with_have(&self.pool, remote_url, &remote_ref, &known_tips)?;
+            self.configure_git_hash_algo(tip.algo())?;
             let indexed = self.index_git_history_scanned(layer_name, &[tip], true, &import.clean_blobs)?;
             Ok((tip, (tip, import.imported.len(), indexed), import.pin))
         };
@@ -5737,6 +5827,7 @@ impl Repo {
 
     fn record_git_ref(&self, layer: &str, name: &str, oid: &str, ff_only: bool) -> Result<()> {
         self.db.write(|tx| {
+            self.ensure_git_hash_algo_tx(tx, GitOid::from_hex(oid)?.algo(), false)?;
             let current = Self::mutable_ref_target(tx, layer, name)?;
             if let Some(ref old) = current
                 && (old == oid || (ff_only && !Self::is_ancestor_conn(tx, old, oid)?))
@@ -5839,6 +5930,7 @@ impl Repo {
 
     fn import_git_dir_into_main(&self, git_dir: &Path, ref_name: &str, reserved: bool) -> Result<GitOid> {
         let tip = GitOid::from_hex(&Self::run_git_stdout("--git-dir", git_dir, &["rev-parse", ref_name])?)?;
+        self.configure_git_hash_algo(tip.algo())?;
         let import = import_git_dir_objects(git_dir, &self.pool, &tip)?;
         self.index_git_history_scanned("main", &[tip], true, &import.clean_blobs)?;
         self.set_ref_db("main", MAIN_REF, &tip.to_hex(), false)?;
@@ -5980,6 +6072,7 @@ impl Repo {
         }
         let resolved_git_dir = PathBuf::from(Self::run_git_stdout("-C", git_dir, &["rev-parse", "--absolute-git-dir"])?.trim());
         let tip = GitOid::from_hex(&Self::run_git_stdout("--git-dir", &resolved_git_dir, &["rev-parse", "--verify", "HEAD"])?)?;
+        self.configure_git_hash_algo(tip.algo())?;
         let resolved_remote = match remote_url {
             Some(url) if !url.trim().is_empty() => Some(url),
             _ => Self::run_git_stdout("-C", git_dir, &["remote", "get-url", "origin"])
@@ -6043,10 +6136,16 @@ impl Repo {
         follow_parents: bool,
         clean_blobs: &HashSet<GitOid>,
     ) -> Result<usize> {
+        let expected_algo = self.git_hash_algo();
         let mut conn = self.db.connect()?;
         let read = conn.transaction()?;
         let mut lookup = read.prepare("SELECT parents_json, tree_id, conflict_paths_json FROM commits WHERE oid = ?1")?;
         let requested: HashSet<_> = roots.iter().copied().collect();
+        for &r in roots {
+            if r.algo() != expected_algo {
+                bail!("refusing Git commit {r} ({}): project '{}' uses Git {expected_algo}", r.algo(), self.project);
+            }
+        }
         let mut seen = HashSet::new();
         let mut known = HashMap::<GitOid, (GitOid, Vec<String>)>::new();
         let mut rows = Vec::new();
@@ -6058,6 +6157,9 @@ impl Repo {
             let Some((gc, raw)) = decoded else {
                 if !seen.insert(oid) {
                     continue;
+                }
+                if oid.algo() != expected_algo {
+                    bail!("refusing Git commit {oid} ({}): project '{}' uses Git {expected_algo}", oid.algo(), self.project);
                 }
                 if follow_parents || !requested.contains(&oid) {
                     let row = lookup
@@ -6084,6 +6186,12 @@ impl Repo {
                     Err(e) => return Err(e),
                 };
                 let gc = decode_git_commit(&raw).with_context(|| format!("decode Git commit {oid}"))?;
+                if gc.tree.algo() != expected_algo || gc.parents.iter().any(|p| p.algo() != expected_algo) {
+                    bail!(
+                        "refusing Git commit {oid} with mixed hash algorithm tree/parents (project '{}' uses Git {expected_algo})",
+                        self.project
+                    );
+                }
                 let parents = gc.parents.clone();
                 stack.push((oid, Some((gc, raw))));
                 stack.extend(parents.into_iter().map(|p| (p, None)));
@@ -6152,6 +6260,7 @@ impl Repo {
             return Ok(0);
         }
         self.db.write(|tx| {
+            self.ensure_git_hash_algo_tx(tx, expected_algo, false)?;
             let mut stmt = tx.prepare(
                 "INSERT INTO commits(oid, layer, change_id, parents_json, tree_id, on_base, author, message_blob, has_conflicts, conflict_paths_json, timestamp, raw_git)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
@@ -6241,7 +6350,7 @@ fn git_history_repairs_legacy_index_and_preserves_original_oid() -> Result<()> {
 
     // A name outside UTF-8 in a deleted file must not block importing the current tree.
     let mut raw_tree = b"100644 weird\xff\0".to_vec();
-    raw_tree.extend_from_slice(&repo.pool.put_git_object(GitObjKind::Blob, b"old")?.0);
+    raw_tree.extend_from_slice(repo.pool.put_git_object(GitObjKind::Blob, b"old")?.as_bytes());
     let historical = repo.pool.put_git_object(GitObjKind::Tree, &raw_tree)?;
     let id = repo.pool.put_git_object(
         GitObjKind::Commit,

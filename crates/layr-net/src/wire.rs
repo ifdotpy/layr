@@ -16,6 +16,7 @@ pub const HEADER_PROTO: &str = "x-layr-proto";
 pub const PROTO_VERSION: &str = "2.2";
 pub const BATCH_MAGIC: &[u8; 4] = b"LBP1";
 pub const IDS_MAGIC: &[u8; 4] = b"LID1";
+pub const IDS_MAGIC_V2: &[u8; 4] = b"LID2";
 pub const BATCH_MEDIA_TYPE: &str = "application/vnd.layr.batch-v2";
 pub const IDS_MEDIA_TYPE: &str = "application/vnd.layr.ids-v2";
 pub const BATCH_KIND_BLOB: u8 = 1;
@@ -88,35 +89,56 @@ pub fn validate_raw_blob_frame(frame: &[u8]) -> Result<()> {
 }
 
 pub fn encode_lid1(blobs: &[ObjectId], git: &[GitOid]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12 + blobs.len() * 32 + git.len() * 20);
-    out.extend_from_slice(IDS_MAGIC);
+    let v2 = git.iter().any(|o| o.byte_len() != 20);
+    let git_len: usize = if v2 { git.iter().map(|o| 1 + o.byte_len()).sum() } else { git.len() * 20 };
+    let mut out = Vec::with_capacity(12 + blobs.len() * 32 + git_len);
+    out.extend_from_slice(if v2 { IDS_MAGIC_V2 } else { IDS_MAGIC });
     out.extend_from_slice(&(blobs.len() as u32).to_be_bytes());
     out.extend_from_slice(&(git.len() as u32).to_be_bytes());
     for id in blobs {
         out.extend_from_slice(&id.0);
     }
     for o in git {
-        out.extend_from_slice(&o.0);
+        if v2 {
+            out.push(o.byte_len() as u8);
+        }
+        out.extend_from_slice(o.as_bytes());
     }
     out
 }
 
 pub fn decode_lid1(bytes: &[u8], max_ids: usize) -> Result<(Vec<ObjectId>, Vec<GitOid>)> {
-    if bytes.get(..4) != Some(IDS_MAGIC) {
-        bail!("invalid LID1 magic");
-    }
+    let v2 = match bytes.get(..4) {
+        Some(m) if m == IDS_MAGIC => false,
+        Some(m) if m == IDS_MAGIC_V2 => true,
+        _ => bail!("invalid LID1 magic"),
+    };
     let (n_blobs, n_git) = (u32_be(bytes, 4)?, u32_be(bytes, 8)?);
     if n_blobs.saturating_add(n_git) > max_ids {
         bail!("LID1 exceeds {max_ids} ids");
     }
     let end = 12 + n_blobs * 32;
-    if bytes.len() != end + n_git * 20 {
+    if bytes.len() < end {
         bail!("LID1 length mismatch");
     }
-    Ok((
-        bytes[12..end].as_chunks::<32>().0.iter().copied().map(ObjectId).collect(),
-        bytes[end..].as_chunks::<20>().0.iter().copied().map(GitOid).collect(),
-    ))
+    let blobs = bytes[12..end].as_chunks::<32>().0.iter().copied().map(ObjectId).collect();
+    if !v2 {
+        if bytes.len() != end + n_git * 20 {
+            bail!("LID1 length mismatch");
+        }
+        return Ok((blobs, bytes[end..].as_chunks::<20>().0.iter().copied().map(GitOid::Sha1).collect()));
+    }
+    let (mut pos, mut git) = (end, Vec::with_capacity(n_git));
+    for _ in 0..n_git {
+        let len = *bytes.get(pos).context("truncated LID2")? as usize;
+        let slice = bytes.get(pos + 1..pos + 1 + len).context("truncated LID2")?;
+        pos += 1 + len;
+        git.push(GitOid::from_slice(slice)?);
+    }
+    if pos != bytes.len() {
+        bail!("LID2 trailing bytes");
+    }
+    Ok((blobs, git))
 }
 
 pub fn parse_ids_request(headers: &HeaderMap, body: &[u8], max_ids: usize) -> Result<(bool, Vec<ObjectId>, Vec<GitOid>)> {
@@ -265,4 +287,40 @@ pub fn parse_action_bundle(oid: &ObjectId, raw: &[u8], assemble: bool) -> Result
 
 pub fn decode_action_bundle(oid: &ObjectId, raw: &[u8]) -> Result<Vec<u8>> {
     Ok(parse_action_bundle(oid, raw, true)?.1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lid2_roundtrip_and_bounds_checks() {
+        let b1 = ObjectId::hash_bytes(b"blob-1");
+        let g1 = GitOid::Sha1([0x11; 20]);
+        let g256 = GitOid::Sha256([0x22; 32]);
+
+        // Pure SHA-1 stays on LID1.
+        let enc1 = encode_lid1(&[b1], &[g1]);
+        assert_eq!(&enc1[..4], IDS_MAGIC);
+        assert_eq!(decode_lid1(&enc1, 16).unwrap(), (vec![b1], vec![g1]));
+
+        // Any SHA-256 OID upgrades to LID2 and round-trips mixed/SHA-256 lists.
+        let enc2 = encode_lid1(&[b1], &[g256, g1]);
+        assert_eq!(&enc2[..4], IDS_MAGIC_V2);
+        assert_eq!(decode_lid1(&enc2, 16).unwrap(), (vec![b1], vec![g256, g1]));
+
+        // Bounds: max_ids, truncated payload, trailing byte, invalid OID byte length.
+        assert!(decode_lid1(&enc2, 2).is_err(), "must enforce max_ids");
+        assert!(decode_lid1(&enc2[..enc2.len() - 1], 16).is_err(), "must reject truncated LID2");
+        let mut trailing = enc2.clone();
+        trailing.push(0);
+        assert!(decode_lid1(&trailing, 16).is_err(), "must reject trailing bytes");
+        let mut bad_len = Vec::new();
+        bad_len.extend_from_slice(IDS_MAGIC_V2);
+        bad_len.extend_from_slice(&0u32.to_be_bytes());
+        bad_len.extend_from_slice(&1u32.to_be_bytes());
+        bad_len.push(19); // invalid Git OID length (neither 20 nor 32)
+        bad_len.extend_from_slice(&[0xaa; 19]);
+        assert!(decode_lid1(&bad_len, 16).is_err(), "must reject invalid OID byte length");
+    }
 }

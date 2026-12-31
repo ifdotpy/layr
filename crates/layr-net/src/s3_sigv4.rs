@@ -336,6 +336,9 @@ pub(crate) fn merge_meta_snapshots_checked(
             base.layers.push(inc.clone());
         }
     }
+    if base.git_hash_algo.is_none() {
+        base.git_hash_algo = incoming.git_hash_algo.clone();
+    }
     let mut commit_oids: HashSet<String> = base.commits.iter().map(|c| c.oid.clone()).collect();
     for c in &incoming.commits {
         if commit_oids.insert(c.oid.clone()) {

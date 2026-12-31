@@ -4,7 +4,7 @@
 use crate::adapters::{
     CACHE_META_FILE, CacheOriginMeta, MtimeUnavailable, ORIGIN_VERSION, RelocateContext, RelocateReport, Stamp, adapter_for_name,
     adapter_known_non_mtime, clamp_baseline_mtime, dir_disk_usage, legacy_rows_enabled,
-    node::{InstallChecks, StagedInstall, installed, installed_at, legacy_lockfile_sidecar},
+    node::{InstallChecks, StagedInstall, installed, installed_at, installed_at_with, legacy_lockfile_sidecar},
     raw_toolchain, registry, stamp_to_system_time,
 };
 use crate::inputs::{capture_obligations, lower_to, stamp_of};
@@ -12,7 +12,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use layr_core::{CacheDecl, LineRecord, Repo, RepoConfig, WORK_SLOTS_DIR, db::WarmCacheAttach, normalize_repo_path, now_unix};
 use layr_objects::fsutil::{self, FileStatKey};
 use layr_objects::reflink::{make_tree_removable, reflink_file_exact, reflink_workspace};
-use layr_objects::{EntryKind, GitObjKind, GitOid, ObjectId, Tree, TreeEntry, git_hash, reflink_dir};
+use layr_objects::{EntryKind, GitHashAlgo, GitObjKind, GitOid, ObjectId, Tree, TreeEntry, git_hash_with, reflink_dir};
 use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -2218,8 +2218,9 @@ fn check_row(
         }
         if evidence == Evidence::Install {
             let saved = meta.as_ref().and_then(|m| m.lockfile_hash.clone()).or_else(|| legacy_lockfile_sidecar(dir));
+            let algo = GitOid::from_hex(commit).map(|o| o.algo()).unwrap_or(GitHashAlgo::Sha1);
             let StagedInstall { inputs: staged, self_verified } =
-                installed_at(&decl.adapter.to_ascii_lowercase(), workspace_root, rel, dir)
+                installed_at_with(&decl.adapter.to_ascii_lowercase(), workspace_root, rel, dir, algo)
                     .ok_or_else(|| anyhow!("row_mismatch: legacy install does not match workspace lockfile"))?;
             if upgrade_v223_node {
                 let m = meta.as_ref().unwrap();
@@ -3701,7 +3702,7 @@ fn classify_sources(
         let before = f.metadata().ok().filter(fs::Metadata::is_file)?;
         let mut bytes = Vec::new();
         io::Read::read_to_end(&mut f, &mut bytes).ok()?;
-        if git_hash(GitObjKind::Blob, &bytes) != oid {
+        if git_hash_with(oid.algo(), GitObjKind::Blob, &bytes) != oid {
             return None;
         }
         let after = f.metadata().ok()?;

@@ -35,15 +35,15 @@ const FILE_TOKEN_BUDGETS: &[(&str, usize)] = &[
     ("crates/layr-net/src/http_client.rs", 4_050),
     ("crates/layr-net/src/protocol.rs", 22_000),
     ("crates/layr-net/src/remote.rs", 15_200),
-    ("crates/layr-net/src/wire.rs", 3_000),
+    ("crates/layr-net/src/wire.rs", 3_200),
     ("crates/layr-net/src/negotiate.rs", 3_650),
-    ("crates/layr-net/src/transfer.rs", 10_800),
+    ("crates/layr-net/src/transfer.rs", 10_850),
     ("crates/layr-net/src/fetch_warm.rs", 1_700),
     ("crates/layr-objects/src/cdc.rs", 500),
     ("crates/layr-node/src/erofs.rs", 7_700),
 ];
 
-const TOTAL_PROD_TOKEN_BUDGET: usize = 718_000;
+const TOTAL_PROD_TOKEN_BUDGET: usize = 723_000;
 
 fn unraw(ident: &syn::Ident) -> String {
     let s = ident.to_string();
