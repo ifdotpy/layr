@@ -234,6 +234,8 @@ pub struct ForkOptions {
     pub mode: Option<String>,
     #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub skip_git_mtime_sync: bool,
+    #[arg(long, default_value_t = 0, hide_short_help = true, help_heading = "Advanced")]
+    pub peer_wait_secs: u64,
     #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub mount_crash: bool,
 }
@@ -253,7 +255,8 @@ impl ForkOptions {
         let node = node_src
             || any_some(&[&self.remote, &self.cache_name, &self.target_path, &self.mode])
             || self.socket.is_some()
-            || self.skip_git_mtime_sync;
+            || self.skip_git_mtime_sync
+            || self.peer_wait_secs > 0;
         if self.list && (local || node || self.from_line.is_some() || self.pod_id.is_some()) {
             bail!("--list cannot be combined with other fork options");
         }
@@ -348,6 +351,7 @@ pub fn cmd_fork(ctx: &CliCtx, mut opts: ForkOptions) -> Result<()> {
                 extra_lower: opts.extra_lower,
                 mode: opts.mode.unwrap_or_else(|| "erofs-overlay".into()),
                 skip_git_mtime_sync: opts.skip_git_mtime_sync,
+                peer_wait_secs: opts.peer_wait_secs,
             },
         );
     }

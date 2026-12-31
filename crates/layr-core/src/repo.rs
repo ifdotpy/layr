@@ -5802,7 +5802,17 @@ impl Repo {
             Vec::new()
         } else {
             let mut refs = self.list_refs(Some(layer_name), None).unwrap_or_default();
-            refs.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+            let tracking = remote_name.map(|r| format!("refs/remotes/{r}/{short_branch}"));
+            refs.sort_by_key(|a| {
+                let prio = if tracking.as_deref() == Some(a.name.as_str()) {
+                    0u8
+                } else if a.name == remote_ref || a.name == MAIN_REF {
+                    1
+                } else {
+                    2
+                };
+                (prio, std::cmp::Reverse(a.updated_at))
+            });
             refs.into_iter().filter_map(|r| GitOid::from_hex(&r.target_oid).ok()).take(64).collect()
         };
         let fetch = || {

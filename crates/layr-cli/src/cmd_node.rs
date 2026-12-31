@@ -1,7 +1,7 @@
 //! CLI handlers for `layr node ...` (Phase 1 EKS NodeDaemon CoW mounts, 32-byte job handoff,
 //! `PGDATA` block-CoW forks) and `layr cache save --erofs` / `save-ext4`.
 
-use crate::cmd_cache_vol::{attach_symlink, check_by_name_mount, git_ancestors, sync_mounted_cache_mtimes};
+use crate::cmd_cache_vol::{attach_symlink, check_by_name_mount, git_ancestors, sync_mounted_cache_mtimes, wait_peer_healthy};
 use crate::cmd_surface::{ImageSpecArgs, NodeServeArgs};
 use crate::context::{CliCtx, mib};
 use anyhow::Result;
@@ -35,6 +35,7 @@ pub struct NodeMountArgs {
     pub extra_lower: Vec<String>,
     pub mode: String,
     pub skip_git_mtime_sync: bool,
+    pub peer_wait_secs: u64,
 }
 
 pub fn cmd_node_serve(ctx: &CliCtx, args: NodeServeArgs) -> Result<()> {
@@ -55,7 +56,13 @@ pub fn cmd_node_mount(ctx: &CliCtx, args: NodeMountArgs) -> Result<()> {
         extra_lower,
         mode,
         skip_git_mtime_sync,
+        peer_wait_secs,
     } = args;
+    if let Some(ref peer_url) = remote
+        && peer_wait_secs > 0
+    {
+        let _ = wait_peer_healthy(&ctx.home, peer_url, peer_wait_secs);
+    }
     let project = ctx.project_for_workspace(workspace.as_deref())?;
     let canon_ws = workspace.as_ref().filter(|w| w.is_dir()).map(std::fs::canonicalize).transpose()?;
     let (ancestors, head_oid) = canon_ws.as_deref().map(git_ancestors).unwrap_or_default();

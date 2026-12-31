@@ -1182,4 +1182,112 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn chunked_device_retries_transient_peer_errors_without_eio() {
+        use http_body_util::{BodyExt, Full};
+        use hyper::body::Bytes;
+        use hyper::{Response, StatusCode};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tmp_dir("peer-retry-no-eio");
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let src_pool = ObjectPool::open(dir.join("src-pool")).unwrap();
+        let src_dir = dir.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let payload = vec![0x5Au8; 16 * 1024];
+        fs::write(src_dir.join("hello.bin"), &payload).unwrap();
+        let rep = build_erofs_tree_to_pool(&src_dir, 1_796_500_000, 1000, 1000, 64 * 1024, None, &src_pool).unwrap();
+        let cm = src_pool.get_chunk_manifest(&rep.image_oid).unwrap();
+        let mut frames_map = std::collections::HashMap::new();
+        for oid in &cm.chunks {
+            frames_map.insert(oid.to_hex(), src_pool.get_blob_raw_frame(oid).unwrap());
+        }
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = attempts.clone();
+        let frames_srv = Arc::new(frames_map);
+
+        let (addr, server) = rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else { break };
+                    let attempts = attempts_srv.clone();
+                    let frames = frames_srv.clone();
+                    tokio::spawn(async move {
+                        let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                            let attempts = attempts.clone();
+                            let frames = frames.clone();
+                            async move {
+                                let path = req.uri().path().to_string();
+                                let _ = req.into_body().collect().await;
+                                let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                                if n <= 2 {
+                                    return Ok::<_, hyper::Error>(
+                                        Response::builder()
+                                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                                            .body(Full::new(Bytes::from_static(b"peer restarting")))
+                                            .unwrap(),
+                                    );
+                                }
+                                if let Some(hex) = path.strip_prefix("/v2/objects/blob/")
+                                    && let Some(raw) = frames.get(hex)
+                                {
+                                    return Ok(Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::copy_from_slice(raw)))
+                                        .unwrap());
+                                }
+                                Ok(Response::builder().status(StatusCode::NOT_FOUND).body(Full::new(Bytes::new())).unwrap())
+                            }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                            .await;
+                    });
+                }
+            });
+            (addr, handle)
+        });
+
+        let client_home = dir.join("home");
+        let client_pool = ObjectPool::open(dir.join("client-pool")).unwrap();
+        let fetcher = RemoteChunkFetcher::from_urls(&client_home, Some(&format!("http://{addr}")), None).unwrap();
+        let dev = ChunkedBlockDevice::new(
+            rep.manifest.clone(),
+            cm.chunks,
+            client_pool,
+            fetcher,
+            rt.handle().clone(),
+            8,
+            Arc::new(ChunkStats::default()),
+        );
+
+        let mut img = vec![0u8; rep.manifest.total_bytes as usize];
+        dev.read_at(0, &mut img).expect("transient 503s must retry cleanly without EIO");
+        assert_eq!(verify_erofs_bytes(&img, "hello.bin").unwrap(), payload);
+        assert!(attempts.load(Ordering::SeqCst) >= 3, "expected at least 3 peer attempts");
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn erofs_ro_unmount_preserves_shared_ro_mount_directory() {
+        let dir = tmp_dir("erofs-ro-unmount");
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let cfg = test_node_cfg(&dir);
+        let shared_ro = cfg.mount_root.join("ro").join("deadbeef");
+        fs::create_dir_all(&shared_ro).unwrap();
+        fs::write(shared_ro.join("sentinel"), b"keep").unwrap();
+
+        let state = DaemonState::new(cfg, rt.handle().clone()).unwrap();
+        state.insert_test_ro_pod_mount("pod-ro-1", shared_ro.clone());
+        assert!(state.unmount_for_test("pod-ro-1").unwrap());
+        assert!(shared_ro.join("sentinel").is_file(), "unmounting an erofs-ro lease must not delete the shared RO mount dir");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
