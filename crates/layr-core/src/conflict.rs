@@ -79,10 +79,15 @@ fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], union: bool) -> (MergeOut
     let mut out: Vec<&str> = Vec::new();
     let mut has_conflicts = false;
     let mut base_pos = 0usize;
-    let ensure_line_break = |out: &mut Vec<&str>| {
+    let push_break = |out: &mut Vec<&str>| {
         if out.last().is_some_and(|l| !l.ends_with('\n')) {
             out.push(eol);
         }
+    };
+    let push_marker = |out: &mut Vec<&str>, marker: &'static str| {
+        push_break(out);
+        out.push(marker);
+        out.push(eol);
     };
 
     let (mut ours_rem, mut theirs_rem) = (ours_hunks.as_slice(), theirs_hunks.as_slice());
@@ -122,26 +127,18 @@ fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], union: bool) -> (MergeOut
                 union_regions += 1;
                 out.extend(ours_span);
                 if !theirs_span.is_empty() {
-                    ensure_line_break(&mut out);
+                    push_break(&mut out);
                 }
                 out.extend(theirs_span);
             } else {
                 has_conflicts = true;
-                ensure_line_break(&mut out);
-                out.push(CONFLICT_START);
-                out.push(eol);
+                push_marker(&mut out, CONFLICT_START);
                 out.extend(ours_span);
-                ensure_line_break(&mut out);
-                out.push(CONFLICT_BASE);
-                out.push(eol);
+                push_marker(&mut out, CONFLICT_BASE);
                 out.extend_from_slice(&base_lines[span_start..span_end]);
-                ensure_line_break(&mut out);
-                out.push(CONFLICT_MID);
-                out.push(eol);
+                push_marker(&mut out, CONFLICT_MID);
                 out.extend(theirs_span);
-                ensure_line_break(&mut out);
-                out.push(CONFLICT_END);
-                out.push(eol);
+                push_marker(&mut out, CONFLICT_END);
             }
             base_pos = span_end;
         }

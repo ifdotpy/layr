@@ -38,20 +38,8 @@ const AEAD_TAG_LEN: usize = 16;
 /// True iff `bytes` carries a structurally valid Layr AEAD envelope header (`LYRE2` XChaCha20-Poly1305
 /// or legacy `LYRE1` ChaCha20-Poly1305) with enough bytes for its nonce and 16-byte Poly1305 tag.
 pub fn is_encrypted_envelope(bytes: &[u8]) -> bool {
-    bytes.strip_prefix(ENVELOPE_V2).is_some_and(|rest| rest.len() >= 24 + AEAD_TAG_LEN)
-        || bytes.strip_prefix(ENVELOPE_V1).is_some_and(|rest| rest.len() >= 12 + AEAD_TAG_LEN)
-}
-
-/// XChaCha20-Poly1305 encryption of `msg` bound to `aad`, under a fresh random 24-byte nonce.
-fn seal_xchacha(key: &[u8; 32], aad: &str, msg: &[u8]) -> Option<([u8; 24], Vec<u8>)> {
-    let nonce = random_bytes();
-    let ct = XChaCha20Poly1305::new(key.into()).encrypt((&nonce).into(), Payload { msg, aad: aad.as_bytes() }).ok()?;
-    Some((nonce, ct))
-}
-
-/// Reverse [`seal_xchacha`]. `None` for a wrong key, nonce or `aad`, or for tampered data.
-fn unseal_xchacha(key: &[u8; 32], nonce: &[u8; 24], aad: &str, msg: &[u8]) -> Option<Vec<u8>> {
-    XChaCha20Poly1305::new(key.into()).decrypt(nonce.into(), Payload { msg, aad: aad.as_bytes() }).ok()
+    bytes.strip_prefix(ENVELOPE_V2).is_some_and(|r| r.len() >= 24 + AEAD_TAG_LEN)
+        || bytes.strip_prefix(ENVELOPE_V1).is_some_and(|r| r.len() >= 12 + AEAD_TAG_LEN)
 }
 
 /// ChaCha20-Poly1305 encryption of `msg` bound to `aad`, under a fresh random 12-byte nonce
@@ -62,8 +50,7 @@ fn seal(key: &[u8; 32], aad: &str, msg: &[u8]) -> Option<([u8; 12], Vec<u8>)> {
     Some((nonce, ct))
 }
 
-/// Reverse [`seal`] (also used to decrypt legacy `LYRE1` envelopes). `None` for a wrong key,
-/// nonce or `aad`, or for tampered data.
+/// Reverse [`seal`] (also used to decrypt legacy `LYRE1` envelopes).
 fn unseal(key: &[u8; 32], nonce: &[u8; 12], aad: &str, msg: &[u8]) -> Option<Vec<u8>> {
     ChaCha20Poly1305::new(key.into()).decrypt(nonce.into(), Payload { msg, aad: aad.as_bytes() }).ok()
 }
@@ -94,11 +81,14 @@ impl LayerKey {
     /// AEAD encrypt plaintext with XChaCha20-Poly1305 bound to `(layer_name, object_kind)` via AAD.
     /// Output format: `b"LYRE2" (5) || nonce (24) || ciphertext_with_tag`.
     pub fn encrypt(&self, layer_name: &str, object_kind: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
-        let (nonce_bytes, ct) = seal_xchacha(&self.0, &format!("layr:v2:{layer_name}:{object_kind}"), plaintext)
-            .ok_or_else(|| anyhow!("AEAD encryption failed"))?;
+        let nonce: [u8; 24] = random_bytes();
+        let aad = format!("layr:v2:{layer_name}:{object_kind}");
+        let ct = XChaCha20Poly1305::new((&self.0).into())
+            .encrypt((&nonce).into(), Payload { msg: plaintext, aad: aad.as_bytes() })
+            .map_err(|_| anyhow!("AEAD encryption failed"))?;
         let mut out = Vec::with_capacity(ENVELOPE_V2.len() + 24 + ct.len());
         out.extend_from_slice(ENVELOPE_V2);
-        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&nonce);
         out.extend_from_slice(&ct);
         Ok(out)
     }
@@ -108,16 +98,10 @@ impl LayerKey {
     /// (ChaCha20-Poly1305, 12-byte nonce) envelopes.
     pub fn decrypt(&self, layer_name: &str, object_kind: &str, envelope: &[u8]) -> Result<Vec<u8>> {
         let aad = format!("layr:v2:{layer_name}:{object_kind}");
-        let plain = if let Some(rest) = envelope.strip_prefix(ENVELOPE_V2) {
-            let Some((nonce_arr, ct)) = rest.split_first_chunk::<24>() else {
-                bail!("invalid encrypted layer object header");
-            };
-            unseal_xchacha(&self.0, nonce_arr, &aad, ct)
-        } else if let Some(rest) = envelope.strip_prefix(ENVELOPE_V1) {
-            let Some((nonce_arr, ct)) = rest.split_first_chunk::<12>() else {
-                bail!("invalid encrypted layer object header");
-            };
-            unseal(&self.0, nonce_arr, &aad, ct)
+        let plain = if let Some((nonce, ct)) = envelope.strip_prefix(ENVELOPE_V2).and_then(|r| r.split_first_chunk::<24>()) {
+            XChaCha20Poly1305::new((&self.0).into()).decrypt(nonce.into(), Payload { msg: ct, aad: aad.as_bytes() }).ok()
+        } else if let Some((nonce, ct)) = envelope.strip_prefix(ENVELOPE_V1).and_then(|r| r.split_first_chunk::<12>()) {
+            unseal(&self.0, nonce, &aad, ct)
         } else {
             bail!("invalid encrypted layer object header");
         };

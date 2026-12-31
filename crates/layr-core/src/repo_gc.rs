@@ -1111,11 +1111,11 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
                             continue;
                         };
                         if let Some(prev) = visited_ino.insert((cm.dev(), cm.ino()), canon.clone()) {
-                            let Ok(prev_canon) = fs::canonicalize(&prev) else {
+                            let Ok(pc) = fs::canonicalize(&prev) else {
                                 complete = false;
                                 continue;
                             };
-                            visited.insert(prev_canon);
+                            visited.insert(pc);
                         }
                     }
                     if visited.insert(canon.clone()) {
