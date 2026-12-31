@@ -1593,6 +1593,7 @@ mod tests {
             changes: vec![],
             attachments: vec![],
             common: vec![],
+            git_hash_algo: None,
         };
         prune_meta_snapshot_caches(&mut snap, 1, None);
         assert_eq!(snap.cache_entries.len(), 2);

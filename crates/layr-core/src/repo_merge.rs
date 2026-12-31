@@ -766,7 +766,7 @@ impl Repo {
         if ((meta.permissions().mode() & 0o111) != 0) != ((expected.mode & 0o111) != 0) {
             return Ok(false);
         }
-        Ok(layr_objects::hash_git_blob_file(dst, meta.len())?.0 == expected.oid)
+        Ok(layr_objects::hash_git_blob_file_with(expected.oid.algo(), dst, meta.len())?.0 == expected.oid)
     }
 
     /// True if `dst` on a case-insensitive filesystem aliases a path scheduled for deletion

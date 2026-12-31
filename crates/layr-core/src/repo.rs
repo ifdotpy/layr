@@ -546,7 +546,8 @@ impl Repo {
         let pool = ObjectPool::open(home.join("objects"))?;
         let db = ProjectDb::open_existing(&db_path)?;
         Self::ensure_project_not_cloning(&project_dir, &project)?;
-        let algo = git::detect_git_hash_algo_from_config(&project_dir.join("common.git"));
+        Self::require_common_git_dir(&project_dir, &project)?;
+        let algo = git::detect_git_hash_algo_from_config(&project_dir.join("common.git"))?;
         let repo = Self {
             home: home.to_path_buf(),
             project,
@@ -556,7 +557,6 @@ impl Repo {
             global_cfg,
             git_hash_algo: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(encode_git_algo(algo))),
         };
-        repo.require_common_git()?;
         Ok(repo)
     }
 
@@ -569,7 +569,7 @@ impl Repo {
     }
 
     /// Configure the project's canonical Git hash algorithm (`sha1` or `sha256`).
-    /// Allowed when the project already uses `algo`, or when no Git commits exist yet.
+    /// Allowed when the project already uses `algo`, or when no Git commits/refs exist yet.
     pub fn configure_git_hash_algo(&self, algo: layr_objects::GitHashAlgo) -> Result<()> {
         let current = self.git_hash_algo();
         if current == algo {
@@ -579,30 +579,59 @@ impl Repo {
             }
             return Ok(());
         }
-        let has_main_commits: bool =
-            self.db.query_opt("SELECT 1 FROM commits WHERE layer = ?1 LIMIT 1", params![MAIN_LAYER], |_| Ok(()))?.is_some();
-        if has_main_commits {
-            bail!("cannot switch project '{}' from Git {current} to {algo}: repository already has Git commits", self.project);
+        let has_git_history: bool = self.db.read(|conn| {
+            let has_commit: bool = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM commits c
+                    LEFT JOIN layers l ON l.name = c.layer
+                    WHERE c.layer = 'main' OR l.visibility IN ('public', 'git') OR c.on_base IS NOT NULL
+                )",
+                [],
+                |r| r.get(0),
+            )?;
+            if has_commit {
+                return Ok(true);
+            }
+            let has_ref: bool = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM refs r
+                    LEFT JOIN layers l ON l.name = r.layer
+                    WHERE r.layer = 'main' OR l.visibility IN ('public', 'git')
+                )",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(has_ref)
+        })?;
+        if has_git_history {
+            bail!(
+                "cannot switch project '{}' from Git {current} to {algo}: repository already has Git commits or refs",
+                self.project
+            );
         }
         let common = self.common_git();
         let cfg_path = common.join("config");
         let raw = fs::read_to_string(&cfg_path).with_context(|| format!("read {}", cfg_path.display()))?;
-        let updated = match algo {
-            layr_objects::GitHashAlgo::Sha256 => {
-                if raw.contains("objectFormat") {
-                    raw
-                } else if raw.contains("[extensions]") {
-                    raw.replacen("[extensions]\n", "[extensions]\n\tobjectFormat = sha256\n", 1)
-                } else {
-                    format!("{raw}{}[extensions]\n\tobjectFormat = sha256\n", if raw.ends_with('\n') { "" } else { "\n" })
-                }
-            }
-            layr_objects::GitHashAlgo::Sha1 => raw,
-        };
+        let updated = git::set_git_config_object_format(&raw, algo);
         layr_objects::fsutil::write_file_atomic(&cfg_path, updated.as_bytes(), "git-config", None, false)?;
         let obj_dir = self.pool.git_objects_dir_for(algo);
         fs::create_dir_all(&obj_dir)?;
         git::write_alternates_atomic(&common.join("objects/info/alternates"), &format!("{}\n", obj_dir.display()))?;
+        // Remove any empty worktree index written under the previous hash algorithm so Git/Layr
+        // rebuilds it cleanly with the new checksum size.
+        if let Ok(entries) = fs::read_dir(common.join("worktrees")) {
+            for wt in entries.flatten() {
+                let wt_dir = wt.path();
+                let _ = fs::remove_file(wt_dir.join("index"));
+                if let Ok(files) = fs::read_dir(&wt_dir) {
+                    for f in files.flatten() {
+                        if f.file_name().to_str().is_some_and(|n| n.starts_with("sharedindex.")) {
+                            let _ = fs::remove_file(f.path());
+                        }
+                    }
+                }
+            }
+        }
         self.git_hash_algo.store(encode_git_algo(algo), std::sync::atomic::Ordering::Release);
         Ok(())
     }
@@ -1150,7 +1179,10 @@ impl Repo {
 
     pub fn get_commit(&self, oid: &str) -> Result<Option<CommitRecord>> {
         // A Git OID always identifies a plaintext commit. Only private commits need keys.
-        let (git_layers, keys) = if oid.len() == 40 { Default::default() } else { self.commit_decode_ctx() };
+        let is_git_fast = oid.len() == 40
+            || (self.git_hash_algo() == layr_objects::GitHashAlgo::Sha256
+                && GitOid::from_hex(oid).is_ok_and(|g| self.pool.has_git(&g)));
+        let (git_layers, keys) = if is_git_fast { Default::default() } else { self.commit_decode_ctx() };
         self.db.query_opt(&format!("SELECT {} FROM commits WHERE oid = ?1", Self::COMMIT_COLS), params![oid], |r| {
             Self::commit_from_row(r, &git_layers, &keys)
         })
@@ -1230,6 +1262,16 @@ impl Repo {
         timestamp: Option<i64>,
         has_conflicts: bool,
     ) -> Result<(CommitRecord, Vec<u8>)> {
+        let expected_algo = self.git_hash_algo();
+        if tree_oid.algo() != expected_algo
+            || parents.iter().any(|p| p.algo() != expected_algo)
+            || on_base.is_some_and(|b| b.algo() != expected_algo)
+        {
+            bail!(
+                "refusing Git commit on layer '{layer_name}' with mixed hash algorithm (project '{}' uses Git {expected_algo})",
+                self.project
+            );
+        }
         let (ts, cid) = (timestamp.unwrap_or_else(now_unix), change_id.unwrap_or_else(new_change_id));
         let effective_on_base = if layer_name == "main" { None } else { on_base };
         let git_message = match effective_on_base {
@@ -1309,6 +1351,16 @@ impl Repo {
     ) -> Result<CommitRecord> {
         if layer_name == "main" {
             bail!("use create_main_commit for public layer 'main'");
+        }
+        let expected_algo = self.git_hash_algo();
+        if let Some(base) = on_base
+            && base.algo() != expected_algo
+        {
+            bail!(
+                "refusing private commit with {} on_base {base}: project '{}' uses Git {expected_algo}",
+                base.algo(),
+                self.project
+            );
         }
         let keys = self.layer_keys()?;
         let key = keys.get(layer_name).ok_or_else(|| anyhow!("local peer does not hold key for private layer '{layer_name}'"))?;
@@ -5803,9 +5855,7 @@ impl Repo {
         };
         let fetch = || {
             let (tip, import) = git_fetch_public_with_have(&self.pool, remote_url, &remote_ref, &known_tips)?;
-            if layer_name == MAIN_LAYER {
-                self.configure_git_hash_algo(tip.algo())?;
-            }
+            self.configure_git_hash_algo(tip.algo())?;
             let indexed = self.index_git_history_scanned(layer_name, &[tip], true, &import.clean_blobs)?;
             Ok((tip, (tip, import.imported.len(), indexed), import.pin))
         };
@@ -6069,6 +6119,7 @@ impl Repo {
         }
         let resolved_git_dir = PathBuf::from(Self::run_git_stdout("-C", git_dir, &["rev-parse", "--absolute-git-dir"])?.trim());
         let tip = GitOid::from_hex(&Self::run_git_stdout("--git-dir", &resolved_git_dir, &["rev-parse", "--verify", "HEAD"])?)?;
+        self.configure_git_hash_algo(tip.algo())?;
         let resolved_remote = match remote_url {
             Some(url) if !url.trim().is_empty() => Some(url),
             _ => Self::run_git_stdout("-C", git_dir, &["remote", "get-url", "origin"])
@@ -6132,10 +6183,16 @@ impl Repo {
         follow_parents: bool,
         clean_blobs: &HashSet<GitOid>,
     ) -> Result<usize> {
+        let expected_algo = self.git_hash_algo();
         let mut conn = self.db.connect()?;
         let read = conn.transaction()?;
         let mut lookup = read.prepare("SELECT parents_json, tree_id, conflict_paths_json FROM commits WHERE oid = ?1")?;
         let requested: HashSet<_> = roots.iter().copied().collect();
+        for &r in roots {
+            if r.algo() != expected_algo {
+                bail!("refusing Git commit {r} ({}): project '{}' uses Git {expected_algo}", r.algo(), self.project);
+            }
+        }
         let mut seen = HashSet::new();
         let mut known = HashMap::<GitOid, (GitOid, Vec<String>)>::new();
         let mut rows = Vec::new();
@@ -6147,6 +6204,9 @@ impl Repo {
             let Some((gc, raw)) = decoded else {
                 if !seen.insert(oid) {
                     continue;
+                }
+                if oid.algo() != expected_algo {
+                    bail!("refusing Git commit {oid} ({}): project '{}' uses Git {expected_algo}", oid.algo(), self.project);
                 }
                 if follow_parents || !requested.contains(&oid) {
                     let row = lookup
@@ -6173,6 +6233,12 @@ impl Repo {
                     Err(e) => return Err(e),
                 };
                 let gc = decode_git_commit(&raw).with_context(|| format!("decode Git commit {oid}"))?;
+                if gc.tree.algo() != expected_algo || gc.parents.iter().any(|p| p.algo() != expected_algo) {
+                    bail!(
+                        "refusing Git commit {oid} with mixed hash algorithm tree/parents (project '{}' uses Git {expected_algo})",
+                        self.project
+                    );
+                }
                 let parents = gc.parents.clone();
                 stack.push((oid, Some((gc, raw))));
                 stack.extend(parents.into_iter().map(|p| (p, None)));

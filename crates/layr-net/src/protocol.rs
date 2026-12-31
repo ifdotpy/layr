@@ -35,7 +35,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use layr_core::{GlobalConfig, LayerRecord, LayerVisibility, LocalPeerConfig, PeerRecord, RefRecord, Repo, SyncRefOutcome};
 use layr_objects::cost::{self, Cost, NetOp, net_op};
-use layr_objects::{GitOid, ObjectId, ObjectPool};
+use layr_objects::{GitHashAlgo, GitOid, ObjectId, ObjectPool};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -252,6 +252,9 @@ pub struct ProjectMetaSnapshot {
     /// Client `have` commit OIDs whose full object closure the server holds (v2.2).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub common: Vec<String>,
+    /// Project Git hash algorithm (`"sha256"` for SHA-256 projects; omitted for SHA-1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_hash_algo: Option<String>,
 }
 
 /// Result of a conditional `/meta` request.
@@ -286,6 +289,9 @@ pub struct ProjectPushRequest {
     /// True when `commits` was trimmed against `GET /meta?have=...` `common` (v2.2 delta push).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delta: bool,
+    /// Project Git hash algorithm (`"sha256"` for SHA-256 projects; omitted for SHA-1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_hash_algo: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -452,6 +458,7 @@ pub fn read_project_meta_snapshot(
         changes,
         attachments,
         common: Vec::new(),
+        git_hash_algo: (repo.git_hash_algo() == GitHashAlgo::Sha256).then(|| "sha256".to_string()),
     };
     filter_attachments_to_snapshot(&mut snap, allowed_layers, &disallowed_ref_names);
     Ok(snap)
@@ -941,6 +948,18 @@ pub(crate) fn apply_project_meta_opts(
         }
     }
 
+    if let Some(algo) = crate::remote::infer_and_validate_git_algo(
+        req.git_hash_algo.as_deref(),
+        &layer_vis,
+        &req.commits,
+        &req.refs,
+        req.expected_main_oid.as_deref(),
+    )
+    .map_err(HttpError::bad_request)?
+    {
+        repo.configure_git_hash_algo(algo).map_err(|e| HttpError::bad_request(e.to_string()))?;
+    }
+
     let mut incoming_commits: BTreeMap<String, (&WireCommitRecord, Vec<u8>, Option<Vec<u8>>)> = BTreeMap::new();
     for c in &req.commits {
         require_cap(&c.layer)?;
@@ -958,13 +977,6 @@ pub(crate) fn apply_project_meta_opts(
             if c.layer == layr_core::MAIN_LAYER && c.on_base.is_some() {
                 return Err(HttpError::bad_request("zero-leak violation: public layer 'main' commit must not set on_base"));
             }
-            if GitOid::from_hex(&c.oid).is_err() || GitOid::from_hex(&c.tree_id).is_err() {
-                let kind = if c.layer == layr_core::MAIN_LAYER { "public" } else { "git" };
-                return Err(HttpError::bad_request(format!(
-                    "{kind} layer '{}' commit '{}' must use canonical 40-char Git SHA-1 OIDs",
-                    c.layer, c.oid
-                )));
-            }
         } else {
             if ObjectId::from_hex(&c.oid).is_err() || ObjectId::from_hex(&c.tree_id).is_err() {
                 return Err(HttpError::bad_request(format!(
@@ -978,9 +990,6 @@ pub(crate) fn apply_project_meta_opts(
                     c.layer, c.oid
                 )));
             }
-        }
-        if c.on_base.as_deref().is_some_and(|b| GitOid::from_hex(b).is_err()) {
-            return Err(HttpError::bad_request(format!("invalid on_base GitOid on layer '{}' commit '{}'", c.layer, c.oid)));
         }
         incoming_commits.insert(c.oid.clone(), (c, msg_blob, raw_git));
     }

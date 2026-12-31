@@ -234,23 +234,83 @@ pub(crate) fn clean_git_in(dot_git_dir: &Path) -> Command {
 }
 
 /// Detect `extensions.objectFormat` from `<git_dir>/config` (or its `commondir/config`).
-/// Defaults to `GitHashAlgo::Sha1` when absent or unreadable.
-pub(crate) fn detect_git_hash_algo_from_config(git_dir: &Path) -> GitHashAlgo {
-    let common = resolve_commondir(git_dir).unwrap_or_else(|| git_dir.to_path_buf());
-    let Ok(raw) = fs::read_to_string(common.join("config")) else {
-        return GitHashAlgo::Sha1;
-    };
+/// Fails closed on unreadable/corrupt config or unknown `objectFormat`, falling back to
+/// `git rev-parse --show-object-format` for complex configs (`[include]`, escapes, BOM).
+pub(crate) fn detect_git_hash_algo_from_config(git_dir: &Path) -> Result<GitHashAlgo> {
+    let common = resolve_commondir(git_dir).ok_or_else(|| anyhow!("cannot resolve Git commondir for {}", git_dir.display()))?;
+    let cfg_path = common.join("config");
+    let raw = fs::read_to_string(&cfg_path).with_context(|| format!("read Git config {}", cfg_path.display()))?;
     let mut algo = GitHashAlgo::Sha1;
-    crate::git_remotes::scan_simple_git_config(&raw, |sec, key, val| {
-        if sec == "extensions"
-            && key == "objectformat"
-            && let Some(a) = val.and_then(GitHashAlgo::from_str_opt)
-        {
-            algo = a;
+    let mut unknown: Option<String> = None;
+    let ok = crate::git_remotes::scan_simple_git_config(&raw, |sec, key, val| {
+        if sec == "extensions" && key == "objectformat" {
+            let Some(stripped) = val.and_then(crate::git_remotes::strip_git_cfg_val) else {
+                return false;
+            };
+            match GitHashAlgo::from_str_opt(&stripped) {
+                Some(a) => algo = a,
+                None => {
+                    unknown = Some(stripped);
+                    return false;
+                }
+            }
         }
         true
     });
-    algo
+    if let Some(bad) = unknown {
+        bail!("unsupported Git extensions.objectFormat '{bad}' in {}", cfg_path.display());
+    }
+    if ok {
+        return Ok(algo);
+    }
+    let out = clean_git_in(git_dir)
+        .args(["rev-parse", "--show-object-format"])
+        .output()
+        .with_context(|| format!("git rev-parse --show-object-format in {}", git_dir.display()))?;
+    if !out.status.success() {
+        bail!("failed to detect Git objectFormat in {}: {}", git_dir.display(), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let fmt = String::from_utf8_lossy(&out.stdout);
+    GitHashAlgo::from_str_opt(fmt.trim())
+        .ok_or_else(|| anyhow!("unsupported Git objectFormat '{}' in {}", fmt.trim(), git_dir.display()))
+}
+
+/// Update `extensions.objectFormat` in a Git INI config string so on-disk config always matches
+/// `algo` (`Sha256` writes `objectFormat = sha256` under `[extensions]`; `Sha1` removes it).
+pub(crate) fn set_git_config_object_format(raw: &str, algo: GitHashAlgo) -> String {
+    let mut out = String::with_capacity(raw.len() + 32);
+    let mut in_ext = false;
+    let mut inserted = false;
+    for line in raw.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if in_ext && algo == GitHashAlgo::Sha256 && !inserted {
+                out.push_str("\tobjectFormat = sha256\n");
+                inserted = true;
+            }
+            in_ext = inner.trim().eq_ignore_ascii_case("extensions");
+            out.push_str(line);
+            continue;
+        }
+        if in_ext
+            && !trimmed.is_empty()
+            && !trimmed.starts_with(['#', ';'])
+            && trimmed.split_once('=').map_or(trimmed, |(k, _)| k).trim().eq_ignore_ascii_case("objectformat")
+        {
+            continue;
+        }
+        out.push_str(line);
+    }
+    if algo == GitHashAlgo::Sha256 && !inserted {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !in_ext {
+            out.push_str("[extensions]\n");
+        }
+        out.push_str("\tobjectFormat = sha256\n");
+    }
+    out
 }
 
 fn resolve_commondir(dot_git_dir: &Path) -> Option<PathBuf> {
@@ -600,10 +660,13 @@ pub(crate) fn sync_line_dot_git_cas(
 
     // Point alternates directly at the canonical public-only Git object store plus any
     // existing extra alternate object/pack directories.
-    let algo = head_oid
-        .map(GitOid::algo)
-        .or_else(|| all_main_refs.values().next().map(GitOid::algo))
-        .unwrap_or_else(|| detect_git_hash_algo_from_config(dot_git_dir));
+    let algo = match head_oid.map(GitOid::algo).or_else(|| all_main_refs.values().next().map(GitOid::algo)) {
+        Some(a) => a,
+        None if dot_git_dir.join("config").is_file() || dot_git_dir.join("commondir").is_file() => {
+            detect_git_hash_algo_from_config(dot_git_dir)?
+        }
+        None => GitHashAlgo::Sha1,
+    };
     let alt_path = dot_git_dir.join("objects/info/alternates");
     let primary = pool.git_objects_dir_for(algo);
     let mut alt_lines = vec![primary.display().to_string()];
@@ -1622,7 +1685,7 @@ fn update_refs_inner<'a>(
         if fs::read_to_string(dg.join(name)).is_ok_and(|v| v.starts_with("ref:")) {
             bail!("symbolic ref {name}");
         }
-        let zero = detect_git_hash_algo_from_config(dg).zero();
+        let zero = detect_git_hash_algo_from_config(dg)?.zero();
         let old = if old.is_empty() && new.is_some() { zero } else { GitOid::from_hex(old)? };
         let new = new.map(GitOid::from_hex).transpose()?.unwrap_or(zero);
         Ok(format!("update {name} {new} {old}\n"))
@@ -1960,6 +2023,40 @@ mod fsmonitor_valid_tests {
             )
             .is_err()
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detect_and_set_git_hash_algo_config_edge_cases() {
+        use super::{detect_git_hash_algo_from_config, set_git_config_object_format};
+        use layr_objects::GitHashAlgo;
+        let base = std::env::temp_dir().join(format!("layr-git-algo-cfg-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&base).unwrap();
+        // Missing config fails closed.
+        assert!(detect_git_hash_algo_from_config(&base).is_err());
+
+        // Quoted value with inline comment parses as SHA-256 without spawning Git.
+        let cfg = base.join("config");
+        std::fs::write(&cfg, "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectFormat = \"sha256\" ; note\n")
+            .unwrap();
+        assert_eq!(detect_git_hash_algo_from_config(&base).unwrap(), GitHashAlgo::Sha256);
+
+        // Unknown objectFormat fails closed.
+        std::fs::write(&cfg, "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectFormat = blake99\n").unwrap();
+        assert!(detect_git_hash_algo_from_config(&base).is_err());
+
+        // set_git_config_object_format toggles cleanly in both directions, including over explicit sha1.
+        let with_sha1 = "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n\tobjectFormat = sha1\n";
+        let as_256 = set_git_config_object_format(with_sha1, GitHashAlgo::Sha256);
+        std::fs::write(&cfg, &as_256).unwrap();
+        assert_eq!(detect_git_hash_algo_from_config(&base).unwrap(), GitHashAlgo::Sha256);
+        assert!(as_256.contains("worktreeConfig = true"));
+        let back_1 = set_git_config_object_format(&as_256, GitHashAlgo::Sha1);
+        std::fs::write(&cfg, &back_1).unwrap();
+        assert_eq!(detect_git_hash_algo_from_config(&base).unwrap(), GitHashAlgo::Sha1);
+        assert!(!back_1.contains("objectFormat"));
+        assert!(back_1.contains("worktreeConfig = true"));
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

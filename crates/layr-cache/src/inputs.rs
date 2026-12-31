@@ -8,7 +8,7 @@
 
 use crate::adapters::Stamp;
 use crate::store::SkipReason;
-use layr_objects::{GitObjKind, GitOid, git_hash};
+use layr_objects::{GitObjKind, GitOid, git_hash_with};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, Metadata};
@@ -114,10 +114,11 @@ fn read_regular_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 pub(crate) fn differs_from_head(path: &Path, oid: GitOid, is_link: bool) -> bool {
+    let algo = oid.algo();
     if is_link {
-        fs::read_link(path).ok().is_none_or(|t| git_hash(GitObjKind::Blob, t.as_os_str().as_encoded_bytes()) != oid)
+        fs::read_link(path).ok().is_none_or(|t| git_hash_with(algo, GitObjKind::Blob, t.as_os_str().as_encoded_bytes()) != oid)
     } else {
-        read_regular_nofollow(path).ok().is_none_or(|b| git_hash(GitObjKind::Blob, &b) != oid)
+        read_regular_nofollow(path).ok().is_none_or(|b| git_hash_with(algo, GitObjKind::Blob, &b) != oid)
     }
 }
 
@@ -256,6 +257,7 @@ fn lstat_input(path: &Path, rel: &str) -> Result<Option<Metadata>, (SkipReason, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use layr_objects::git_hash;
     use std::time::Duration;
 
     struct Root(std::path::PathBuf);

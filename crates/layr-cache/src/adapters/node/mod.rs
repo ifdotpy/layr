@@ -4,7 +4,7 @@ mod lockfile;
 #[cfg(test)]
 pub(crate) use lockfile::install_identity;
 pub use lockfile::{InstallChecks, installed};
-pub(crate) use lockfile::{StagedInstall, installed_at, legacy_lockfile_sidecar};
+pub(crate) use lockfile::{StagedInstall, installed_at, installed_at_with, legacy_lockfile_sidecar};
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;

@@ -288,3 +288,39 @@ pub fn parse_action_bundle(oid: &ObjectId, raw: &[u8], assemble: bool) -> Result
 pub fn decode_action_bundle(oid: &ObjectId, raw: &[u8]) -> Result<Vec<u8>> {
     Ok(parse_action_bundle(oid, raw, true)?.1)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lid2_roundtrip_and_bounds_checks() {
+        let b1 = ObjectId::hash_bytes(b"blob-1");
+        let g1 = GitOid::Sha1([0x11; 20]);
+        let g256 = GitOid::Sha256([0x22; 32]);
+
+        // Pure SHA-1 stays on LID1.
+        let enc1 = encode_lid1(&[b1], &[g1]);
+        assert_eq!(&enc1[..4], IDS_MAGIC);
+        assert_eq!(decode_lid1(&enc1, 16).unwrap(), (vec![b1], vec![g1]));
+
+        // Any SHA-256 OID upgrades to LID2 and round-trips mixed/SHA-256 lists.
+        let enc2 = encode_lid1(&[b1], &[g256, g1]);
+        assert_eq!(&enc2[..4], IDS_MAGIC_V2);
+        assert_eq!(decode_lid1(&enc2, 16).unwrap(), (vec![b1], vec![g256, g1]));
+
+        // Bounds: max_ids, truncated payload, trailing byte, invalid OID byte length.
+        assert!(decode_lid1(&enc2, 2).is_err(), "must enforce max_ids");
+        assert!(decode_lid1(&enc2[..enc2.len() - 1], 16).is_err(), "must reject truncated LID2");
+        let mut trailing = enc2.clone();
+        trailing.push(0);
+        assert!(decode_lid1(&trailing, 16).is_err(), "must reject trailing bytes");
+        let mut bad_len = Vec::new();
+        bad_len.extend_from_slice(IDS_MAGIC_V2);
+        bad_len.extend_from_slice(&0u32.to_be_bytes());
+        bad_len.extend_from_slice(&1u32.to_be_bytes());
+        bad_len.push(19); // invalid Git OID length (neither 20 nor 32)
+        bad_len.extend_from_slice(&[0xaa; 19]);
+        assert!(decode_lid1(&bad_len, 16).is_err(), "must reject invalid OID byte length");
+    }
+}

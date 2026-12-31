@@ -641,9 +641,9 @@ impl Repo {
                     }
                 }
             }
-            let mut commits_map: HashMap<String, (String, String)> = HashMap::new();
-            each_row(conn, "SELECT oid, tree_id, parents_json FROM commits", |r| {
-                commits_map.insert(r.get(0)?, (r.get(1)?, r.get(2)?));
+            let mut commits_map: HashMap<String, (String, String, bool)> = HashMap::new();
+            each_row(conn, "SELECT oid, tree_id, parents_json, raw_git IS NOT NULL FROM commits", |r| {
+                commits_map.insert(r.get(0)?, (r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0));
                 Ok(())
             })?;
             let mut visited = HashSet::new();
@@ -652,8 +652,13 @@ impl Repo {
                 if !visited.insert((layer.clone(), oid.clone())) {
                     continue;
                 }
-                let is_git = git_layers.contains(&layer) || oid.len() == 40;
-                let Some((tree_id, parents_s)) = commits_map.get(&oid) else {
+                let entry = commits_map.get(&oid);
+                let has_raw_git = entry.is_some_and(|(_, _, rg)| *rg);
+                let is_git = git_layers.contains(&layer)
+                    || oid.len() == 40
+                    || has_raw_git
+                    || GitOid::from_hex(&oid).is_ok_and(|go| pool.has_git(&go));
+                let Some((tree_id, parents_s, _)) = entry else {
                     if is_git {
                         match GitOid::from_hex(&oid)
                             .ok()
@@ -2599,6 +2604,72 @@ fn gc_marks_annotated_tags_and_fails_closed_on_unindexed_commits() {
     let (mut live_b2, mut live_g2) = (HashSet::new(), HashSet::new());
     let (_, git_complete2) = repo.collect_live_objects(&mut live_b2, &mut live_g2).unwrap();
     assert!(!git_complete2, "unindexed commit in refs must set complete_git_mark = false");
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn gc_sweeps_dead_sha256_objects_and_packs_and_keeps_deleted_git_layer_history() {
+    let home = std::env::temp_dir().join(format!("layr-gc-sha256-{}", uuid::Uuid::now_v7()));
+    let _ = fs::remove_dir_all(&home);
+    let repo = Repo::init(&home, "demo256").unwrap();
+    repo.configure_git_hash_algo(layr_objects::GitHashAlgo::Sha256).unwrap();
+    let main = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+    fs::write(main.join("live.txt"), "live-sha256\n").unwrap();
+    let live_commits = repo.commit("main", crate::CommitOptions { message: "live".into(), ..Default::default() }).unwrap();
+    let live_oid = GitOid::from_hex(&live_commits[0].oid).unwrap();
+    assert_eq!(live_oid.algo(), layr_objects::GitHashAlgo::Sha256);
+
+    // Add a git-backed layer, commit on it, then delete the layer while its commit remains in op_log.
+    repo.create_git_layer("ext", vec!["ext/**".into()], None).unwrap();
+    fs::create_dir_all(main.join("ext")).unwrap();
+    fs::write(main.join("ext/secret.txt"), "from-git-layer\n").unwrap();
+    let layer_cs = repo
+        .commit("main", crate::CommitOptions { message: "ext commit".into(), layer: Some("ext".into()), ..Default::default() })
+        .unwrap();
+    let ext_commit = layer_cs.iter().find(|c| c.layer == "ext").expect("ext layer commit");
+    let ext_oid = GitOid::from_hex(&ext_commit.oid).unwrap();
+    let ext_blob = layr_objects::git_hash_with(layr_objects::GitHashAlgo::Sha256, GitObjKind::Blob, b"from-git-layer\n");
+    assert_eq!(ext_oid.algo(), layr_objects::GitHashAlgo::Sha256);
+    repo.db
+        .write(|tx| {
+            tx.execute("DELETE FROM layers WHERE name = 'ext' AND visibility = 'git'", [])?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Plant a dead loose SHA-256 blob and a dead SHA-256 pack (via 100-object batch).
+    let dead_loose =
+        repo.pool.put_git_object_with(layr_objects::GitHashAlgo::Sha256, GitObjKind::Blob, b"dead-loose-256").unwrap();
+    let dead_bodies: Vec<(GitOid, GitObjKind, Vec<u8>)> = (0..105)
+        .map(|i| {
+            let b = format!("dead-packed-256-payload-{i}").into_bytes();
+            let o = layr_objects::git_hash_with(layr_objects::GitHashAlgo::Sha256, GitObjKind::Blob, &b);
+            (o, GitObjKind::Blob, b)
+        })
+        .collect();
+    let batch_refs: Vec<(GitOid, GitObjKind, &[u8])> = dead_bodies.iter().map(|(o, k, b)| (*o, *k, b.as_slice())).collect();
+    repo.pool.put_git_objects_batch(&batch_refs).unwrap();
+    let pack_dir = repo.pool.git_objects_dir_for(layr_objects::GitHashAlgo::Sha256).join("pack");
+    let packs_before: Vec<_> =
+        fs::read_dir(&pack_dir).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "pack")).collect();
+    assert!(!packs_before.is_empty(), "batch must produce a SHA-256 pack");
+
+    // Run GC with grace_secs = 0: dead SHA-256 loose + pack must be removed, live + deleted-layer op_log objects kept.
+    let rep = Repo::gc_all_projects_with_pins(&home, Duration::ZERO, &HashSet::new(), &HashSet::new()).unwrap();
+    assert!(rep.deleted_objects >= 1, "{rep:?}");
+    assert!(!repo.pool.has_git(&dead_loose), "dead loose SHA-256 blob must be swept");
+    assert!(!repo.pool.has_git(&dead_bodies[0].0), "dead packed SHA-256 blob must be swept");
+    let packs_after: Vec<_> = fs::read_dir(&pack_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "pack"))
+        .collect();
+    assert!(packs_after.is_empty(), "dead SHA-256 pack must be swept");
+    assert!(repo.pool.has_git(&live_oid), "live SHA-256 commit must survive GC");
+    assert!(repo.pool.has_git(&ext_oid), "deleted SHA-256 git layer commit in op_log must survive GC");
+    assert!(repo.pool.has_git(&ext_blob), "deleted SHA-256 git layer blob in op_log must survive GC");
 
     let _ = fs::remove_dir_all(&home);
 }

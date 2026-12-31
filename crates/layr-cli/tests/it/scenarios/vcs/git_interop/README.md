@@ -17,7 +17,10 @@
 | `dot_git_index` | `e2e_native_line_and_run_expose_dot_git_and_index` | e2e native line and run expose dot git and index |
 | `dot_git_index` | `managed_cache_symlinks_excluded_and_snap_lists_files` | Managed cache symlinks stay hidden via `.git/info/exclude` and `layr snap` lists captured files. |
 | `from_git_import` | `from_git_bulk_import_writes_one_pack_matching_source_tree_and_files` | `layr new --from-git` copies a whole history (deltified pack, loose objects and an alternate) |
-| `from_git_import` | `from_git_sha256_import_snap_private_zero_leak_push_and_clone` | SHA-256 Git repos (`extensions.objectFormat = sha256`) work across packed import, snap, private overlay zero-leak push, clone, and GC |
+| `from_git_import` | `from_git_sha256_import_snap_private_zero_leak_push_and_clone` | SHA-256 Git repositories (`extensions.objectFormat = sha256`) work end-to-end across bulk |
+| `from_git_import` | `sha256_and_sha1_mixed_hash_types_are_refused` | Mixing SHA-1 and SHA-256 across git layers, empty-main switches, peer push, or S3 push is refused. |
+| `from_git_import` | `sha256_land_undo_stash_cherry_pick_and_relocated_home` | SHA-256 projects support `land`, `undo`, `git stash`, `git cherry-pick`, and survive moving `LAYR_HOME`. |
+| `from_git_import` | `sha256_peer_and_s3_full_and_lazy_clones` | SHA-256 projects push and clone (`--full` and `--lazy`) cleanly over both `s3+file://` and `peer://`. |
 | `migrate_git` | `retired_per_line_git_layout_fails_closed_with_migration_guidance` | retired per line git layout fails closed with migration guidance |
 | `push_and_config` | `e2e_commit_author_config_and_git_branch_push` | e2e commit author config and git branch push |
 | `push_and_config` | `e2e_line_git_config_shows_project_remotes_and_git_origin` | e2e line git config shows project remotes and git origin |

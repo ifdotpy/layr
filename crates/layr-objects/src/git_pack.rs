@@ -2186,4 +2186,41 @@ mod tests {
             let _ = fs::remove_dir_all(d);
         }
     }
+
+    #[test]
+    fn sha256_ref_delta_pack_read_and_size() {
+        let src = tmp_dir("sha256-ref-delta");
+        git(&src, &["init", "-q", "--object-format=sha256", "-b", "main"]);
+        git(&src, &["config", "user.name", "T"]);
+        git(&src, &["config", "user.email", "t@e"]);
+        for r in 0..5 {
+            for i in 0..10 {
+                let body: String = (0..40).map(|l| format!("r{r}-f{i}-line-{l}\n")).collect();
+                fs::write(src.join(format!("f_{i}.txt")), body).unwrap();
+            }
+            git(&src, &["add", "-A"]);
+            git(&src, &["commit", "-q", "-m", &format!("sha256 delta {r}")]);
+        }
+        git(&src, &["-c", "repack.useDeltaBaseOffset=false", "repack", "-adfq"]);
+        let oids = reachable(&src);
+        assert!(oids.iter().all(|o| o.algo() == GitHashAlgo::Sha256));
+        let set = GitPackSet::new_with(src.join(".git/objects/pack"), GitHashAlgo::Sha256);
+        let source = SourceGitObjects::open_with(&src.join(".git/objects"), GitHashAlgo::Sha256, MAX_PACKED_OBJECT).unwrap();
+        let home = tmp_dir("sha256-ref-delta-pool");
+        let pool = ObjectPool::open(&home).unwrap();
+        pool.import_git_objects_packed(&src.join(".git/objects"), &oids, &|_, _| false).unwrap();
+        let mut checked = 0usize;
+        for oid in &oids {
+            let (kind, body) = source.read(oid).unwrap().unwrap();
+            assert_eq!(git_hash_with(GitHashAlgo::Sha256, kind, &body), *oid);
+            assert_eq!(set.size(oid).unwrap(), Some(body.len() as u64));
+            assert_eq!(pool.get_git_object(oid).unwrap(), (kind, body.clone()));
+            assert_eq!(pool.git_object_size(oid).unwrap(), body.len() as u64);
+            checked += 1;
+        }
+        assert!(checked > 20);
+        for d in [src, home] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
 }

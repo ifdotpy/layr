@@ -124,6 +124,7 @@ fn validate_or_repair_git_alternates(project_dir: &Path, pool_git_dir: &Path, al
     let mut needs_rebind = false;
     let mut has_pool = false;
     let mut has_packs = false;
+    let expected_pool_suffix = if pool_git_dir.ends_with("objects/git-sha256") { "objects/git-sha256" } else { "objects/git" };
     for line in &lines {
         let p = Path::new(line);
         if !p.is_absolute() {
@@ -133,7 +134,7 @@ fn validate_or_repair_git_alternates(project_dir: &Path, pool_git_dir: &Path, al
             has_pool = true;
         } else if matches_path(p, &packs) {
             has_packs = true;
-        } else if matches!(p.try_exists(), Ok(false)) && p.ends_with("objects/git") {
+        } else if matches!(p.try_exists(), Ok(false)) && p.ends_with(expected_pool_suffix) {
             has_pool = true;
             needs_rebind = true;
         } else if matches!(p.try_exists(), Ok(false)) && p.ends_with("git-packs") {
@@ -1639,7 +1640,7 @@ impl Repo {
     ) -> Result<Vec<ScannedNativeRef>> {
         let name = &line.name;
         let mut out = Vec::new();
-        let git_obj_dir = pool.git_objects_dir_for(git::detect_git_hash_algo_from_config(&project_dir.join("common.git")));
+        let git_obj_dir = pool.git_objects_dir_for(git::detect_git_hash_algo_from_config(&project_dir.join("common.git"))?);
         let dg = Self::validated_line_git_dir_for_scan(project_dir, &git_obj_dir, line, archived, allow_repair_alternates)?;
         let own_ref = Self::line_attached_ref(line);
         let mut commit_stmt = conn.prepare_cached("SELECT 1 FROM commits WHERE oid = ?1")?;
@@ -1963,6 +1964,7 @@ mod index_fast_path_tests {
     fn rejects_gitlinks_sparse_dirs_and_lowercase_extensions() {
         let dg = std::env::temp_dir().join(format!("layr2-idx-test-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
         fs::create_dir_all(&dg).unwrap();
+        fs::write(dg.join("config"), "[core]\n\trepositoryformatversion = 0\n").unwrap();
         let idx = dg.join("index");
         let no_gitlinks = || {
             crate::git_index::read_git_index(&dg).is_some_and(|d| !d.entries.iter().any(|e| e.is_gitlink()) && !d.has_unmerged)

@@ -356,7 +356,7 @@ fn unix_secs(t: SystemTime) -> u32 {
 }
 
 fn read_git_index_inner(dot_git_dir: &Path, allow_skip_hash: bool) -> Result<Option<DecodedIndex>> {
-    let algo = crate::git::detect_git_hash_algo_from_config(&common_git_dir(dot_git_dir));
+    let algo = crate::git::detect_git_hash_algo_from_config(&common_git_dir(dot_git_dir))?;
     let mut f =
         fs::File::open(dot_git_dir.join("index")).with_context(|| format!("cannot read {}/index", dot_git_dir.display()))?;
     let mtime_sec = f.metadata().ok().and_then(|m| m.modified().ok()).map_or(0, unix_secs);
@@ -919,11 +919,10 @@ pub(crate) fn write_git_index(
     if !can_write_index(dot_git_dir, work_tree) {
         return Ok(false);
     }
-    let algo = tree
-        .values()
-        .next()
-        .map(|l| l.oid.algo())
-        .unwrap_or_else(|| crate::git::detect_git_hash_algo_from_config(&common_git_dir(dot_git_dir)));
+    let algo = match tree.values().next().map(|l| l.oid.algo()) {
+        Some(a) => a,
+        None => crate::git::detect_git_hash_algo_from_config(&common_git_dir(dot_git_dir))?,
+    };
     let wt = if work_tree != dot_git_dir && work_tree.is_dir() { work_tree } else { Path::new("") };
     let lock = IndexLock::acquire(dot_git_dir)?;
     let start_sec = unix_secs(SystemTime::now());
@@ -1236,5 +1235,51 @@ mod tests {
 
         let bad_ewah = [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 1, 0, 0, 0, 0, 0x7f, 0xff, 0xff, 0xff, 0, 0, 0, 0];
         assert!(decode_ewah(&bad_ewah, 80).is_err());
+    }
+
+    #[test]
+    fn pure_rust_sha256_index_v3_v4_and_split_match_native_git() {
+        for version in [2, 3, 4] {
+            let tmp = Scratch::new();
+            let dir = tmp.path();
+            git(dir, &["init", "-q", "--object-format=sha256", "-b", "main"]);
+            git(dir, &["config", "core.checkStat", "minimal"]);
+            git(dir, &["config", "index.version", &version.to_string()]);
+            let mut tree = BTreeMap::new();
+            for i in 0..24 {
+                let name = format!("dir_{}/file_{i:02}.txt", i % 3);
+                let path = dir.join(&name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let body = format!("sha256-v{version}-body-{i}\n");
+                fs::write(&path, &body).unwrap();
+                let oid = layr_objects::git_hash_with(GitHashAlgo::Sha256, layr_objects::GitObjKind::Blob, body.as_bytes());
+                tree.insert(name, GitTreeLeaf::from_git_mode(0o100644, oid));
+            }
+            git(dir, &["add", "."]);
+            git(dir, &["commit", "-q", "-m", &format!("v{version}")]);
+            let dg = dir.join(".git");
+            let dec = read_git_index(&dg).expect("decode native SHA-256 index");
+            assert!(index_matches_tree(&dec, &tree), "native SHA-256 index v{version} mismatch");
+
+            if version == 2 {
+                git(dir, &["config", "core.splitIndex", "true"]);
+                fs::remove_file(dg.join("index")).unwrap();
+                assert!(write_git_index(&dg, dir, &tree, None).unwrap());
+                assert_eq!(git(dir, &["status", "--porcelain"]).trim(), "");
+                assert_eq!(git(dir, &["diff-index", "--cached", "--name-only", "HEAD"]).trim(), "");
+                let dec_split = read_git_index(&dg).expect("decode pure-Rust SHA-256 split index");
+                assert!(dec_split.shared_base.is_some());
+                assert!(index_matches_tree(&dec_split, &tree));
+                // Overlay delta on top of SHA-256 shared base.
+                fs::write(dir.join("dir_0/file_00.txt"), "sha256-updated\n").unwrap();
+                let oid2 = layr_objects::git_hash_with(GitHashAlgo::Sha256, layr_objects::GitObjKind::Blob, b"sha256-updated\n");
+                tree.insert("dir_0/file_00.txt".into(), GitTreeLeaf::from_git_mode(0o100644, oid2));
+                assert!(write_git_index(&dg, dir, &tree, None).unwrap());
+                assert_eq!(git(dir, &["diff", "--name-only"]).trim(), "");
+                let staged = git(dir, &["diff-index", "--cached", "--name-status", "HEAD"]);
+                assert!(staged.contains("M\tdir_0/file_00.txt"), "{staged}");
+                assert!(read_git_index(&dg).is_some_and(|d| index_matches_tree(&d, &tree)));
+            }
+        }
     }
 }

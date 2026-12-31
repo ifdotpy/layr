@@ -160,10 +160,6 @@ impl Repo {
         Ok(())
     }
 
-    pub(crate) fn require_common_git(&self) -> Result<()> {
-        Self::require_common_git_dir(&self.project_dir, &self.project)
-    }
-
     pub(crate) fn init_common_git(&self) -> Result<()> {
         let dir = self.common_git();
         fs::create_dir(&dir)?;

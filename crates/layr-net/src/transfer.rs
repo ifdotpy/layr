@@ -1009,12 +1009,16 @@ pub(crate) fn pull_missing_objects_parallel(
     let ptrees: HashMap<String, GitOid> = if hydrated {
         repo.db
             .read(|c| {
-                Ok(c.prepare("SELECT oid, tree_id FROM commits WHERE length(oid) = 40")?
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-                    .into_iter()
-                    .filter_map(|(o, t)| Some((o, GitOid::from_hex(&t).ok()?)))
-                    .collect())
+                Ok(c.prepare(
+                    "SELECT c.oid, c.tree_id FROM commits c
+                     LEFT JOIN layers l ON l.name = c.layer
+                     WHERE c.layer = 'main' OR l.visibility IN ('public', 'git') OR length(c.oid) = 40",
+                )?
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .filter_map(|(o, t)| Some((o, GitOid::from_hex(&t).ok()?)))
+                .collect())
             })
             .unwrap_or_default()
     } else {
