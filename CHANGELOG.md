@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.23.6](https://github.com/ifdotpy/layr/compare/v2.23.5...v2.23.6) (2026-12-31)
+
+
+### Bug Fixes
+
+* **cli:** clarify status head display and unify run summary line ([#601](https://github.com/ifdotpy/layr/issues/601)) ([a7cb3ab](https://github.com/ifdotpy/layr/commit/a7cb3ab57e4df1a26af4a3759f370321a8ad9b26))
+
 ## [2.23.5](https://github.com/ifdotpy/layr/compare/v2.23.4...v2.23.5) (2026-12-30)
 
 
