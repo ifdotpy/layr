@@ -1,21 +1,28 @@
-use crate::cost::{self, Cost};
+use crate::cdc::fastcdc_chunks;
+use crate::cost::{Cost, add, inc};
 use crate::crypto::LayerKey;
 use crate::fsutil::{FileStatKey, StatAt, ctime_marker, has_trusted_ctime, time_parts};
 use crate::git_codec::{GitObjKind, decode_loose_git_with, encode_loose_git_with, git_hash_with};
 use crate::git_pack::{
-    GitPackSet, GitPackWriter, MAX_PACKED_OBJECT, ObjectTooLarge, PackWrite, SourceGitObjects, encode_pack_entry,
+    GitPackSet, GitPackWriter, MAX_PACKED_OBJECT, ObjectTooLarge, PackWrite, SourceGitObjects, encode_pack_entry, freshen_pack,
 };
 use crate::id::{GitHashAlgo, GitOid, ObjectId};
 use crate::pack::{PackCompactReport, PackGcCandidate, PackGcReport, PackStore};
+use crate::{GitCommitData, decode_git_commit, decode_git_tag};
+use DecodedBlobFrame::*;
+use GitHashAlgo::*;
 use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use serde_json::{from_slice, to_vec};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind::*, Read, Write};
+use std::marker::PhantomData;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{fmt, fs, process, str, thread};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -52,7 +59,7 @@ fn touch_existing_file(path: &Path, min_len: u64) -> bool {
 /// Count a write that an already stored copy replaced.
 fn deduped(reused: bool) -> bool {
     if reused {
-        cost::inc(Cost::ObjectsDeduped);
+        inc(Cost::ObjectsDeduped);
     }
     reused
 }
@@ -156,11 +163,11 @@ fn validate_tree_entry_path(name: &str) -> Result<()> {
 
 impl Tree {
     pub fn encode(&self) -> Result<Vec<u8>> {
-        Ok(serde_json::to_vec(self)?)
+        Ok(to_vec(self)?)
     }
 
     pub fn decode(raw: &[u8]) -> Result<Self> {
-        let tree: Self = serde_json::from_slice(raw)?;
+        let tree: Self = from_slice(raw)?;
         for (k, e) in &tree.entries {
             if k != &e.name {
                 bail!("tree entry key '{k}' does not match name '{}'", e.name);
@@ -221,9 +228,9 @@ fn decode_and_verify_blob_frame_inner(expected_id: &ObjectId, frame: &[u8], max_
         bail!("object hash mismatch: expected {expected_id}, got {actual}");
     }
     match magic {
-        b"RAW1" => Ok(DecodedBlobFrame::Raw(payload)),
+        b"RAW1" => Ok(Raw(payload)),
         b"CHK1" => {
-            let manifest: ChunkManifest = serde_json::from_slice(&payload)?;
+            let manifest: ChunkManifest = from_slice(&payload)?;
             if manifest.total_len > (manifest.chunks.len() as u64).saturating_mul(MAX_BLOB_FRAME_RAW_LEN) {
                 bail!("chunk manifest {expected_id} total_len {} exceeds chunk bound", manifest.total_len);
             }
@@ -236,7 +243,7 @@ fn decode_and_verify_blob_frame_inner(expected_id: &ObjectId, frame: &[u8], max_
                     bail!("chunk_lens sum {sum} != total_len {} in {expected_id}", manifest.total_len);
                 }
             }
-            Ok(DecodedBlobFrame::Chunked(manifest))
+            Ok(Chunked(manifest))
         }
         _ => bail!("unknown object magic in {expected_id}"),
     }
@@ -299,7 +306,7 @@ pub struct GitPackPinGuard {
     packs: Arc<GitPackSet>,
     packs_sha256: Arc<GitPackSet>,
     _lock: fs::File,
-    _not_send: std::marker::PhantomData<std::sync::MutexGuard<'static, ()>>,
+    _not_send: PhantomData<MutexGuard<'static, ()>>,
 }
 
 impl Drop for GitPackPinGuard {
@@ -309,16 +316,16 @@ impl Drop for GitPackPinGuard {
     }
 }
 
-impl std::fmt::Debug for ObjectPool {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for ObjectPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ObjectPool").field("root", &self.root).finish()
     }
 }
 
 impl ObjectPool {
     fn from_parts(root: PathBuf, packs: PackStore) -> Self {
-        let git_packs = Arc::new(GitPackSet::new_with(root.join("git").join("pack"), GitHashAlgo::Sha1));
-        let git_sha256_packs = Arc::new(GitPackSet::new_with(root.join("git-sha256").join("pack"), GitHashAlgo::Sha256));
+        let git_packs = Arc::new(GitPackSet::new_with(root.join("git").join("pack"), Sha1));
+        let git_sha256_packs = Arc::new(GitPackSet::new_with(root.join("git-sha256").join("pack"), Sha256));
         Self { root, packs: Arc::new(packs), git_packs, git_sha256_packs, fetcher: None }
     }
 
@@ -348,7 +355,7 @@ impl ObjectPool {
         allow_missing: bool,
     ) -> Result<Option<(Vec<GitOid>, GitOid, GitObjKind)>> {
         let mut cur = *start;
-        let mut tags = Vec::new();
+        let mut tags = vec![];
         let mut seen = HashSet::new();
         loop {
             if !seen.insert(cur) {
@@ -361,7 +368,7 @@ impl ObjectPool {
             match res {
                 Ok((GitObjKind::Tag, raw)) => {
                     tags.push(cur);
-                    let (next, _) = crate::decode_git_tag(&raw).with_context(|| format!("decode Git tag {cur}"))?;
+                    let (next, _) = decode_git_tag(&raw).with_context(|| format!("decode Git tag {cur}"))?;
                     cur = next;
                 }
                 Ok((kind, _)) => return Ok(Some((tags, cur, kind))),
@@ -413,10 +420,9 @@ impl ObjectPool {
     /// pack path stats. Never creates `.snapshot.lock` on read-only pools (`Ok(None)` if absent,
     /// unreadable, unsupported, or busy when `!blocking`).
     pub fn pin_git_packs(&self, blocking: bool) -> Result<Option<GitPackPinGuard>> {
-        use std::io::ErrorKind;
         let file = match fs::File::open(self.root.join(".snapshot.lock")) {
             Ok(f) => f,
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::Unsupported) => {
+            Err(e) if matches!(e.kind(), NotFound | PermissionDenied | Unsupported) => {
                 return Ok(None);
             }
             Err(e) => return Err(e.into()),
@@ -431,7 +437,7 @@ impl ObjectPool {
             }
         };
         match locked {
-            Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::Unsupported) => return Ok(None),
+            Err(e) if matches!(e.kind(), PermissionDenied | Unsupported) => return Ok(None),
             res => res?,
         }
         self.git_packs.pin_enter();
@@ -440,7 +446,7 @@ impl ObjectPool {
             packs: Arc::clone(&self.git_packs),
             packs_sha256: Arc::clone(&self.git_sha256_packs),
             _lock: file,
-            _not_send: std::marker::PhantomData,
+            _not_send: PhantomData,
         }))
     }
 
@@ -455,13 +461,13 @@ impl ObjectPool {
         };
         let t0 = sample()?;
         if grace.is_zero() {
-            let deadline = std::time::Instant::now() + Duration::from_millis(25);
-            while std::time::Instant::now() < deadline {
+            let deadline = Instant::now() + Duration::from_millis(25);
+            while Instant::now() < deadline {
                 let t1 = sample()?;
                 if t1 > t0 {
                     return Ok(t1);
                 }
-                std::thread::sleep(Duration::from_millis(1));
+                thread::sleep(Duration::from_millis(1));
             }
         }
         Ok(t0)
@@ -486,21 +492,21 @@ impl ObjectPool {
 
     /// Directory usable directly in `.git/objects/info/alternates` for zero-copy SHA-1 Git reads.
     pub fn git_objects_dir(&self) -> PathBuf {
-        self.git_objects_dir_for(GitHashAlgo::Sha1)
+        self.git_objects_dir_for(Sha1)
     }
 
     /// Directory usable directly in `.git/objects/info/alternates` for the given Git hash algorithm.
     pub fn git_objects_dir_for(&self, algo: GitHashAlgo) -> PathBuf {
         match algo {
-            GitHashAlgo::Sha1 => self.root.join("git"),
-            GitHashAlgo::Sha256 => self.root.join("git-sha256"),
+            Sha1 => self.root.join("git"),
+            Sha256 => self.root.join("git-sha256"),
         }
     }
 
     fn git_packs_for(&self, algo: GitHashAlgo) -> &GitPackSet {
         match algo {
-            GitHashAlgo::Sha1 => &self.git_packs,
-            GitHashAlgo::Sha256 => &self.git_sha256_packs,
+            Sha1 => &self.git_packs,
+            Sha256 => &self.git_sha256_packs,
         }
     }
 
@@ -534,7 +540,7 @@ impl ObjectPool {
         match fs::symlink_metadata(&git_dir) {
             Ok(m) if m.is_dir() => {}
             Ok(_) => bail!("{} is a symlink or not a directory", git_dir.display()),
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == NotFound => return Ok(false),
             Err(e) => return Err(e.into()),
         }
         let packs = self.git_packs_for(algo);
@@ -543,7 +549,7 @@ impl ObjectPool {
         }
         let Ok(_pin) = self.import_pin() else { return Ok(false) };
         let Ok(Some((pack, _))) = packs.lookup(oid) else { return Ok(false) };
-        Ok(crate::git_pack::freshen_pack(pack.path()).is_ok())
+        Ok(freshen_pack(pack.path()).is_ok())
     }
 
     /// Check one transfer batch under the GC barrier. Release it before any network I/O.
@@ -572,12 +578,12 @@ impl ObjectPool {
             .loaded_packs()
             .into_iter()
             .chain(self.git_sha256_packs.loaded_packs())
-            .map(|p| (p, std::sync::OnceLock::new()))
+            .map(|p| (p, OnceLock::new()))
             .collect();
         move |oid| {
-            let packed = packs.iter().any(|(pack, fresh)| {
-                pack.find(oid).is_some() && *fresh.get_or_init(|| crate::git_pack::freshen_pack(pack.path()).is_ok())
-            });
+            let packed = packs
+                .iter()
+                .any(|(pack, fresh)| pack.find(oid).is_some() && *fresh.get_or_init(|| freshen_pack(pack.path()).is_ok()));
             if packed {
                 return false;
             }
@@ -623,8 +629,8 @@ impl ObjectPool {
         let packs = self.git_packs_for(writer.algo());
         let written = matches!(writer.finish(packs.dir())?, PackWrite::Written(_));
         if written {
-            cost::inc(Cost::GitPacksWritten);
-            cost::add(Cost::GitObjectsPacked, count as u64);
+            inc(Cost::GitPacksWritten);
+            add(Cost::GitObjectsPacked, count as u64);
         }
         packs.reload();
         Ok(written)
@@ -655,6 +661,7 @@ impl ObjectPool {
             Large,
             Retry(usize),
         }
+        use Fetched::*;
         // Three buffers during delta resolution. During encoding the third covers zlib
         // expansion, with room for headers even for empty objects.
         let slot = |cap: usize| 3 * cap + 64;
@@ -665,14 +672,14 @@ impl ObjectPool {
                     if entry.len() + body.len() > slot(cap) {
                         bail!("encoded Git object {oid} exceeds its slot");
                     }
-                    Ok(Fetched::Packed(entry, keep(kind, &body)))
+                    Ok(Packed(entry, keep(kind, &body)))
                 }
-                Ok(None) => Ok(Fetched::Absent),
+                Ok(None) => Ok(Absent),
                 Err(e) => match e.downcast_ref::<ObjectTooLarge>() {
                     Some(err) if err.size <= limit as u64 && cap < limit => {
-                        Ok(Fetched::Retry((err.size as usize).max(cap * 2).min(limit)))
+                        Ok(Retry((err.size as usize).max(cap * 2).min(limit)))
                     }
-                    Some(_) => Ok(Fetched::Large),
+                    Some(_) => Ok(Large),
                     None => Err(e),
                 },
             }
@@ -689,21 +696,21 @@ impl ObjectPool {
             for (i, (oid, mut item)) in batch.iter().zip(entries).enumerate() {
                 // No worker holds a read buffer or waits for space here. Every retry frees
                 // its previous buffers before increasing the cap, even with a one-byte budget.
-                while let Fetched::Retry(next) = item {
+                while let Retry(next) = item {
                     out.peak_bytes = out.peak_bytes.max((batch.len() - i - 1) * slot(cap) + slot(next));
                     item = fetch(oid, next)?;
                 }
                 match item {
-                    Fetched::Packed(entry, keep) => {
+                    Packed(entry, keep) => {
                         writer.append(*oid, &entry)?;
-                        cost::add(Cost::ObjectBytesWritten, entry.len() as u64);
+                        add(Cost::ObjectBytesWritten, entry.len() as u64);
                         if keep {
                             out.kept.push(*oid);
                         }
                     }
-                    Fetched::Absent => out.absent.push(*oid),
-                    Fetched::Large => out.large.push(*oid),
-                    Fetched::Retry(_) => unreachable!(),
+                    Absent => out.absent.push(*oid),
+                    Large => out.large.push(*oid),
+                    Retry(_) => unreachable!(),
                 }
             }
         }
@@ -765,7 +772,7 @@ impl ObjectPool {
     /// A unique path in `objects/tmp/`.
     fn tmp_path(&self, tag: &str) -> PathBuf {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        self.root.join("tmp").join(format!("{tag}-{}-{nanos}-{}", std::process::id(), rand::random::<u32>()))
+        self.root.join("tmp").join(format!("{tag}-{}-{nanos}-{}", process::id(), rand::random::<u32>()))
     }
 
     /// Lock-free atomic write (temp file + rename, born mode 0600 for private blobs).
@@ -801,8 +808,8 @@ impl ObjectPool {
             }
             return Err(e.into());
         }
-        cost::inc(Cost::ObjectsWritten);
-        cost::add(Cost::ObjectBytesWritten, bytes.len() as u64);
+        inc(Cost::ObjectsWritten);
+        add(Cost::ObjectBytesWritten, bytes.len() as u64);
         Ok(())
     }
 
@@ -812,7 +819,7 @@ impl ObjectPool {
             let chunks: Vec<ObjectId> = data.chunks(CHUNK_SIZE).map(|c| ObjectId::hash_tagged(b"RAW1", c)).collect();
             return Ok(ObjectId::hash_tagged(
                 b"CHK1",
-                &serde_json::to_vec(&ChunkManifest { total_len: data.len() as u64, chunks, chunk_lens: Vec::new() })?,
+                &to_vec(&ChunkManifest { total_len: data.len() as u64, chunks, chunk_lens: vec![] })?,
             ));
         }
         Ok(ObjectId::hash_tagged(b"RAW1", data))
@@ -825,14 +832,13 @@ impl ObjectPool {
 
     /// Store a bounded snapshot of a file using the same chunks as put_blob.
     pub fn put_file(&self, mut file: fs::File) -> Result<ObjectId> {
-        use std::io::Read;
         let len = file.metadata()?.len();
         let mut buf = vec![0; len.min(CHUNK_SIZE as u64) as usize];
         if len <= CHUNK_THRESHOLD as u64 {
             file.read_exact(&mut buf)?;
             return self.put_blob(&buf);
         }
-        let mut chunks = Vec::new();
+        let mut chunks = vec![];
         for offset in (0..len).step_by(CHUNK_SIZE) {
             let part = &mut buf[..(len - offset).min(CHUNK_SIZE as u64) as usize];
             file.read_exact(part)?;
@@ -848,10 +854,10 @@ impl ObjectPool {
             rest[..rest.len().min(limit)].to_vec()
         };
         match decode_and_verify_blob_frame(id, &self.get_blob_raw_frame(id)?)? {
-            DecodedBlobFrame::Raw(data) => Ok(slice(&data, usize::try_from(pos)?)),
-            DecodedBlobFrame::Chunked(m) => {
+            Raw(data) => Ok(slice(&data, usize::try_from(pos)?)),
+            Chunked(m) => {
                 if pos >= m.total_len {
-                    return Ok(Vec::new());
+                    return Ok(vec![]);
                 }
                 if m.chunk_lens.is_empty() {
                     let part = m.chunks.get(usize::try_from(pos)? / CHUNK_SIZE).context("short chunk manifest")?;
@@ -870,7 +876,7 @@ impl ObjectPool {
                     }
                     cur = end;
                 }
-                Ok(Vec::new())
+                Ok(vec![])
             }
         }
     }
@@ -889,7 +895,7 @@ impl ObjectPool {
     /// Store a `CHK1` `ChunkManifest` referencing pre-stored chunk `ObjectId`s.
     /// Automatically participates in `collect_blob_closure`, peer sync, S3 push, and GC.
     pub fn put_chunked_manifest(&self, total_len: u64, chunks: Vec<ObjectId>) -> Result<ObjectId> {
-        self.put_chunked_manifest_with_lens(total_len, chunks, Vec::new())
+        self.put_chunked_manifest_with_lens(total_len, chunks, vec![])
     }
 
     /// Store a variable-size `CHK1` `ChunkManifest` with explicit per-chunk byte lengths.
@@ -899,7 +905,7 @@ impl ObjectPool {
         chunks: Vec<ObjectId>,
         chunk_lens: Vec<u32>,
     ) -> Result<ObjectId> {
-        let encoded = serde_json::to_vec(&ChunkManifest { total_len, chunks, chunk_lens })?;
+        let encoded = to_vec(&ChunkManifest { total_len, chunks, chunk_lens })?;
         if encoded.len() as u64 > MAX_BLOB_FRAME_RAW_LEN {
             bail!(
                 "chunk manifest size ({} bytes) exceeds maximum frame limit ({MAX_BLOB_FRAME_RAW_LEN} bytes); increase chunk_size",
@@ -913,15 +919,15 @@ impl ObjectPool {
     pub fn get_chunk_manifest(&self, id: &ObjectId) -> Result<ChunkManifest> {
         let frame = self.get_blob_raw_frame(id)?;
         match decode_and_verify_blob_frame(id, &frame)? {
-            DecodedBlobFrame::Chunked(m) => Ok(m),
-            DecodedBlobFrame::Raw(_) => bail!("object {id} is RAW1, expected CHK1 chunk manifest"),
+            Chunked(m) => Ok(m),
+            Raw(_) => bail!("object {id} is RAW1, expected CHK1 chunk manifest"),
         }
     }
 
     fn put_blob_inner(&self, data: &[u8], private: bool) -> Result<ObjectId> {
         if data.len() > CHUNK_THRESHOLD {
             let chunks = data.chunks(CHUNK_SIZE).map(|c| self.put_raw_frame(b"RAW1", c, private)).collect::<Result<_>>()?;
-            let manifest = serde_json::to_vec(&ChunkManifest { total_len: data.len() as u64, chunks, chunk_lens: Vec::new() })?;
+            let manifest = to_vec(&ChunkManifest { total_len: data.len() as u64, chunks, chunk_lens: vec![] })?;
             return self.put_raw_frame(b"CHK1", &manifest, private);
         }
         self.put_raw_frame(b"RAW1", data, private)
@@ -950,13 +956,13 @@ impl ObjectPool {
             }
             match fs::read(&path) {
                 Ok(b) => Some(Ok(b)),
-                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) if e.kind() == NotFound => None,
                 Err(e) => Some(Err(e.into())),
             }
         };
         let new_pack = || self.packs.refresh_if_changed().then(|| self.packs.read_frame(id)).flatten();
         if let Some(frame) = self.packs.read_frame(id).or_else(loose).or_else(new_pack) {
-            cost::inc(Cost::ObjectReads);
+            inc(Cost::ObjectReads);
             return frame;
         }
         let path = self.blob_path(id);
@@ -965,7 +971,7 @@ impl ObjectPool {
         {
             decode_and_verify_blob_frame(id, &bytes)?;
             self.atomic_write(&path, &bytes, private, MIN_BLOB_FRAME_LEN)?;
-            cost::inc(Cost::ObjectReads);
+            inc(Cost::ObjectReads);
             return Ok(bytes);
         }
         if path.is_file() {
@@ -1022,8 +1028,8 @@ impl ObjectPool {
         // (pre-v2.2 compatibility); every child chunk frame is strictly bounded.
         let lim = (!(private && depth == 0)).then_some(MAX_BLOB_FRAME_RAW_LEN);
         match decode_and_verify_blob_frame_inner(id, &frame, lim)? {
-            DecodedBlobFrame::Raw(payload) => Ok(payload),
-            DecodedBlobFrame::Chunked(manifest) => {
+            Raw(payload) => Ok(payload),
+            Chunked(manifest) => {
                 let _ = self.ensure_blobs_private(&manifest.chunks, private);
                 let mut out = Vec::with_capacity((manifest.total_len as usize).min(4 << 20));
                 let mut acc = 0u64;
@@ -1054,7 +1060,7 @@ impl ObjectPool {
 
     /// Store a canonical SHA-1 Git object (`Layer("main")` ONLY) in `objects/git/<xx>/<sha1>`.
     pub fn put_git_object(&self, kind: GitObjKind, body: &[u8]) -> Result<GitOid> {
-        self.put_git_object_with(GitHashAlgo::Sha1, kind, body)
+        self.put_git_object_with(Sha1, kind, body)
     }
 
     /// Store a canonical Git object using `algo` in `objects/git` (SHA-1) or `objects/git-sha256` (SHA-256).
@@ -1098,7 +1104,7 @@ impl ObjectPool {
             Ok(())
         })?;
         let (packable, mut loose): (Vec<_>, Vec<_>) = to_store.into_iter().partition(|(_, _, b)| b.len() <= MAX_PACKED_OBJECT);
-        for algo in [GitHashAlgo::Sha1, GitHashAlgo::Sha256] {
+        for algo in [Sha1, Sha256] {
             let subset: Vec<_> = packable.iter().copied().filter(|(o, _, _)| o.algo() == algo).collect();
             if subset.len() < 100 {
                 loose.extend(subset);
@@ -1106,7 +1112,7 @@ impl ObjectPool {
                 let encoded: Vec<_> = subset
                     .par_iter()
                     .map(|(o, k, b)| {
-                        cost::add(Cost::ObjectBytesTranscoded, b.len() as u64);
+                        add(Cost::ObjectBytesTranscoded, b.len() as u64);
                         Ok((*o, encode_pack_entry(*k, b)?))
                     })
                     .collect::<Result<_>>()?;
@@ -1117,8 +1123,8 @@ impl ObjectPool {
                     bytes += e.len() as u64;
                 }
                 if self.finish_git_pack(w, encoded.len())? {
-                    cost::add(Cost::ObjectsWritten, encoded.len() as u64);
-                    cost::add(Cost::ObjectBytesWritten, bytes);
+                    add(Cost::ObjectsWritten, encoded.len() as u64);
+                    add(Cost::ObjectBytesWritten, bytes);
                 }
             }
         }
@@ -1131,19 +1137,19 @@ impl ObjectPool {
         if let Ok(bytes) = fs::read(&path)
             && bytes.len() as u64 >= MIN_GIT_OBJECT_LEN
         {
-            cost::inc(Cost::ObjectReads);
+            inc(Cost::ObjectReads);
             return Ok(bytes);
         }
         let (kind, body) = self.get_git_object_inner(oid, false)?;
         Ok(encode_loose_git_with(oid.algo(), kind, &body)?.1)
     }
 
-    pub fn get_git_commit(&self, oid: &GitOid) -> Result<crate::GitCommitData> {
+    pub fn get_git_commit(&self, oid: &GitOid) -> Result<GitCommitData> {
         let (kind, raw) = self.get_git_object(oid)?;
         if kind != GitObjKind::Commit {
             bail!("expected Git commit {oid}, got {kind:?}");
         }
-        crate::decode_git_commit(&raw).with_context(|| format!("decode Git commit {oid}"))
+        decode_git_commit(&raw).with_context(|| format!("decode Git commit {oid}"))
     }
 
     pub fn get_git_object(&self, oid: &GitOid) -> Result<(GitObjKind, Vec<u8>)> {
@@ -1162,7 +1168,6 @@ impl ObjectPool {
         let path = self.git_path(oid);
         match fs::File::open(&path) {
             Ok(mut f) => {
-                use std::io::Read;
                 let mut zbuf = [0u8; 128];
                 let n = f.read(&mut zbuf)?;
                 if n >= MIN_GIT_OBJECT_LEN as usize {
@@ -1170,7 +1175,7 @@ impl ObjectPool {
                     let mut hdr = [0u8; 64];
                     if dec.decompress(&zbuf[..n], &mut hdr, flate2::FlushDecompress::None).is_ok()
                         && let Some(nul) = hdr[..dec.total_out() as usize].iter().position(|&b| b == 0)
-                        && let Ok(s) = std::str::from_utf8(&hdr[..nul])
+                        && let Ok(s) = str::from_utf8(&hdr[..nul])
                         && let Some((kind_str, len_str)) = s.split_once(' ')
                         && GitObjKind::from_str(kind_str).is_ok()
                         && !len_str.is_empty()
@@ -1183,7 +1188,7 @@ impl ObjectPool {
                 }
                 Ok(self.get_git_object(oid)?.1.len() as u64)
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
+            Err(e) if e.kind() == NotFound => {
                 if pack_err.is_none()
                     && let Ok(Some(sz)) = packs.size(oid)
                 {
@@ -1210,9 +1215,9 @@ impl ObjectPool {
         }
         let pool = self.clone();
         rayon::spawn(move || {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _ = catch_unwind(AssertUnwindSafe(move || {
                 oids.into_par_iter().for_each(|oid| {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
                         if let Ok((GitObjKind::Blob, body)) = pool.get_git_object(&oid) {
                             on_loaded(oid, body);
                         }
@@ -1232,7 +1237,7 @@ impl ObjectPool {
         let mut pack_err = None;
         match packs.read_if_loaded(oid, pinned) {
             Ok(Some(packed)) => {
-                cost::inc(Cost::ObjectReads);
+                inc(Cost::ObjectReads);
                 return Ok(packed);
             }
             Ok(None) => {}
@@ -1241,13 +1246,13 @@ impl ObjectPool {
         let path = self.git_path(oid);
         let raw = match fs::read(&path) {
             Ok(bytes) if bytes.len() as u64 >= MIN_GIT_OBJECT_LEN => {
-                cost::inc(Cost::ObjectReads);
+                inc(Cost::ObjectReads);
                 bytes
             }
             other => {
                 let truncated = other.is_ok();
                 if let Err(ref e) = other
-                    && e.kind() != ErrorKind::NotFound
+                    && e.kind() != NotFound
                 {
                     return Err(other.unwrap_err().into());
                 }
@@ -1255,7 +1260,7 @@ impl ObjectPool {
                     return Err(err);
                 }
                 if let Some(packed) = packs.read(oid)? {
-                    cost::inc(Cost::ObjectReads);
+                    inc(Cost::ObjectReads);
                     return Ok(packed);
                 }
                 if let Some(f) = &self.fetcher
@@ -1419,7 +1424,7 @@ impl ObjectPool {
                     pf.rel_path
                 );
             }
-            let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+            let tmp = path.with_extension(format!("tmp.{}", process::id()));
             if fs::write(&tmp, buf.as_bytes()).is_ok() {
                 let _ = fs::rename(&tmp, path);
             }
@@ -1435,8 +1440,7 @@ impl ObjectPool {
             skip: &dyn Fn(&Path, bool) -> bool,
             trust: &dyn Fn(&FileStatKey) -> bool,
         ) -> Result<PendingDir> {
-            let mut node =
-                PendingDir { name, mode, mtime, newest: None, symlinks: Vec::new(), files: Vec::new(), subdirs: Vec::new() };
+            let mut node = PendingDir { name, mode, mtime, newest: None, symlinks: vec![], files: vec![], subdirs: vec![] };
             for entry in fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
                 let entry = entry?;
                 let ename = entry.file_name().to_string_lossy().to_string();
@@ -1495,7 +1499,7 @@ impl ObjectPool {
             None => durable_dev == Some(stat.dev) && stat.settled(now),
         };
 
-        let mut all_files = Vec::new();
+        let mut all_files = vec![];
         let root_node = scan_dir(dir, "", String::new(), 0o040755, None, &mut all_files, skip, &trust)?;
 
         // Hard links of one inode share one read in a quiescent ingest: each file names the file it
@@ -1532,7 +1536,7 @@ impl ObjectPool {
                 let bytes = fs::read(&pf.path).with_context(|| format!("read {}", pf.path.display()))?;
                 let len = bytes.len() as u64;
                 let oid = if bytes.len() > CHUNK_THRESHOLD {
-                    let slices = crate::cdc::fastcdc_chunks(&bytes);
+                    let slices = fastcdc_chunks(&bytes);
                     let chunks: Vec<ObjectId> = slices.iter().map(|s| self.put_raw_chunk(s)).collect::<Result<_>>()?;
                     let lens: Vec<u32> = slices.iter().map(|s| s.len() as u32).collect();
                     self.put_chunked_manifest_with_lens(len, chunks, lens)?
@@ -1598,7 +1602,6 @@ impl ObjectPool {
     }
 
     fn inspect_loose_blob_chunks(&self, id: &ObjectId) -> Result<Option<Vec<ObjectId>>> {
-        use std::io::Read;
         let mut f = fs::File::open(self.blob_path(id)).with_context(|| format!("open blob {id}"))?;
         let len = f.metadata()?.len();
         if len < MIN_BLOB_FRAME_LEN {
@@ -1613,8 +1616,8 @@ impl ObjectPool {
                 frame.extend_from_slice(&magic);
                 f.read_to_end(&mut frame)?;
                 match decode_and_verify_blob_frame(id, &frame)? {
-                    DecodedBlobFrame::Chunked(m) => Ok(Some(m.chunks)),
-                    DecodedBlobFrame::Raw(_) => Ok(None),
+                    Chunked(m) => Ok(Some(m.chunks)),
+                    Raw(_) => Ok(None),
                 }
             }
             _ => bail!("unknown object magic in {id}"),
@@ -1629,8 +1632,8 @@ impl ObjectPool {
         }
         let frame = self.get_blob_raw_frame(id)?;
         match decode_and_verify_blob_frame(id, &frame)? {
-            DecodedBlobFrame::Raw(_) => Ok(()),
-            DecodedBlobFrame::Chunked(m) => {
+            Raw(_) => Ok(()),
+            Chunked(m) => {
                 let mut chunk_lens = HashMap::<ObjectId, usize>::new();
                 let mut acc = 0u64;
                 for (idx, cid) in m.chunks.iter().enumerate() {
@@ -1638,7 +1641,7 @@ impl ObjectPool {
                         Some(&n) => n,
                         None => {
                             let cf = self.get_blob_raw_frame(cid)?;
-                            let DecodedBlobFrame::Raw(part) = decode_and_verify_blob_frame(cid, &cf)? else {
+                            let Raw(part) = decode_and_verify_blob_frame(cid, &cf)? else {
                                 bail!("nested CHK1 child {cid} in {id}");
                             };
                             visited.insert(*cid);
@@ -1786,7 +1789,7 @@ impl ObjectPool {
         if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
             return None;
         }
-        let mut buckets = Vec::new();
+        let mut buckets = vec![];
         for entry in fs::read_dir(&dir).ok()? {
             let b = entry.ok()?;
             let ft = b.file_type().ok()?;
@@ -1802,12 +1805,12 @@ impl ObjectPool {
             .map(|b| {
                 let prefix = b.file_name().to_string_lossy().into_owned();
                 if require_prefix2 && prefix.len() != 2 {
-                    return (0u64, 0u64, Vec::new(), Vec::new());
+                    return (0u64, 0u64, vec![], vec![]);
                 }
                 let Ok(files) = fs::read_dir(b.path()) else {
-                    return (0, 0, Vec::new(), Vec::new());
+                    return (0, 0, vec![], vec![]);
                 };
-                let (mut sc, mut kp, mut valid, mut dead) = (0u64, 0u64, Vec::new(), Vec::new());
+                let (mut sc, mut kp, mut valid, mut dead) = (0u64, 0u64, vec![], vec![]);
                 for f in files.flatten() {
                     let path = f.path();
                     let Ok(meta) = fs::symlink_metadata(&path) else { continue };
@@ -1837,7 +1840,7 @@ impl ObjectPool {
             .collect();
         let (mut sc, mut kp) = (0u64, 0u64);
         let mut valid = Vec::with_capacity(parts.iter().map(|p| p.2.len()).sum());
-        let mut dead = Vec::new();
+        let mut dead = vec![];
         for (b_sc, b_kp, b_v, b_d) in parts {
             sc += b_sc;
             kp += b_kp;
@@ -1926,11 +1929,11 @@ impl ObjectPool {
             match fs::symlink_metadata(&path) {
                 Ok(m) if m.is_dir() => {}
                 Ok(_) => bail!("{} is a symlink or not a directory", path.display()),
-                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) if e.kind() == NotFound => return Ok(vec![]),
                 Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
             }
         }
-        let mut names = Vec::new();
+        let mut names = vec![];
         for entry in fs::read_dir(dir).context("list the pack directory")? {
             let name = entry?.file_name().into_string().map_err(|n| anyhow!("file name {n:?} is not UTF-8"))?;
             if matches!(name.as_str(), "multi-pack-index" | "multi-pack-index.d") {
@@ -1948,7 +1951,7 @@ impl ObjectPool {
     /// Plan removal of `git/pack/` and `git-sha256/pack/` packs (bulk Git imports).
     fn plan_git_pack_gc(&self, live_git: &HashSet<GitOid>, grace: Duration) -> GitPackGcPlan {
         let mut plan = GitPackGcPlan::default();
-        for algo in [GitHashAlgo::Sha1, GitHashAlgo::Sha256] {
+        for algo in [Sha1, Sha256] {
             self.plan_git_pack_gc_for(algo, live_git, grace, &mut plan);
         }
         plan
@@ -1959,8 +1962,8 @@ impl ObjectPool {
             |plan: &mut GitPackGcPlan, name: &str, reason: String| plan.kept.push(KeptGitPack { name: name.to_owned(), reason });
         let dir = self.git_packs_for(algo).dir();
         let label = match algo {
-            GitHashAlgo::Sha1 => "git/pack",
-            GitHashAlgo::Sha256 => "git-sha256/pack",
+            Sha1 => "git/pack",
+            Sha256 => "git-sha256/pack",
         };
         let names = match self.git_pack_files_for(algo) {
             Ok(names) => names,
@@ -2053,8 +2056,8 @@ impl ObjectPool {
             rep.kept_bytes += pack.files[from..].iter().map(|f| f.1).sum::<u64>();
             rep.git_packs_kept.push(KeptGitPack { name: pack.name.clone(), reason });
         };
-        let listed_sha1 = self.git_pack_files_for(GitHashAlgo::Sha1);
-        let listed_sha256 = self.git_pack_files_for(GitHashAlgo::Sha256);
+        let listed_sha1 = self.git_pack_files_for(Sha1);
+        let listed_sha256 = self.git_pack_files_for(Sha256);
         for pack in dead {
             let is_sha256 = pack.name.len() == "pack-".len() + 64;
             let listed = match if is_sha256 { &listed_sha256 } else { &listed_sha1 } {
@@ -2073,7 +2076,7 @@ impl ObjectPool {
                 kept(rep, &pack, 0, "its files changed after GC planned (an import reused it)".into());
                 continue;
             }
-            match pack.files.iter().position(|(p, ..)| fs::remove_file(p).is_err_and(|e| e.kind() != ErrorKind::NotFound)) {
+            match pack.files.iter().position(|(p, ..)| fs::remove_file(p).is_err_and(|e| e.kind() != NotFound)) {
                 None => {
                     rep.git_packs_removed += 1;
                     rep.deleted_objects += pack.objects;
@@ -2217,8 +2220,8 @@ impl Default for GcSweepPlan {
         Self {
             scanned_objects: 0,
             kept_bytes: 0,
-            dead_blobs: Vec::new(),
-            dead_git: Vec::new(),
+            dead_blobs: vec![],
+            dead_git: vec![],
             expanded_live_blobs: None,
             cutoff: UNIX_EPOCH,
         }
@@ -2338,7 +2341,7 @@ pub fn materialize_cache_tree(
     };
     let raw_chunk = |id: &ObjectId, m: &HashMap<ObjectId, Vec<u8>>| -> Result<Vec<u8>> {
         match decode_and_verify_blob_frame(id, m.get(id).ok_or_else(|| anyhow!("missing {id}"))?)? {
-            DecodedBlobFrame::Raw(b) => Ok(b),
+            Raw(b) => Ok(b),
             _ => bail!("nested chunk {id}"),
         }
     };
@@ -2355,14 +2358,14 @@ pub fn materialize_cache_tree(
     };
 
     let (mut dirs, mut symlinks, mut by_id, mut wave) =
-        (Vec::new(), Vec::new(), HashMap::<ObjectId, Vec<Dest>>::new(), vec![(*tree_id, dst.to_path_buf())]);
+        (vec![], vec![], HashMap::<ObjectId, Vec<Dest>>::new(), vec![(*tree_id, dst.to_path_buf())]);
     while !wave.is_empty() {
         let frames = load_frames(&wave.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
         for (tid, dir) in std::mem::take(&mut wave) {
             fs::create_dir_all(&dir)?;
             let raw = match decode_and_verify_blob_frame(&tid, frames.get(&tid).ok_or_else(|| anyhow!("missing {tid}"))?)? {
-                DecodedBlobFrame::Raw(b) => b,
-                DecodedBlobFrame::Chunked(m) => {
+                Raw(b) => b,
+                Chunked(m) => {
                     let mut buf = Vec::with_capacity((m.total_len as usize).min(4 << 20));
                     let mut acc = 0u64;
                     for (base, chunk_slice) in m.chunks.chunks(CHUNK_WAVE_MAX).enumerate() {
@@ -2416,13 +2419,13 @@ pub fn materialize_cache_tree(
             .par_iter()
             .map(|&id| -> Result<_> {
                 match decode_and_verify_blob_frame(&id, rf.get(&id).ok_or_else(|| anyhow!("missing {id}"))?)? {
-                    DecodedBlobFrame::Raw(b) => {
+                    Raw(b) => {
                         let ds = &by_id[&id];
                         write_dests(ds, &|fs| fs.iter_mut().try_for_each(|f| Ok(f.write_all(&b)?)))?;
                         written.fetch_add(b.len() as u64 * ds.len() as u64, Ordering::Relaxed);
                         Ok(None)
                     }
-                    DecodedBlobFrame::Chunked(m) => Ok(Some((id, m))),
+                    Chunked(m) => Ok(Some((id, m))),
                 }
             })
             .collect::<Result<Vec<_>>>()?
@@ -2514,7 +2517,7 @@ pub fn encode_blob_frame(magic: &[u8; 4], payload: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub fn zstd_compress(input: &[u8]) -> Result<Vec<u8>> {
-    cost::add(Cost::ObjectBytesTranscoded, input.len() as u64);
+    add(Cost::ObjectBytesTranscoded, input.len() as u64);
     let bound = zstd_safe::compress_bound(input.len());
     let mut dst = vec![0u8; bound];
     let n = zstd_safe::compress(&mut dst[..], input, ZSTD_LEVEL)
@@ -2528,7 +2531,7 @@ fn zstd_decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     let n = zstd_safe::decompress(&mut dst[..], input)
         .map_err(|code| anyhow!("zstd decompress failed: {}", zstd_safe::get_error_name(code)))?;
     dst.truncate(n);
-    cost::add(Cost::ObjectBytesTranscoded, n as u64);
+    add(Cost::ObjectBytesTranscoded, n as u64);
     Ok(dst)
 }
 
@@ -2536,7 +2539,7 @@ fn zstd_decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
 /// frame content-size headers (protects HTTP endpoints against decompression bombs).
 pub fn zstd_decompress_bounded(input: &[u8], max_len: usize) -> Result<Vec<u8>> {
     let (mut dctx, mut ib, mut out, mut buf) =
-        (zstd_safe::DCtx::create(), zstd_safe::InBuffer::around(input), Vec::new(), vec![0u8; 64 * 1024]);
+        (zstd_safe::DCtx::create(), zstd_safe::InBuffer::around(input), vec![], vec![0u8; 64 * 1024]);
     loop {
         let mut ob = zstd_safe::OutBuffer::around(buf.as_mut_slice());
         let hint = dctx.decompress_stream(&mut ob, &mut ib).map_err(|c| anyhow!("zstd: {}", zstd_safe::get_error_name(c)))?;
@@ -2552,7 +2555,7 @@ pub fn zstd_decompress_bounded(input: &[u8], max_len: usize) -> Result<Vec<u8>> 
             bail!("truncated zstd frame");
         }
     }
-    cost::add(Cost::ObjectBytesTranscoded, out.len() as u64);
+    add(Cost::ObjectBytesTranscoded, out.len() as u64);
     Ok(out)
 }
 

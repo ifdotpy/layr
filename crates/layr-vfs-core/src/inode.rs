@@ -18,11 +18,13 @@
 
 use crate::mtime::{MtimePolicy, ns_time, wall_clock_ns};
 use crate::tree_cache::LowerTreeRef;
-use crate::types::{FileAttr, FileType, ROOT_INO};
+use crate::types::{FileAttr, FileType, FileType::*, ROOT_INO};
 use layr_objects::{GitOid, LayerKey, ObjectId};
 use std::collections::{BTreeMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::{fmt, mem};
 
 /// Maximum directory depth guarded against cycles during ancestor walks.
 const MAX_ANCESTOR_DEPTH: usize = 4096;
@@ -126,23 +128,23 @@ pub struct Inode {
 impl Inode {
     /// Build `FileAttr` lock-free using per-inode atomics (zero disk `stat()` calls!).
     pub fn attr(&self, uid: u32, gid: u32, mtime_policy: &MtimePolicy) -> FileAttr {
-        let size = self.size.load(Ordering::Acquire);
-        let in_upper = self.in_upper.load(Ordering::Acquire);
-        let explicit = self.has_explicit_mtime.load(Ordering::Acquire);
+        let size = self.size.load(Acquire);
+        let in_upper = self.in_upper.load(Acquire);
+        let explicit = self.has_explicit_mtime.load(Acquire);
         let raw = self.get_mtime();
         let (mtime, mtime_nsec) = if in_upper || explicit { raw } else { mtime_policy.lower_mtime(raw) };
-        let (ctime, ctime_nsec) = ns_time(self.ctime_ns.load(Ordering::Acquire));
+        let (ctime, ctime_nsec) = ns_time(self.ctime_ns.load(Acquire));
         let nlink = match self.kind {
             // Merged directories MUST report st_nlink = 1 so GNU/BSD `find` & `fts`
             // disable subdirectory-count leaf optimization and descend into lower trees.
-            FileType::Directory => 1,
-            FileType::Regular | FileType::Symlink => self.nlink.load(Ordering::Acquire),
+            Directory => 1,
+            Regular | Symlink => self.nlink.load(Acquire),
         };
         FileAttr {
             ino: self.ino,
-            generation: self.generation.load(Ordering::Acquire),
+            generation: self.generation.load(Acquire),
             kind: self.kind,
-            mode: self.mode.load(Ordering::Acquire) & 0o7777,
+            mode: self.mode.load(Acquire) & 0o7777,
             size,
             blocks: FileAttr::blocks_for_size(size),
             nlink,
@@ -164,7 +166,7 @@ impl Inode {
     /// Record a change: every mutation of content, size, mode, times, name or children calls this.
     #[inline]
     pub fn touch(&self) {
-        self.ctime_ns.store(wall_clock_ns(), Ordering::Release);
+        self.ctime_ns.store(wall_clock_ns(), Release);
     }
 
     #[inline]
@@ -181,24 +183,24 @@ impl Inode {
     /// moves with its `ctime`, so a build tool that watches the directory sees the change.
     pub fn entries_changed(&self, pair: (i64, u32)) {
         self.set_mtime(pair);
-        self.has_explicit_mtime.store(true, Ordering::Release);
+        self.has_explicit_mtime.store(true, Release);
         self.touch();
     }
 
     #[inline]
     pub fn inc_lookup(&self, delta: u64) -> u64 {
-        self.nlookup.fetch_add(delta, Ordering::AcqRel).saturating_add(delta)
+        self.nlookup.fetch_add(delta, AcqRel).saturating_add(delta)
     }
 
     /// Saturating decrement of `nlookup`; returns the new count.
     #[inline]
     pub fn dec_lookup(&self, delta: u64) -> u64 {
-        self.nlookup.update(Ordering::AcqRel, Ordering::Acquire, |n| n.saturating_sub(delta)).saturating_sub(delta)
+        self.nlookup.update(AcqRel, Acquire, |n| n.saturating_sub(delta)).saturating_sub(delta)
     }
 
     #[inline]
     pub fn lookup_count(&self) -> u64 {
-        self.nlookup.load(Ordering::Acquire)
+        self.nlookup.load(Acquire)
     }
 }
 
@@ -270,11 +272,7 @@ impl InodeInit {
                 upper_epoch: self.upper_epoch,
                 symlink_target: self.symlink_target,
                 is_managed_link: self.is_managed_link,
-                dir: (self.kind == FileType::Directory).then(|| DirState {
-                    opaque: self.opaque,
-                    version: 1,
-                    ..DirState::default()
-                }),
+                dir: (self.kind == Directory).then(|| DirState { opaque: self.opaque, version: 1, ..DirState::default() }),
             }),
         })
     }
@@ -304,15 +302,15 @@ pub struct InodeSlab {
     inner: RwLock<SlabInner>,
 }
 
-impl std::fmt::Debug for InodeSlab {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for InodeSlab {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InodeSlab").field("live_count", &self.live_count()).finish()
     }
 }
 
 impl InodeSlab {
     pub fn new_with_root(root_lower_dirs: Vec<LowerDirBinding>, root_mtime: i64) -> Self {
-        let mut init = InodeInit::new(FileType::Directory, ROOT_INO, String::new(), 0o755, root_mtime);
+        let mut init = InodeInit::new(Directory, ROOT_INO, String::new(), 0o755, root_mtime);
         init.initial_nlookup = 1;
         init.lower_ref = Some(LowerRef::Dirs(root_lower_dirs));
         let root = init.into_inode(ROOT_INO, 1, wall_clock_ns());
@@ -322,8 +320,8 @@ impl InodeSlab {
                     Slot { generation: 0, min_ctime_ns: 0, node: None },
                     Slot { generation: 1, min_ctime_ns: 0, node: Some(root) },
                 ],
-                free_list: Vec::new(),
-                upper_free_list: Vec::new(),
+                free_list: vec![],
+                upper_free_list: vec![],
                 live_count: 1,
                 min_generation: 1,
                 base_ctime_ns: wall_clock_ns(),
@@ -381,9 +379,9 @@ impl InodeSlab {
         let slot = g.slots.get_mut(idx)?;
         let removed = slot.node.take()?;
         slot.generation = slot.generation.saturating_add(1).max(1);
-        slot.min_ctime_ns = slot.min_ctime_ns.max(removed.ctime_ns.load(Ordering::Acquire));
-        removed.generation.store(slot.generation, Ordering::Release);
-        if removed.in_upper.load(Ordering::Acquire) {
+        slot.min_ctime_ns = slot.min_ctime_ns.max(removed.ctime_ns.load(Acquire));
+        removed.generation.store(slot.generation, Release);
+        if removed.in_upper.load(Acquire) {
             g.upper_free_list.push(idx);
         } else {
             g.free_list.push(idx);
@@ -404,7 +402,7 @@ impl InodeSlab {
     pub fn bump_all_generations(&self) {
         self.restart_ctime();
         let mut g = self.inner.write().unwrap();
-        let recycled = std::mem::take(&mut g.upper_free_list);
+        let recycled = mem::take(&mut g.upper_free_list);
         g.free_list.extend(recycled);
         g.min_generation = g.min_generation.saturating_add(1).max(1);
         let floor = g.min_generation;
@@ -412,7 +410,7 @@ impl InodeSlab {
             let next = slot.generation.saturating_add(1).max(floor);
             slot.generation = next;
             if let Some(ref node) = slot.node {
-                node.generation.store(next, Ordering::Release);
+                node.generation.store(next, Release);
                 node.touch();
             }
         }
@@ -429,7 +427,7 @@ impl InodeSlab {
             if cur == ROOT_INO {
                 return Some(());
             }
-            let parent = node.parent_ino.load(Ordering::Acquire);
+            let parent = node.parent_ino.load(Acquire);
             if parent == 0 || parent == cur {
                 return None;
             }
@@ -450,7 +448,7 @@ impl InodeSlab {
         if ino == ROOT_INO {
             return Some(ROOT_INO);
         }
-        let parent = self.get(ino)?.parent_ino.load(Ordering::Acquire);
+        let parent = self.get(ino)?.parent_ino.load(Acquire);
         self.is_attached(ino).then_some(parent)
     }
 
@@ -485,7 +483,7 @@ impl InodeSlab {
             if cur == ROOT_INO {
                 return false;
             }
-            match self.get(cur).map(|node| node.parent_ino.load(Ordering::Acquire)) {
+            match self.get(cur).map(|node| node.parent_ino.load(Acquire)) {
                 Some(parent) if parent != 0 && parent != cur => cur = parent,
                 _ => return false,
             }
@@ -496,7 +494,7 @@ impl InodeSlab {
     /// Recursively detach `ino` and all loaded descendants, returning all detached inodes
     /// so the caller can reclaim any whose `nlookup == 0`.
     pub fn detach_subtree(&self, root_ino: u64) -> Vec<Arc<Inode>> {
-        let mut detached = Vec::new();
+        let mut detached = vec![];
         let mut stack = vec![root_ino];
         while let Some(ino) = stack.pop() {
             if ino == ROOT_INO {
@@ -505,18 +503,18 @@ impl InodeSlab {
             let Some(node) = self.get(ino) else {
                 continue;
             };
-            let prev_parent = node.parent_ino.load(Ordering::Acquire);
+            let prev_parent = node.parent_ino.load(Acquire);
             let children = {
                 let mut st = node.lock_state();
                 st.attached = false;
                 if prev_parent != 0 {
                     st.detached_parent_ino = prev_parent;
                 }
-                st.dir.as_mut().map(|dir| std::mem::take(&mut dir.children)).unwrap_or_default()
+                st.dir.as_mut().map_or_default(|dir| mem::take(&mut dir.children))
             };
-            node.parent_ino.store(0, Ordering::Release);
-            if node.kind != FileType::Directory {
-                node.nlink.store(0, Ordering::Release);
+            node.parent_ino.store(0, Release);
+            if node.kind != Directory {
+                node.nlink.store(0, Release);
             }
             detached.push(node);
             stack.extend(children.into_values());
@@ -579,7 +577,7 @@ mod tests {
         // Even if ONLY `dir` is detached (without touching `child.parent_ino`),
         // full ancestor walk MUST detect `child` is orphaned!
         dir.lock_state().attached = false;
-        dir.parent_ino.store(0, Ordering::Release);
+        dir.parent_ino.store(0, Release);
         assert!(!slab.is_attached(child.ino));
         assert_eq!(slab.path_of(child.ino), None);
     }
@@ -592,17 +590,13 @@ mod tests {
         let init = |name: &str| InodeInit::new(FileType::Regular, ROOT_INO, name.into(), 0o644, 100);
         let first = slab.alloc(init("a"));
         let fresh = slab.alloc(init("b"));
-        assert_eq!(
-            first.ctime_ns.load(Ordering::Acquire),
-            fresh.ctime_ns.load(Ordering::Acquire),
-            "fresh slots share the base time"
-        );
+        assert_eq!(first.ctime_ns.load(Acquire), fresh.ctime_ns.load(Acquire), "fresh slots share the base time");
         first.touch();
-        let seen = first.ctime_ns.load(Ordering::Acquire);
+        let seen = first.ctime_ns.load(Acquire);
         slab.free(first.ino);
         std::thread::sleep(std::time::Duration::from_millis(1));
         let reused = slab.alloc(init("c"));
         assert_eq!(reused.ino, first.ino);
-        assert!(reused.ctime_ns.load(Ordering::Acquire) > seen);
+        assert!(reused.ctime_ns.load(Acquire) > seen);
     }
 }

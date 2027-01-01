@@ -4,13 +4,20 @@
 pub mod why;
 pub use why::{explain_why, notes_for_path};
 
+use AttachmentKind::*;
+use ChangeStatus::*;
 use anyhow::{Context, Result, anyhow, bail};
-use layr_core::{CommitRecord, Repo, now_unix};
+use layr_core::db::{ATTACHMENT_SELECT_COLS, insert_attachment_ignore_tx};
+use layr_core::git::validate_git_ref_name;
+use layr_core::{CommitRecord, LineRecord, MAIN_LAYER, Repo, UnionMerge, now_unix, short_oid};
 use layr_objects::ObjectId;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Row, Transaction, params, params_from_iter};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, from_str, json, to_string};
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -110,7 +117,7 @@ pub struct AttachmentRecord {
     pub kind: AttachmentKind,
     pub author_peer: String,
     pub signature: String,
-    pub payload: serde_json::Value,
+    pub payload: Value,
     pub blobs: Vec<ObjectId>,
     pub created_at: i64,
 }
@@ -120,7 +127,7 @@ fn canonical_sign_bytes(
     target_id: &str,
     kind: &AttachmentKind,
     author_peer: &str,
-    payload: &serde_json::Value,
+    payload: &Value,
     blobs: &[ObjectId],
     created_at: i64,
 ) -> Result<Vec<u8>> {
@@ -134,13 +141,13 @@ pub fn attach(
     target_kind: &str,
     target_id: &str,
     kind: AttachmentKind,
-    payload: serde_json::Value,
+    payload: Value,
     blob_paths: &[&Path],
 ) -> Result<AttachmentRecord> {
     let _gc_barrier = repo.pool.lock_gc_shared()?;
-    let mut blobs = Vec::new();
+    let mut blobs = vec![];
     for p in blob_paths {
-        let bytes = std::fs::read(p).with_context(|| format!("read attachment file {}", p.display()))?;
+        let bytes = fs::read(p).with_context(|| format!("read attachment file {}", p.display()))?;
         blobs.push(repo.pool.put_blob(&bytes)?);
     }
     attach_with_blobs(repo, target_kind, target_id, kind, payload, blobs)
@@ -151,7 +158,7 @@ pub fn attach_with_blobs(
     target_kind: &str,
     target_id: &str,
     kind: AttachmentKind,
-    payload: serde_json::Value,
+    payload: Value,
     blobs: Vec<ObjectId>,
 ) -> Result<AttachmentRecord> {
     let created_at = now_unix();
@@ -171,7 +178,7 @@ pub fn attach_with_blobs(
         created_at,
     };
     repo.db.write(|tx| {
-        layr_core::db::insert_attachment_ignore_tx(
+        insert_attachment_ignore_tx(
             tx,
             &rec.id,
             &rec.target_kind,
@@ -179,8 +186,8 @@ pub fn attach_with_blobs(
             rec.kind.as_str(),
             &rec.author_peer,
             &rec.signature,
-            &serde_json::to_string(&rec.payload)?,
-            &serde_json::to_string(&rec.blobs)?,
+            &to_string(&rec.payload)?,
+            &to_string(&rec.blobs)?,
             rec.created_at,
         )?;
         Ok(())
@@ -202,7 +209,7 @@ pub fn verify_attachment(repo: &Repo, att: &AttachmentRecord) -> Result<bool> {
     )
 }
 
-pub(crate) fn parse_attachment_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AttachmentRecord> {
+pub(crate) fn parse_attachment_row(r: &Row<'_>) -> rusqlite::Result<AttachmentRecord> {
     let ks: String = r.get(3)?;
     let ps: String = r.get(6)?;
     let bs: String = r.get(7)?;
@@ -210,11 +217,11 @@ pub(crate) fn parse_attachment_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<At
         id: r.get(0)?,
         target_kind: r.get(1)?,
         target_id: r.get(2)?,
-        kind: AttachmentKind::from_str(&ks).unwrap_or(AttachmentKind::Check),
+        kind: AttachmentKind::from_str(&ks).unwrap_or(Check),
         author_peer: r.get(4)?,
         signature: r.get(5)?,
-        payload: serde_json::from_str(&ps).unwrap_or(serde_json::Value::Null),
-        blobs: serde_json::from_str(&bs).unwrap_or_default(),
+        payload: from_str(&ps).unwrap_or(Value::Null),
+        blobs: from_str(&bs).unwrap_or_default(),
         created_at: r.get(8)?,
     })
 }
@@ -225,8 +232,8 @@ pub fn list_attachments(
     target_id: Option<&str>,
     kind_filter: Option<AttachmentKind>,
 ) -> Result<Vec<AttachmentRecord>> {
-    let mut filters = Vec::new();
-    let mut values = Vec::new();
+    let mut filters = vec![];
+    let mut values = vec![];
     for (column, value) in
         [("target_kind", target_kind), ("target_id", target_id), ("kind", kind_filter.as_ref().map(AttachmentKind::as_str))]
     {
@@ -235,12 +242,12 @@ pub fn list_attachments(
             values.push(value);
         }
     }
-    let mut sql = format!("SELECT {} FROM attachments", layr_core::db::ATTACHMENT_SELECT_COLS);
+    let mut sql = format!("SELECT {ATTACHMENT_SELECT_COLS} FROM attachments");
     if !filters.is_empty() {
         sql.push_str(&format!(" WHERE {}", filters.join(" AND ")));
     }
     sql.push_str(" ORDER BY created_at ASC");
-    repo.db.query_vec(&sql, rusqlite::params_from_iter(values), parse_attachment_row)
+    repo.db.query_vec(&sql, params_from_iter(values), parse_attachment_row)
 }
 
 // -----------------------------------------------------------------------------
@@ -259,12 +266,11 @@ pub fn open_change_with_expect(
     title: &str,
     description: &str,
 ) -> Result<ChangeRecord> {
-    layr_core::git::validate_git_ref_name(target_ref)?;
+    validate_git_ref_name(target_ref)?;
     let commit = repo.get_commit(head_oid)?.ok_or_else(|| anyhow!("commit '{head_oid}' not found"))?;
     let expected_resolved = match expected_target_oid {
         Some(exp) => Some(
-            repo.resolve_single_rev(None, layr_core::MAIN_LAYER, exp)?
-                .ok_or_else(|| anyhow!("cannot resolve expected target '{exp}'"))?,
+            repo.resolve_single_rev(None, MAIN_LAYER, exp)?.ok_or_else(|| anyhow!("cannot resolve expected target '{exp}'"))?,
         ),
         None => None,
     };
@@ -281,14 +287,14 @@ pub fn open_change_with_expect(
         expected_target_oid: expected_resolved,
         title: title.to_string(),
         description: description.to_string(),
-        status: ChangeStatus::Open,
+        status: Open,
         author_peer: repo.global_cfg.peer.id.clone(),
         queue_seq: None,
         created_at: now,
         updated_at: now,
     };
     let touched_paths = repo.unlanded_paths_against_ref(target_ref, &rec.head_oid);
-    let paths_json = serde_json::to_string(&touched_paths)?;
+    let paths_json = to_string(&touched_paths)?;
     repo.db.write(|tx| {
         tx.execute(
             "INSERT INTO changes(id, change_id, target_ref, head_oid, source_head_oid, expected_target_oid, paths_json, title, description, status, author_peer, created_at, updated_at, updated_ms, expect_ms)
@@ -302,7 +308,7 @@ pub fn open_change_with_expect(
 
 pub(crate) const CHANGE_COLS: &str = "id, change_id, target_ref, head_oid, source_head_oid, expected_target_oid, title, description, status, author_peer, queue_seq, created_at, updated_at";
 
-pub(crate) fn change_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChangeRecord> {
+pub(crate) fn change_from_row(r: &Row<'_>) -> rusqlite::Result<ChangeRecord> {
     let st: String = r.get(8)?;
     Ok(ChangeRecord {
         id: r.get(0)?,
@@ -330,7 +336,7 @@ pub fn get_change(repo: &Repo, id: &str) -> Result<Option<ChangeRecord>> {
 }
 
 pub fn list_changes(repo: &Repo, status_filter: Option<ChangeStatus>) -> Result<Vec<ChangeRecord>> {
-    let order = if status_filter == Some(ChangeStatus::Queued) {
+    let order = if status_filter == Some(Queued) {
         "CASE WHEN COALESCE(queued_at, updated_at, created_at) < 1000000000000 THEN COALESCE(queued_at, updated_at, created_at) * 1000 ELSE COALESCE(queued_at, updated_at, created_at) END ASC, created_at ASC, id ASC"
     } else {
         "created_at ASC"
@@ -343,9 +349,7 @@ pub fn list_changes(repo: &Repo, status_filter: Option<ChangeStatus>) -> Result<
 }
 
 fn now_unix_ms(fallback_s: i64) -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(fallback_s.saturating_mul(1000), |d| d.as_millis() as i64)
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(fallback_s.saturating_mul(1000), |d| d.as_millis() as i64)
 }
 
 pub fn set_change_status(repo: &Repo, id: &str, status: ChangeStatus, new_head: Option<&str>) -> Result<()> {
@@ -359,7 +363,7 @@ pub fn set_change_status(repo: &Repo, id: &str, status: ChangeStatus, new_head: 
         if merged_n == 0 && active_n == 0 {
             bail!("change '{id}' not found");
         }
-        if status != ChangeStatus::Merged && merged_n > 0 && active_n == 0 {
+        if status != Merged && merged_n > 0 && active_n == 0 {
             bail!("change '{id}' is already merged");
         }
         let (next_ts, next_ms) = (now.max(cur_max), now_ms.max(cur_eff.saturating_add(1)));
@@ -372,7 +376,7 @@ pub fn set_change_status(repo: &Repo, id: &str, status: ChangeStatus, new_head: 
     })
 }
 
-fn next_change_ts_tx(tx: &rusqlite::Transaction<'_>, change: &ChangeRecord, now: i64) -> (i64, i64) {
+fn next_change_ts_tx(tx: &Transaction<'_>, change: &ChangeRecord, now: i64) -> (i64, i64) {
     let (cur_upd, cur_eff): (i64, i64) = tx.query_row(
         "SELECT updated_at, CASE WHEN updated_ms > 0 THEN updated_ms WHEN status = 'closed' THEN updated_at * 1000 + 999 ELSE updated_at * 1000 END FROM changes WHERE id = ?1",
         params![change.id], |r| Ok((r.get(0)?, r.get(1)?)),
@@ -401,13 +405,12 @@ pub fn queue_change(repo: &Repo, id: &str) -> Result<ChangeRecord> {
 
 pub fn queue_change_with_expect(repo: &Repo, id: &str, expected_target_oid: Option<&str>) -> Result<ChangeRecord> {
     let ch = get_change(repo, id)?.ok_or_else(|| anyhow!("change '{id}' not found"))?;
-    if ch.status == ChangeStatus::Merged {
+    if ch.status == Merged {
         bail!("change '{}' is already merged", ch.id);
     }
     let exp_oid = expected_target_oid
         .map(|exp| {
-            repo.resolve_single_rev(None, layr_core::MAIN_LAYER, exp)?
-                .ok_or_else(|| anyhow!("cannot resolve expected target '{exp}'"))
+            repo.resolve_single_rev(None, MAIN_LAYER, exp)?.ok_or_else(|| anyhow!("cannot resolve expected target '{exp}'"))
         })
         .transpose()?;
     let now_s = now_unix();
@@ -417,11 +420,11 @@ pub fn queue_change_with_expect(repo: &Repo, id: &str, expected_target_oid: Opti
             "SELECT status, updated_at, expected_target_oid, queue_seq, queued_at, updated_ms, expect_ms FROM changes WHERE id = ?1",
             params![ch.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )?;
-        if cur_st == ChangeStatus::Merged.as_str() {
+        if cur_st == Merged.as_str() {
             bail!("change '{}' is already merged", ch.id);
         }
-        let already_q = cur_st == ChangeStatus::Queued.as_str();
-        let cur_eff = if cur_ms > 0 { cur_ms } else if cur_st == ChangeStatus::Closed.as_str() { cur_upd.saturating_mul(1000).saturating_add(999) } else { cur_upd.saturating_mul(1000) };
+        let already_q = cur_st == Queued.as_str();
+        let cur_eff = if cur_ms > 0 { cur_ms } else if cur_st == Closed.as_str() { cur_upd.saturating_mul(1000).saturating_add(999) } else { cur_upd.saturating_mul(1000) };
         let next_exp = exp_oid.clone().or(cur_exp);
         let next_upd = now_s.max(cur_upd);
         let next_ms = if already_q { cur_eff } else { now_ms.max(cur_eff.saturating_add(1)) };
@@ -434,7 +437,7 @@ pub fn queue_change_with_expect(repo: &Repo, id: &str, expected_target_oid: Opti
         };
         tx.execute(
             "UPDATE changes SET status = ?1, expected_target_oid = ?2, queue_seq = ?3, queued_at = ?4, updated_at = ?5, updated_ms = ?6, expect_ms = ?7 WHERE id = ?8",
-            params![ChangeStatus::Queued.as_str(), next_exp, next_seq, next_qat, next_upd, next_ms, next_ems, ch.id],
+            params![Queued.as_str(), next_exp, next_seq, next_qat, next_upd, next_ms, next_ems, ch.id],
         )?;
         Ok(())
     })?;
@@ -450,11 +453,11 @@ fn write_review_attachment(repo: &Repo, change_id: &str, verdict: &str, body: &s
         bail!("invalid review verdict '{verdict}' (expected approve | request-changes | comment)");
     }
     let ch = get_change(repo, change_id)?.ok_or_else(|| anyhow!("change '{change_id}' not found"))?;
-    let mut payload = serde_json::json!({ "action": verdict, "body": body });
+    let mut payload = json!({ "action": verdict, "body": body });
     if verdict != "comment" {
-        payload["reviewed_head_oid"] = serde_json::Value::String(ch.head_oid);
+        payload["reviewed_head_oid"] = Value::String(ch.head_oid);
     }
-    attach_with_blobs(repo, "change", &ch.id, AttachmentKind::Review, payload, Vec::new())
+    attach_with_blobs(repo, "change", &ch.id, Review, payload, vec![])
 }
 
 pub fn add_comment(repo: &Repo, change_id: &str, body: &str) -> Result<AttachmentRecord> {
@@ -494,34 +497,34 @@ pub fn add_note(
         repo,
         target_kind,
         target_id,
-        AttachmentKind::Note,
-        serde_json::json!({
+        Note,
+        json!({
             "tag": tag,
             "body": trimmed,
             "paths": norm_paths,
         }),
-        Vec::new(),
+        vec![],
     )
 }
 
 pub fn attach_release_files(repo: &Repo, tag_ref: &str, files: &[&Path]) -> Result<AttachmentRecord> {
     let _gc_barrier = repo.pool.lock_gc_shared()?;
-    let mut file_meta = Vec::new();
-    let mut blobs = Vec::new();
+    let mut file_meta = vec![];
+    let mut blobs = vec![];
     for p in files {
-        let bytes = std::fs::read(p).with_context(|| format!("read release file {}", p.display()))?;
+        let bytes = fs::read(p).with_context(|| format!("read release file {}", p.display()))?;
         let sha256 = hex::encode(blake3::hash(&bytes).as_bytes());
         let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
         let oid = repo.pool.put_blob(&bytes)?;
         blobs.push(oid);
-        file_meta.push(serde_json::json!({
+        file_meta.push(json!({
             "name": name,
             "bytes": bytes.len(),
             "blob_id": oid.to_hex(),
             "blake3": sha256,
         }));
     }
-    attach_with_blobs(repo, "ref", tag_ref, AttachmentKind::Artifact, serde_json::json!({ "files": file_meta }), blobs)
+    attach_with_blobs(repo, "ref", tag_ref, Artifact, json!({ "files": file_meta }), blobs)
 }
 
 pub fn attach_screenshot(
@@ -535,8 +538,8 @@ pub fn attach_screenshot(
         repo,
         target_kind,
         target_id,
-        AttachmentKind::Screenshot,
-        serde_json::json!({
+        Screenshot,
+        json!({
             "caption": caption,
             "filename": image_path.file_name().unwrap_or_default().to_string_lossy(),
         }),
@@ -548,16 +551,16 @@ pub fn attach_screenshot(
 /// merge-queue checks so unapproved changes don't burn compute on every drain.
 pub fn check_non_check_gate(repo: &Repo, target_ref: &str, change_id: Option<&str>) -> Result<Vec<String>> {
     let Some(prot) = repo.get_protection(target_ref)? else {
-        return Ok(Vec::new());
+        return Ok(vec![]);
     };
     if !prot.require_approval {
-        return Ok(Vec::new());
+        return Ok(vec![]);
     }
     let approved = match change_id.and_then(|cid| get_change(repo, cid).transpose()).transpose()? {
         Some(ch) => repo.has_commit_approval(&ch.head_oid)?,
         None => false,
     };
-    Ok(if approved { Vec::new() } else { vec!["review:approve".to_string()] })
+    Ok(if approved { vec![] } else { vec!["review:approve".to_string()] })
 }
 
 /// Evaluate whether `commit_oid` (and optional `change_id`) satisfies all `protect` rules on `target_ref`.
@@ -566,18 +569,15 @@ pub fn check_merge_gate(repo: &Repo, target_ref: &str, commit_oid: &str, change_
         bail!("commit '{commit_oid}' not found");
     };
     let Some(prot) = repo.get_protection(target_ref)? else {
-        return Ok(Vec::new());
+        return Ok(vec![]);
     };
     if commit.has_conflicts {
-        bail!(
-            "ref '{target_ref}' is protected and refuses commit {} with unresolved conflicts",
-            layr_core::short_oid(commit_oid)
-        );
+        bail!("ref '{target_ref}' is protected and refuses commit {} with unresolved conflicts", short_oid(commit_oid));
     }
-    let mut missing = Vec::new();
+    let mut missing = vec![];
     if !prot.checks.is_empty() {
         let trusted_cfg = repo.load_trusted_gate_config(target_ref)?;
-        let verified = list_attachments(repo, Some("commit"), Some(commit_oid), Some(AttachmentKind::Check))?
+        let verified = list_attachments(repo, Some("commit"), Some(commit_oid), Some(Check))?
             .into_iter()
             .filter(|a| verify_attachment(repo, a).unwrap_or(false))
             .map(|a| (a.payload, a.created_at));
@@ -600,7 +600,7 @@ pub struct QueueDrainOutcome {
     pub reason: String,
     /// Files the queue rebase resolved with `merge=union`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub union_merged: Vec<layr_core::UnionMerge>,
+    pub union_merged: Vec<UnionMerge>,
 }
 
 /// Atomically advance `target_ref` together with warm `Cache` entries, enforcing a compare-and-swap
@@ -654,30 +654,27 @@ pub fn atomic_merge_with_warm_cache_cas(
     // Pre-flight check ALL local lines attached to `change.target_ref` BEFORE advancing refs or
     // marking the change merged: unrelated dirty files are preserved, while colliding dirty edits
     // or untracked files refuse cleanly without mutating state.
-    layr_core::git::validate_git_ref_name(&change.target_ref)?;
+    validate_git_ref_name(&change.target_ref)?;
     let mut all_lines = repo.list_lines()?;
     all_lines.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut _ws_locks = Vec::new();
-    let mut attached_updates = Vec::new();
+    let mut _ws_locks = vec![];
+    let mut attached_updates = vec![];
     for line in &all_lines {
         if line.attached_ref.as_deref() == Some(change.target_ref.as_str()) {
             _ws_locks.push(repo.lock_line_workspace(&line.name)?);
             repo.repair_pending_workspace_unlocked(&line.name)?;
             let live = repo.get_line(&line.name)?.unwrap_or_else(|| line.clone());
             repo.check_line_git_head_synced(&live)?;
-            repo.verify_main_commit_routing_safe(
-                live.layer_heads.get(layr_core::MAIN_LAYER).map(String::as_str),
-                &merged_commit.oid,
-            )?;
+            repo.verify_main_commit_routing_safe(live.layer_heads.get(MAIN_LAYER).map(String::as_str), &merged_commit.oid)?;
             let old_heads = live.layer_heads.clone();
             let mut new_line = live;
-            new_line.layer_heads.insert(layr_core::MAIN_LAYER.to_string(), merged_commit.oid.clone());
+            new_line.layer_heads.insert(MAIN_LAYER.to_string(), merged_commit.oid.clone());
             repo.check_tree_transition_safe(&new_line, &old_heads, &new_line.layer_heads)?;
             attached_updates.push((new_line, old_heads));
         }
     }
-    if attached_updates.is_empty() && repo.get_line(layr_core::MAIN_LAYER)?.is_some() {
-        let cur_target = repo.get_ref(layr_core::MAIN_LAYER, &change.target_ref)?.map(|r| r.target_oid);
+    if attached_updates.is_empty() && repo.get_line(MAIN_LAYER)?.is_some() {
+        let cur_target = repo.get_ref(MAIN_LAYER, &change.target_ref)?.map(|r| r.target_oid);
         repo.verify_main_commit_routing_safe(expected_old.flatten().or(cur_target.as_deref()), &merged_commit.oid)?;
     }
 
@@ -718,9 +715,9 @@ pub fn atomic_merge_with_warm_cache_cas(
                 if let Some(actual) = cur_oid {
                     bail!("target ref '{}' changed concurrently: expected <missing>, actual {actual}; target untouched", change.target_ref);
                 }
-                Repo::upsert_ref_tx(tx, layr_core::MAIN_LAYER, &change.target_ref, &merged_commit.oid, false, now)?;
+                Repo::upsert_ref_tx(tx, MAIN_LAYER, &change.target_ref, &merged_commit.oid, false, now)?;
             }
-            None => Repo::upsert_ref_tx(tx, layr_core::MAIN_LAYER, &change.target_ref, &merged_commit.oid, false, now)?,
+            None => Repo::upsert_ref_tx(tx, MAIN_LAYER, &change.target_ref, &merged_commit.oid, false, now)?,
         }
         for wc in warm_caches {
             wc.record_tx(tx, &merged_commit.oid, now, now)?;
@@ -742,14 +739,14 @@ pub fn atomic_merge_with_warm_cache_cas(
         if updated != 1 {
             bail!("change '{}' is no longer queued with matching head/expect; target untouched", change.id);
         }
-        let mut synced_updates: Vec<(layr_core::LineRecord, BTreeMap<String, String>)> = Vec::with_capacity(attached_updates.len());
+        let mut synced_updates: Vec<(LineRecord, BTreeMap<String, String>)> = Vec::with_capacity(attached_updates.len());
         for (new_line, _) in &attached_updates {
-            let Some((cur_heads_json, prev_pending_json)) = tx.query_row(
+            let Some((cur_heads_json, prev_pending_json)): Option<(String, Option<String>)> = tx.query_row(
                 "SELECT layer_heads_json, pending_from_heads_json FROM lines WHERE name = ?1",
                 params![new_line.name],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             ).optional()? else { continue; };
-            let cur_heads: BTreeMap<String, String> = serde_json::from_str(&cur_heads_json).unwrap_or_default();
+            let cur_heads: BTreeMap<String, String> = from_str(&cur_heads_json).unwrap_or_default();
             if let Some(cm) = cur_heads.get("main")
                 && cm != &merged_commit.oid
                 && !Repo::is_ancestor_conn(tx, cm, &merged_commit.oid)?
@@ -761,11 +758,11 @@ pub fn atomic_merge_with_warm_cache_cas(
             }
             let sync_from_heads: BTreeMap<String, String> = prev_pending_json
                 .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok())
+                .and_then(|s| from_str(s).ok())
                 .unwrap_or_else(|| cur_heads.clone());
             let mut merged_heads = cur_heads.clone();
             merged_heads.insert("main".into(), merged_commit.oid.clone());
-            let heads_json = serde_json::to_string(&merged_heads)?;
+            let heads_json = to_string(&merged_heads)?;
             tx.execute(
                 "UPDATE lines SET layer_heads_json = ?1, pending_from_heads_json = COALESCE(pending_from_heads_json, ?2), write_activity_gen = write_activity_gen + 1 WHERE name = ?3",
                 params![heads_json, cur_heads_json, new_line.name],
@@ -781,7 +778,7 @@ pub fn atomic_merge_with_warm_cache_cas(
     // workspace locks after CAS commit, clearing each line's pending flag only after both succeed.
     for (new_line, old_heads) in &synced_updates {
         repo.sync_line_workspace_from_trees(new_line, old_heads)?;
-        repo.refresh_line_git_cas_unlocked(&new_line.name, Some(old_heads.get(layr_core::MAIN_LAYER).map(String::as_str)))?;
+        repo.refresh_line_git_cas_unlocked(&new_line.name, Some(old_heads.get(MAIN_LAYER).map(String::as_str)))?;
         repo.clear_workspace_sync_pending(&new_line.name, &new_line.layer_heads)?;
     }
     drop(_ws_locks);

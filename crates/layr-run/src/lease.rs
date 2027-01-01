@@ -13,6 +13,7 @@
 //!   `layr run` independently opens and `LOCK_SH`s that live ticket (consuming 0 extra slots),
 //!   while refusing a shared→exclusive upgrade immediately.
 
+use LeaseMode::*;
 use anyhow::{Result, bail};
 
 /// Environment variable passed to child commands carrying the active ticket filename.
@@ -35,15 +36,15 @@ impl Default for LeaseMode {
 
 #[cfg(unix)]
 mod imp {
-    use super::{LEASE_TICKET_ENV, LeaseMode, RUN_SLOTS_ENV};
+    use super::{LEASE_TICKET_ENV, LeaseMode, LeaseMode::*, RUN_SLOTS_ENV};
     use crate::job::retry_eintr;
     use anyhow::{Context, Result, anyhow, bail};
     use std::fs::{self, File, OpenOptions};
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::thread;
     use std::time::Duration;
+    use std::{env, process, thread};
 
     const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
@@ -56,18 +57,18 @@ mod imp {
         fn lock_exclusive(path: &Path) -> Result<Self> {
             let file = open_rw_0600(path)?;
             retry_eintr(|| file.lock())?;
-            Ok(Self { file, owner_pid: std::process::id() })
+            Ok(Self { file, owner_pid: process::id() })
         }
 
         fn lock_shared(file: File) -> Result<Self> {
             retry_eintr(|| file.lock_shared())?;
-            Ok(Self { file, owner_pid: std::process::id() })
+            Ok(Self { file, owner_pid: process::id() })
         }
     }
 
     impl Drop for FlockGuard {
         fn drop(&mut self) {
-            if std::process::id() == self.owner_pid {
+            if process::id() == self.owner_pid {
                 // Explicitly unlock before closing so any concurrently forked child that inherited
                 // this descriptor cannot keep the shared open file description locked (#448).
                 let _ = retry_eintr(|| self.file.unlock());
@@ -111,7 +112,7 @@ mod imp {
         if explicit == Some(0) {
             bail!("--slots must be >= 1 (got 0)");
         }
-        let env = std::env::var(RUN_SLOTS_ENV).unwrap_or_default();
+        let env = env::var(RUN_SLOTS_ENV).unwrap_or_default();
         let raw = env.trim();
         if explicit.is_some() || raw.is_empty() {
             return Ok(explicit);
@@ -137,8 +138,8 @@ mod imp {
 
     /// Reap crashed/orphaned tickets whose independently opened fd accepts `LOCK_EX | LOCK_NB`.
     fn reap_dead_tickets(lease_dir: &Path) -> Result<(Vec<String>, Vec<String>, u64)> {
-        let mut active = Vec::new();
-        let mut waiting = Vec::new();
+        let mut active = vec![];
+        let mut waiting = vec![];
         let mut max_seq = 0u64;
 
         for entry in fs::read_dir(lease_dir)? {
@@ -174,7 +175,7 @@ mod imp {
 
     impl MachineLease {
         pub fn acquire(home: &Path, mode: LeaseMode) -> Result<Self> {
-            Self::acquire_for(home, mode, std::env::var(LEASE_TICKET_ENV).ok().as_deref(), None)
+            Self::acquire_for(home, mode, env::var(LEASE_TICKET_ENV).ok().as_deref(), None)
         }
 
         #[cfg(test)]
@@ -191,9 +192,9 @@ mod imp {
             let lease_dir = home.join("leases");
             let mutex_path = lease_dir.join("mutex.lock");
             let (kind_char, requested_slots) = match mode {
-                LeaseMode::Shared { slots } => ("s", resolve_requested_slots(slots)?),
-                LeaseMode::Exclusive => ("x", None),
-                LeaseMode::Disabled => return Ok(Self { lease_dir, mutex_path, ticket_name: None, ticket_guard: None }),
+                Shared { slots } => ("s", resolve_requested_slots(slots)?),
+                Exclusive => ("x", None),
+                Disabled => return Ok(Self { lease_dir, mutex_path, ticket_name: None, ticket_guard: None }),
             };
 
             fs::create_dir_all(&lease_dir)?;
@@ -206,7 +207,7 @@ mod imp {
                 let _mtx = FlockGuard::lock_exclusive(&mutex_path)?;
                 let ticket_path = lease_dir.join(raw_tid);
                 if ticket_path.is_file() && !reap_if_dead(&ticket_path) {
-                    if matches!(mode, LeaseMode::Exclusive) && !ticket_is_exclusive(raw_tid) {
+                    if matches!(mode, Exclusive) && !ticket_is_exclusive(raw_tid) {
                         bail!(
                             "cannot upgrade nested shared machine lease ({raw_tid}) to --exclusive; run the exclusive command outside the shared lease"
                         );
@@ -265,7 +266,7 @@ mod imp {
 
                     let is_oldest_waiter = waiting.first().map(String::as_str) == Some(wait_name.as_str());
                     let has_active_exclusive = active.iter().any(|a| ticket_is_exclusive(a));
-                    let has_room = if matches!(mode, LeaseMode::Exclusive) {
+                    let has_room = if matches!(mode, Exclusive) {
                         active.is_empty()
                     } else {
                         !has_active_exclusive && active.len() < capacity
@@ -276,10 +277,10 @@ mod imp {
                         let active_path = lease_dir.join(&active_name);
                         if let Some(ref mut g) = lease.ticket_guard {
                             let _ = g.file.set_len(0);
-                            if matches!(mode, LeaseMode::Exclusive) {
-                                let _ = writeln!(g.file, "pid={}", std::process::id());
+                            if matches!(mode, Exclusive) {
+                                let _ = writeln!(g.file, "pid={}", process::id());
                             } else {
-                                let _ = writeln!(g.file, "slots={capacity}\npid={}", std::process::id());
+                                let _ = writeln!(g.file, "slots={capacity}\npid={}", process::id());
                             }
                             let _ = g.file.flush();
                         }
@@ -317,7 +318,7 @@ mod imp {
 
 #[cfg(not(unix))]
 mod imp {
-    use super::LeaseMode;
+    use super::{LeaseMode, LeaseMode::*};
     use anyhow::{Result, bail};
     use std::path::Path;
 
@@ -332,7 +333,7 @@ mod imp {
         }
 
         pub fn acquire_for(_home: &Path, mode: LeaseMode, _inherited: Option<&str>, _job: Option<&crate::Job>) -> Result<Self> {
-            if matches!(mode, LeaseMode::Disabled) {
+            if matches!(mode, Disabled) {
                 return Ok(Self);
             }
             bail!("machine lease scheduling is currently supported on Unix (Linux/macOS); pass `--no-lease` to bypass")
@@ -355,12 +356,12 @@ pub fn resolve_lease_mode(exclusive: bool, slots: Option<usize>, no_lease: bool)
         if exclusive {
             bail!("--no-lease and --exclusive cannot be combined");
         }
-        return Ok(LeaseMode::Disabled);
+        return Ok(Disabled);
     }
     if exclusive {
-        return Ok(LeaseMode::Exclusive);
+        return Ok(Exclusive);
     }
-    Ok(LeaseMode::Shared { slots })
+    Ok(Shared { slots })
 }
 
 #[cfg(all(test, unix))]
@@ -383,8 +384,8 @@ mod tests {
         let home = tmp_home("fifo");
 
         // Acquire 2 shared slots (capacity = 2)
-        let s1 = MachineLease::acquire_with_inherited(&home, LeaseMode::Shared { slots: Some(2) }, None).unwrap();
-        let s2 = MachineLease::acquire_with_inherited(&home, LeaseMode::Shared { slots: Some(2) }, None).unwrap();
+        let s1 = MachineLease::acquire_with_inherited(&home, Shared { slots: Some(2) }, None).unwrap();
+        let s2 = MachineLease::acquire_with_inherited(&home, Shared { slots: Some(2) }, None).unwrap();
 
         let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
 
@@ -393,7 +394,7 @@ mod tests {
             let home = home.clone();
             let order = order.clone();
             thread::spawn(move || {
-                let _ex = MachineLease::acquire_with_inherited(&home, LeaseMode::Exclusive, None).unwrap();
+                let _ex = MachineLease::acquire_with_inherited(&home, Exclusive, None).unwrap();
                 order.lock().unwrap().push("exclusive");
                 thread::sleep(Duration::from_millis(60));
             })
@@ -405,7 +406,7 @@ mod tests {
             let home = home.clone();
             let order = order.clone();
             thread::spawn(move || {
-                let _s3 = MachineLease::acquire_with_inherited(&home, LeaseMode::Shared { slots: None }, None).unwrap();
+                let _s3 = MachineLease::acquire_with_inherited(&home, Shared { slots: None }, None).unwrap();
                 order.lock().unwrap().push("shared-after-exclusive");
             })
         };
@@ -430,17 +431,16 @@ mod tests {
         let home = tmp_home("reentrant");
 
         // Capacity = 1
-        let parent = MachineLease::acquire_with_inherited(&home, LeaseMode::Shared { slots: Some(1) }, None).unwrap();
+        let parent = MachineLease::acquire_with_inherited(&home, Shared { slots: Some(1) }, None).unwrap();
         let tid = parent.ticket_id().unwrap().to_string();
 
         // Nested shared succeeds immediately without deadlocking on capacity=1
-        let child = MachineLease::acquire_with_inherited(&home, LeaseMode::Shared { slots: None }, Some(&tid)).unwrap();
+        let child = MachineLease::acquire_with_inherited(&home, Shared { slots: None }, Some(&tid)).unwrap();
         assert_eq!(child.ticket_id(), Some(tid.as_str()));
 
         // Nested shared -> exclusive MUST fail fast
-        let err = MachineLease::acquire_with_inherited(&home, LeaseMode::Exclusive, Some(&tid))
-            .err()
-            .expect("upgrade to exclusive must fail");
+        let err =
+            MachineLease::acquire_with_inherited(&home, Exclusive, Some(&tid)).err().expect("upgrade to exclusive must fail");
         assert!(err.to_string().contains("upgrade"), "got: {err}");
 
         // Even if parent drops before child, ticket stays alive while child holds LOCK_SH
@@ -461,7 +461,7 @@ mod tests {
         let stale = lease_dir.join("active-00000000000000000001-x-deadbeef");
         std::fs::write(&stale, "slots=1\npid=999999\n").unwrap();
 
-        let lease = MachineLease::acquire_with_inherited(&home, LeaseMode::Shared { slots: Some(1) }, None).unwrap();
+        let lease = MachineLease::acquire_with_inherited(&home, Shared { slots: Some(1) }, None).unwrap();
         assert!(!stale.exists(), "stale unheld ticket must be reaped");
         drop(lease);
         let _ = std::fs::remove_dir_all(&home);

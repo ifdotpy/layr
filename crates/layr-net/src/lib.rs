@@ -5926,7 +5926,7 @@ mod tests {
         //    must clear the earlier saved cursor so once the blob is restored the next pull fetches it.
         let r1 = sync_pull_if_changed(&cli_repo, "srv", Some(false), None).unwrap();
         assert!(matches!(r1, PullOutcome::Pulled { .. }));
-        assert!(negotiate::load_cursor(&cli_repo, "srv", &server.peer_url()).is_some());
+        assert!(negotiate::load_cursor(&cli_repo, "srv", &server.peer_url()).unwrap().is_some());
 
         fs::write(main_s.join("missing.txt"), "restore-me\n").unwrap();
         let c2 = commit_layer(&srv_repo, "main", "c2", Some("main"));
@@ -5944,7 +5944,7 @@ mod tests {
 
         let _ = sync_pull_if_changed(&cli_repo, "srv", Some(false), None);
         assert!(
-            negotiate::load_cursor(&cli_repo, "srv", &server.peer_url()).is_none(),
+            negotiate::load_cursor(&cli_repo, "srv", &server.peer_url()).unwrap().is_none(),
             "incomplete pull must invalidate any earlier saved cursor"
         );
 
@@ -6209,5 +6209,931 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pull_reconciles_mirror_refs_safely_preserving_local_native_and_oplog() {
+        let (hub_h, peer_h) = (init_named_home("rec-hub", "hub"), init_named_home("rec-peer", "peer"));
+        let hub = Repo::init(&hub_h, "demo").unwrap();
+        let m_hub = review_line(&hub);
+        fs::write(m_hub.join("base.txt"), "base\n").unwrap();
+        let c0 = commit_layer(&hub, "main", "base", None)[0].oid.clone();
+
+        // Create branches on hub: deleted, rewritten, owned, protected, D/F topic, and one matching a pre-existing local branch.
+        for b in ["feat-del", "feat-rew", "feat-own", "feat-prot", "feat-native", "topic", "preexist"] {
+            let l = hub.line_new(b, Some(&c0), None).unwrap();
+            fs::write(Path::new(&l.path).join(format!("{b}.txt")), "v1\n").unwrap();
+            commit_layer(&hub, b, &format!("{b} v1"), None);
+        }
+        let c1_rew = hub.get_ref("main", "refs/heads/feat-rew").unwrap().unwrap().target_oid;
+        let c1_own = hub.get_ref("main", "refs/heads/feat-own").unwrap().unwrap().target_oid;
+        let c1_prot = hub.get_ref("main", "refs/heads/feat-prot").unwrap().unwrap().target_oid;
+        let c1_pre = hub.get_ref("main", "refs/heads/preexist").unwrap().unwrap().target_oid;
+
+        let (srv, _) = bind_and_pair(&hub_h, &peer_h, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        let peer = Repo::init(&peer_h, "demo").unwrap();
+        // Pre-create `preexist` locally BEFORE first pull (must NOT become hub-owned mirror even if OID matches).
+        sync_fetch(&peer, "hub", Some(false)).unwrap();
+        peer.set_ref("main", "refs/heads/preexist", &c1_pre, false).unwrap();
+        // Seed an unrelated native Git tracking ref in common.git.
+        let status = std::process::Command::new("git")
+            .args(["--git-dir", &peer.common_git().to_string_lossy(), "update-ref", "refs/remotes/upstream/feature", &c0])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // First real pull creates mirror refs for hub's branches (except preexist which already existed locally).
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert!(peer.get_ref("main", "refs/heads/feat-del").unwrap().is_some());
+        assert_eq!(peer.get_ref("main", "refs/heads/feat-rew").unwrap().unwrap().target_oid, c1_rew);
+
+        // On peer: own feat-own, protect feat-prot, create local-only, and natively move feat-native in common.git.
+        peer.delete_ref("main", "refs/heads/feat-own").unwrap();
+        peer.line_new("feat-own", Some(&c1_own), None).unwrap();
+        peer.protect_ref("refs/heads/feat-prot", vec!["fast".into()], false).unwrap();
+        peer.set_ref("main", "refs/heads/local-only", &c0, false).unwrap();
+        let nat = std::process::Command::new("git")
+            .args(["--git-dir", &peer.common_git().to_string_lossy(), "update-ref", "refs/heads/feat-native", &c0])
+            .status()
+            .unwrap();
+        assert!(nat.success());
+
+        // Interleave a fetch-only pull to confirm saved mirror tracking survives fetch-only.
+        sync_fetch(&peer, "hub", Some(false)).unwrap();
+
+        // On hub: delete feat-del, feat-prot, preexist, topic; create topic/child (D/F transition); amend feat-rew, feat-own, feat-native.
+        for b in ["feat-del", "feat-prot", "preexist", "topic"] {
+            hub.line_delete(b, true).unwrap();
+        }
+        let tc = hub.line_new("topic-child-src", Some(&c0), None).unwrap();
+        fs::write(Path::new(&tc.path).join("tc.txt"), "child\n").unwrap();
+        let c_tc = commit_layer(&hub, "topic-child-src", "topic child", None)[0].oid.clone();
+        hub.line_delete("topic-child-src", true).unwrap();
+        hub.set_ref("main", "refs/heads/topic/child", &c_tc, false).unwrap();
+        fs::write(Path::new(&hub.get_line("feat-rew").unwrap().unwrap().path).join("feat-rew.txt"), "v2\n").unwrap();
+        let c2_rew =
+            hub.commit("feat-rew", CommitOptions { message: "rew v2".into(), amend: true, ..Default::default() }).unwrap()[0]
+                .oid
+                .clone();
+        fs::write(Path::new(&hub.get_line("feat-own").unwrap().unwrap().path).join("feat-own.txt"), "v2\n").unwrap();
+        let _c2_own =
+            hub.commit("feat-own", CommitOptions { message: "own v2".into(), amend: true, ..Default::default() }).unwrap()[0]
+                .oid
+                .clone();
+        fs::write(Path::new(&hub.get_line("feat-native").unwrap().unwrap().path).join("feat-native.txt"), "v2\n").unwrap();
+        let _c2_nat =
+            hub.commit("feat-native", CommitOptions { message: "nat v2".into(), amend: true, ..Default::default() }).unwrap()[0]
+                .oid
+                .clone();
+
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert!(peer.get_ref("main", "refs/heads/feat-del").unwrap().is_none(), "vanished mirror ref must be pruned");
+        assert!(peer.get_ref("main", "refs/heads/topic").unwrap().is_none(), "D/F replaced topic must be pruned");
+        assert_eq!(peer.get_ref("main", "refs/heads/topic/child").unwrap().unwrap().target_oid, c_tc);
+        assert_eq!(peer.get_ref("main", "refs/heads/feat-rew").unwrap().unwrap().target_oid, c2_rew);
+        assert_eq!(peer.get_ref("main", "refs/heads/feat-own").unwrap().unwrap().target_oid, c1_own);
+        assert_eq!(peer.get_ref("main", "refs/heads/feat-prot").unwrap().unwrap().target_oid, c1_prot);
+        assert_eq!(
+            peer.get_ref("main", "refs/heads/preexist").unwrap().unwrap().target_oid,
+            c1_pre,
+            "pre-existing local ref must survive"
+        );
+        assert_eq!(peer.get_ref("main", "refs/heads/local-only").unwrap().unwrap().target_oid, c0);
+
+        // Native Git checks: feat-native preserved at c0, unrelated upstream/feature preserved, topic/child published.
+        let git_rev = |r: &str| {
+            String::from_utf8(
+                std::process::Command::new("git")
+                    .args(["--git-dir", &peer.common_git().to_string_lossy(), "rev-parse", "--verify", r])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .unwrap()
+            .trim()
+            .to_string()
+        };
+        assert_eq!(git_rev("refs/heads/feat-native"), c0, "native Git divergence must not be overwritten");
+        assert_eq!(git_rev("refs/remotes/upstream/feature"), c0, "unrelated tracking ref must stay intact");
+        assert_eq!(git_rev("refs/heads/topic/child"), c_tc, "D/F replacement must publish in common.git");
+
+        // op_log must record the reconciliation so a local commit followed by undo works cleanly!
+        let (last_kind, last_sum): (String, String) = peer
+            .db
+            .read(|c| {
+                Ok(c.query_row("SELECT kind, summary FROM op_log ORDER BY seq DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))?)
+            })
+            .unwrap();
+        assert_eq!(last_kind, "sync");
+        assert!(last_sum.contains("deleted"), "sync op_log must record deletions: {last_sum}");
+        let l_after = peer.line_new("after-sync", Some(&c0), None).unwrap();
+        fs::write(Path::new(&l_after.path).join("after_sync.txt"), "ok\n").unwrap();
+        let _ = commit_layer(&peer, "after-sync", "after sync", None);
+        peer.undo().expect("undo after reconciled sync must not fail with refs diverged");
+        peer.line_delete("after-sync", true).unwrap();
+
+        // Delete feat-own on peer and run an ORDINARY push: pruned feat-del must NOT resurrect on hub!
+        peer.line_delete("feat-own", true).unwrap();
+        sync_push(&peer, "hub", Some(false)).unwrap();
+        assert!(hub.get_ref("main", "refs/heads/feat-del").unwrap().is_none(), "ordinary push must not resurrect pruned mirror");
+
+        // Sign-off regressions:
+        // (a) Locally deleted+recreated branch at same OID loses mirror ownership and survives remote deletion.
+        hub.set_ref("main", "refs/heads/recreated", &c0, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        peer.delete_ref("main", "refs/heads/recreated").unwrap();
+        peer.set_ref("main", "refs/heads/recreated", &c0, false).unwrap();
+        hub.delete_ref("main", "refs/heads/recreated").unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert_eq!(peer.get_ref("main", "refs/heads/recreated").unwrap().unwrap().target_oid, c0);
+
+        // (b) Pre-existing native Git branch with matching OID is never overwritten on fast-forward or deleted on remote delete.
+        assert!(
+            std::process::Command::new("git")
+                .args(["--git-dir", &peer.common_git().to_string_lossy(), "update-ref", "refs/heads/native-pre", &c0])
+                .status()
+                .unwrap()
+                .success()
+        );
+        hub.set_ref("main", "refs/heads/native-pre", &c0, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        hub.set_ref("main", "refs/heads/native-pre", &c2_rew, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert_eq!(git_rev("refs/heads/native-pre"), c0, "pre-existing native Git ref must not be overwritten on FF");
+        hub.delete_ref("main", "refs/heads/native-pre").unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert_eq!(git_rev("refs/heads/native-pre"), c0, "pre-existing native Git ref must not be deleted");
+
+        // (b2) Independently advanced native Git branch stays preserved after remote catches up and then deletes it.
+        hub.set_ref("main", "refs/heads/nat-adv", &c0, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["--git-dir", &peer.common_git().to_string_lossy(), "update-ref", "refs/heads/nat-adv", &c2_rew])
+                .status()
+                .unwrap()
+                .success()
+        );
+        hub.set_ref("main", "refs/heads/nat-adv", &c2_rew, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        hub.delete_ref("main", "refs/heads/nat-adv").unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert_eq!(git_rev("refs/heads/nat-adv"), c2_rew, "independently advanced native Git ref must survive catch-up+delete");
+
+        // (b3) Linked Git worktree branch advanced independently stays preserved after remote catch-up, worktree removal, and delete.
+        hub.set_ref("main", "refs/heads/wt-nat", &c0, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        let wt_dir = peer_h.join("native-wt");
+        assert!(
+            std::process::Command::new("git")
+                .args(
+                    ["--git-dir", &peer.common_git().to_string_lossy(), "worktree", "add", &wt_dir.to_string_lossy(), "wt-nat",]
+                )
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["--git-dir", &peer.common_git().to_string_lossy(), "update-ref", "refs/heads/wt-nat", &c2_rew])
+                .status()
+                .unwrap()
+                .success()
+        );
+        // Full refresh before pull must NOT claim the unverified native commit `c2_rew` as pending.
+        peer.refresh_line_git("main").unwrap();
+        hub.set_ref("main", "refs/heads/wt-nat", &c2_rew, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args([
+                    "--git-dir",
+                    &peer.common_git().to_string_lossy(),
+                    "worktree",
+                    "remove",
+                    "--force",
+                    &wt_dir.to_string_lossy(),
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        hub.delete_ref("main", "refs/heads/wt-nat").unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert_eq!(git_rev("refs/heads/wt-nat"), c2_rew, "native linked worktree branch must survive catch-up+removal+delete");
+
+        // (b4) Protected native branch stays preserved across `layr undo` and a second remote alias.
+        let l_undo = peer.line_new("u-line", Some(&c0), None).unwrap();
+        fs::write(Path::new(&l_undo.path).join("undo_me.txt"), "u\n").unwrap();
+        let _ = commit_layer(&peer, &l_undo.name, "unrelated commit to undo", None);
+        peer.undo().unwrap();
+        peer.line_delete(&l_undo.name, true).unwrap();
+        assert_eq!(git_rev("refs/heads/native-pre"), c0, "undo must not overwrite protected native Git ref");
+        assert_eq!(git_rev("refs/heads/wt-nat"), c2_rew, "undo must not overwrite native worktree ref");
+        let mut pcfg = GlobalConfig::load_or_init(&peer_h).unwrap();
+        let hub_pol = pcfg.remotes["hub"].clone();
+        pcfg.remotes.insert("hub2".into(), hub_pol);
+        pcfg.save(&peer_h).unwrap();
+        hub.set_ref("main", "refs/heads/native-pre", &c0, false).unwrap();
+        sync_pull(&peer, "hub2", Some(false)).unwrap();
+        hub.set_ref("main", "refs/heads/native-pre", &c2_rew, false).unwrap();
+        sync_pull(&peer, "hub2", Some(false)).unwrap();
+        assert_eq!(git_rev("refs/heads/native-pre"), c0, "second remote alias must honor project-wide native Git ownership");
+
+        // (b5) Linked worktree pending repair coordinates across remote aliases (both diverged and untouched).
+        hub.set_ref("main", "refs/heads/wt-div", &c0, false).unwrap();
+        hub.set_ref("main", "refs/heads/wt-clean", &c0, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        let wt_div = peer_h.join("wt-div");
+        let wt_clean = peer_h.join("wt-clean");
+        for (br, dir) in [("wt-div", &wt_div), ("wt-clean", &wt_clean)] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(["--git-dir", &peer.common_git().to_string_lossy(), "worktree", "add", &dir.to_string_lossy(), br,])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        fs::write(m_hub.join("wt2.txt"), "2\n").unwrap();
+        let c_wt2 = commit_layer(&hub, "main", "wt2", None)[0].oid.clone();
+        hub.set_ref("main", "refs/heads/wt-div", &c_wt2, false).unwrap();
+        hub.set_ref("main", "refs/heads/wt-clean", &c_wt2, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        // Independently advance wt-div to c_wt2 (leaving wt-clean untouched at c0), advance remote to c_wt3, pull via hub2.
+        assert!(
+            std::process::Command::new("git")
+                .args(["--git-dir", &peer.common_git().to_string_lossy(), "update-ref", "refs/heads/wt-div", &c_wt2])
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(m_hub.join("wt3.txt"), "3\n").unwrap();
+        let c_wt3 = commit_layer(&hub, "main", "wt3", None)[0].oid.clone();
+        hub.set_ref("main", "refs/heads/wt-div", &c_wt3, false).unwrap();
+        hub.set_ref("main", "refs/heads/wt-clean", &c_wt3, false).unwrap();
+        // Full Git refresh (`all == true`) while linked worktrees are mounted must preserve both
+        // diverged native detection AND untouched pending repairs!
+        peer.refresh_line_git("main").unwrap();
+        sync_pull(&peer, "hub2", Some(false)).unwrap();
+        for dir in [&wt_div, &wt_clean] {
+            assert!(
+                std::process::Command::new("git")
+                    .args([
+                        "--git-dir",
+                        &peer.common_git().to_string_lossy(),
+                        "worktree",
+                        "remove",
+                        "--force",
+                        &dir.to_string_lossy(),
+                    ])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        sync_pull(&peer, "hub2", Some(false)).unwrap();
+        assert_eq!(
+            git_rev("refs/heads/wt-div"),
+            c_wt2,
+            "independently advanced worktree branch must stay protected across aliases"
+        );
+        assert_eq!(git_rev("refs/heads/wt-clean"), c_wt3, "untouched worktree mirror must publish once worktree is removed");
+
+        // (b6) Unrelated undo neither corrupts pending repairs nor overwrites an independently advanced mirror.
+        hub.set_ref("main", "refs/heads/pend-undo", &c0, false).unwrap();
+        hub.set_ref("main", "refs/heads/adv-undo", &c0, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        let lock_pu = peer.common_git().join("refs/heads/pend-undo.lock");
+        fs::write(&lock_pu, "").unwrap();
+        hub.set_ref("main", "refs/heads/pend-undo", &c_wt2, false).unwrap();
+        assert!(sync_pull(&peer, "hub", Some(false)).is_err());
+        fs::remove_file(&lock_pu).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["--git-dir", &peer.common_git().to_string_lossy(), "update-ref", "refs/heads/adv-undo", &c_wt2])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let lu2 = peer.line_new("u-line2", Some(&c0), None).unwrap();
+        fs::write(Path::new(&lu2.path).join("u2.txt"), "u2\n").unwrap();
+        let _ = commit_layer(&peer, &lu2.name, "u2", None);
+        peer.undo().unwrap();
+        peer.line_delete(&lu2.name, true).unwrap();
+        assert_eq!(git_rev("refs/heads/adv-undo"), c_wt2, "unrelated undo must not overwrite independently advanced mirror");
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert_eq!(git_rev("refs/heads/pend-undo"), c_wt2);
+        hub.set_ref("main", "refs/heads/pend-undo", &c_wt3, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert_eq!(git_rev("refs/heads/pend-undo"), c_wt3, "pending repair must stay owned after unrelated undo");
+
+        // (b7) Untouched linked-worktree mirror survives `set_ref` + `undo`, then publishes after worktree removal;
+        // non-branch CAS mismatches and pre-existing native tags never leave stuck pending entries.
+        hub.set_ref("main", "refs/heads/wt-undo", &c0, false).unwrap();
+        hub.set_ref("main", "refs/remotes/upstream/track", &c0, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        let wt_u = peer_h.join("wt-undo");
+        assert!(
+            std::process::Command::new("git")
+                .args(["--git-dir", &peer.common_git().to_string_lossy(), "worktree", "add", &wt_u.to_string_lossy(), "wt-undo",])
+                .status()
+                .unwrap()
+                .success()
+        );
+        peer.set_ref("main", "refs/heads/wt-undo", &c_wt2, false).unwrap();
+        peer.undo().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args([
+                    "--git-dir",
+                    &peer.common_git().to_string_lossy(),
+                    "worktree",
+                    "remove",
+                    "--force",
+                    &wt_u.to_string_lossy(),
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        hub.set_ref("main", "refs/heads/wt-undo", &c_wt3, false).unwrap();
+        // Diverge tracking ref and pre-create matching native tag: neither may leave pending state stuck.
+        assert!(
+            std::process::Command::new("git")
+                .args(["--git-dir", &peer.common_git().to_string_lossy(), "update-ref", "refs/remotes/upstream/track", &c_wt2])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["--git-dir", &peer.common_git().to_string_lossy(), "update-ref", "refs/tags/pre-tag", &c0])
+                .status()
+                .unwrap()
+                .success()
+        );
+        hub.set_ref("main", "refs/remotes/upstream/track", &c_wt3, false).unwrap();
+        hub.set_ref("main", "refs/tags/pre-tag", &c0, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert_eq!(git_rev("refs/heads/wt-undo"), c_wt3, "untouched worktree mirror must not be marked native by set_ref+undo");
+        assert!(!peer.has_pending_git_refs().unwrap(), "non-branch CAS mismatches and pre-existing tags must not stick pending");
+        // Retargeting the remote mutable tag must NOT overwrite the pre-existing native tag.
+        hub.set_ref("main", "refs/tags/pre-tag", &c_wt3, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert_eq!(git_rev("refs/tags/pre-tag"), c0, "pre-existing native tag must survive remote retarget");
+        assert!(!peer.has_pending_git_refs().unwrap());
+        // Transient lock during local `set_ref` must queue pending repair so the next `set_ref` publishes cleanly.
+        peer.set_ref("main", "refs/heads/lock-set", &c0, false).unwrap();
+        assert_eq!(git_rev("refs/heads/lock-set"), c0);
+        let lock_ls = peer.common_git().join("refs/heads/lock-set.lock");
+        fs::write(&lock_ls, "").unwrap();
+        peer.set_ref("main", "refs/heads/lock-set", &c_wt2, false).unwrap();
+        fs::remove_file(&lock_ls).unwrap();
+        peer.set_ref("main", "refs/heads/lock-set", &c_wt3, false).unwrap();
+        assert_eq!(git_rev("refs/heads/lock-set"), c_wt3, "transient lock on set_ref must not permanently disable publication");
+
+        // (b8) Initial `set_ref` under `.lock`, refresh after worktree removal & tag divergence, and absent-prune retry.
+        let lock_init = peer.common_git().join("refs/heads/init-lock.lock");
+        fs::write(&lock_init, "").unwrap();
+        peer.set_ref("main", "refs/heads/init-lock", &c0, false).unwrap();
+        fs::remove_file(&lock_init).unwrap();
+        peer.set_ref("main", "refs/heads/init-lock", &c_wt2, false).unwrap();
+        assert_eq!(git_rev("refs/heads/init-lock"), c_wt2, "initial set_ref under lock must recover on next set_ref");
+
+        // Full refresh after worktree removal or native tag move must preserve the native commit (never reset to SQLite OID).
+        hub.set_ref("main", "refs/heads/wt-ref2", &c0, false).unwrap();
+        hub.set_ref("main", "refs/tags/div-tag", &c0, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        let wt_r2 = peer_h.join("wt-ref2");
+        assert!(
+            std::process::Command::new("git")
+                .args(["--git-dir", &peer.common_git().to_string_lossy(), "worktree", "add", &wt_r2.to_string_lossy(), "wt-ref2"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["--git-dir", &peer.common_git().to_string_lossy(), "update-ref", "refs/heads/wt-ref2", &c_wt2])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["--git-dir", &peer.common_git().to_string_lossy(), "update-ref", "refs/tags/div-tag", &c_wt2])
+                .status()
+                .unwrap()
+                .success()
+        );
+        peer.refresh_line_git("main").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args([
+                    "--git-dir",
+                    &peer.common_git().to_string_lossy(),
+                    "worktree",
+                    "remove",
+                    "--force",
+                    &wt_r2.to_string_lossy()
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        peer.refresh_line_git("main").unwrap();
+        assert_eq!(git_rev("refs/heads/wt-ref2"), c_wt2, "refresh after worktree removal must preserve native branch");
+        assert_eq!(git_rev("refs/tags/div-tag"), c_wt2, "refresh must preserve diverged native tag");
+        hub.set_ref("main", "refs/heads/wt-ref2", &c_wt2, false).unwrap();
+        hub.set_ref("main", "refs/tags/div-tag", &c_wt3, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        hub.delete_ref("main", "refs/heads/wt-ref2").unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert_eq!(git_rev("refs/heads/wt-ref2"), c_wt2, "preserved native branch must survive catch-up+delete");
+        assert_eq!(git_rev("refs/tags/div-tag"), c_wt2, "preserved native tag must survive remote retarget");
+
+        // Already-absent mirrored branch deleted remotely (including checked out in a linked worktree or under a checked-out
+        // parent) must clear pending deletion immediately so a recreated native branch is never deleted on retry.
+        hub.set_ref("main", "refs/heads/abs-del", &c0, false).unwrap();
+        hub.set_ref("main", "refs/heads/abs-wt", &c0, false).unwrap();
+        hub.set_ref("main", "refs/heads/abs-blk", &c0, false).unwrap();
+        hub.set_ref("main", "refs/heads/co-par/child", &c0, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        let wt_abs = peer_h.join("wt-abs");
+        assert!(
+            std::process::Command::new("git")
+                .args(["--git-dir", &peer.common_git().to_string_lossy(), "worktree", "add", &wt_abs.to_string_lossy(), "abs-wt"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        for d in ["refs/heads/abs-del", "refs/heads/abs-wt", "refs/heads/co-par/child"] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(["--git-dir", &peer.common_git().to_string_lossy(), "update-ref", "-d", d])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let wt_par = peer_h.join("wt-co-par");
+        assert!(
+            std::process::Command::new("git")
+                .args([
+                    "--git-dir",
+                    &peer.common_git().to_string_lossy(),
+                    "worktree",
+                    "add",
+                    "-b",
+                    "co-par",
+                    &wt_par.to_string_lossy(),
+                    &c0,
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let lock_ab = peer.common_git().join("refs/heads/abs-blk.lock");
+        fs::write(&lock_ab, "").unwrap();
+        for d in ["refs/heads/abs-del", "refs/heads/abs-wt", "refs/heads/co-par/child"] {
+            hub.delete_ref("main", d).unwrap();
+        }
+        hub.set_ref("main", "refs/heads/abs-blk", &c_wt2, false).unwrap();
+        assert!(sync_pull(&peer, "hub", Some(false)).is_err());
+        for wt in [&wt_abs, &wt_par] {
+            assert!(
+                std::process::Command::new("git")
+                    .args([
+                        "--git-dir",
+                        &peer.common_git().to_string_lossy(),
+                        "worktree",
+                        "remove",
+                        "--force",
+                        &wt.to_string_lossy()
+                    ])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        assert!(
+            std::process::Command::new("git")
+                .args(["--git-dir", &peer.common_git().to_string_lossy(), "update-ref", "-d", "refs/heads/co-par"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        for r in ["refs/heads/abs-del", "refs/heads/abs-wt", "refs/heads/co-par/child"] {
+            assert!(
+                std::process::Command::new("git")
+                    .args(["--git-dir", &peer.common_git().to_string_lossy(), "update-ref", r, &c0])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        fs::remove_file(&lock_ab).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        for r in ["refs/heads/abs-del", "refs/heads/abs-wt", "refs/heads/co-par/child"] {
+            assert_eq!(git_rev(r), c0, "retry must not delete recreated native branch {r}");
+        }
+        assert_eq!(git_rev("refs/heads/abs-blk"), c_wt2);
+
+        // Deferred initial `set_ref` blocked by native D/F conflict must publish once conflict is removed.
+        assert!(
+            std::process::Command::new("git")
+                .args(["--git-dir", &peer.common_git().to_string_lossy(), "update-ref", "refs/heads/df-nat", &c0])
+                .status()
+                .unwrap()
+                .success()
+        );
+        peer.set_ref("main", "refs/heads/df-nat/child", &c_wt2, false).unwrap();
+        assert!(git_rev("refs/heads/df-nat/child").is_empty());
+        assert!(
+            std::process::Command::new("git")
+                .args(["--git-dir", &peer.common_git().to_string_lossy(), "update-ref", "-d", "refs/heads/df-nat"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        peer.refresh_line_git("main").unwrap();
+        assert_eq!(git_rev("refs/heads/df-nat/child"), c_wt2, "deferred initial set_ref must publish on refresh");
+
+        // (c) Native Git deletion is respected on full refresh and when remote advances.
+        hub.set_ref("main", "refs/heads/nat-del", &c0, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["--git-dir", &peer.common_git().to_string_lossy(), "update-ref", "-d", "refs/heads/nat-del"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        peer.refresh_line_git("main").unwrap();
+        assert!(git_rev("refs/heads/nat-del").is_empty(), "refresh must not resurrect natively deleted branch");
+        hub.set_ref("main", "refs/heads/nat-del", &c2_rew, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert!(git_rev("refs/heads/nat-del").is_empty(), "independent native Git deletion must not be recreated");
+
+        // (d) Single D/F-conflicting Git ref (`fix` vs `fix/foo`) skips ONLY the conflicting ref and still advances `main` + other refs.
+        assert!(
+            std::process::Command::new("git")
+                .args(["--git-dir", &peer.common_git().to_string_lossy(), "update-ref", "refs/heads/fix", &c0])
+                .status()
+                .unwrap()
+                .success()
+        );
+        hub.set_ref("main", "refs/heads/fix/foo", &c0, false).unwrap();
+        fs::write(m_hub.join("df_advance.txt"), "ok\n").unwrap();
+        let c_df = commit_layer(&hub, "main", "advance main despite df", None)[0].oid.clone();
+        hub.set_ref("main", "refs/heads/other-ok", &c_df, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).expect("D/F conflict on one ref must not break pull");
+        assert_eq!(peer.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid, c_df, "main ref must advance");
+        assert_eq!(git_rev("refs/heads/other-ok"), c_df, "non-conflicting Git ref must still publish");
+        assert_eq!(git_rev("refs/heads/fix"), c0, "local fix must be preserved");
+        // Removing local `fix` allows the queued pending `fix/foo` to publish on next pull.
+        assert!(
+            std::process::Command::new("git")
+                .args(["--git-dir", &peer.common_git().to_string_lossy(), "update-ref", "-d", "refs/heads/fix"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert_eq!(git_rev("refs/heads/fix/foo"), c0, "pending D/F ref must publish once conflict clears");
+
+        // (d2) Checked-out line D/F conflict queues pending repair and publishes once the line closes.
+        let l_df = peer.line_new("df-co", Some(&c0), None).unwrap();
+        hub.set_ref("main", "refs/heads/df-co/sub", &c0, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert!(git_rev("refs/heads/df-co/sub").is_empty());
+        peer.line_delete(&l_df.name, true).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert_eq!(git_rev("refs/heads/df-co/sub"), c0, "checked-out D/F child must publish after line closes");
+
+        // (f) Pending Git repair after lock failure handles update->delete and delete->recreate (same & new OID).
+        hub.set_ref("main", "refs/heads/pend-u2d", &c0, false).unwrap();
+        hub.set_ref("main", "refs/heads/pend-d2r", &c0, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert_eq!(git_rev("refs/heads/pend-u2d"), c0);
+        assert_eq!(git_rev("refs/heads/pend-d2r"), c0);
+        let lock_u2d = peer.common_git().join("refs/heads/pend-u2d.lock");
+        let lock_d2r = peer.common_git().join("refs/heads/pend-d2r.lock");
+        fs::write(&lock_u2d, "").unwrap();
+        fs::write(&lock_d2r, "").unwrap();
+        hub.set_ref("main", "refs/heads/pend-u2d", &c2_rew, false).unwrap();
+        hub.delete_ref("main", "refs/heads/pend-d2r").unwrap();
+        assert!(sync_pull(&peer, "hub", Some(false)).is_err(), "lock failure must surface and queue pending_git");
+        fs::remove_file(&lock_u2d).unwrap();
+        fs::remove_file(&lock_d2r).unwrap();
+        hub.delete_ref("main", "refs/heads/pend-u2d").unwrap();
+        hub.set_ref("main", "refs/heads/pend-d2r", &c0, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert!(git_rev("refs/heads/pend-u2d").is_empty(), "pending update->delete must remove Git ref");
+        assert_eq!(git_rev("refs/heads/pend-d2r"), c0, "pending delete->recreate matching OID must keep ref");
+        // Recreated `pend-d2r` must retain mirror ownership so subsequent remote delete cleans it up!
+        hub.delete_ref("main", "refs/heads/pend-d2r").unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert!(git_rev("refs/heads/pend-d2r").is_empty(), "recreated ref after lock failure must remain owned mirror");
+
+        // (f2) Partial D/F publication (delete phase 1 succeeds, create phase 2 fails on lock) drops completed delete from pending_git.
+        hub.set_ref("main", "refs/heads/df-part", &c0, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert_eq!(git_rev("refs/heads/df-part"), c0);
+        let lock_other = peer.common_git().join("refs/heads/df-other.lock");
+        fs::write(&lock_other, "").unwrap();
+        hub.delete_ref("main", "refs/heads/df-part").unwrap();
+        hub.set_ref("main", "refs/heads/df-part/child", &c0, false).unwrap();
+        hub.set_ref("main", "refs/heads/df-other", &c0, false).unwrap();
+        assert!(sync_pull(&peer, "hub", Some(false)).is_err(), "phase-2 lock failure must surface");
+        assert!(git_rev("refs/heads/df-part").is_empty(), "phase-1 delete already completed");
+        fs::remove_file(&lock_other).unwrap();
+        // Recreating a native Git branch at `df-part` after phase-1 deletion must NOT be deleted on retry.
+        assert!(
+            std::process::Command::new("git")
+                .args(["--git-dir", &peer.common_git().to_string_lossy(), "update-ref", "refs/heads/df-part", &c0])
+                .status()
+                .unwrap()
+                .success()
+        );
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert_eq!(git_rev("refs/heads/df-part"), c0, "retry must not delete recreated native ref after phase-1 delete");
+        assert_eq!(git_rev("refs/heads/df-other"), c0);
+
+        // (g) Incomplete pull preserves native Git CAS, deletes removed mirrors (no resurrection), AND keeps FF provenance.
+        hub.set_ref("main", "refs/heads/inc-ff", &c0, false).unwrap();
+        hub.set_ref("main", "refs/heads/inc-del", &c0, false).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert_eq!(git_rev("refs/heads/inc-ff"), c0);
+        assert_eq!(git_rev("refs/heads/inc-del"), c0);
+        // Independent native Git branch in peer common.git (at c2_rew) while hub will publish c0.
+        assert!(
+            std::process::Command::new("git")
+                .args(["--git-dir", &peer.common_git().to_string_lossy(), "update-ref", "refs/heads/inc-nat", &c2_rew])
+                .status()
+                .unwrap()
+                .success()
+        );
+        hub.set_ref("main", "refs/heads/inc-nat", &c0, false).unwrap();
+        hub.set_ref("main", "refs/heads/inc-ff", &c_df, false).unwrap();
+        hub.delete_ref("main", "refs/heads/inc-del").unwrap();
+        // Create a commit with a missing blob on hub so the pull has `objects.missing > 0` (`complete == false`).
+        fs::write(m_hub.join("drop_blob.txt"), "unique-missing-blob-payload-inc\n").unwrap();
+        let c_miss = commit_layer(&hub, "main", "miss blob", None)[0].oid.clone();
+        hub.set_ref("main", "refs/heads/inc-miss", &c_miss, false).unwrap();
+        let blob_hex = layr_objects::git_hash_with(
+            hub.git_hash_algo(),
+            layr_objects::GitObjKind::Blob,
+            b"unique-missing-blob-payload-inc\n",
+        )
+        .to_hex();
+        let blob_path = hub_h.join("objects/git").join(&blob_hex[..2]).join(&blob_hex[2..]);
+        let saved_blob = fs::read(&blob_path).unwrap();
+        fs::remove_file(&blob_path).unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert_eq!(git_rev("refs/heads/inc-nat"), c2_rew, "incomplete pull must not bypass native Git CAS");
+        assert_eq!(git_rev("refs/heads/inc-ff"), c_df, "incomplete pull must still publish fast-forwarded mirror");
+        assert!(
+            peer.get_ref("main", "refs/heads/inc-del").unwrap().is_none(),
+            "incomplete pull must still delete removed mirror"
+        );
+        assert!(git_rev("refs/heads/inc-del").is_empty());
+        // Restore missing blob, delete `inc-ff` on hub, and verify pull cleans it up (provenance kept!).
+        fs::write(&blob_path, &saved_blob).unwrap();
+        hub.delete_ref("main", "refs/heads/inc-ff").unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        assert!(peer.get_ref("main", "refs/heads/inc-ff").unwrap().is_none(), "fast-forwarded mirror must retain provenance");
+        assert!(git_rev("refs/heads/inc-ff").is_empty());
+
+        // (h) Unwritable cursor dir (pull + fetch-only), unreadable cursor file, and unreadable packed-refs all fail closed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let cdir = peer.project_dir.join("sync_cursors");
+            hub.set_ref("main", "refs/heads/cur-perm", &c0, false).unwrap();
+            let orig_mode = fs::metadata(&cdir).unwrap().permissions().mode();
+            fs::set_permissions(&cdir, fs::Permissions::from_mode(0o500)).unwrap();
+            let perm_res = sync_pull(&peer, "hub", Some(false));
+            let fetch_res = sync_fetch(&peer, "hub", Some(false));
+            fs::set_permissions(&cdir, fs::Permissions::from_mode(orig_mode)).unwrap();
+            assert!(perm_res.is_err(), "unwritable cursor dir must fail pull loudly");
+            assert!(fetch_res.is_err(), "unwritable cursor dir must fail fetch-only BEFORE mutating metadata");
+            assert!(
+                peer.get_ref("main", "refs/heads/cur-perm").unwrap().is_none(),
+                "meta.sqlite must stay untouched on cursor error"
+            );
+            assert!(
+                peer.get_ref("main", "refs/remotes/hub/cur-perm").unwrap().is_none(),
+                "fetch-only must not write tracking refs when cursor dir is unwritable"
+            );
+            // Unreadable cursor file inside a writable dir must fail closed (never reset to empty default).
+            let cfiles: Vec<_> = fs::read_dir(&cdir)
+                .unwrap()
+                .map(|e| {
+                    let p = e.unwrap().path();
+                    let m = fs::metadata(&p).unwrap().permissions().mode();
+                    fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
+                    (p, m)
+                })
+                .collect();
+            let unread_res = sync_pull(&peer, "hub", Some(false));
+            for (p, m) in cfiles {
+                fs::set_permissions(&p, fs::Permissions::from_mode(m)).unwrap();
+            }
+            assert!(unread_res.is_err(), "unreadable cursor file must fail closed");
+            // Unreadable packed-refs must fail closed without permanently detaching newly incoming branches.
+            let packed = peer.common_git().join("packed-refs");
+            fs::write(&packed, "# pack-refs with: peeled fully-peeled sorted\n").unwrap();
+            fs::set_permissions(&packed, fs::Permissions::from_mode(0o000)).unwrap();
+            let packed_res = sync_pull(&peer, "hub", Some(false));
+            fs::set_permissions(&packed, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(packed_res.is_err(), "unreadable packed-refs must fail closed");
+            sync_pull(&peer, "hub", Some(false)).unwrap();
+            assert_eq!(git_rev("refs/heads/cur-perm"), c0, "cur-perm must publish cleanly once packed-refs is readable");
+            hub.delete_ref("main", "refs/heads/cur-perm").unwrap();
+            sync_pull(&peer, "hub", Some(false)).unwrap();
+            assert!(peer.get_ref("main", "refs/heads/cur-perm").unwrap().is_none());
+        }
+
+        // (e) Lazy clone establishes initial mirror provenance AND pending Git entries so fast-forwards & tags publish on first hydrated pull.
+        srv.shutdown();
+        hub.set_ref("main", "refs/heads/lazy-del", &c0, false).unwrap();
+        hub.set_ref("main", "refs/heads/lazy-ff", &c0, false).unwrap();
+        hub.set_ref("main", "refs/tags/lazy-tag", &c0, false).unwrap();
+        let lazy_h = init_named_home("mr-lazy", "lazy");
+        let (srv2, _) = bind_and_pair(&hub_h, &lazy_h, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        let lazy_url = format!("peer://{}", srv2.local_addr());
+        lazy_clone_project(&lazy_h, "demo", "hub", Some(&lazy_url), 10).unwrap();
+        let lazy_repo = Repo::open(&lazy_h, "demo").unwrap();
+        assert!(lazy_repo.get_ref("main", "refs/heads/lazy-del").unwrap().is_some());
+        // Pulling an unrelated hydrated remote must succeed even while hub's lazy-cloned branches stay unhydrated.
+        let hub2_h = init_named_home("mr-hub2", "hub2");
+        let hub2 = Repo::init(&hub2_h, "demo").unwrap();
+        let m_hub2 = review_line(&hub2);
+        fs::write(m_hub2.join("other_base.txt"), "other\n").unwrap();
+        let c_other = commit_layer(&hub2, "main", "other base", None)[0].oid.clone();
+        hub2.set_ref("main", "refs/heads/other-only", &c_other, false).unwrap();
+        let (srv_other, _) = bind_and_pair(&hub2_h, &lazy_h, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        let other_url = format!("peer://{}", srv_other.local_addr());
+        let mut lcfg = GlobalConfig::load_or_init(&lazy_h).unwrap();
+        lcfg.remotes.insert("other".into(), RemotePolicyConfig { url: other_url, ..Default::default() });
+        lcfg.save(&lazy_h).unwrap();
+        sync_pull(&lazy_repo, "other", Some(false)).expect("unhydrated lazy-clone refs must not block unrelated remote pull");
+        let lazy_git_other = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["--git-dir", &lazy_repo.common_git().to_string_lossy(), "rev-parse", "--verify", "refs/heads/other-only"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(lazy_git_other.trim(), c_other, "unrelated remote branch must publish cleanly to Git");
+        srv_other.shutdown();
+        let _ = fs::remove_dir_all(&hub2_h);
+
+        hub.delete_ref("main", "refs/heads/lazy-del").unwrap();
+        hub.set_ref("main", "refs/heads/lazy-ff", &c_df, false).unwrap();
+        sync_pull(&lazy_repo, "hub", Some(false)).unwrap();
+        assert!(
+            lazy_repo.get_ref("main", "refs/heads/lazy-del").unwrap().is_none(),
+            "lazy clone must track initial mirror provenance"
+        );
+        let lazy_git_ff = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["--git-dir", &lazy_repo.common_git().to_string_lossy(), "rev-parse", "--verify", "refs/heads/lazy-ff"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(lazy_git_ff.trim(), c_df, "lazy clone fast-forward must publish initially absent Git branch");
+        lazy_repo.refresh_line_git("main").unwrap();
+        let lazy_git_tag = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["--git-dir", &lazy_repo.common_git().to_string_lossy(), "rev-parse", "--verify", "refs/tags/lazy-tag"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(lazy_git_tag.trim(), c0, "lazy-cloned tag must publish after hydration and survive refresh");
+        sync_push(&lazy_repo, "hub", Some(false)).unwrap();
+        assert!(hub.get_ref("main", "refs/heads/lazy-del").unwrap().is_none(), "lazy clone push must not resurrect deleted ref");
+
+        srv2.shutdown();
+        let _ = (fs::remove_dir_all(&hub_h), fs::remove_dir_all(&peer_h), fs::remove_dir_all(&lazy_h));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn commits_only_push_sends_unref_commit_without_refs_or_attachments_and_rejects_git() {
+        let (hub_h, peer_h) = (init_named_home("co-hub", "hub"), init_named_home("co-peer", "peer"));
+        let hub = Repo::init(&hub_h, "demo").unwrap();
+        let m_hub = review_line(&hub);
+        fs::write(m_hub.join("base.txt"), "base\n").unwrap();
+        let c0 = commit_layer(&hub, "main", "base", None)[0].oid.clone();
+        let l_div = hub.line_new("div", Some(&c0), None).unwrap();
+        fs::write(Path::new(&l_div.path).join("d.txt"), "hub\n").unwrap();
+        commit_layer(&hub, "div", "hub div", None);
+
+        let (srv, _) = bind_and_pair(&hub_h, &peer_h, Some("demo"), Some("demo"), vec!["*".into()]).await;
+        let peer = Repo::init(&peer_h, "demo").unwrap();
+        sync_pull(&peer, "hub", Some(false)).unwrap();
+        // Diverge `div` locally on peer.
+        peer.delete_ref("main", "refs/heads/div").unwrap();
+        let p_div = peer.line_new("div", Some(&c0), None).unwrap();
+        fs::write(Path::new(&p_div.path).join("d.txt"), "peer\n").unwrap();
+        commit_layer(&peer, "div", "peer div", None);
+        // Add an unrelated signed review attachment on peer that must NOT leak in commits_only mode.
+        let att_blob = peer.pool.put_blob(b"unrelated-review-note").unwrap();
+        let payload = serde_json::json!({ "body": "unrelated" });
+        let sig = peer.global_cfg.peer.sign_bytes(b"att").unwrap();
+        let att = crate::AttachmentRecord {
+            id: "att-unref-1".into(),
+            target_kind: "change".into(),
+            target_id: "chg-1".into(),
+            kind: "comment".into(),
+            author_peer: peer.global_cfg.peer.id.clone(),
+            signature: sig,
+            payload_json: serde_json::to_string(&payload).unwrap(),
+            blobs: vec![att_blob.to_hex()],
+            created_at: 1,
+        };
+        peer.db
+            .write(|tx| {
+                att.insert_ignore_tx(tx)?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Create a commit and delete its line so `run_oid` is truly unreferenced!
+        let scratch = peer.line_new("scratch-run", Some(&c0), None).unwrap();
+        fs::write(Path::new(&scratch.path).join("run.txt"), "only-commit\n").unwrap();
+        let run_oid = commit_layer(&peer, "scratch-run", "unref run commit", None)[0].oid.clone();
+        peer.line_delete("scratch-run", true).unwrap();
+        assert!(peer.get_ref("main", "refs/heads/scratch-run").unwrap().is_none());
+
+        sync_push_with_options(
+            &peer,
+            "hub",
+            PushOptions {
+                include_caches: Some(false),
+                extra_roots: std::slice::from_ref(&run_oid),
+                commits_only: true,
+                ..Default::default()
+            },
+        )
+        .expect("commits_only push must succeed despite diverged unrelated branch");
+        assert!(hub.get_commit(&run_oid).unwrap().is_some(), "unref commit must land on hub");
+        let hub_atts: i64 = hub.db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM attachments", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(hub_atts, 0, "commits_only must not transfer unrelated attachments");
+
+        // Git transport must reject commits_only before any network/Git writes.
+        let bare = tmp_dir("co-git-bare");
+        assert!(std::process::Command::new("git").args(["init", "--bare", "-q"]).arg(&bare).status().unwrap().success());
+        let mut cfg = GlobalConfig::load_or_init(&peer_h).unwrap();
+        cfg.remotes.insert("origin".into(), RemotePolicyConfig { url: bare.display().to_string(), ..Default::default() });
+        cfg.save(&peer_h).unwrap();
+        let peer2 = Repo::open(&peer_h, "demo").unwrap();
+        let git_err = sync_push_with_options(
+            &peer2,
+            "origin",
+            PushOptions { extra_roots: std::slice::from_ref(&run_oid), commits_only: true, ..Default::default() },
+        )
+        .unwrap_err();
+        assert!(git_err.to_string().contains("Git transport"), "{git_err:#}");
+
+        srv.shutdown();
+        let _ = (fs::remove_dir_all(&hub_h), fs::remove_dir_all(&peer_h), fs::remove_dir_all(&bare));
+    }
+
+    #[test]
+    fn s3_pull_preserves_synced_refs_for_local_rewrite_after_pull() {
+        let (a, s3_dir) = (init_named_home("s3rw-a", "a"), tmp_dir("s3rw-bucket"));
+        let _repo = Repo::init(&a, "demo").unwrap();
+        let url = format!("s3+file://{}", s3_dir.display());
+        let mut cfg = GlobalConfig::load_or_init(&a).unwrap();
+        cfg.remotes.insert("s3".into(), RemotePolicyConfig { url, ..Default::default() });
+        cfg.save(&a).unwrap();
+        let repo = Repo::open(&a, "demo").unwrap();
+        let m = review_line(&repo);
+        fs::write(m.join("f.txt"), "v0\n").unwrap();
+        let c0 = commit_layer(&repo, "main", "base", None)[0].oid.clone();
+        let feat = repo.line_new("feat", Some(&c0), None).unwrap();
+        fs::write(Path::new(&feat.path).join("f.txt"), "v1\n").unwrap();
+        commit_layer(&repo, "feat", "v1", None);
+        sync_push(&repo, "s3", Some(false)).unwrap();
+        // Amend locally, pull unchanged S3, then push the intentional local rewrite -> must succeed!
+        fs::write(Path::new(&feat.path).join("f.txt"), "v2\n").unwrap();
+        let c2 = repo.commit("feat", CommitOptions { message: "v2".into(), amend: true, ..Default::default() }).unwrap()[0]
+            .oid
+            .clone();
+        sync_pull(&repo, "s3", Some(false)).unwrap();
+        sync_push(&repo, "s3", Some(false)).expect("pull must preserve S3 synced_refs so local rewrite push succeeds");
+        let s3 =
+            S3Store::from_transport(&RemoteTransport::parse(&format!("s3+file://{}", s3_dir.display())).unwrap(), None).unwrap();
+        let meta = s3.get_project_meta("demo").unwrap().unwrap();
+        assert_eq!(meta.refs.iter().find(|r| r.name == "refs/heads/feat").unwrap().target_oid, c2);
+        let _ = (fs::remove_dir_all(&a), fs::remove_dir_all(&s3_dir));
     }
 }

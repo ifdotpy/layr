@@ -13,9 +13,12 @@
 
 use crate::chunk_cache::StampedLru;
 use crate::types::{VfsError, VfsResult};
+use FdMode::*;
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
 use std::sync::{Arc, Mutex};
 
 /// Default maximum open FDs cached per `LineVfs`.
@@ -52,8 +55,8 @@ pub struct FdCache {
     evictions: AtomicU64,
 }
 
-impl std::fmt::Debug for FdCache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for FdCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FdCache").field("capacity", &self.capacity).field("stats", &self.stats()).finish()
     }
 }
@@ -73,7 +76,7 @@ impl FdCache {
 
     /// Snapshot the invalidation generation before reading an inode's backing path.
     pub fn inval_gen(&self) -> u64 {
-        self.inval_gen.load(Ordering::Acquire)
+        self.inval_gen.load(Acquire)
     }
 
     /// Obtain a cached read-only FD (or open `path` with `O_RDONLY` on miss), inserting into the
@@ -82,38 +85,36 @@ impl FdCache {
     pub fn get_or_open_read_checked(&self, ino: u64, path: &Path, expected_gen: u64) -> VfsResult<Arc<File>> {
         {
             let mut g = self.inner.lock().unwrap();
-            if let Some(f) = g
-                .touch(&FdKey { ino, mode: FdMode::Read })
-                .cloned()
-                .or_else(|| g.touch(&FdKey { ino, mode: FdMode::ReadWrite }).cloned())
+            if let Some(f) =
+                g.touch(&FdKey { ino, mode: Read }).cloned().or_else(|| g.touch(&FdKey { ino, mode: ReadWrite }).cloned())
             {
-                self.hits.fetch_add(1, Ordering::Relaxed);
+                self.hits.fetch_add(1, Relaxed);
                 return Ok(f);
             }
         }
 
-        self.misses.fetch_add(1, Ordering::Relaxed);
+        self.misses.fetch_add(1, Relaxed);
         let arc = Arc::new(OpenOptions::new().read(true).open(path)?);
-        self.insert_checked(FdKey { ino, mode: FdMode::Read }, arc.clone(), Some(expected_gen));
+        self.insert_checked(FdKey { ino, mode: Read }, arc.clone(), Some(expected_gen));
         Ok(arc)
     }
 
     /// Pre-seed a newly created upper file descriptor (`O_RDWR`) so the immediate follow-up `write()`
     /// skips a redundant `open(2)` syscall on the backing filesystem.
     pub fn seed_write_fd(&self, ino: u64, file: Arc<File>) {
-        self.insert_checked(FdKey { ino, mode: FdMode::ReadWrite }, file, None);
+        self.insert_checked(FdKey { ino, mode: ReadWrite }, file, None);
     }
 
     /// Obtain a cached read-write FD (`O_RDWR`, never `O_WRONLY`), opening `path` on miss.
     pub fn get_or_open_write(&self, ino: u64, path: &Path) -> VfsResult<Arc<File>> {
-        if let Some(f) = self.inner.lock().unwrap().touch(&FdKey { ino, mode: FdMode::ReadWrite }).cloned() {
-            self.hits.fetch_add(1, Ordering::Relaxed);
+        if let Some(f) = self.inner.lock().unwrap().touch(&FdKey { ino, mode: ReadWrite }).cloned() {
+            self.hits.fetch_add(1, Relaxed);
             return Ok(f);
         }
 
-        self.misses.fetch_add(1, Ordering::Relaxed);
+        self.misses.fetch_add(1, Relaxed);
         let arc = Arc::new(OpenOptions::new().read(true).write(true).open(path)?);
-        self.insert_checked(FdKey { ino, mode: FdMode::ReadWrite }, arc.clone(), None);
+        self.insert_checked(FdKey { ino, mode: ReadWrite }, arc.clone(), None);
         Ok(arc)
     }
 
@@ -122,13 +123,13 @@ impl FdCache {
         // Evicted files are collected and dropped OUTSIDE the mutex so `close(2)` never holds the lock.
         let (replaced, evicted) = {
             let mut g = self.inner.lock().unwrap();
-            if expected_gen.is_some_and(|want| self.inval_gen.load(Ordering::Acquire) != want) {
+            if expected_gen.is_some_and(|want| self.inval_gen.load(Acquire) != want) {
                 return;
             }
             let replaced = g.insert(key, file);
             let evicted = g.evict_to_len(self.capacity);
             if !evicted.is_empty() {
-                self.evictions.fetch_add(evicted.len() as u64, Ordering::Relaxed);
+                self.evictions.fetch_add(evicted.len() as u64, Relaxed);
             }
             (replaced, evicted)
         };
@@ -136,44 +137,37 @@ impl FdCache {
         drop(evicted);
     }
 
+    fn invalidate<T>(&self, f: impl FnOnce(&mut StampedLru<FdKey, Arc<File>>) -> T) {
+        let dropped = {
+            let mut g = self.inner.lock().unwrap();
+            self.inval_gen.fetch_add(1, AcqRel);
+            f(&mut g)
+        };
+        drop(dropped);
+    }
+
     /// Drop any cached read-only FD for `ino` (mandatory on copy-up / hardlink mutation).
     pub fn drop_read_fd(&self, ino: u64) {
-        let removed = {
-            let mut g = self.inner.lock().unwrap();
-            self.inval_gen.fetch_add(1, Ordering::AcqRel);
-            g.remove(&FdKey { ino, mode: FdMode::Read })
-        };
-        drop(removed);
+        self.invalidate(|g| g.remove(&FdKey { ino, mode: Read }));
     }
 
     /// Drop BOTH read and write cached FDs for `ino` (on copy-up, unlink/reclaim, epoch CoW, truncate).
     pub fn drop_all_for_ino(&self, ino: u64) {
-        let (r, w) = {
-            let mut g = self.inner.lock().unwrap();
-            self.inval_gen.fetch_add(1, Ordering::AcqRel);
-            (g.remove(&FdKey { ino, mode: FdMode::Read }), g.remove(&FdKey { ino, mode: FdMode::ReadWrite }))
-        };
-        drop(r);
-        drop(w);
+        self.invalidate(|g| (g.remove(&FdKey { ino, mode: Read }), g.remove(&FdKey { ino, mode: ReadWrite })));
     }
 
     /// Close and release ALL cached FDs (called on unmount, rollback, or `switch_base`).
     pub fn clear(&self) {
-        let drained = {
-            let mut g = self.inner.lock().unwrap();
-            self.inval_gen.fetch_add(1, Ordering::AcqRel);
-            g.drain_values()
-        };
-        drop(drained);
+        self.invalidate(|g| g.drain_values());
     }
 
     pub fn stats(&self) -> FdCacheStats {
         FdCacheStats {
             active_fds: self.inner.lock().unwrap().len(),
             capacity: self.capacity,
-            hits: self.hits.load(Ordering::Relaxed),
-            misses: self.misses.load(Ordering::Relaxed),
-            evictions: self.evictions.load(Ordering::Relaxed),
+            hits: self.hits.load(Relaxed),
+            misses: self.misses.load(Relaxed),
+            evictions: self.evictions.load(Relaxed),
         }
     }
 }
@@ -187,6 +181,7 @@ impl Drop for FdCache {
 /// Positional read (`pread`) directly into uninitialized `dst` without zero-filling or extra copies.
 #[cfg(unix)]
 pub fn pread_into(file: &File, offset: u64, dst: &mut [std::mem::MaybeUninit<u8>]) -> VfsResult<usize> {
+    use std::io::{Error, ErrorKind};
     use std::os::fd::AsRawFd;
     let fd = file.as_raw_fd();
     let mut total = 0usize;
@@ -196,8 +191,8 @@ pub fn pread_into(file: &File, offset: u64, dst: &mut [std::mem::MaybeUninit<u8>
         // SAFETY: `dst` points to `dst.len() - total` writable bytes starting at `total`.
         let n = unsafe { libc::pread(fd, dst.as_mut_ptr().add(total).cast(), dst.len() - total, off) };
         if n < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
+            let err = Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
                 continue;
             }
             return Err(err.into());

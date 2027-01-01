@@ -5,6 +5,7 @@
 //! metadata (`commits`, `changes`, `attachments`) with explicit [`WhyBasis`] provenance tags.
 
 use crate::{AttachmentKind, AttachmentRecord, ChangeRecord, ChangeStatus, parse_attachment_row};
+use WhyBasis::*;
 use anyhow::{Result, bail};
 use layr_api::{
     API_MAJOR, WhyBasis, WhyChangeLink, WhyCheckEvidence, WhyNoteEvidence, WhyOrigin, WhyReport, WhyReviewEvidence, WhySpan,
@@ -19,9 +20,9 @@ pub fn explain_why(repo: &Repo, oid: &str, rel_path: &str, range: Option<(usize,
 
     // Group line numbers into contiguous spans per distinct origin OID, keeping unresolved
     // lines separated so truncated blame never attaches bogus reviews/checks.
-    let mut order: Vec<String> = Vec::new();
+    let mut order: Vec<String> = vec![];
     let mut lines_by_origin: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    let mut unresolved_lines: Vec<usize> = Vec::new();
+    let mut unresolved_lines: Vec<usize> = vec![];
     for row in &blame.rows {
         if row.unresolved {
             unresolved_lines.push(row.line);
@@ -52,11 +53,11 @@ pub fn explain_why(repo: &Repo, oid: &str, rel_path: &str, range: Option<(usize,
             spans: collapse_spans(&unresolved_lines),
             unresolved: true,
             source_head_unrecorded: false,
-            changes: Vec::new(),
-            related_commits: Vec::new(),
-            reviews: Vec::new(),
-            checks: Vec::new(),
-            notes: Vec::new(),
+            changes: vec![],
+            related_commits: vec![],
+            reviews: vec![],
+            checks: vec![],
+            notes: vec![],
         });
     }
 
@@ -83,14 +84,14 @@ pub fn explain_why(repo: &Repo, oid: &str, rel_path: &str, range: Option<(usize,
         range: range.map(|(start_line, end_line)| WhySpan { start_line, end_line }),
         origins,
         path_notes,
-        siblings: Vec::new(),
-        uncovered_siblings: Vec::new(),
+        siblings: vec![],
+        uncovered_siblings: vec![],
         truncated_reason: blame.truncated_reason,
     })
 }
 
 fn collapse_spans(lines: &[usize]) -> Vec<WhySpan> {
-    let mut spans: Vec<WhySpan> = Vec::new();
+    let mut spans: Vec<WhySpan> = vec![];
     for &ln in lines {
         match spans.last_mut() {
             Some(last) if ln == last.end_line + 1 => last.end_line = ln,
@@ -120,7 +121,7 @@ fn collect_path_notes(
              ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], parse_attachment_row)?;
-        let mut out = Vec::new();
+        let mut out = vec![];
         for r in rows {
             let att = r?;
             if already_seen.contains(&att.id) {
@@ -131,13 +132,13 @@ fn collect_path_notes(
             {
                 continue;
             }
-            let note_layer = att.payload.get("layer").and_then(|v| v.as_str()).unwrap_or("main");
+            let note_layer = att.payload["layer"].as_str().unwrap_or("main");
             if note_layer != layer {
                 continue;
             }
             let paths = extract_note_paths(&att.payload);
             if paths.iter().any(|p| p == norm_path) {
-                out.push(note_from_attachment(att, WhyBasis::PathMatch));
+                out.push(note_from_attachment(att, PathMatch));
                 if out.len() >= 20 {
                     break;
                 }
@@ -193,25 +194,25 @@ fn build_origin_evidence(
             sib_stmt.query_map(params![layer, &change_id, origin_oid], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
 
         // 3. Collect all relevant target IDs for attachment lookup.
-        let mut commit_targets: Vec<(String, WhyBasis)> = vec![(origin_oid.to_owned(), WhyBasis::ExactCommit)];
+        let mut commit_targets: Vec<(String, WhyBasis)> = vec![(origin_oid.to_owned(), ExactCommit)];
         let mut seen_commit_targets: HashSet<String> = HashSet::from([origin_oid.to_owned()]);
         // Recorded pre-landing source heads get explicit `QueueLanding` basis ONLY when the
         // queried commit itself is that change's merged landing commit.
         for ch in &changes {
-            if classify_change_basis(ch, origin_oid) == WhyBasis::QueueLanding
+            if classify_change_basis(ch, origin_oid) == QueueLanding
                 && let Some(ref src) = ch.source_head_oid
                 && seen_commit_targets.insert(src.clone())
             {
-                commit_targets.push((src.clone(), WhyBasis::QueueLanding));
+                commit_targets.push((src.clone(), QueueLanding));
             }
         }
         for s in &siblings {
             if seen_commit_targets.insert(s.clone()) {
-                commit_targets.push((s.clone(), WhyBasis::ChangeIdLink));
+                commit_targets.push((s.clone(), ChangeIdLink));
             }
         }
 
-        let mut change_targets: Vec<(String, WhyBasis)> = Vec::new();
+        let mut change_targets: Vec<(String, WhyBasis)> = vec![];
         let mut seen_ch_targets = HashSet::new();
         for ch in &changes {
             let basis = classify_change_basis(ch, origin_oid);
@@ -219,11 +220,11 @@ fn build_origin_evidence(
                 change_targets.push((ch.id.clone(), basis));
             }
             if seen_ch_targets.insert(ch.change_id.clone()) {
-                change_targets.push((ch.change_id.clone(), WhyBasis::ChangeIdLink));
+                change_targets.push((ch.change_id.clone(), ChangeIdLink));
             }
         }
         if seen_ch_targets.insert(change_id.clone()) {
-            change_targets.push((change_id.clone(), WhyBasis::ChangeIdLink));
+            change_targets.push((change_id.clone(), ChangeIdLink));
         }
 
         let mut att_stmt = conn.prepare(
@@ -233,7 +234,7 @@ fn build_origin_evidence(
              ORDER BY created_at ASC",
         )?;
 
-        let mut atts: Vec<(AttachmentRecord, WhyBasis)> = Vec::new();
+        let mut atts: Vec<(AttachmentRecord, WhyBasis)> = vec![];
         let mut seen_att_ids = HashSet::new();
         for (kind_str, targets) in [("commit", &commit_targets), ("change", &change_targets)] {
             for (tid, basis) in targets {
@@ -253,7 +254,7 @@ fn build_origin_evidence(
     let mut change_links = Vec::with_capacity(linked_changes.len());
     for ch in &linked_changes {
         let basis = classify_change_basis(ch, origin_oid);
-        if basis == WhyBasis::QueueLanding && ch.source_head_oid.is_none() {
+        if basis == QueueLanding && ch.source_head_oid.is_none() {
             // Legacy merged change row written before `source_head_oid` was preserved.
             source_head_unrecorded = true;
         }
@@ -271,20 +272,15 @@ fn build_origin_evidence(
         });
     }
 
-    let mut reviews = Vec::new();
-    let mut checks = Vec::new();
-    let mut notes = Vec::new();
+    let mut reviews = vec![];
+    let mut checks = vec![];
+    let mut notes = vec![];
     for (att, basis) in raw_attachments {
         match att.kind {
             AttachmentKind::Review => {
-                let verdict = att
-                    .payload
-                    .get("action")
-                    .or_else(|| att.payload.get("verdict"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("comment")
-                    .to_string();
-                let body = att.payload.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let verdict =
+                    att.payload["action"].as_str().or_else(|| att.payload["verdict"].as_str()).unwrap_or("comment").into();
+                let body = att.payload["body"].as_str().unwrap_or("").into();
                 reviews.push(WhyReviewEvidence {
                     attachment_id: att.id,
                     target_kind: att.target_kind,
@@ -297,16 +293,10 @@ fn build_origin_evidence(
                 });
             }
             AttachmentKind::Check => {
-                let name = att
-                    .payload
-                    .get("check")
-                    .or_else(|| att.payload.get("name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown")
-                    .to_string();
-                let exit_code = att.payload.get("exit_code").and_then(|v| v.as_i64());
-                let runner_peer = att.payload.get("runner_peer").and_then(|v| v.as_str()).map(ToOwned::to_owned);
-                let reused_from_commit = att.payload.get("reused_from_commit").and_then(|v| v.as_str()).map(ToOwned::to_owned);
+                let name = att.payload["check"].as_str().or_else(|| att.payload["name"].as_str()).unwrap_or("unknown").into();
+                let exit_code = att.payload["exit_code"].as_i64();
+                let runner_peer = att.payload["runner_peer"].as_str().map(ToOwned::to_owned);
+                let reused_from_commit = att.payload["reused_from_commit"].as_str().map(ToOwned::to_owned);
                 checks.push(WhyCheckEvidence {
                     attachment_id: att.id,
                     tested_oid: att.target_id,
@@ -351,16 +341,12 @@ fn build_origin_evidence(
 }
 
 fn extract_note_paths(payload: &serde_json::Value) -> Vec<String> {
-    payload
-        .get("paths")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(ToOwned::to_owned)).collect())
-        .unwrap_or_default()
+    payload["paths"].as_array().map_or_default(|arr| arr.iter().filter_map(|x| x.as_str().map(ToOwned::to_owned)).collect())
 }
 
 fn note_from_attachment(att: AttachmentRecord, basis: WhyBasis) -> WhyNoteEvidence {
-    let tag = att.payload.get("tag").and_then(|v| v.as_str()).unwrap_or("note").to_string();
-    let body = att.payload.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let tag = att.payload["tag"].as_str().unwrap_or("note").into();
+    let body = att.payload["body"].as_str().unwrap_or("").into();
     let paths = extract_note_paths(&att.payload);
     WhyNoteEvidence {
         attachment_id: att.id,
@@ -377,10 +363,10 @@ fn note_from_attachment(att: AttachmentRecord, basis: WhyBasis) -> WhyNoteEviden
 
 fn classify_change_basis(ch: &ChangeRecord, commit_oid: &str) -> WhyBasis {
     if ch.head_oid == commit_oid {
-        if ch.status == ChangeStatus::Merged { WhyBasis::QueueLanding } else { WhyBasis::ExactCommit }
+        if ch.status == ChangeStatus::Merged { QueueLanding } else { ExactCommit }
     } else if ch.source_head_oid.as_deref() == Some(commit_oid) {
-        WhyBasis::ExactCommit
+        ExactCommit
     } else {
-        WhyBasis::ChangeIdLink
+        ChangeIdLink
     }
 }

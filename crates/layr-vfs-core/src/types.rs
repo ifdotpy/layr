@@ -2,6 +2,7 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use layr_objects::{GitOid, LayerKey, ObjectId};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::io;
 
 /// Root inode number in every `LineVfs` and `ProjectVfs`.
 pub const ROOT_INO: u64 = 1;
@@ -77,13 +78,13 @@ impl fmt::Display for VfsError {
 
 impl std::error::Error for VfsError {}
 
-impl From<std::io::Error> for VfsError {
-    fn from(err: std::io::Error) -> Self {
+impl From<io::Error> for VfsError {
+    fn from(err: io::Error) -> Self {
         match err.kind() {
-            std::io::ErrorKind::NotFound => Self::NotFound,
-            std::io::ErrorKind::AlreadyExists => Self::AlreadyExists,
-            std::io::ErrorKind::PermissionDenied => Self::PermissionDenied,
-            std::io::ErrorKind::InvalidInput => Self::InvalidInput(err.to_string()),
+            io::ErrorKind::NotFound => Self::NotFound,
+            io::ErrorKind::AlreadyExists => Self::AlreadyExists,
+            io::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            io::ErrorKind::InvalidInput => Self::InvalidInput(err.to_string()),
             _ => Self::Io(err.to_string()),
         }
     }

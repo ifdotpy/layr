@@ -4,9 +4,14 @@
 use crate::protocol::block_on_net;
 use crate::remote::RemoteTransport;
 use crate::transfer::{ObjectBackend, fetch_raw_blob_frames, sync_concurrency};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use layr_cache::PlatformKey;
-use layr_core::{GlobalConfig, Repo};
+use layr_core::{
+    CacheDecl, GlobalConfig, Repo,
+    git::{LocalGitSubcmd, local_git_cmd},
+    normalize_repo_path,
+};
+use layr_objects::fsutil::lossy;
 use layr_objects::{ObjectPool, materialize_cache_tree};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -48,20 +53,18 @@ pub fn stream_fetch_and_warm_cache(
         bail!("invalid cache path '{cache_path}'");
     }
     Repo::validate_workspace_rel_path(&workspace, cache_path)?;
-    let norm_path = layr_core::normalize_repo_path(cache_path.trim_end_matches('/'))?;
+    let norm_path = normalize_repo_path(cache_path.trim_end_matches('/'))?;
     if norm_path.is_empty() || norm_path == "." {
         bail!("invalid cache path '{cache_path}'");
     }
     let target_dir = workspace.join(&norm_path);
-    let rev = layr_core::git::local_git_cmd(Some(&workspace), layr_core::git::LocalGitSubcmd::RevList)
-        .args(["--max-count=512", "HEAD"])
-        .output()?;
+    let rev = local_git_cmd(Some(&workspace), LocalGitSubcmd::RevList).args(["--max-count=512", "HEAD"]).output()?;
     if !rev.status.success() {
-        bail!("git rev-list HEAD failed: {}", String::from_utf8_lossy(&rev.stderr).trim());
+        bail!("git rev-list HEAD failed: {}", lossy(&rev.stderr).trim());
     }
     let ancestors: Vec<String> =
-        String::from_utf8_lossy(&rev.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
-    let head_oid = ancestors.first().cloned().ok_or_else(|| anyhow!("git rev-list HEAD returned no commits"))?;
+        lossy(&rev.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+    let head_oid = ancestors.first().cloned().context("git rev-list HEAD returned no commits")?;
 
     let cfg = GlobalConfig::load_or_init(home)?;
     let transport = RemoteTransport::parse(remote_url)?;
@@ -110,7 +113,7 @@ pub fn stream_fetch_and_warm_cache(
         return Ok(miss_report(t_total));
     };
     let (root_id, exact, inherited) = (entry.tree_id, entry.commit_oid == head_oid, Some(entry.commit_oid.clone()));
-    let parent = target_dir.parent().ok_or_else(|| anyhow!("cache path has no parent"))?;
+    let parent = target_dir.parent().context("cache path has no parent")?;
     fs::create_dir_all(parent)?;
     let tmp_dir = parent.join(format!(
         ".tmp-layr-stream-{}-{}-{}",
@@ -123,7 +126,7 @@ pub fn stream_fetch_and_warm_cache(
 
     let (conc, t_fetch, mut blobs_fetched) = (sync_concurrency(), Instant::now(), 0usize);
     let bytes_written = materialize_cache_tree(&root_id, &tmp_dir, |ids| {
-        let (mut seen, mut out, mut miss) = (HashSet::with_capacity(ids.len()), HashMap::with_capacity(ids.len()), Vec::new());
+        let (mut seen, mut out, mut miss) = (HashSet::with_capacity(ids.len()), HashMap::with_capacity(ids.len()), vec![]);
         for &id in ids.iter().filter(|id| seen.insert(**id)) {
             if let Some(f) = local_pool.as_ref().and_then(|p| p.get_blob_raw_frame(&id).ok()) {
                 out.insert(id, f);
@@ -147,7 +150,7 @@ pub fn stream_fetch_and_warm_cache(
     let (warm_hit, exact_hit, cold_fallback, diagnostic) = match layr_cache::store::install_git_cache(
         &tmp_dir,
         &workspace,
-        &layr_core::CacheDecl { path: norm_path, adapter: adapter_name.into(), history: None, limit_gb: None },
+        &CacheDecl { path: norm_path, adapter: adapter_name.into(), history: None, limit_gb: None },
         &PlatformKey::exact(&entry.os, &entry.arch, &entry.toolchain),
         entry.baseline_mtime,
         &entry.commit_oid,

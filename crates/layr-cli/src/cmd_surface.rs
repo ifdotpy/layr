@@ -231,25 +231,33 @@ impl ForkOptions {
         let any_some = |xs: &[&Option<String>]| xs.iter().any(|x| x.is_some());
         let has_policy = self.no_private || self.read_only || !self.allow_write.is_empty() || !self.deny_write.is_empty();
         let local = self.from.is_some() || self.attach.is_some() || !self.mount.is_empty() || has_policy;
+        let node_only = any_some(&[&self.from_state, &self.tree_id, &self.s3, &self.cache_name, &self.target_path, &self.mode])
+            || self.workspace.is_some()
+            || !self.extra_lower.is_empty()
+            || self.skip_git_mtime_sync
+            || self.peer_wait_secs > 0;
+        let crash_or_node = self.remote.is_some() || self.socket.is_some() || self.mount_crash;
+        let node = node_only || crash_or_node;
         let node_src = any_some(&[&self.from_state, &self.tree_id, &self.s3])
             || self.workspace.is_some()
             || self.mount_crash
             || !self.extra_lower.is_empty();
-        let node = node_src
-            || any_some(&[&self.remote, &self.cache_name, &self.target_path, &self.mode])
-            || self.socket.is_some()
-            || self.skip_git_mtime_sync
-            || self.peer_wait_secs > 0;
         if self.list && (local || node || self.from_line.is_some() || self.pod_id.is_some()) {
             bail!("--list cannot be combined with other fork options");
         }
-        if self.name.is_none() && self.pod_id.is_none() && !self.restores_crash() {
-            if local {
-                bail!("fork options require a workspace name: `layr fork <name> ...`");
-            }
-            if node {
-                bail!("node and crash options require --pod-id or --from crash:<id>");
-            }
+        if self.name.is_none() && self.pod_id.is_none() && !self.restores_crash() && local {
+            bail!("fork options require a workspace name: `layr fork <name> ...`");
+        }
+        if self.pod_id.is_none() && node_only {
+            bail!(
+                "node cache options (--mode, --tree-id, --cache-name, ...) require --pod-id (drop them for local `layr fork <name>`)"
+            );
+        }
+        if self.pod_id.is_none() && !self.restores_crash() && crash_or_node {
+            bail!("--remote, --socket, and --mount-crash require --pod-id or --from crash:<id>");
+        }
+        if self.pod_id.is_some() && (self.name.is_some() || local) {
+            bail!("--pod-id mounts a cluster node cache and cannot be combined with local workspace options");
         }
         if self.from.as_deref().is_some_and(|s| s.starts_with("run:")) && (self.pod_id.is_some() || node_src) {
             bail!("a retained run requires a local workspace");
@@ -283,6 +291,27 @@ impl ForkOptions {
             create_line_with_policy(repo, name, self)
         }
     }
+}
+
+#[derive(Args, Debug)]
+pub struct CloseArgs {
+    pub name: Option<String>,
+    /// Force close with dirty files
+    #[arg(long)]
+    pub force: bool,
+    /// Rejection reason recorded for `layr why`
+    #[arg(long)]
+    pub reason: Option<String>,
+    /// Close clean lines whose commits are already ancestors of main (not squash merges)
+    #[arg(long, conflicts_with_all = ["name", "pod_id", "expect_tip", "reason", "force"])]
+    pub merged: bool,
+    /// Close only if the line's `main` head matches this full commit OID
+    #[arg(long = "expect-tip")]
+    pub expect_tip: Option<String>,
+    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    pub pod_id: Option<String>,
+    #[arg(long, default_value = DEFAULT_NODE_SOCKET, hide_short_help = true, help_heading = "Advanced")]
+    pub socket: PathBuf,
 }
 
 /// `layr fork` — open an instant CoW workspace (code + layers + warm caches, or `crash:<id>`).
@@ -442,6 +471,9 @@ pub struct UnifiedRunOptions {
     pub work: bool,
     /// Revision to check (defaults to HEAD).
     pub rev: Option<String>,
+    #[arg(long = "rev", hide = true, value_name = "REV", conflicts_with_all = ["rev", "work", "id"])]
+    #[serde(skip)]
+    pub rev_flag: Option<String>,
     #[arg(long)]
     pub check: Option<String>,
     #[arg(long)]
@@ -475,6 +507,9 @@ pub struct UnifiedRunOptions {
     pub memo_options: MemoOptions,
     #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub remote: Option<String>,
+    #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "")]
+    #[serde(skip)]
+    pub mount: Vec<String>,
     #[arg(long, default_value = DEFAULT_NODE_SOCKET, hide_short_help = true, help_heading = "Advanced")]
     pub socket: PathBuf,
     #[arg(last = true)]
@@ -485,7 +520,7 @@ impl UnifiedRunOptions {
     pub fn validate(&self) -> Result<()> {
         crate::experiment::validate(self)?;
         let ctl = &self.control;
-        if [&self.rev, &self.check, &self.memo, &self.on_peer, &ctl.id, &ctl.compare]
+        if [&self.rev, &self.rev_flag, &self.check, &self.memo, &self.on_peer, &ctl.id, &ctl.compare]
             .into_iter()
             .flatten()
             .any(|s| s.trim().is_empty())
@@ -494,7 +529,8 @@ impl UnifiedRunOptions {
         }
         let has_sandbox = self.sandbox || self.no_private || self.no_net;
         let has_lease = self.exclusive || self.slots.is_some() || self.no_lease;
-        let has_exec = self.rev.is_some() || self.check.is_some() || self.on_peer.is_some() || self.bisect.is_some();
+        let has_rev = self.rev.is_some() || self.rev_flag.is_some();
+        let has_exec = has_rev || self.check.is_some() || self.on_peer.is_some() || self.bisect.is_some();
         if ctl.id.is_some() {
             if ctl.bg
                 || self.work
@@ -517,14 +553,30 @@ impl UnifiedRunOptions {
             bail!("--cancel always waits for cleanup; drop --timeout");
         }
         resolve_lease_mode(self.exclusive, self.slots, self.no_lease)?;
-        if self.work && (self.rev.is_some() || self.on_peer.is_some() || self.save_caches || self.bisect.is_some()) {
+        if self.work && (has_rev || self.on_peer.is_some() || self.save_caches || self.bisect.is_some()) {
             bail!("--work requires a local line without a revision, --on, --bisect or --save-caches");
         }
         if ctl.bg && (self.on_peer.is_some() || self.bisect.is_some()) {
             bail!("--bg requires a local run");
         }
-        if self.bisect.is_some() && (self.rev.is_some() || self.check.is_some() || has_sandbox || has_lease) {
-            bail!("--bisect cannot be combined with rev, --check, --sandbox, --no-private, --no-net, or lease flags");
+        if self.bisect.is_some()
+            && (has_rev
+                || self.check.is_some()
+                || has_sandbox
+                || has_lease
+                || self.freeze_on_fail
+                || self.keep
+                || self.save_caches)
+        {
+            bail!(
+                "--bisect cannot be combined with rev, --check, --sandbox, --freeze-on-fail, --keep, --save-caches, or lease flags"
+            );
+        }
+        if !self.mount.is_empty() {
+            bail!("layr run auto-mounts declared caches; drop --mount (only layr fork takes --mount)");
+        }
+        if self.remote.is_some() && self.memo.is_none() && !self.freeze_on_fail {
+            bail!("--remote is only used with --memo or --freeze-on-fail (to run on a peer, use --on <peer>)");
         }
         if self.memo.is_some() && (has_sandbox || has_exec || self.work || ctl.bg) {
             bail!("--memo cannot be combined with sandbox, revision, peer, check, work, bg or bisect options");
@@ -615,6 +667,9 @@ pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32>
         }
         opts.check = Some(name.into());
         opts.rev = None;
+    }
+    if opts.rev.is_none() {
+        opts.rev = opts.rev_flag.take();
     }
 
     opts.validate()?;

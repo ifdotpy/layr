@@ -6,14 +6,19 @@
 use anyhow::{Context, Result, bail};
 use layr_core::{GlobalConfig, now_unix, verify_peer_signature};
 use layr_net::PeerClient;
-use layr_objects::ObjectId;
+use layr_objects::{
+    ObjectId,
+    fsutil::{lossy, user_exec_cmd},
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use serde_json::{from_slice, to_vec};
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MAX_ATTESTATIONS_PER_SEED: usize = 8;
 const MAX_STORED_OUTPUT_BYTES: usize = 512 * 1024;
@@ -119,6 +124,7 @@ struct TraceResult {
     negative_paths: BTreeSet<String>,
     dir_paths: BTreeSet<String>,
     written_paths: BTreeSet<String>,
+    uncacheable: bool,
 }
 
 pub fn run_memoized(layr_home: &Path, spec: &MemoRunSpec) -> Result<MemoRunReport> {
@@ -152,19 +158,19 @@ pub fn run_memoized_with_vfs_trace(
             env_map.insert(k.clone(), (*v).to_string());
         } else if k != "LAYR_PROJECT"
             && k != "LAYR_LINE"
-            && let Ok(v) = std::env::var(k)
+            && let Ok(v) = env::var(k)
         {
             env_map.insert(k.clone(), v);
         }
     }
 
-    let (arch, os) = (std::env::consts::ARCH, std::env::consts::OS);
+    let (arch, os) = (env::consts::ARCH, env::consts::OS);
     let action_seed = compute_action_seed(&spec.project, &spec.name, &spec.command, &env_map, arch, os);
 
     let peer_client = spec
         .remote_url
         .as_deref()
-        .and_then(|u| crate::block_store::peer_client_from_cfg(&cfg, u, Some(std::time::Duration::from_secs(10))).ok().flatten());
+        .and_then(|u| crate::block_store::peer_client_from_cfg(&cfg, u, Some(Duration::from_secs(10))).ok().flatten());
     let local_store_dir = layr_home.join("memo_cache");
     fs::create_dir_all(&local_store_dir)?;
 
@@ -205,43 +211,22 @@ pub fn run_memoized_with_vfs_trace(
         }
     }
 
-    // Hash all read files in parallel with rayon + blake3; fail closed (skip caching) if any
-    // traced read path vanished or cannot be hashed.
+    // Hash all read files and inspected directories in parallel; fail closed (skip caching) if any
+    // traced path vanished or cannot be hashed.
     let mut unhashable_input = false;
-    let hashed_reads: Vec<(String, Option<String>)> =
-        read_candidates.par_iter().map(|rel| (rel.clone(), hash_path_content(&workspace.join(rel)).ok())).collect();
-    let mut read_files: BTreeMap<String, String> = BTreeMap::new();
-    for (rel, h) in hashed_reads {
-        match h {
-            Some(s) => {
-                read_files.insert(rel, s);
-            }
-            None => unhashable_input = true,
-        }
-    }
-
+    let mut hash_all = |items: &[String], f: &(dyn Fn(&str) -> Result<String> + Sync)| -> BTreeMap<String, String> {
+        let map: BTreeMap<_, _> = items.par_iter().filter_map(|rel| f(rel).ok().map(|h| (rel.clone(), h))).collect();
+        unhashable_input |= map.len() != items.len();
+        map
+    };
+    let read_files = hash_all(&read_candidates, &|rel| hash_path_content(&workspace.join(rel)));
     // Negative lookups: exclude anything the command itself created during execution.
     let negative_paths: Vec<String> =
         traced.negative_paths.into_iter().filter(|p| !traced.written_paths.contains(p) && !workspace.join(p).exists()).collect();
-
     // Directory listings (sorted entry names hash) for sound `readdir`/`glob` invalidation.
     let dir_vec: Vec<String> = traced.dir_paths.into_iter().collect();
-    let hashed_dirs: Vec<(String, Option<String>)> = dir_vec
-        .par_iter()
-        .map(|rel| {
-            let full = if rel.is_empty() { workspace.clone() } else { workspace.join(rel) };
-            (rel.clone(), hash_dir_listing(&full).ok())
-        })
-        .collect();
-    let mut dir_entries: BTreeMap<String, String> = BTreeMap::new();
-    for (rel, h) in hashed_dirs {
-        match h {
-            Some(s) => {
-                dir_entries.insert(rel, s);
-            }
-            None => unhashable_input = true,
-        }
-    }
+    let dir_entries =
+        hash_all(&dir_vec, &|rel| hash_dir_listing(&if rel.is_empty() { workspace.clone() } else { workspace.join(rel) }));
 
     let body = VfsAttestationBody {
         schema: 1,
@@ -264,15 +249,15 @@ pub fn run_memoized_with_vfs_trace(
     };
 
     let att = VfsAttestation {
-        signature: cfg.peer.sign_bytes(&serde_json::to_vec(&body)?)?,
+        signature: cfg.peer.sign_bytes(&to_vec(&body)?)?,
         body,
         signer_peer_id: cfg.peer.id.clone(),
         signer_pub_b64: cfg.peer.sign_public_b64.clone(),
     };
-    let att_bytes = serde_json::to_vec(&att)?;
+    let att_bytes = to_vec(&att)?;
     let att_oid = ObjectId::hash_tagged(b"RAW1", &att_bytes);
     let att_id = att_oid.to_hex();
-    if !unhashable_input && (att.body.exit_code == 0 || spec.cache_failures) {
+    if !unhashable_input && !traced.uncacheable && (att.body.exit_code == 0 || spec.cache_failures) {
         let _ = store_attestation(&local_store_dir, peer_client.as_deref(), &spec.project, &action_seed, &att_oid, &att_bytes);
     }
 
@@ -312,7 +297,7 @@ impl MemoRunReport {
 }
 
 pub fn verify_attestation_against_workspace(workspace: &Path, att: &VfsAttestation) -> std::result::Result<(), String> {
-    let canonical = serde_json::to_vec(&att.body).map_err(|e| format!("serialize body: {e}"))?;
+    let canonical = to_vec(&att.body).map_err(|e| format!("serialize body: {e}"))?;
     if !verify_peer_signature(&att.signer_pub_b64, &canonical, &att.signature).map_err(|e| format!("signature error: {e}"))? {
         return Err("Ed25519 signature verification FAILED".into());
     }
@@ -354,7 +339,7 @@ fn compute_action_seed(
     os: &str,
 ) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"layr-memo-v1\0");
+    h.update(b"layr-memo-v2\0");
     for s in [project, name, arch, os] {
         h.update(s.as_bytes());
         h.update(b"\0");
@@ -414,9 +399,9 @@ fn load_candidate_attestations(
     project: &str,
     action_seed: &str,
 ) -> Vec<(String, VfsAttestation)> {
-    let mut ids: Vec<String> = Vec::new();
+    let mut ids: Vec<String> = vec![];
     let mut merge_idx = |bytes: &[u8]| {
-        if let Ok(rec) = serde_json::from_slice::<MemoIndexRecord>(bytes) {
+        if let Ok(rec) = from_slice::<MemoIndexRecord>(bytes) {
             for id in rec.attestation_ids {
                 if !ids.contains(&id) {
                     ids.push(id);
@@ -443,7 +428,7 @@ fn load_candidate_attestations(
                     b
                 })
             })?;
-            serde_json::from_slice::<VfsAttestation>(&bytes).ok().map(|att| (id, att))
+            from_slice::<VfsAttestation>(&bytes).ok().map(|att| (id, att))
         })
         .collect()
 }
@@ -459,11 +444,11 @@ fn store_attestation(
     let att_id = att_oid.to_hex();
     fs::write(local_dir.join(format!("att-{att_id}.json")), att_bytes)?;
     let idx_path = local_dir.join(format!("idx-{action_seed}.json"));
-    let mut idx = fs::read(&idx_path).ok().and_then(|b| serde_json::from_slice::<MemoIndexRecord>(&b).ok()).unwrap_or_default();
+    let mut idx = fs::read(&idx_path).ok().and_then(|b| from_slice::<MemoIndexRecord>(&b).ok()).unwrap_or_default();
     idx.attestation_ids.retain(|x| x != &att_id);
     idx.attestation_ids.insert(0, att_id.clone());
     idx.attestation_ids.truncate(MAX_ATTESTATIONS_PER_SEED);
-    let idx_bytes = serde_json::to_vec(&idx)?;
+    let idx_bytes = to_vec(&idx)?;
     fs::write(&idx_path, &idx_bytes)?;
     if let Some(p) = peer {
         let _ = p.put_action_blocking(project, &format!("memo-att:{att_id}"), att_oid, att_bytes);
@@ -535,12 +520,13 @@ fn external_trace_to_result(
     TraceResult {
         backend: "vfs-native".to_string(),
         exit_code,
-        stdout: String::from_utf8_lossy(stdout).to_string(),
-        stderr: String::from_utf8_lossy(stderr).to_string(),
+        stdout: lossy(stdout).to_string(),
+        stderr: lossy(stderr).to_string(),
         read_paths: normalize(&ext.read_files, false),
         negative_paths: normalize(&ext.enoent_paths, false),
         dir_paths: normalize(&ext.read_dirs, true),
         written_paths: BTreeSet::new(),
+        uncacheable: false,
     }
 }
 
@@ -552,7 +538,7 @@ fn execute_with_vfs_trace(
 ) -> Result<TraceResult> {
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        if std::env::var("LAYR_MEMO_DISABLE_SECCOMP").ok().as_deref() != Some("1") {
+        if env::var("LAYR_MEMO_DISABLE_SECCOMP").ok().as_deref() != Some("1") {
             match linux_tracer::run_with_seccomp_ptrace(workspace, command, exclude_prefixes, extra_env) {
                 Ok(res) => return Ok(res),
                 Err(e) => {
@@ -576,7 +562,7 @@ fn run_with_workspace_manifest_fallback(
     let mut before_dirs = BTreeSet::new();
     walk_workspace(workspace, workspace, exclude_prefixes, &mut before_files, &mut before_dirs);
 
-    let out = layr_objects::fsutil::user_exec_cmd(&command[0])
+    let out = user_exec_cmd(&command[0])
         .args(&command[1..])
         .env_remove("LAYR_PROJECT")
         .env_remove("LAYR_LINE")
@@ -596,12 +582,13 @@ fn run_with_workspace_manifest_fallback(
     Ok(TraceResult {
         backend: "workspace-manifest".to_string(),
         exit_code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+        stdout: lossy(&out.stdout).to_string(),
+        stderr: lossy(&out.stderr).to_string(),
         read_paths: before_files,
         negative_paths: BTreeSet::new(),
         dir_paths: before_dirs,
         written_paths,
+        uncacheable: false,
     })
 }
 
@@ -637,10 +624,17 @@ fn walk_workspace(root: &Path, dir: &Path, excludes: &[String], files: &mut BTre
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod linux_tracer {
     use super::*;
+    use libc::{
+        _exit, AT_FDCWD, EINTR, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL, O_RDWR, O_TRUNC, O_WRONLY, SIGKILL, SIGSTOP,
+        SIGTRAP, SYS_process_vm_readv, SYS_ptrace, WEXITSTATUS, WIFEXITED, WIFSIGNALED, WIFSTOPPED, WSTOPSIG, WTERMSIG, c_int,
+        c_long, c_ulong, close, iovec, kill, pid_t, pipe2, syscall, waitpid,
+    };
     use std::collections::HashSet;
     use std::ffi::CString;
-    use std::io::Read;
+    use std::io::{Error, ErrorKind, Read};
+    use std::mem::size_of;
     use std::os::unix::io::FromRawFd;
+    use std::thread;
 
     const BPF_LD: u16 = 0x00;
     const BPF_W: u16 = 0x00;
@@ -653,19 +647,23 @@ mod linux_tracer {
     const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
     const SECCOMP_RET_TRACE: u32 = 0x7ff0_0000;
 
-    const PTRACE_TRACEME: libc::c_long = 0;
-    const PTRACE_CONT: libc::c_long = 7;
-    const PTRACE_SETOPTIONS: libc::c_long = 0x4200;
-    const PTRACE_GETREGSET: libc::c_long = 0x4204;
-    const NT_PRSTATUS: libc::c_long = 1;
+    const PTRACE_TRACEME: c_long = 0;
+    const PTRACE_CONT: c_long = 7;
+    const PTRACE_SETOPTIONS: c_long = 0x4200;
+    const PTRACE_GETEVENTMSG: c_long = 0x4201;
+    const PTRACE_GETREGSET: c_long = 0x4204;
+    const NT_PRSTATUS: c_long = 1;
 
-    const PTRACE_O_TRACEFORK: libc::c_long = 0x02;
-    const PTRACE_O_TRACEVFORK: libc::c_long = 0x04;
-    const PTRACE_O_TRACECLONE: libc::c_long = 0x08;
-    const PTRACE_O_TRACEEXEC: libc::c_long = 0x10;
-    const PTRACE_O_TRACESECCOMP: libc::c_long = 0x80;
+    const PTRACE_O_TRACEFORK: c_long = 0x02;
+    const PTRACE_O_TRACEVFORK: c_long = 0x04;
+    const PTRACE_O_TRACECLONE: c_long = 0x08;
+    const PTRACE_O_TRACEEXEC: c_long = 0x10;
+    const PTRACE_O_TRACESECCOMP: c_long = 0x80;
+    const PTRACE_O_EXITKILL: c_long = 0x0010_0000;
+    const PTRACE_EVENT_EXEC: i32 = 4;
     const PTRACE_EVENT_SECCOMP: i32 = 7;
-    const __WALL: libc::c_int = 0x4000_0000;
+    const __WNOTHREAD: c_int = 0x2000_0000;
+    const __WALL: c_int = 0x4000_0000;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -773,7 +771,37 @@ mod linux_tracer {
         prog
     }
 
+    /// Run the entire fork+ptrace lifecycle on a dedicated OS thread so `waitpid(-1, ..., __WALL | __WNOTHREAD)`
+    /// only ever waits on this run's root child and ptrace-attached descendants — never blocking on
+    /// or stealing unrelated sibling children or concurrent memo tracers.
     pub fn run_with_seccomp_ptrace(
+        workspace: &Path,
+        command: &[String],
+        exclude_prefixes: &[String],
+        extra_env: &[(String, String)],
+    ) -> Result<TraceResult> {
+        thread::scope(|s| {
+            s.spawn(|| run_on_tracer_thread(workspace, command, exclude_prefixes, extra_env))
+                .join()
+                .map_err(|_| anyhow::anyhow!("memo tracer thread panicked"))?
+        })
+    }
+
+    fn waitpid_eintr(pid: pid_t, flags: c_int) -> std::io::Result<(pid_t, c_int)> {
+        loop {
+            let mut st: c_int = 0;
+            let rc = unsafe { waitpid(pid, &mut st, flags) };
+            if rc >= 0 {
+                return Ok((rc, st));
+            }
+            let err = Error::last_os_error();
+            if err.raw_os_error() != Some(EINTR) {
+                return Err(err);
+            }
+        }
+    }
+
+    fn run_on_tracer_thread(
         workspace: &Path,
         command: &[String],
         exclude_prefixes: &[String],
@@ -784,11 +812,11 @@ mod linux_tracer {
         let c_args: Vec<CString> = command.iter().map(|a| CString::new(a.as_str())).collect::<std::result::Result<_, _>>()?;
         let mut c_argv: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
         c_argv.push(std::ptr::null());
-        let mut c_env_owned: Vec<CString> = Vec::new();
+        let mut c_env_owned: Vec<CString> = vec![];
         if !extra_env.is_empty() {
             use std::os::unix::ffi::OsStrExt;
             let overrides: BTreeSet<&str> = extra_env.iter().map(|(k, _)| k.as_str()).collect();
-            for (k, v) in std::env::vars_os() {
+            for (k, v) in env::vars_os() {
                 if k.to_str().is_some_and(|ks| overrides.contains(ks) || ks == "LAYR_PROJECT" || ks == "LAYR_LINE") {
                     continue;
                 }
@@ -805,129 +833,145 @@ mod linux_tracer {
         let c_cwd = CString::new(workspace.to_string_lossy().as_bytes())?;
         let bpf = build_seccomp_bpf();
 
-        // Create pipes for stdout and stderr.
+        // Create CLOEXEC pipes so concurrent tracer forks never inherit each other's write ends.
         let mut out_pipe = [0i32; 2];
         let mut err_pipe = [0i32; 2];
-        if unsafe { libc::pipe(out_pipe.as_mut_ptr()) } != 0 {
-            bail!("pipe(stdout) failed");
+        if unsafe { pipe2(out_pipe.as_mut_ptr(), O_CLOEXEC) } != 0 {
+            bail!("pipe2(stdout) failed");
         }
-        if unsafe { libc::pipe(err_pipe.as_mut_ptr()) } != 0 {
+        if unsafe { pipe2(err_pipe.as_mut_ptr(), O_CLOEXEC) } != 0 {
             unsafe {
-                libc::close(out_pipe[0]);
-                libc::close(out_pipe[1]);
+                close(out_pipe[0]);
+                close(out_pipe[1]);
             }
-            bail!("pipe(stderr) failed");
+            bail!("pipe2(stderr) failed");
         }
 
         let pid = unsafe { libc::fork() };
         if pid < 0 {
-            bail!("fork failed: {}", std::io::Error::last_os_error());
+            let err = Error::last_os_error();
+            unsafe {
+                for fd in [out_pipe[0], out_pipe[1], err_pipe[0], err_pipe[1]] {
+                    close(fd);
+                }
+            }
+            bail!("fork failed: {err}");
         }
 
         if pid == 0 {
             // Child process: redirect stdout/stderr, chdir, TRACEME, install seccomp filter, execvp.
             unsafe {
-                libc::close(out_pipe[0]);
-                libc::close(err_pipe[0]);
+                close(out_pipe[0]);
+                close(err_pipe[0]);
                 libc::dup2(out_pipe[1], libc::STDOUT_FILENO);
                 libc::dup2(err_pipe[1], libc::STDERR_FILENO);
-                libc::close(out_pipe[1]);
-                libc::close(err_pipe[1]);
+                close(out_pipe[1]);
+                close(err_pipe[1]);
 
                 if libc::chdir(c_cwd.as_ptr()) != 0 {
-                    libc::_exit(126);
+                    _exit(126);
                 }
-                if libc::syscall(libc::SYS_ptrace, PTRACE_TRACEME, 0, 0, 0) != 0 {
-                    libc::_exit(125);
+                if syscall(SYS_ptrace, PTRACE_TRACEME, 0, 0, 0) != 0 {
+                    _exit(125);
                 }
                 // Stop so parent can attach PTRACE_O_TRACESECCOMP before we install the filter!
-                libc::raise(libc::SIGSTOP);
+                libc::raise(SIGSTOP);
 
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-                    libc::_exit(124);
+                    _exit(124);
                 }
                 let fprog = SockFprog { len: bpf.len() as u16, filter: bpf.as_ptr() };
                 if libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &fprog as *const SockFprog, 0, 0) != 0 {
-                    libc::_exit(123);
+                    _exit(123);
                 }
                 if c_envp.is_empty() {
                     libc::execvp(c_prog.as_ptr(), c_argv.as_ptr());
                 } else {
                     libc::execvpe(c_prog.as_ptr(), c_argv.as_ptr(), c_envp.as_ptr());
                 }
-                libc::_exit(127);
+                _exit(127);
             }
         }
 
         // Parent tracer: close write ends and drain stdout/stderr on background threads so pipes never block!
         unsafe {
-            libc::close(out_pipe[1]);
-            libc::close(err_pipe[1]);
+            close(out_pipe[1]);
+            close(err_pipe[1]);
         }
         let out_handle = drain_pipe_fd(out_pipe[0]);
         let err_handle = drain_pipe_fd(err_pipe[0]);
 
-        // Wait for initial SIGSTOP from root child.
-        let mut status: libc::c_int = 0;
-        if unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
-            bail!("initial waitpid failed");
-        }
-        if !libc::WIFSTOPPED(status) {
+        // Wait for initial SIGSTOP from root child (retrying EINTR).
+        let (_, status) = waitpid_eintr(pid, 0).context("initial waitpid failed")?;
+        if !WIFSTOPPED(status) {
             let _ = out_handle.join();
             let _ = err_handle.join();
             bail!("child exited before ptrace attach (status={status})");
         }
 
-        let opts = PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK | PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC | PTRACE_O_TRACESECCOMP;
-        if unsafe { libc::syscall(libc::SYS_ptrace, PTRACE_SETOPTIONS, pid, 0, opts) } != 0 {
-            let err = std::io::Error::last_os_error();
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+        let opts = PTRACE_O_TRACEFORK
+            | PTRACE_O_TRACEVFORK
+            | PTRACE_O_TRACECLONE
+            | PTRACE_O_TRACEEXEC
+            | PTRACE_O_TRACESECCOMP
+            | PTRACE_O_EXITKILL;
+        if unsafe { syscall(SYS_ptrace, PTRACE_SETOPTIONS, pid, 0, opts) } != 0 {
+            let err = Error::last_os_error();
+            unsafe {
+                kill(pid, SIGKILL);
+            }
+            while let Ok((_, st)) = waitpid_eintr(pid, __WALL) {
+                if WIFEXITED(st) || WIFSIGNALED(st) {
+                    break;
+                }
+            }
             let _ = out_handle.join();
             let _ = err_handle.join();
             bail!("PTRACE_SETOPTIONS failed: {err}");
         }
         unsafe {
-            libc::syscall(libc::SYS_ptrace, PTRACE_CONT, pid, 0, 0);
+            syscall(SYS_ptrace, PTRACE_CONT, pid, 0, 0);
         }
 
-        let mut seen_pids: HashSet<libc::pid_t> = HashSet::new();
-        seen_pids.insert(pid);
+        let mut seen = HashSet::from([pid]);
         let mut res = TraceResult { backend: "seccomp-ptrace".to_string(), ..Default::default() };
-        let mut root_exit: Option<i32> = None;
+        let (mut root_exit, mut root_execed) = (None, false);
 
-        loop {
-            let mut st: libc::c_int = 0;
-            let wpid = unsafe { libc::waitpid(-1, &mut st, __WALL) };
-            if wpid < 0 {
-                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                    continue;
-                }
-                break; // ECHILD: every tracee has exited.
-            }
-            if libc::WIFEXITED(st) || libc::WIFSIGNALED(st) {
+        while let Ok((wpid, st)) = waitpid_eintr(-1, __WALL | __WNOTHREAD) {
+            if WIFEXITED(st) || WIFSIGNALED(st) {
                 if wpid == pid {
-                    root_exit = Some(if libc::WIFEXITED(st) { libc::WEXITSTATUS(st) } else { 128 + libc::WTERMSIG(st) });
+                    root_exit = Some(if WIFEXITED(st) { WEXITSTATUS(st) } else { 128 + WTERMSIG(st) });
                 }
-                seen_pids.remove(&wpid);
+                seen.remove(&wpid);
                 continue;
             }
-            if libc::WIFSTOPPED(st) {
-                let sig = libc::WSTOPSIG(st);
-                let event = (st >> 16) as i32;
-                let mut deliver_sig: libc::c_long = 0;
+            if WIFSTOPPED(st) {
+                let sig = WSTOPSIG(st);
+                let event = st >> 16;
+                let mut deliver_sig: c_long = 0;
 
-                if sig == libc::SIGTRAP && event == PTRACE_EVENT_SECCOMP {
+                if sig == SIGTRAP && event == PTRACE_EVENT_SECCOMP {
                     inspect_seccomp_syscall(wpid, workspace, exclude_prefixes, &mut res);
-                } else if sig == libc::SIGTRAP {
-                    // Fork/vfork/clone/exec event or post-execve synthetic SIGTRAP — suppress.
-                } else if sig == libc::SIGSTOP && seen_pids.insert(wpid) {
-                    // Initial stop of newly cloned child/thread — suppress.
+                } else if sig == SIGTRAP && event == PTRACE_EVENT_EXEC {
+                    if wpid == pid {
+                        root_execed = true;
+                    }
+                    let mut old: c_ulong = 0;
+                    if unsafe { syscall(SYS_ptrace, PTRACE_GETEVENTMSG, wpid, 0, &mut old as *mut c_ulong) } == 0
+                        && old as pid_t != wpid
+                    {
+                        seen.remove(&(old as pid_t));
+                    }
+                } else if sig == SIGTRAP && event != 0 {
+                    // PTRACE_EVENT_{FORK,VFORK,CLONE} — suppress internal event stop.
+                } else if sig == SIGSTOP && seen.insert(wpid) {
+                    // Initial auto-attach SIGSTOP on a newly forked/cloned tracee — suppress.
                 } else {
-                    deliver_sig = sig as libc::c_long;
+                    deliver_sig = sig as c_long;
                 }
 
                 unsafe {
-                    libc::syscall(libc::SYS_ptrace, PTRACE_CONT, wpid, 0, deliver_sig);
+                    syscall(SYS_ptrace, PTRACE_CONT, wpid, 0, deliver_sig);
                 }
             }
         }
@@ -935,29 +979,31 @@ mod linux_tracer {
         res.stdout = out_handle.join().unwrap_or_default();
         res.stderr = err_handle.join().unwrap_or_default();
         res.exit_code = root_exit.unwrap_or(-1);
-        if res.exit_code == 123 || res.exit_code == 124 || res.exit_code == 125 {
+        if !root_execed && matches!(res.exit_code, 123..=125) {
             bail!("child seccomp/ptrace setup failed (code {})", res.exit_code);
         }
         Ok(res)
     }
 
-    fn drain_pipe_fd(fd: i32) -> std::thread::JoinHandle<String> {
-        std::thread::spawn(move || {
+    fn drain_pipe_fd(fd: i32) -> thread::JoinHandle<String> {
+        thread::spawn(move || {
             let mut f = unsafe { fs::File::from_raw_fd(fd) };
-            let mut buf = Vec::new();
+            let mut buf = vec![];
             let _ = f.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).to_string()
+            lossy(&buf).to_string()
         })
     }
 
-    fn inspect_seccomp_syscall(pid: libc::pid_t, workspace: &Path, excludes: &[String], res: &mut TraceResult) {
+    fn inspect_seccomp_syscall(pid: pid_t, workspace: &Path, excludes: &[String], res: &mut TraceResult) {
         let mut regs = UserRegs::default();
-        let mut iov = libc::iovec { iov_base: (&mut regs as *mut UserRegs).cast(), iov_len: std::mem::size_of::<UserRegs>() };
-        if unsafe { libc::syscall(libc::SYS_ptrace, PTRACE_GETREGSET, pid, NT_PRSTATUS, &mut iov as *mut libc::iovec) } != 0 {
+        let mut iov = iovec { iov_base: (&mut regs as *mut UserRegs).cast(), iov_len: size_of::<UserRegs>() };
+        if unsafe { syscall(SYS_ptrace, PTRACE_GETREGSET, pid, NT_PRSTATUS, &mut iov as *mut iovec) } != 0 {
             return;
         }
 
-        let Some((dirfd, path_ptr, is_write)) = extract_syscall_path_args(&regs).filter(|(_, ptr, _)| *ptr != 0) else {
+        let Some((dirfd, path_ptr, is_write, ambiguous_rw)) =
+            extract_syscall_path_args(pid, &regs).filter(|(_, ptr, _, _)| *ptr != 0)
+        else {
             return;
         };
         let Some(raw_path) = read_tracee_cstr(pid, path_ptr).filter(|p| !p.is_empty()) else {
@@ -967,7 +1013,7 @@ mod linux_tracer {
         let abs_path = if raw_path.starts_with('/') {
             PathBuf::from(&raw_path)
         } else {
-            let base_link = if dirfd == libc::AT_FDCWD { format!("/proc/{pid}/cwd") } else { format!("/proc/{pid}/fd/{dirfd}") };
+            let base_link = if dirfd == AT_FDCWD { format!("/proc/{pid}/cwd") } else { format!("/proc/{pid}/fd/{dirfd}") };
             let Ok(base_dir) = fs::read_link(base_link) else {
                 return;
             };
@@ -979,10 +1025,18 @@ mod linux_tracer {
         };
 
         if is_write {
+            // Reading or negative-probing a path before overwriting it (or opening with
+            // non-truncating/existence-dependent flags) cannot be hashed soundly after execution.
+            if ambiguous_rw || res.read_paths.contains(&rel) || res.negative_paths.contains(&rel) {
+                res.uncacheable = true;
+            }
             res.written_paths.insert(rel);
             return;
         }
         if res.written_paths.contains(&rel) {
+            // Any write-then-read on the same workspace path fails closed: a pre-existing read-only
+            // target or a failed create followed by link/populate can change behavior on replay.
+            res.uncacheable = true;
             return;
         }
 
@@ -994,7 +1048,7 @@ mod linux_tracer {
                     res.read_paths.insert(rel);
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
                 if !rel.is_empty() {
                     res.negative_paths.insert(rel);
                 }
@@ -1003,55 +1057,263 @@ mod linux_tracer {
         }
     }
 
+    fn open_write_flags(flags: u64) -> (bool, bool) {
+        let is_write = (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND) as u64) != 0;
+        let pure_write = (flags & O_ACCMODE as u64) == O_WRONLY as u64
+            && (flags & (O_CREAT | O_TRUNC) as u64) == (O_CREAT | O_TRUNC) as u64
+            && (flags & (O_APPEND | O_EXCL) as u64) == 0;
+        (is_write, is_write && !pure_write)
+    }
+
+    fn openat2_write_flags(pid: pid_t, how_ptr: u64) -> (bool, bool) {
+        let mut flags = 0u64;
+        let local = iovec { iov_base: (&mut flags as *mut u64).cast(), iov_len: size_of::<u64>() };
+        let remote = iovec { iov_base: how_ptr as *mut libc::c_void, iov_len: size_of::<u64>() };
+        let n = unsafe {
+            syscall(SYS_process_vm_readv, pid, &local as *const iovec, 1usize, &remote as *const iovec, 1usize, 0usize)
+        };
+        if n == size_of::<u64>() as c_long { open_write_flags(flags) } else { (true, true) }
+    }
+
     #[cfg(target_arch = "aarch64")]
-    fn extract_syscall_path_args(regs: &UserRegs) -> Option<(i32, u64, bool)> {
-        let nr = regs.regs[8] as u32;
-        let write_mask = (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as u64;
-        match nr {
-            56 => Some((regs.regs[0] as i32, regs.regs[1], (regs.regs[2] & write_mask) != 0)), // openat
-            437 => Some((regs.regs[0] as i32, regs.regs[1], false)), // openat2 (conservatively track; flags in struct)
-            79 | 78 | 48 | 439 | 291 => Some((regs.regs[0] as i32, regs.regs[1], false)), // newfstatat/readlinkat/faccessat/faccessat2/statx
-            221 => Some((libc::AT_FDCWD, regs.regs[0], false)),                           // execve
+    fn extract_syscall_path_args(pid: pid_t, regs: &UserRegs) -> Option<(i32, u64, bool, bool)> {
+        match regs.regs[8] as u32 {
+            56 => {
+                let (w, a) = open_write_flags(regs.regs[2]);
+                Some((regs.regs[0] as i32, regs.regs[1], w, a))
+            }
+            437 => {
+                let (w, a) = openat2_write_flags(pid, regs.regs[2]);
+                Some((regs.regs[0] as i32, regs.regs[1], w, a))
+            }
+            79 | 78 | 48 | 439 | 291 => Some((regs.regs[0] as i32, regs.regs[1], false, false)),
+            221 => Some((AT_FDCWD, regs.regs[0], false, false)),
             _ => None,
         }
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn extract_syscall_path_args(regs: &UserRegs) -> Option<(i32, u64, bool)> {
-        let nr = regs.orig_rax as u32;
-        let write_mask = (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as u64;
-        match nr {
-            2 => Some((libc::AT_FDCWD, regs.rdi, (regs.rsi & write_mask) != 0)), // open
-            4 | 6 | 21 | 59 | 89 => Some((libc::AT_FDCWD, regs.rdi, false)),     // stat/lstat/access/execve/readlink
-            257 => Some((regs.rdi as i32, regs.rsi, (regs.rdx & write_mask) != 0)), // openat
-            262 | 267 | 269 | 332 | 437 | 439 => Some((regs.rdi as i32, regs.rsi, false)),
+    fn extract_syscall_path_args(pid: pid_t, regs: &UserRegs) -> Option<(i32, u64, bool, bool)> {
+        match regs.orig_rax as u32 {
+            2 => {
+                let (w, a) = open_write_flags(regs.rsi);
+                Some((AT_FDCWD, regs.rdi, w, a))
+            }
+            4 | 6 | 21 | 59 | 89 => Some((AT_FDCWD, regs.rdi, false, false)),
+            257 => {
+                let (w, a) = open_write_flags(regs.rdx);
+                Some((regs.rdi as i32, regs.rsi, w, a))
+            }
+            437 => {
+                let (w, a) = openat2_write_flags(pid, regs.rdx);
+                Some((regs.rdi as i32, regs.rsi, w, a))
+            }
+            262 | 267 | 269 | 332 | 439 => Some((regs.rdi as i32, regs.rsi, false, false)),
             _ => None,
         }
     }
 
-    fn read_tracee_cstr(pid: libc::pid_t, addr: u64) -> Option<String> {
+    fn read_tracee_cstr(pid: pid_t, addr: u64) -> Option<String> {
         let mut buf = [0u8; 4096];
         // Read up to page boundary first so we never fault on an unmapped next page!
         let page_rem = 4096 - ((addr as usize) & 4095);
         let first_len = page_rem.min(buf.len());
-        let local_iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: first_len };
-        let remote_iov = libc::iovec { iov_base: addr as *mut libc::c_void, iov_len: first_len };
+        let local_iov = iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: first_len };
+        let remote_iov = iovec { iov_base: addr as *mut libc::c_void, iov_len: first_len };
         let n = unsafe {
-            libc::syscall(
-                libc::SYS_process_vm_readv,
-                pid,
-                &local_iov as *const libc::iovec,
-                1usize,
-                &remote_iov as *const libc::iovec,
-                1usize,
-                0usize,
-            )
+            syscall(SYS_process_vm_readv, pid, &local_iov as *const iovec, 1usize, &remote_iov as *const iovec, 1usize, 0usize)
         };
         if n <= 0 {
             return None;
         }
         let slice = &buf[..(n as usize)];
         let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-        Some(String::from_utf8_lossy(&slice[..nul]).to_string())
+        Some(lossy(&slice[..nul]).to_string())
+    }
+}
+
+#[cfg(all(test, target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+mod memo_ptrace_regression_tests {
+    use super::*;
+    use std::process::Command;
+
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn memo_spec(ws: &Path, name: &str, cmd: Vec<&str>) -> MemoRunSpec {
+        MemoRunSpec {
+            project: "demo".into(),
+            name: name.into(),
+            workspace: ws.to_path_buf(),
+            command: cmd.into_iter().map(String::from).collect(),
+            env_keys: vec![],
+            exclude_prefixes: vec![".git".into()],
+            remote_url: None,
+            cache_failures: false,
+            no_cache: false,
+            extra_inputs: vec![],
+            extra_env: vec![],
+        }
+    }
+
+    #[test]
+    fn run_memoized_isolates_unrelated_children_and_concurrent_tracers() {
+        let base = env::temp_dir().join(format!("layr-memo-untraced-{}-{}", std::process::id(), now_unix()));
+        let (home, ws) = (base.join("home"), base.join("ws"));
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("in.txt"), "hello\n").unwrap();
+
+        // 1. Live untraced child (reproduces bash `2> >(tee ...)`) + exiting sibling child (exit 42).
+        #[expect(clippy::disallowed_methods)]
+        let _bg = KillOnDrop(Command::new("sleep").arg("60").spawn().expect("spawn sleep"));
+        #[expect(clippy::disallowed_methods)]
+        let mut sibling = Command::new("sh").args(["-c", "sleep 0.05; exit 42"]).spawn().expect("spawn sibling");
+
+        let spec = memo_spec(&ws, "untraced-child", vec!["sh", "-c", "sleep 0.1; cat in.txt"]);
+        let t0 = Instant::now();
+        let r1 = run_memoized(&home, &spec).unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(10), "memo run must not block on untraced child");
+        assert_eq!(r1.trace_backend, "seccomp-ptrace");
+        assert!(!r1.hit);
+        assert_eq!(r1.exit_code, 0);
+        assert_eq!(r1.stdout, "hello\n");
+        assert_eq!(sibling.wait().expect("sibling status must not be stolen").code(), Some(42));
+        let r2 = run_memoized(&home, &spec).unwrap();
+        assert!(r2.hit);
+        assert_eq!(r2.stdout, "hello\n");
+
+        // 2. Concurrent slow + fast tracers must never block each other on inherited pipe FDs.
+        let (h1, h2, w1, w2) = (home.clone(), home.clone(), ws.clone(), ws.clone());
+        let j1 = std::thread::spawn(move || {
+            run_memoized(&h1, &memo_spec(&w1, "conc-slow", vec!["sh", "-c", "sleep 0.6; cat in.txt"]))
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let fast_t0 = Instant::now();
+        let fast = run_memoized(&h2, &memo_spec(&w2, "conc-fast", vec!["sh", "-c", "cat in.txt"])).unwrap();
+        assert!(fast_t0.elapsed() < Duration::from_millis(450), "fast tracer must not wait on slow tracer pipes");
+        for res in [fast, j1.join().unwrap().unwrap()] {
+            assert_eq!(res.trace_backend, "seccomp-ptrace");
+            assert_eq!(res.exit_code, 0);
+            assert_eq!(res.stdout, "hello\n");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn run_memoized_handles_subshells_multithreaded_exec_signals_and_rdwr() {
+        let base = env::temp_dir().join(format!("layr-memo-mt-{}-{}", std::process::id(), now_unix()));
+        let (home, ws) = (base.join("home"), base.join("ws"));
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("data.txt"), "v1\n").unwrap();
+        #[expect(clippy::disallowed_methods)]
+        let _bg = KillOnDrop(Command::new("sleep").arg("60").spawn().expect("spawn sleep"));
+
+        // 1. Subshell + multi-threaded execv + recorded read invalidation.
+        let py = "import os, subprocess, threading\n\
+                  print(subprocess.check_output(['sh', '-c', '(cat data.txt)'], text=True).strip())\n\
+                  t = threading.Thread(target=lambda: os.execv('/bin/true', ['true']))\n\
+                  t.start(); t.join()";
+        let spec = memo_spec(&ws, "mt-exec", vec!["python3", "-u", "-c", py]);
+        let r1 = run_memoized(&home, &spec).unwrap();
+        assert_eq!(r1.trace_backend, "seccomp-ptrace");
+        assert_eq!(r1.exit_code, 0);
+        assert_eq!(r1.stdout.trim(), "v1");
+        assert!(r1.read_file_count >= 1);
+        assert!(run_memoized(&home, &spec).unwrap().hit);
+        fs::write(ws.join("data.txt"), "v2\n").unwrap();
+        let r3 = run_memoized(&home, &spec).unwrap();
+        assert!(!r3.hit);
+        assert_eq!(r3.stdout.trim(), "v2");
+
+        // 2. Exit codes 123/124/125 after exec must NOT be mistaken for setup failures.
+        let r124 = run_memoized(&home, &memo_spec(&ws, "exit-124", vec!["sh", "-c", "exit 124"])).unwrap();
+        assert_eq!(r124.trace_backend, "seccomp-ptrace");
+        assert_eq!(r124.exit_code, 124);
+
+        // 3. Ordinary application SIGTRAP must be delivered to the tracee's handler.
+        let trap_py = "import os, signal\n\
+                       caught = []\n\
+                       signal.signal(signal.SIGTRAP, lambda s, f: caught.append(s))\n\
+                       os.kill(os.getpid(), signal.SIGTRAP)\n\
+                       print(len(caught))";
+        let rt = run_memoized(&home, &memo_spec(&ws, "sigtrap", vec!["python3", "-u", "-c", trap_py])).unwrap();
+        assert_eq!(rt.trace_backend, "seccomp-ptrace");
+        assert_eq!(rt.exit_code, 0);
+        assert_eq!(rt.stdout.trim(), "1");
+
+        // 4. Ambiguous R/W opens (r+, append+r+, initially absent a+) must never serve stale hits.
+        fs::write(ws.join("rw.txt"), "A").unwrap();
+        let rw_py =
+            "open('rw.txt', 'a').close(); f = open('rw.txt', 'r+'); s = f.read(); f.seek(0); f.write(s); f.close(); print(s)";
+        let rw_spec = memo_spec(&ws, "rdwr", vec!["python3", "-u", "-c", rw_py]);
+        assert_eq!(run_memoized(&home, &rw_spec).unwrap().stdout.trim(), "A");
+        fs::write(ws.join("rw.txt"), "B").unwrap();
+        let rw2 = run_memoized(&home, &rw_spec).unwrap();
+        assert!(!rw2.hit, "append + r+ on existing file must not serve stale cache hit");
+        assert_eq!(rw2.stdout.trim(), "B");
+        let aplus_py = "f = open('ap.txt', 'a+'); f.seek(0); print(f.read()); f.close()";
+        let ap_spec = memo_spec(&ws, "aplus", vec!["python3", "-u", "-c", aplus_py]);
+        assert_eq!(run_memoized(&home, &ap_spec).unwrap().stdout.trim(), "");
+        fs::write(ws.join("ap.txt"), "C").unwrap();
+        let ap2 = run_memoized(&home, &ap_spec).unwrap();
+        assert!(!ap2.hit, "initially absent a+ must not serve stale cache hit");
+        assert_eq!(ap2.stdout.trim(), "C");
+        // 5. O_CREAT without O_TRUNC (touch + cat, O_RDONLY|O_CREAT, O_WRONLY|O_CREAT) must never serve stale hits.
+        fs::write(ws.join("oc.txt"), "B").unwrap();
+        let touch_spec = memo_spec(&ws, "touch-cat", vec!["sh", "-c", "touch oc.txt && cat oc.txt"]);
+        assert_eq!(run_memoized(&home, &touch_spec).unwrap().stdout.trim(), "B");
+        fs::write(ws.join("oc.txt"), "C").unwrap();
+        let t2 = run_memoized(&home, &touch_spec).unwrap();
+        assert!(!t2.hit, "touch + cat must not serve stale cache hit");
+        assert_eq!(t2.stdout.trim(), "C");
+        let ocreat_py = "import os\n\
+                         fd = os.open('oc.txt', os.O_RDONLY | os.O_CREAT, 0o644)\n\
+                         print(os.read(fd, 64).decode().strip())\n\
+                         os.close(fd)";
+        let oc_spec = memo_spec(&ws, "rdonly-creat", vec!["python3", "-u", "-c", ocreat_py]);
+        assert_eq!(run_memoized(&home, &oc_spec).unwrap().stdout.trim(), "C");
+        fs::write(ws.join("oc.txt"), "D").unwrap();
+        let oc2 = run_memoized(&home, &oc_spec).unwrap();
+        assert!(!oc2.hit, "O_RDONLY|O_CREAT must not serve stale cache hit");
+        assert_eq!(oc2.stdout.trim(), "D");
+        // 6. Failed O_WRONLY|O_CREAT|O_EXCL followed by read, and read-before-truncate, must not serve stale hits.
+        fs::write(ws.join("excl.txt"), "A").unwrap();
+        let excl_py = "import os\ntry:\n os.open('excl.txt', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)\nexcept FileExistsError:\n pass\nprint(open('excl.txt').read().strip())";
+        let ex_spec = memo_spec(&ws, "excl-read", vec!["python3", "-u", "-c", excl_py]);
+        assert_eq!(run_memoized(&home, &ex_spec).unwrap().stdout.trim(), "A");
+        fs::write(ws.join("excl.txt"), "B").unwrap();
+        let ex2 = run_memoized(&home, &ex_spec).unwrap();
+        assert!(!ex2.hit, "failed O_CREAT|O_EXCL + read must not serve stale hit");
+        assert_eq!(ex2.stdout.trim(), "B");
+        fs::write(ws.join("rt.txt"), "A").unwrap();
+        let rt_py = "s = open('rt.txt').read().strip(); open('rt.txt', 'w').write('X'); print(s)";
+        let rt_spec = memo_spec(&ws, "read-then-trunc", vec!["python3", "-u", "-c", rt_py]);
+        assert_eq!(run_memoized(&home, &rt_spec).unwrap().stdout.trim(), "A");
+        fs::write(ws.join("rt.txt"), "B").unwrap();
+        let rt2 = run_memoized(&home, &rt_spec).unwrap();
+        assert!(!rt2.hit, "read-before-truncate must not serve stale hit");
+        assert_eq!(rt2.stdout.trim(), "B");
+        // 7. Write-then-read on an initially absent path must also fail closed (e.g. later read-only target or link).
+        let wtr_py = "import os\ntry:\n fd = os.open('wtr.txt', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)\n os.write(fd, b'A')\n os.close(fd)\nexcept PermissionError:\n pass\nprint(open('wtr.txt').read().strip())";
+        let wtr_spec = memo_spec(&ws, "write-then-read", vec!["python3", "-u", "-c", wtr_py]);
+        assert_eq!(run_memoized(&home, &wtr_spec).unwrap().stdout.trim(), "A");
+        fs::write(ws.join("wtr.txt"), "B").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(ws.join("wtr.txt"), fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        let wtr2 = run_memoized(&home, &wtr_spec).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(ws.join("wtr.txt"), fs::Permissions::from_mode(0o644));
+        }
+        assert!(!wtr2.hit, "write-then-read must not serve stale hit when target becomes read-only");
+        assert_eq!(wtr2.stdout.trim(), "B");
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -45,6 +45,9 @@ use super::{
     CargoDirState, CargoFileKind, cargo_workspace_rel, collect_cargo_metadata_files, index_classic_fingerprints,
     is_cargo_unit_hash, unit_dep_fingerprint_dir_with_map, unit_pkg_and_hash_from_fingerprint,
 };
+use CargoFileKind::*;
+use ControlFlow::*;
+use PkgRoot::*;
 
 const MAX_REPO_SCAN_BUDGET: usize = 100_000;
 const MAX_EXT_QUEUE_DIRS: usize = 512;
@@ -89,8 +92,8 @@ pub(super) struct WatchCtx<'a> {
 }
 
 pub(super) fn sibling_ws_caches(root: &Path, canon_root: Option<&Path>, cache_rel_path: &str) -> Vec<PathBuf> {
-    let Some(canon_root) = canon_root else { return Vec::new() };
-    let Ok(cfg) = layr_core::RepoConfig::load(root) else { return Vec::new() };
+    let Some(canon_root) = canon_root else { return vec![] };
+    let Ok(cfg) = layr_core::RepoConfig::load(root) else { return vec![] };
     let self_norm = cache_rel_path.trim_matches('/');
     cfg.caches
         .into_values()
@@ -164,7 +167,7 @@ impl<'a> WatchCtx<'a> {
 
 fn lex_norm_str(s: &str) -> String {
     let abs = s.starts_with('/');
-    let mut parts: Vec<&str> = Vec::new();
+    let mut parts: Vec<&str> = vec![];
     for seg in s.split('/') {
         match seg {
             "" | "." => {}
@@ -293,10 +296,10 @@ struct RepoInventory {
 impl RepoInventory {
     fn scan(canon_root: &Path, ws_base: &Path, wctx: &WatchCtx<'_>, cache_dir: &Path) -> Self {
         let mut inv = Self { pkgs: HashMap::new(), ambiguous: HashSet::new(), clean: true };
-        let mut manifests: Vec<(PathBuf, Option<String>, bool)> = Vec::new();
+        let mut manifests: Vec<(PathBuf, Option<String>, bool)> = vec![];
         let (mut in_repo_link_targets, mut ext_link_targets) = (HashSet::new(), HashSet::new());
-        let mut glob_anchors: Vec<(PathBuf, bool)> = Vec::new();
-        let (mut skipped_dirs, mut dir_links): (Vec<PathBuf>, Vec<PathBuf>) = (Vec::new(), Vec::new());
+        let mut glob_anchors: Vec<(PathBuf, bool)> = vec![];
+        let (mut skipped_dirs, mut dir_links): (Vec<PathBuf>, Vec<PathBuf>) = (vec![], vec![]);
         let (mut ext_queue, mut ext_seen) = (VecDeque::new(), HashSet::new());
 
         let inspect_refs = |dir: &Path,
@@ -305,7 +308,7 @@ impl RepoInventory {
                             ext_q: &mut VecDeque<PathBuf>,
                             globs: &mut Vec<(PathBuf, bool)>|
          -> Option<bool> {
-            let mut refs = Vec::new();
+            let mut refs = vec![];
             collect_toml_path_strings(v, &mut refs);
             if let Some(pw) = toml_pkg_field(v, "workspace") {
                 refs.push(pw.as_str()?.to_owned());
@@ -547,8 +550,8 @@ impl RepoInventory {
 
 fn pkg_root_from_canon(canon_d: PathBuf, has_prefix_symlink: bool, canon_root: &Path) -> PkgRoot {
     match canon_d.strip_prefix(canon_root) {
-        Ok(rel) => PkgRoot::Workspace(norm_os_path(rel)),
-        Err(_) => PkgRoot::External { dir: canon_d, has_prefix_symlink },
+        Ok(rel) => Workspace(norm_os_path(rel)),
+        Err(_) => External { dir: canon_d, has_prefix_symlink },
     }
 }
 
@@ -584,23 +587,23 @@ pub(super) fn collect_cargo_unit_roots(
     let mut unit_dep_files: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
     let mut unit_pkg_rels: HashMap<PathBuf, (String, Vec<String>, HashSet<String>)> = HashMap::new();
     let mut hash_to_unit: HashMap<(String, String), Option<PathBuf>> = HashMap::new();
-    let mut run_bs_units: Vec<(PathBuf, String, PathBuf)> = Vec::new();
+    let mut run_bs_units: Vec<(PathBuf, String, PathBuf)> = vec![];
     for (path, kind) in work {
         let fname = file_name_str(path);
         match kind {
-            CargoFileKind::DepInfo => {
+            DepInfo => {
                 if let Some(unit_dir) = unit_dep_fingerprint_dir_with_map(cache_dir, path, fp_by_profile_hash) {
                     unit_dep_files.entry(unit_dir).or_default().push(path.clone());
                 }
             }
-            CargoFileKind::Timestamp => {
+            Timestamp => {
                 let Some(unit_dir) = path.parent() else { continue };
                 let Some((pkg, _)) = unit_pkg_and_hash_from_fingerprint(path) else { continue };
                 if fname.starts_with("dep-") {
                     if let Ok(raw) = fs::read(path)
                         && let Some(entries) = parse_cargo_binary_dep(&raw)
                     {
-                        let (mut rels, mut non_pkg) = (Vec::new(), HashSet::new());
+                        let (mut rels, mut non_pkg) = (vec![], HashSet::new());
                         for (k, r) in entries {
                             let Ok(s) = std::str::from_utf8(&raw[r]) else { continue };
                             if k == BinDepKind::Package {
@@ -642,7 +645,7 @@ pub(super) fn collect_cargo_unit_roots(
                     }
                 }
             }
-            CargoFileKind::FingerprintJson if fname.starts_with("run-build-script-") => {
+            FingerprintJson if fname.starts_with("run-build-script-") => {
                 if let Some(unit_dir) = path.parent()
                     && let Some((pkg, _)) = unit_pkg_and_hash_from_fingerprint(path)
                 {
@@ -672,7 +675,7 @@ pub(super) fn collect_cargo_unit_roots(
 
     for (unit_dir, (pkg, pkg_rels, non_pkg)) in &unit_pkg_rels {
         let Some(dep_paths) = unit_dep_files.get(unit_dir) else { continue };
-        let mut dep_toks = Vec::new();
+        let mut dep_toks = vec![];
         let mut read_any = false;
         for dp in dep_paths {
             if let Ok(text) = fs::read_to_string(dp) {
@@ -806,7 +809,7 @@ pub(super) fn collect_cargo_unit_roots(
                 && !wctx.in_managed_cache(&canon_r)
                 && manifest_name(&canon_r).ok().flatten().as_deref() == Some(pkg.as_str())
             {
-                let e = cands.entry(canon_r).or_insert_with(|| (is_abs, sym_pfx, Vec::new()));
+                let e = cands.entry(canon_r).or_insert_with(|| (is_abs, sym_pfx, vec![]));
                 e.0 |= is_abs;
                 e.1 |= sym_pfx;
                 let pair = (*space, pfx.to_owned());
@@ -1002,16 +1005,16 @@ pub(super) fn root_rel_hits(root: &PkgRoot, rel: &str, wctx: &WatchCtx<'_>, dir_
     let Some(canon_root) = wctx.canon_root else { return wctx.unproved() };
     let q = if rel.is_empty() { "." } else { rel };
     let has_parent = has_parent_component(Path::new(q));
-    if let PkgRoot::Workspace(b) = root
+    if let Workspace(b) = root
         && let Some(u) = dep_matches_unbumpable(q, wctx.root, wctx.new_prefix, wctx.old_prefix, Some(b), wctx.unbumpable, false)
     {
         return Some(u.to_owned());
     }
     let (base, blocked) = root.base_and_escape(canon_root, has_parent, wctx.root_is_symlinked);
-    if matches!(root, PkgRoot::External { .. }) && blocked {
+    if matches!(root, External { .. }) && blocked {
         return wctx.unproved();
     }
-    let fail_on_escape = matches!(root, PkgRoot::Workspace(_)) && wctx.root_is_symlinked;
+    let fail_on_escape = matches!(root, Workspace(_)) && wctx.root_is_symlinked;
     trace_path_to_workspace(&base, Path::new(q), wctx, dir_cache, &mut Walk::default(), 0, fail_on_escape)
 }
 
@@ -1159,7 +1162,7 @@ impl FloorRecorder<'_> {
             Ok(None) => {
                 let norm = norm_slashes(q).into_owned();
                 match root {
-                    PkgRoot::Workspace(b) => {
+                    Workspace(b) => {
                         let lex = lex_norm_str(&if b.is_empty() { norm } else { format!("{b}/{norm}") });
                         if lex.is_empty() {
                             self.floor.min_global(ts);
@@ -1167,13 +1170,13 @@ impl FloorRecorder<'_> {
                             self.file(lex, ts, allow_dir);
                         }
                     }
-                    PkgRoot::External { dir, .. } if has_parent => {
+                    External { dir, .. } if has_parent => {
                         let lex = lex_norm_str(&format!("{}/{norm}", norm_os_path(dir)));
                         if Path::new(&lex).starts_with(self.canon_root) {
                             self.floor.min_global(ts);
                         }
                     }
-                    PkgRoot::External { .. } => {}
+                    External { .. } => {}
                 }
             }
             Err(()) => self.floor.min_global(ts),
@@ -1184,7 +1187,7 @@ impl FloorRecorder<'_> {
         let norm = norm_slashes(p);
         let path = Path::new(norm.as_ref());
         if let Some(ws_sub) = self.wctx.strip_ws_prefix(&norm) {
-            self.root_rel(&PkgRoot::Workspace(String::new()), ws_sub, ts, allow_dir, false);
+            self.root_rel(&Workspace(String::new()), ws_sub, ts, allow_dir, false);
         } else if let Some((c, _)) = resolve_external_no_symlink(path, self.wctx.root) {
             self.resolved(&c, ts, allow_dir);
         } else {
@@ -1244,13 +1247,13 @@ fn trace_path_hops(
         cur,
         q,
         &|p| p.parent().is_none().then_some(None),
-        &mut |p, _, is_link| if reject(p, is_link) { ControlFlow::Break(None) } else { ControlFlow::Continue(()) },
-        &|_, at_end, _| ControlFlow::Break(if allow_missing_leaf && at_end { Some(None) } else { None }),
+        &mut |p, _, is_link| if reject(p, is_link) { Break(None) } else { Continue(()) },
+        &|_, at_end, _| Break(if allow_missing_leaf && at_end { Some(None) } else { None }),
         &|| None,
     );
     match res {
-        ControlFlow::Break(v) => v,
-        ControlFlow::Continue(end) => fs::canonicalize(&end).ok().map(Some),
+        Break(v) => v,
+        Continue(end) => fs::canonicalize(&end).ok().map(Some),
     }
 }
 
@@ -1271,19 +1274,19 @@ fn check_external_abs_outside_ws(p: &Path, canon_root: &Path) -> Option<Option<P
 /// rebuilt workspace crates. Any unproved, corrupt, or symlink-escaping unit fails closed into
 /// `InputFloor::global`.
 pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel_path: &str) -> Result<Option<InputFloor>> {
-    let mut work = Vec::new();
+    let mut work = vec![];
     collect_cargo_metadata_files(cache_dir, CargoDirState::Root, &mut work)?;
     let (mut min_all, mut unit_invoked, mut has_units) = (None::<Stamp>, HashMap::<PathBuf, Stamp>::new(), false);
     for (path, kind) in &work {
-        if matches!(kind, CargoFileKind::Ignored | CargoFileKind::StaleBuildCache) {
+        if matches!(kind, Ignored | StaleBuildCache) {
             continue;
         }
-        if *kind == CargoFileKind::Entry && !path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+        if *kind == Entry && !path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
             continue;
         }
         if let Some(s) = entry_stamp(path) {
             lower_to(&mut min_all, s);
-            if *kind == CargoFileKind::Entry {
+            if *kind == Entry {
                 continue;
             }
             let fname = file_name_str(path);
@@ -1292,8 +1295,7 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
             {
                 unit_invoked.entry(parent.to_path_buf()).and_modify(|c| *c = (*c).min(s)).or_insert(s);
             }
-            has_units |=
-                *kind == CargoFileKind::FingerprintJson || (*kind == CargoFileKind::Timestamp && fname.starts_with("dep-"));
+            has_units |= *kind == FingerprintJson || (*kind == Timestamp && fname.starts_with("dep-"));
         }
     }
     let Some(min_all) = min_all else {
@@ -1332,7 +1334,7 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
                     .flatten()
                     .is_some_and(|v| v.get("workspace").is_some_and(TomlValue::is_table))
             })
-            .map(|_| PkgRoot::Workspace(rel.to_owned()))
+            .map(|_| Workspace(rel.to_owned()))
     };
     let mut rec =
         FloorRecorder { canon_root: &canon_root, wctx: &wctx, escapes: HashMap::new(), floor: InputFloor::empty(min_all) };
@@ -1343,7 +1345,7 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
     };
 
     for (path, kind) in &work {
-        if *kind != CargoFileKind::Timestamp || !file_name_str(path).starts_with("dep-") {
+        if *kind != Timestamp || !file_name_str(path).starts_with("dep-") {
             continue;
         }
         let ts = base_ts(path);
@@ -1377,7 +1379,7 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
     }
 
     for (path, kind) in &work {
-        if *kind != CargoFileKind::FingerprintJson {
+        if *kind != FingerprintJson {
             continue;
         }
         let ts = base_ts(path);
@@ -1411,12 +1413,12 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
                     continue;
                 }
                 match unit_root {
-                    Some(PkgRoot::Workspace(b))
+                    Some(Workspace(b))
                         if !b.is_empty() && !rec.dir_escapes_scope(&canon_root.join(b), Some(&canon_root.join(b))) =>
                     {
                         rec.floor.min_subtree(b.clone(), ts);
                     }
-                    Some(PkgRoot::External { dir, .. }) if !rec.dir_escapes_scope(dir, None) => {}
+                    Some(External { dir, .. }) if !rec.dir_escapes_scope(dir, None) => {}
                     _ => rec.floor.min_global(ts),
                 }
             } else if let Some(ric) = item.get("RerunIfChanged") {

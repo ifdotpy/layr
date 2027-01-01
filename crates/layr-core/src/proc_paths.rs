@@ -31,7 +31,7 @@ mod imp {
     use std::path::PathBuf;
 
     pub fn held_paths() -> Option<Vec<HeldPath>> {
-        let mut out = Vec::new();
+        let mut out = vec![];
         let me = std::process::id() as i32;
         for entry in fs::read_dir("/proc").ok()?.flatten() {
             let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
@@ -115,7 +115,7 @@ mod imp {
             }
             pids.truncate(n as usize);
             let me = std::process::id() as c_int;
-            let mut out = Vec::new();
+            let mut out = vec![];
             for pid in pids.into_iter().filter(|&p| p > 0 && p != me) {
                 let mut vpi: libc::proc_vnodepathinfo = zeroed();
                 let sz = size_of::<libc::proc_vnodepathinfo>() as c_int;

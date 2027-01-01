@@ -1,20 +1,28 @@
 //! Single metered HTTP gateway for the entire Layr workspace (`reqwest` is confined here).
 
 use anyhow::{Context, Result, anyhow, bail};
+use bytes::Bytes;
 use http::{Method, StatusCode};
 use layr_objects::cost::{self, Cost, NetOp};
+use layr_objects::fsutil::lossy;
+use reqwest::Url;
 use serde::{Serialize, de::DeserializeOwned};
-use std::io::{ErrorKind, Read, Write};
+use serde_json::from_slice;
+use std::fmt;
+use std::io::{self, Error, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+type LoopbackResult<T> = std::result::Result<T, LoopbackError>;
 
 const MAX_REDIRECTS: usize = 10;
 const MAX_ACK_DRAIN_BYTES: usize = 64 * 1024;
 
 fn fallback_tls() -> rustls::ClientConfig {
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .expect("rustls protocol versions")
         .with_root_certificates(roots)
@@ -38,7 +46,7 @@ fn parse_loopback(addr: &str) -> Option<SocketAddr> {
 
 /// Parse Layr Cloud project-scoped URL (`<origin>[/<prefix>]/p/<project>`).
 pub fn parse_cloud_scope_url(base_url: &str, replace_project: &str) -> Result<Option<(String, String, String)>> {
-    let mut url = reqwest::Url::parse(base_url).with_context(|| format!("invalid remote URL '{base_url}'"))?;
+    let mut url = Url::parse(base_url).with_context(|| format!("invalid remote URL '{base_url}'"))?;
     let mut segs = url
         .path_segments()
         .into_iter()
@@ -72,10 +80,10 @@ pub fn parse_cloud_scope_url(base_url: &str, replace_project: &str) -> Result<Op
 }
 
 pub fn file_url_to_path(raw: &str) -> Option<PathBuf> {
-    reqwest::Url::parse(raw).ok()?.to_file_path().ok()
+    Url::parse(raw).ok()?.to_file_path().ok()
 }
 
-fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+fn same_origin(a: &Url, b: &Url) -> bool {
     a.scheme() == b.scheme() && a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default()
 }
 
@@ -118,7 +126,7 @@ impl MeteredHttpClient {
         headers: &[(&str, &str)],
         body: Vec<u8>,
     ) -> Result<MeteredResponse> {
-        let mut body = bytes::Bytes::from(body);
+        let mut body = Bytes::from(body);
         let mut cur_url = url.to_string();
         let mut strip_auth = false;
         for hop in 0..=MAX_REDIRECTS {
@@ -139,7 +147,7 @@ impl MeteredHttpClient {
             } else {
                 headers.to_vec()
             };
-            let send_body = if matches!(method, Method::GET | Method::HEAD) { bytes::Bytes::new() } else { body.clone() };
+            let send_body = if matches!(method, Method::GET | Method::HEAD) { Bytes::new() } else { body.clone() };
             let resp = self.send_inner(method.clone(), &cur_url, &hop_hdrs, send_body).await?;
             let status = resp.status();
             let is_redir = matches!(
@@ -163,7 +171,7 @@ impl MeteredHttpClient {
             if hop == MAX_REDIRECTS {
                 bail!("HTTP request {url} exceeded {MAX_REDIRECTS} redirects");
             }
-            let base = reqwest::Url::parse(&cur_url).with_context(|| format!("parse redirect base {cur_url}"))?;
+            let base = Url::parse(&cur_url).with_context(|| format!("parse redirect base {cur_url}"))?;
             let next = base.join(&loc).with_context(|| format!("resolve redirect location '{loc}'"))?;
             if !same_origin(&base, &next) {
                 strip_auth = true;
@@ -204,13 +212,7 @@ impl MeteredHttpClient {
         })
     }
 
-    async fn send_inner(
-        &self,
-        method: Method,
-        url: &str,
-        headers: &[(&str, &str)],
-        body: bytes::Bytes,
-    ) -> Result<MeteredResponse> {
+    async fn send_inner(&self, method: Method, url: &str, headers: &[(&str, &str)], body: Bytes) -> Result<MeteredResponse> {
         let m = reqwest::Method::from_bytes(method.as_str().as_bytes()).context("invalid HTTP method")?;
         let mut req = self.inner.request(m, url);
         for &(k, v) in headers {
@@ -224,7 +226,7 @@ impl MeteredHttpClient {
 
     #[cfg(test)]
     pub async fn send_test(&self, method: Method, url: &str, headers: &[(&str, &str)], body: Vec<u8>) -> Result<MeteredResponse> {
-        self.send_inner(method, url, headers, bytes::Bytes::from(body)).await
+        self.send_inner(method, url, headers, Bytes::from(body)).await
     }
 }
 
@@ -251,7 +253,7 @@ impl MeteredResponse {
         {
             bail!("HTTP response body ({cl} bytes) exceeds limit of {max_len} bytes");
         }
-        let mut out = Vec::new();
+        let mut out = vec![];
         while let Some(chunk) = self.inner.chunk().await? {
             cost::add(Cost::NetBytesReceived, chunk.len() as u64);
             if out.len().saturating_add(chunk.len()) > max_len {
@@ -278,10 +280,10 @@ impl MeteredResponse {
         }
     }
     pub async fn text(self) -> Result<String> {
-        Ok(String::from_utf8_lossy(&self.bytes().await?).into_owned())
+        Ok(lossy(&self.bytes().await?).into_owned())
     }
     pub async fn json<T: DeserializeOwned>(self) -> Result<T> {
-        Ok(serde_json::from_slice(&self.bytes().await?)?)
+        Ok(from_slice(&self.bytes().await?)?)
     }
     pub async fn ensure_ok(self, label: &str) -> Result<Self> {
         let status = self.status();
@@ -315,13 +317,13 @@ impl MeteredBufferedResponse {
         self.body
     }
     pub fn json<T: DeserializeOwned>(self) -> Result<T> {
-        Ok(serde_json::from_slice(&self.body)?)
+        Ok(from_slice(&self.body)?)
     }
     pub fn ensure_ok(self, label: &str) -> Result<Self> {
         if self.status.is_success() {
             return Ok(self);
         }
-        bail!("{label} ({}): {}", self.status, String::from_utf8_lossy(&self.body))
+        bail!("{label} ({}): {}", self.status, lossy(&self.body))
     }
 }
 
@@ -333,7 +335,7 @@ pub struct LocalLoopbackClient {
 }
 
 #[derive(Debug)]
-pub struct LoopbackError(std::io::Error);
+pub struct LoopbackError(Error);
 impl LoopbackError {
     pub fn is_connect(&self) -> bool {
         matches!(self.0.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotConnected)
@@ -342,8 +344,8 @@ impl LoopbackError {
         matches!(self.0.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
     }
 }
-impl std::fmt::Display for LoopbackError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for LoopbackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }
 }
@@ -358,10 +360,10 @@ impl LoopbackResponse {
         self.status
     }
     pub fn text(self) -> Result<String> {
-        Ok(String::from_utf8_lossy(&self.body).into_owned())
+        Ok(lossy(&self.body).into_owned())
     }
     pub fn json<T: DeserializeOwned>(self) -> Result<T> {
-        Ok(serde_json::from_slice(&self.body)?)
+        Ok(from_slice(&self.body)?)
     }
 }
 
@@ -370,25 +372,25 @@ struct DeadlineStream {
     deadline: Instant,
 }
 impl DeadlineStream {
-    fn remaining(&self) -> std::io::Result<Duration> {
+    fn remaining(&self) -> io::Result<Duration> {
         let rem = self.deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() { Err(std::io::Error::new(ErrorKind::TimedOut, "loopback request timed out")) } else { Ok(rem) }
+        if rem.is_zero() { Err(Error::new(ErrorKind::TimedOut, "loopback request timed out")) } else { Ok(rem) }
     }
 }
 impl Read for DeadlineStream {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let rem = self.remaining()?;
         let _ = self.stream.set_read_timeout(Some(rem));
         self.stream.read(buf)
     }
 }
 impl Write for DeadlineStream {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let rem = self.remaining()?;
         let _ = self.stream.set_write_timeout(Some(rem));
         self.stream.write(buf)
     }
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         let rem = self.remaining()?;
         let _ = self.stream.set_write_timeout(Some(rem));
         self.stream.flush()
@@ -407,9 +409,9 @@ impl LocalLoopbackClient {
         auth_bearer: Option<&str>,
         payload: &[u8],
         verify_content_length: bool,
-    ) -> std::result::Result<(u16, Vec<u8>), LoopbackError> {
+    ) -> LoopbackResult<(u16, Vec<u8>)> {
         let sa = parse_loopback(addr)
-            .ok_or_else(|| LoopbackError(std::io::Error::new(ErrorKind::PermissionDenied, format!("non-loopback '{addr}'"))))?;
+            .ok_or_else(|| LoopbackError(Error::new(ErrorKind::PermissionDenied, format!("non-loopback '{addr}'"))))?;
         let deadline = Instant::now() + self.timeout;
         #[expect(clippy::disallowed_methods)]
         let stream = TcpStream::connect_timeout(&sa, self.connect_timeout.min(self.timeout)).map_err(LoopbackError)?;
@@ -418,29 +420,18 @@ impl LocalLoopbackClient {
         layr_objects::fsutil::http1_exchange(&mut ds, method, path, auth_bearer, payload, verify_content_length)
             .map_err(LoopbackError)
     }
-    fn exchange(
-        &self,
-        method: &str,
-        addr: &str,
-        path: &str,
-        payload: &[u8],
-    ) -> std::result::Result<LoopbackResponse, LoopbackError> {
+    fn exchange(&self, method: &str, addr: &str, path: &str, payload: &[u8]) -> LoopbackResult<LoopbackResponse> {
         let (code, body) = self.exchange_raw(method, addr, path, None, payload, false)?;
         Ok(LoopbackResponse { status: StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), body })
     }
-    pub fn get(&self, addr: &str, path: &str) -> std::result::Result<LoopbackResponse, LoopbackError> {
+    pub fn get(&self, addr: &str, path: &str) -> LoopbackResult<LoopbackResponse> {
         self.exchange("GET", addr, path, &[])
     }
-    pub fn post_json<B: Serialize + ?Sized>(
-        &self,
-        addr: &str,
-        path: &str,
-        body: &B,
-    ) -> std::result::Result<LoopbackResponse, LoopbackError> {
-        let payload = serde_json::to_vec(body).map_err(|e| LoopbackError(std::io::Error::other(e)))?;
+    pub fn post_json<B: Serialize + ?Sized>(&self, addr: &str, path: &str, body: &B) -> LoopbackResult<LoopbackResponse> {
+        let payload = serde_json::to_vec(body).map_err(|e| LoopbackError(Error::other(e)))?;
         self.exchange("POST", addr, path, &payload)
     }
-    pub fn post_empty(&self, addr: &str, path: &str) -> std::result::Result<LoopbackResponse, LoopbackError> {
+    pub fn post_empty(&self, addr: &str, path: &str) -> LoopbackResult<LoopbackResponse> {
         self.exchange("POST", addr, path, &[])
     }
 }

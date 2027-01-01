@@ -303,7 +303,7 @@ pub(crate) fn record_measured(
 #[doc(hidden)]
 pub fn check_and_record_cost<T: CostAssertionArg>(arg: &T, checks: &[(Cost, CostOp, u64)]) {
     let s = arg.cost_snapshot();
-    let mut fails = Vec::new();
+    let mut fails = vec![];
     let (mut has_real_bound, mut has_net_req, mut has_net_volume) = (false, false, false);
     for &(cost, op, want) in checks {
         if op.is_non_vacuous(cost, want) {
@@ -352,7 +352,7 @@ pub fn check_and_record_cost<T: CostAssertionArg>(arg: &T, checks: &[(Cost, Cost
 #[doc(hidden)]
 pub fn check_and_record_scaling<A: CostAssertionArg, B: CostAssertionArg>(a: &A, b: &B, checks: &[(Cost, Scaling)]) {
     let (sa, sb) = (a.cost_snapshot(), b.cost_snapshot());
-    let mut fails = Vec::new();
+    let mut fails = vec![];
     let mut has_real_scaling = false;
     for &(cost, rule) in checks {
         if cost != Cost::CliInvocations && rule.is_non_vacuous() {

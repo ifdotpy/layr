@@ -30,6 +30,9 @@
 //!   freeze + verified lazy detach + `fusectl` abort so busy CWDs never deadlock.
 
 use crate::{FuseMountConfig, parse_fuse_conf_allow_other};
+use FileType::*;
+use MountOption::*;
+use MountOwnership::*;
 use anyhow::{Context, Result, anyhow};
 use fuser::{
     BackgroundSession, BsdFileFlags, Config as FuserConfig, Errno, FileAttr as FuseFileAttr, FileHandle,
@@ -53,6 +56,8 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Maximum single read/write payload negotiated with FUSE (1 MiB) — matches `fuser` io_uring
@@ -124,16 +129,9 @@ fn build_fuser_config(name: &str, allow_other: bool) -> FuserConfig {
     fuser_cfg.acl = if allow_other { SessionACL::All } else { SessionACL::Owner };
     fuser_cfg.n_threads = Some(std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8)));
     fuser_cfg.clone_fd = true;
-    fuser_cfg.mount_options = vec![
-        MountOption::FSName(format!("layr:{name}")),
-        MountOption::Subtype("layrfs".to_string()),
-        MountOption::RW,
-        MountOption::NoDev,
-        MountOption::NoSuid,
-        MountOption::NoAtime,
-    ];
+    fuser_cfg.mount_options = vec![FSName(format!("layr:{name}")), Subtype("layrfs".to_string()), RW, NoDev, NoSuid, NoAtime];
     if allow_other {
-        fuser_cfg.mount_options.push(MountOption::DefaultPermissions);
+        fuser_cfg.mount_options.push(DefaultPermissions);
     }
     fuser_cfg
 }
@@ -166,9 +164,9 @@ fn clear_suid_sgid(mode: u32) -> u32 {
 #[inline]
 fn to_fuse_file_type(kind: FileType) -> FuseFileType {
     match kind {
-        FileType::Regular => FuseFileType::RegularFile,
-        FileType::Directory => FuseFileType::Directory,
-        FileType::Symlink => FuseFileType::Symlink,
+        Regular => FuseFileType::RegularFile,
+        Directory => FuseFileType::Directory,
+        Symlink => FuseFileType::Symlink,
     }
 }
 
@@ -335,7 +333,7 @@ impl LayrFuseFs {
 
     /// Mode that strips the suid/sgid bits of regular file `ino`, or `None` if it has none to strip.
     fn mode_without_suid_sgid(&self, ino: u64) -> Option<u32> {
-        let cur = self.vfs.getattr(ino).ok().filter(|attr| attr.kind == FileType::Regular)?;
+        let cur = self.vfs.getattr(ino).ok().filter(|attr| attr.kind == Regular)?;
         let cleared = clear_suid_sgid(cur.mode);
         (cleared != cur.mode).then_some(cleared)
     }
@@ -412,6 +410,13 @@ impl LayrFuseFs {
     fn send_empty(res: VfsResult<()>, reply: ReplyEmpty) {
         match res {
             Ok(()) => reply.ok(),
+            Err(e) => reply.error(vfs_err_to_errno(e)),
+        }
+    }
+
+    fn send_data(res: VfsResult<Vec<u8>>, reply: ReplyData) {
+        match res {
+            Ok(data) => reply.data(&data),
             Err(e) => reply.error(vfs_err_to_errno(e)),
         }
     }
@@ -509,10 +514,7 @@ impl Filesystem for LayrFuseFs {
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
-        match self.vfs.readlink(ino.0) {
-            Ok(target) => reply.data(target.as_bytes()),
-            Err(e) => reply.error(vfs_err_to_errno(e)),
-        }
+        Self::send_data(self.vfs.readlink(ino.0).map(String::into_bytes), reply);
     }
 
     fn mknod(&self, _req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, _rdev: u32, reply: ReplyEntry) {
@@ -620,10 +622,7 @@ impl Filesystem for LayrFuseFs {
             self.vfs.fd_cache().drop_read_fd(ino.0);
         }
 
-        match self.vfs.read(ino.0, offset, size) {
-            Ok(data) => reply.data(&data),
-            Err(e) => reply.error(vfs_err_to_errno(e)),
-        }
+        Self::send_data(self.vfs.read(ino.0, offset, size), reply);
     }
 
     fn write(
@@ -693,8 +692,8 @@ impl Filesystem for LayrFuseFs {
         };
         let finished = (page.start..page.len()).all(|idx| {
             let (entry_ino, kind, name) = match idx {
-                0 => (ino.0, FileType::Directory, "."),
-                1 => (page.snapshot.parent_ino, FileType::Directory, ".."),
+                0 => (ino.0, Directory, "."),
+                1 => (page.snapshot.parent_ino, Directory, ".."),
                 _ => {
                     let entry = &page.snapshot.entries[idx - 2];
                     (entry.ino, entry.kind, entry.name.as_str())
@@ -857,26 +856,18 @@ impl FuseHub {
                 &build_fuser_config(&name, allow_other),
             )
         };
+        let mount_ctx = |what: &str| format!("{what} FUSE line '{name}' at {}", cfg.mount_point.display());
         let session = match make_session(try_allow_other) {
             Ok(session) => session,
             Err(err) if try_allow_other && is_permission_denied(&err) => {
                 // Graceful fallback for unprivileged hosts without `user_allow_other`.
-                make_session(false).with_context(|| {
-                    format!(
-                        "failed to mount FUSE line '{name}' at {} (fallback without allow_other after: {err})",
-                        cfg.mount_point.display()
-                    )
-                })?
+                make_session(false)
+                    .with_context(|| format!("{} (fallback without allow_other after: {err})", mount_ctx("failed to mount")))?
             }
-            Err(err) => {
-                return Err(anyhow::Error::from(err)
-                    .context(format!("failed to mount FUSE line '{name}' at {}", cfg.mount_point.display())));
-            }
+            Err(err) => return Err(anyhow::Error::from(err).context(mount_ctx("failed to mount"))),
         };
         let notifier = session.notifier();
-        let mut bg = session
-            .spawn()
-            .with_context(|| format!("failed to spawn FUSE session thread for line '{name}' at {}", cfg.mount_point.display()))?;
+        let mut bg = session.spawn().with_context(|| mount_ctx("failed to spawn session thread for"))?;
 
         // Wait until the kernel mount is actively answering `getattr(ROOT_INO)` before
         // returning to the caller.
@@ -884,8 +875,7 @@ impl FuseHub {
             let _ = bg.umount();
             // A session that refused the kernel (`init`) says why.
             let err = bg.join().map_or_else(anyhow::Error::from, |()| err);
-            return Err(err)
-                .with_context(|| format!("FUSE mount for line '{name}' at {} did not become ready", cfg.mount_point.display()));
+            return Err(err).with_context(|| mount_ctx("mount did not become ready for"));
         }
 
         let mount_point = fs::canonicalize(&cfg.mount_point).unwrap_or(cfg.mount_point);
@@ -894,14 +884,14 @@ impl FuseHub {
         // `(mount_dev, layr:<name>)` in mountinfo so `abort_fd` is bound to this kernel `fuse_conn`.
         let abort_fd = open_fusectl_abort(mount_dev);
         let verified = mount_dev != 0
-            && mountinfo::read().is_ok_and(|rows| family_state(&rows, mount_dev, &name) == MountOwnership::Owned)
+            && mountinfo::read().is_ok_and(|rows| family_state(&rows, mount_dev, &name) == Owned)
             && device_of(&mount_point).is_ok_and(|dev| dev == mount_dev);
         if !verified {
             drop(abort_fd);
             // Permanently close VFS so an unverified session can never stay writable outside the hub.
             vfs.mark_closed_and_unmount();
             bg.disarm_mount();
-            let _ = std::thread::Builder::new().name("fuse-reap".into()).spawn(move || {
+            let _ = thread::Builder::new().name("fuse-reap".into()).spawn(move || {
                 let _ = bg.join();
             });
             return Err(anyhow!("failed to verify LayrFS mount identity for line '{name}' at {}", mount_point.display()));
@@ -931,7 +921,7 @@ impl FuseHub {
     pub fn unmount_line_checked(&self, name: &str, expected_token: Option<&str>) -> Result<crate::UnmountStatus> {
         let (status, reap) = self.detach_inner(name, expected_token)?;
         if let Some(handle) = reap {
-            wait_reap(handle, std::time::Instant::now() + Duration::from_millis(200));
+            wait_reap(handle, Instant::now() + Duration::from_millis(200));
         }
         Ok(status)
     }
@@ -969,9 +959,9 @@ impl FuseHub {
             session.disarm_mount();
             drop(m);
             if let Some(mut f) = abort_fd {
-                let _ = std::io::Write::write_all(&mut f, b"1");
+                let _ = io::Write::write_all(&mut f, b"1");
             }
-            std::thread::Builder::new()
+            thread::Builder::new()
                 .name("fuse-reap".into())
                 .spawn(move || {
                     let _ = session.join();
@@ -983,7 +973,7 @@ impl FuseHub {
 
     /// Cleanly detach all currently mounted lines with a bounded join wait on shutdown.
     pub fn unmount_all(&self) -> Result<()> {
-        let (mut first_err, mut reaps) = (None, Vec::new());
+        let (mut first_err, mut reaps) = (None, vec![]);
         for name in self.list_mounted() {
             match self.detach_inner(&name, None) {
                 Ok((_, Some(h))) => reaps.push(h),
@@ -992,7 +982,7 @@ impl FuseHub {
                 Err(_) => {}
             }
         }
-        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        let deadline = Instant::now() + Duration::from_millis(500);
         for h in reaps {
             wait_reap(h, deadline);
         }
@@ -1108,7 +1098,7 @@ fn require_direct_io_mmap(caps: InitFlags) -> io::Result<()> {
 }
 
 fn wait_until_mount_ready(mount_point: &Path) -> Result<()> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match fs::metadata(mount_point) {
             Ok(meta) if meta.is_dir() => return Ok(()),
@@ -1116,18 +1106,18 @@ fn wait_until_mount_ready(mount_point: &Path) -> Result<()> {
                 return Err(anyhow!("mount point {} is not a directory", mount_point.display()));
             }
             Err(err) => {
-                if std::time::Instant::now() >= deadline {
+                if Instant::now() >= deadline {
                     return Err(err.into());
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                thread::sleep(Duration::from_millis(5));
             }
         }
     }
 }
 
-fn wait_reap(handle: std::thread::JoinHandle<()>, deadline: std::time::Instant) {
-    while !handle.is_finished() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(2));
+fn wait_reap(handle: std::thread::JoinHandle<()>, deadline: Instant) {
+    while !handle.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(2));
     }
     if handle.is_finished() {
         let _ = handle.join();
@@ -1168,17 +1158,13 @@ fn row_is_visible(rows: &[MountRow], target: &MountRow, dev: u64, key: &str) -> 
 /// all of its ancestor directories.
 fn family_state(rows: &[MountRow], dev: u64, key: &str) -> MountOwnership {
     if dev == 0 {
-        return MountOwnership::Ambiguous;
+        return Ambiguous;
     }
     let ours = |r: &MountRow| r.is_layr(dev, key);
     if !rows.iter().any(ours) {
-        return MountOwnership::Detached;
+        return Detached;
     }
-    if rows.iter().filter(|r| ours(r)).all(|r| row_is_visible(rows, r, dev, key)) {
-        MountOwnership::Owned
-    } else {
-        MountOwnership::Ambiguous
-    }
+    if rows.iter().filter(|r| ours(r)).all(|r| row_is_visible(rows, r, dev, key)) { Owned } else { Ambiguous }
 }
 
 fn open_fusectl_abort(mount_dev: u64) -> Option<fs::File> {
@@ -1189,7 +1175,7 @@ fn open_fusectl_abort(mount_dev: u64) -> Option<fs::File> {
 }
 
 fn read_stderr_nonblocking(mut stderr: std::process::ChildStderr) -> String {
-    use std::io::Read;
+    use io::Read;
     use std::os::fd::AsRawFd;
     let fd = stderr.as_raw_fd();
     // SAFETY: `fd` is an open pipe descriptor owned by `stderr`.
@@ -1206,15 +1192,15 @@ fn read_stderr_nonblocking(mut stderr: std::process::ChildStderr) -> String {
 
 fn reap_child_bounded(mut child: std::process::Child) {
     let _ = child.kill();
-    let deadline = std::time::Instant::now() + Duration::from_millis(50);
-    while std::time::Instant::now() < deadline {
+    let deadline = Instant::now() + Duration::from_millis(50);
+    while Instant::now() < deadline {
         match child.try_wait() {
             Ok(Some(_)) | Err(_) => return,
-            Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+            Ok(None) => thread::sleep(Duration::from_millis(2)),
         }
     }
     // Child may be stuck in uninterruptible kernel wait; reap off the caller's deadline.
-    let _ = std::thread::Builder::new().name("cmd-reap".into()).spawn(move || {
+    let _ = thread::Builder::new().name("cmd-reap".into()).spawn(move || {
         let _ = child.wait();
     });
 }
@@ -1232,7 +1218,7 @@ fn run_cmd_bounded_inner(mut cmd: std::process::Command, bin: &str, args: &[&OsS
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{bin}: {e}"))?;
-    let deadline = std::time::Instant::now() + timeout;
+    let deadline = Instant::now() + timeout;
     let mut backoff = Duration::from_millis(1);
     loop {
         match child.try_wait() {
@@ -1240,15 +1226,15 @@ fn run_cmd_bounded_inner(mut cmd: std::process::Command, bin: &str, args: &[&OsS
                 if status.success() {
                     return Ok(());
                 }
-                let err = child.stderr.take().map(read_stderr_nonblocking).unwrap_or_default();
+                let err = child.stderr.take().map_or_default(read_stderr_nonblocking);
                 return Err(format!("{bin} exited {:?}: {err}", status.code()));
             }
             Ok(None) => {
-                if std::time::Instant::now() >= deadline {
+                if Instant::now() >= deadline {
                     reap_child_bounded(child);
                     return Err(format!("{bin} timed out after {} ms", timeout.as_millis()));
                 }
-                std::thread::sleep(backoff);
+                thread::sleep(backoff);
                 backoff = (backoff * 2).min(Duration::from_millis(20));
             }
             Err(e) => {
@@ -1295,9 +1281,9 @@ fn target_row_matches(rows: &[MountRow], target_id: u64, target: &Path, dev: u64
 fn detach_layr_mounts_inner(point: &Path, dev: u64, key: &str, dead: bool) -> Result<()> {
     let check_owned = |rows: &[MountRow], ctx: &str| -> Result<bool> {
         match family_state(rows, dev, key) {
-            MountOwnership::Detached => Ok(false),
-            MountOwnership::Ambiguous => Err(anyhow!("refusing to detach {}: mount ownership {ctx}", point.display())),
-            MountOwnership::Owned => Ok(true),
+            Detached => Ok(false),
+            Ambiguous => Err(anyhow!("refusing to detach {}: mount ownership {ctx}", point.display())),
+            Owned => Ok(true),
         }
     };
     let initial = mountinfo::read().context("read /proc/self/mountinfo")?;
@@ -1351,7 +1337,7 @@ fn detach_layr_mounts_inner(point: &Path, dev: u64, key: &str, dead: bool) -> Re
             }
         }
         rows = mountinfo::read().context("re-read /proc/self/mountinfo")?;
-        if family_state(&rows, dev, key) == MountOwnership::Detached {
+        if family_state(&rows, dev, key) == Detached {
             return Ok(());
         }
         if target_row_matches(&rows, target_id, &target, dev, key) {

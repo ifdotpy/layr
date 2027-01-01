@@ -5,11 +5,14 @@
 //! every machine. Each remote gets a `pushurl` that always fails: a plain `git push` from a line
 //! folder must not send the line's commits past `layr push` and its layer checks.
 
+use crate::git::clean_git_in;
+use crate::git_index::common_git_dir;
 use anyhow::{Result, bail};
+use layr_objects::fsutil::lossy;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind::*, Write};
 use std::path::{Path, PathBuf};
+use std::{env, fs, str};
 
 /// The project setting that names the URL of `origin` in the `.git/config` of every line.
 pub const GIT_ORIGIN_KEY: &str = "git.origin";
@@ -159,7 +162,7 @@ fn read_non_symlink(path: &Path, label: &str) -> Result<Option<Vec<u8>>> {
     match path.symlink_metadata() {
         Ok(m) if m.is_symlink() => bail!("refusing to write through symlinked {label} '{}'", path.display()),
         Ok(_) => Ok(Some(fs::read(path)?)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
@@ -174,7 +177,7 @@ fn write_atomic_replacing(
 ) -> Result<()> {
     let mut f = match fs::File::options().write(true).create_new(true).open(tmp) {
         Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::AlreadyExists && busy_msg.is_some() => bail!("{}", busy_msg.unwrap()),
+        Err(e) if e.kind() == AlreadyExists && busy_msg.is_some() => bail!("{}", busy_msg.unwrap()),
         Err(e) => return Err(e.into()),
     };
     let written = (|| -> Result<()> {
@@ -221,17 +224,14 @@ const INHERITED_START: &str = "# layr-inherited-excludes-start";
 const INHERITED_END: &str = "# layr-inherited-excludes-end";
 
 fn env_home() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|s| !s.is_empty());
+    let home = env::var_os("HOME").filter(|s| !s.is_empty());
     #[cfg(windows)]
-    let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()));
+    let home = home.or_else(|| env::var_os("USERPROFILE").filter(|s| !s.is_empty()));
     home.map(PathBuf::from)
 }
 
 fn git_default_xdg_config_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env_home().map(|h| h.join(".config")))
+    env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()).map(PathBuf::from).or_else(|| env_home().map(|h| h.join(".config")))
 }
 
 /// Default global Git config paths (ignoring `GIT_CONFIG_*`, matching `clean_git_in`).
@@ -262,7 +262,7 @@ pub(crate) fn attributes_file_has_rules(path: &Path) -> bool {
             let trimmed = line.trim_ascii();
             !trimmed.is_empty() && !trimmed.starts_with(b"#")
         }),
-        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) if e.kind() == NotFound => false,
         Err(_) => true,
     }
 }
@@ -270,7 +270,7 @@ pub(crate) fn attributes_file_has_rules(path: &Path) -> bool {
 /// Single global Git config file matching `git config --global` precedence:
 /// `GIT_CONFIG_GLOBAL` if set (empty disables), else `~/.gitconfig` if it exists, else XDG `git/config`.
 pub(crate) fn git_global_config_file() -> Option<PathBuf> {
-    if let Some(g) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+    if let Some(g) = env::var_os("GIT_CONFIG_GLOBAL") {
         return (!g.is_empty()).then(|| PathBuf::from(g));
     }
     git_default_global_config_paths().into_iter().rev().find(|p| p.exists())
@@ -356,7 +356,7 @@ fn scan_git_config_paths(paths: &[PathBuf], mut f: impl FnMut(&str, &str, Option
     for p in paths {
         let raw = match fs::read_to_string(p) {
             Ok(s) => s,
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == NotFound => continue,
             Err(_) => return false,
         };
         if !scan_simple_git_config(&raw, &mut f) {
@@ -397,7 +397,7 @@ fn scan_effective_git_configs_with(
 /// precedence order (ignoring `GIT_CONFIG_*`, matching `clean_git_in`).
 fn scan_effective_git_configs(dg: &Path, f: impl FnMut(&str, &str, Option<&str>) -> bool) -> bool {
     let base = default_base_git_configs();
-    let common = crate::git_index::common_git_dir(dg);
+    let common = common_git_dir(dg);
     scan_effective_git_configs_with(&base, &common.join("config"), &dg.join("config.worktree"), f)
 }
 
@@ -455,7 +455,7 @@ fn inspect_git_index_config_with(
 /// attributes.
 pub(crate) fn inspect_git_index_config(dg: &Path) -> (bool, bool, bool) {
     let base = default_base_git_configs();
-    let common = crate::git_index::common_git_dir(dg);
+    let common = common_git_dir(dg);
     let default_global_attrs = git_default_xdg_config_dir().map(|d| d.join("git/attributes"));
     #[cfg(unix)]
     let system_attrs = Some(Path::new("/etc/gitattributes"));
@@ -499,12 +499,12 @@ pub(crate) fn inherited_excludes(dg: &Path, path: &Path) -> Result<Vec<u8>> {
     let source = if no_external_excludes_configured(dg, path) {
         default_ignore()
     } else {
-        let output = crate::git::clean_git_in(dg).args(["config", "-z", "--path", "--get-all", "core.excludesFile"]).output()?;
+        let output = clean_git_in(dg).args(["config", "-z", "--path", "--get-all", "core.excludesFile"]).output()?;
         if !matches!(output.status.code(), Some(0 | 1)) {
-            bail!("cannot read core.excludesFile: {}", String::from_utf8_lossy(&output.stderr));
+            bail!("cannot read core.excludesFile: {}", lossy(&output.stderr));
         }
         let managed = path.canonicalize().ok();
-        std::str::from_utf8(&output.stdout)?
+        str::from_utf8(&output.stdout)?
             .split_terminator('\0')
             .rev()
             .map(PathBuf::from)
@@ -512,7 +512,7 @@ pub(crate) fn inherited_excludes(dg: &Path, path: &Path) -> Result<Vec<u8>> {
             .or_else(default_ignore)
     };
     let Some(mut src) = source.filter(|s| !s.as_os_str().is_empty()) else {
-        return Ok(Vec::new());
+        return Ok(vec![]);
     };
     if src.is_relative() {
         let back = fs::read_to_string(dg.join("gitdir"))?;
@@ -520,7 +520,7 @@ pub(crate) fn inherited_excludes(dg: &Path, path: &Path) -> Result<Vec<u8>> {
         src = root.parent().ok_or_else(|| anyhow::anyhow!("invalid worktree backlink"))?.join(src);
     }
     if !src.try_exists()? || src.canonicalize().ok().is_some_and(|p| Some(p) == path.canonicalize().ok()) {
-        return Ok(Vec::new());
+        return Ok(vec![]);
     }
     if !src.is_file() {
         bail!("invalid core.excludesFile {}", src.display());
@@ -544,7 +544,7 @@ fn configure_excludes(dg: &Path, path: &Path, enable: bool) -> Result<()> {
     }
     if enable
         && let Some(raw_bytes) = wt_cfg.as_deref()
-        && let Ok(raw) = std::str::from_utf8(raw_bytes)
+        && let Ok(raw) = str::from_utf8(raw_bytes)
         && let Some(want) = path.to_str()
     {
         let mut hits = 0usize;
@@ -562,7 +562,7 @@ fn configure_excludes(dg: &Path, path: &Path, enable: bool) -> Result<()> {
             return Ok(());
         }
     }
-    let mut cmd = crate::git::clean_git_in(dg);
+    let mut cmd = clean_git_in(dg);
     cmd.args(["config", "--worktree"]);
     if enable {
         cmd.args(["--fixed-value", "--replace-all", "core.excludesFile"]).arg(path).arg(path);
@@ -571,7 +571,7 @@ fn configure_excludes(dg: &Path, path: &Path, enable: bool) -> Result<()> {
     }
     let out = cmd.output()?;
     if !out.status.success() && (enable || out.status.code() != Some(5)) {
-        bail!("cannot update worktree excludes: {}", String::from_utf8_lossy(&out.stderr));
+        bail!("cannot update worktree excludes: {}", lossy(&out.stderr));
     }
     Ok(())
 }
@@ -596,7 +596,7 @@ pub fn sync_git_info_exclude<S: AsRef<str>>(dot_git_dir: &Path, paths: &[S]) -> 
     let linked = dot_git_dir.join("commondir").try_exists()?;
     let (cur, existed) = match read_non_symlink(&path, "Git exclude")? {
         Some(b) => (b, true),
-        None => (Vec::new(), false),
+        None => (vec![], false),
     };
     let mut user = Vec::with_capacity(cur.len());
     let mut end = None;

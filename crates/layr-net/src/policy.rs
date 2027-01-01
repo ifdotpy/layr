@@ -8,8 +8,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use http::{Method, StatusCode};
 use layr_core::{ProjectDb, Repo};
 use layr_objects::ObjectPool;
+use layr_objects::cost::net_op::peer;
+use layr_objects::fsutil::unpoison;
 use serde::{Deserialize, Serialize};
+use serde_json::{from_slice, json, to_vec};
 use std::path::{Path, PathBuf};
+use std::result::Result as StdResult;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -129,11 +133,11 @@ impl StorePolicyState {
     }
 
     pub fn last_gc(&self) -> Option<AdminGcResponse> {
-        self.last_gc.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        unpoison(self.last_gc.lock()).clone()
     }
 
     pub fn record_gc(&self, rep: &AdminGcResponse) {
-        *self.last_gc.lock().unwrap_or_else(|e| e.into_inner()) = Some(rep.clone());
+        *unpoison(self.last_gc.lock()) = Some(rep.clone());
     }
 
     pub fn maybe_signal_watermark(&self, pool_bytes: u64) {
@@ -144,7 +148,7 @@ impl StorePolicyState {
 }
 
 impl StorePolicy {
-    pub fn validate_push_entries(&self, entries: &[CacheEntryRecord]) -> std::result::Result<(), String> {
+    pub fn validate_push_entries(&self, entries: &[CacheEntryRecord]) -> StdResult<(), String> {
         if self.max_entry_bytes == 0 {
             return Ok(());
         }
@@ -173,7 +177,7 @@ impl StorePolicy {
         last_gc: Option<AdminGcResponse>,
     ) -> Result<AdminStatusResponse> {
         let (pool_blobs, pool_bytes) = pool.disk_stats().unwrap_or((0, 0));
-        let mut projects = Vec::new();
+        let mut projects = vec![];
         for (project, db_path) in home_project_dbs(home)? {
             let Ok(db) = ProjectDb::open_existing(&db_path) else {
                 continue;
@@ -341,7 +345,7 @@ fn prune_over_project_quota(home: &Path, max_project_bytes: u64) -> Result<usize
 }
 
 fn prune_oldest_home_cache_entry_keeping_one(home: &Path) -> Result<bool> {
-    let mut projects_by_size: Vec<(u64, PathBuf)> = Vec::new();
+    let mut projects_by_size: Vec<(u64, PathBuf)> = vec![];
     for (_, db_path) in home_project_dbs(home)? {
         if let Ok(Some(db)) = open_for_sweep(&db_path, "pool size prune") {
             projects_by_size.push((db.total_cache_bytes().unwrap_or(0), db_path));
@@ -361,7 +365,7 @@ fn prune_oldest_home_cache_entry_keeping_one(home: &Path) -> Result<bool> {
 
 impl PeerClient {
     pub async fn admin_status(&self) -> Result<AdminStatusResponse> {
-        self.send_signed(layr_objects::cost::net_op::peer::ADMIN_STATUS, Method::GET, "/v2/admin/status", Vec::new(), None)
+        self.send_signed(peer::ADMIN_STATUS, Method::GET, "/v2/admin/status", vec![], None)
             .await?
             .ensure_ok("GET /v2/admin/status")
             .await?
@@ -370,17 +374,10 @@ impl PeerClient {
             .context("decode AdminStatusResponse")
     }
     pub async fn admin_gc(&self) -> Result<AdminGcResponse> {
-        self.post_signed_json(
-            layr_objects::cost::net_op::peer::ADMIN_GC,
-            "/v2/admin/gc",
-            &serde_json::json!({}),
-            "decode AdminGcResponse",
-        )
-        .await
+        self.post_signed_json(peer::ADMIN_GC, "/v2/admin/gc", &json!({}), "decode AdminGcResponse").await
     }
     pub async fn admin_prune(&self, req: &AdminPruneRequest) -> Result<AdminPruneResponse> {
-        self.post_signed_json(layr_objects::cost::net_op::peer::ADMIN_PRUNE, "/v2/admin/prune", req, "decode AdminPruneResponse")
-            .await
+        self.post_signed_json(peer::ADMIN_PRUNE, "/v2/admin/prune", req, "decode AdminPruneResponse").await
     }
     pub fn admin_status_blocking(&self) -> Result<AdminStatusResponse> {
         self.run_blocking(|me| async move { me.admin_status().await })
@@ -400,8 +397,8 @@ fn admin_internal(err: anyhow::Error) -> AdminError {
     (StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}"))
 }
 
-fn admin_json<T: Serialize>(v: &T) -> std::result::Result<Vec<u8>, AdminError> {
-    serde_json::to_vec(v).map_err(|e| admin_internal(e.into()))
+fn admin_json<T: Serialize>(v: &T) -> StdResult<Vec<u8>, AdminError> {
+    to_vec(v).map_err(|e| admin_internal(e.into()))
 }
 
 async fn run_admin_gc(
@@ -409,7 +406,7 @@ async fn run_admin_gc(
     pool: &ObjectPool,
     gc: &Arc<GcCoordinator>,
     policy_state: &Arc<StorePolicyState>,
-) -> std::result::Result<AdminGcResponse, AdminError> {
+) -> StdResult<AdminGcResponse, AdminError> {
     let rep = policy_state.policy.run_gc_cycle_with_pool(home.to_path_buf(), Some(pool), gc).await.map_err(admin_internal)?;
     pool.reload_packs();
     policy_state.record_gc(&rep);
@@ -426,7 +423,7 @@ pub(crate) async fn handle_admin_endpoint(
     gc: &Arc<GcCoordinator>,
     policy_state: &Arc<StorePolicyState>,
     peer_caps: &[String],
-) -> std::result::Result<Vec<u8>, AdminError> {
+) -> StdResult<Vec<u8>, AdminError> {
     match (method, subpath) {
         (&Method::GET, "status") => {
             let (h, p, ps) = (home.to_path_buf(), pool.clone(), policy_state.clone());
@@ -438,8 +435,8 @@ pub(crate) async fn handle_admin_endpoint(
         }
         (&Method::POST, "gc") => admin_json(&run_admin_gc(home, pool, gc, policy_state).await?),
         (&Method::POST, "prune") => {
-            let req: AdminPruneRequest = serde_json::from_slice(body)
-                .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid AdminPruneRequest JSON: {e}")))?;
+            let req: AdminPruneRequest =
+                from_slice(body).map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid AdminPruneRequest JSON: {e}")))?;
             if req.delete_project && !peer_caps.iter().any(|c| c == "admin") {
                 return Err((StatusCode::FORBIDDEN, "delete_project requires 'admin' capability".into()));
             }

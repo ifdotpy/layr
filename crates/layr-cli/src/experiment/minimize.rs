@@ -3,6 +3,7 @@ use super::{
     Output, Series,
     edits::{Plan, Trial},
 };
+use Outcome::*;
 use anyhow::Result;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -27,9 +28,9 @@ impl Target<'_> {
     fn classify(&self, code: i32, log: &str) -> Outcome {
         let matches = self.count(log);
         match (code, matches) {
-            (0, 0) => Outcome::Pass,
-            (n, m) if n > 0 && n == self.code && m >= 1 => Outcome::Target,
-            _ => Outcome::Other,
+            (0, 0) => Pass,
+            (n, m) if n > 0 && n == self.code && m >= 1 => Target,
+            _ => Other,
         }
     }
 
@@ -117,7 +118,7 @@ impl Search {
                         known
                     } else {
                         let outcome = target.probe(s, input)?;
-                        if outcome == Outcome::Other {
+                        if outcome == Other {
                             self.other += 1
                         }
                         if self.cache.insert(key, outcome).is_some_and(|old| old != outcome) {
@@ -127,19 +128,19 @@ impl Search {
                     }
                 } else {
                     // This subset cannot be materialized. No command ran.
-                    Outcome::Other
+                    Other
                 }
             }};
         }
         // Drop whole blocks first, then split the ones that could not be removed.
-        let mut pending = Vec::new();
+        let mut pending = vec![];
         pending.push(0..best.len());
         while let Some(block) = pending.pop() {
             if block.len() > 1 {
                 let mid = block.start + block.len() / 2;
                 for part in [block.start..mid, mid..block.end] {
                     let smaller: Vec<_> = best.iter().copied().filter(|p| !part.contains(p)).collect();
-                    if probe!(&smaller, false) == Outcome::Target {
+                    if probe!(&smaller, false) == Target {
                         *best = smaller;
                     } else {
                         pending.push(part);
@@ -152,7 +153,7 @@ impl Search {
         while i < best.len() {
             let mut smaller = best.clone();
             smaller.remove(i);
-            if probe!(&smaller, false) == Outcome::Target {
+            if probe!(&smaller, false) == Target {
                 *best = smaller;
                 i = 0;
             } else {
@@ -160,13 +161,13 @@ impl Search {
             }
         }
         // Replay the witness and every single deletion, bypassing the cache.
-        if probe!(best, true) != Outcome::Target {
+        if probe!(best, true) != Target {
             return Ok(Some(Stop::Unstable));
         }
         for i in 0..best.len() {
             let mut smaller = best.clone();
             smaller.remove(i);
-            if probe!(&smaller, true) != Outcome::Pass {
+            if probe!(&smaller, true) != Pass {
                 return Ok(Some(Stop::Unresolved));
             }
         }
@@ -183,15 +184,12 @@ pub(super) fn search(s: &mut Series, all: &[String], base: Output, current: Outp
     let target = Target { marker, code: current.code };
     let base_matches = target.count(&base.log);
     let work_matches = target.count(&current.log);
-    if all.is_empty()
-        || target.classify(base.code, &base.log) != Outcome::Pass
-        || target.classify(current.code, &current.log) != Outcome::Target
-    {
+    if all.is_empty() || target.classify(base.code, &base.log) != Pass || target.classify(current.code, &current.log) != Target {
         return Ok(InvalidEndpoints { base_exit: base.code, base_matches, work_exit: current.code, work_matches });
     }
     drop((base, current));
     let mut search = Search::default();
-    for (paths, expected) in [(&[][..], Outcome::Pass), (all, Outcome::Target)] {
+    for (paths, expected) in [(&[][..], Pass), (all, Target)] {
         let input = s.delta.input(paths)?;
         search.cache.insert(input.tree_id.clone(), expected);
         if target.probe(s, input)? != expected {

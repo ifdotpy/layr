@@ -1,11 +1,10 @@
 //! Ownership and reachability-based build cache GC (no arbitrary size cap required).
 
-use crate::adapters::{ORIGIN_VERSION, dir_disk_usage, raw_toolchain};
+use crate::adapters::{dir_disk_usage, raw_toolchain};
 use crate::cache_common::open_lock_file;
 use crate::store::{
-    CacheEntryRecord, CacheManager, ENTRY_COLUMNS, EVICT_PROTECT_RECENT_SECS, action_cache_totals, cache_entry_from_row,
-    delete_cache_key_tx, is_real_dir, probe_unpacked_lock_noncreating, query_cache_entries, remove_path_any,
-    remove_unpacked_if_unused,
+    CacheEntryRecord, CacheManager, EVICT_PROTECT_RECENT_SECS, action_cache_totals, delete_cache_key_tx, is_real_dir,
+    probe_unpacked_lock_noncreating, query_cache_entries, remove_path_any, remove_unpacked_if_unused,
 };
 use anyhow::Result;
 use layr_core::{MAIN_LAYER, Repo, WORK_SLOTS_DIR, now_unix};
@@ -73,17 +72,10 @@ fn plan_reachable_entries(
                 json_extract(row_json, '$.pending_from_heads_json'), json_extract(row_json, '$.storage_id'), 1
              FROM archived_lines",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, i64>(4)? != 0,
-            ))
-        })?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
         for row in rows {
-            let (name, heads_json, pending_json, storage_id, archived) = row?;
+            let (name, heads_json, pending_json, storage_id, archived): (String, String, Option<String>, Option<String>, bool) =
+                row?;
             if !archived {
                 active_lines += 1;
             }
@@ -127,7 +119,7 @@ fn plan_reachable_entries(
 
     let mut groups: BTreeSet<(String, String, String, String)> = BTreeSet::new();
     let mut kept_keys: HashSet<EntryKey> = HashSet::new();
-    let mut leased_candidates: Vec<(EntryKey, String)> = Vec::new();
+    let mut leased_candidates: Vec<(EntryKey, String)> = vec![];
     for r in &rows {
         groups.insert((r.cache_name.clone(), r.os.clone(), r.arch.clone(), raw_toolchain(&r.toolchain).to_owned()));
         let recent = recent_cutoff.is_some_and(|cut| r.last_used_at >= cut || r.created_at >= cut);
@@ -140,16 +132,9 @@ fn plan_reachable_entries(
 
     // Keep the exact nearest warm ancestor `find_warm_cache` would resolve for every root commit
     // and every `(cache_name, os, arch, toolchain)` group present in `cache_entries`.
-    let mut lookup = conn.prepare(&format!(
-        "SELECT {ENTRY_COLUMNS} FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain IN (?5, ?6)
-         ORDER BY created_at DESC, (toolchain = ?6) DESC LIMIT 1",
-    ))?;
     for (cache_name, os, arch, raw_tc) in &groups {
-        let ver_tc = format!("v{ORIGIN_VERSION}/{raw_tc}");
         for root in &root_commits {
-            if let Some(rec) = Repo::find_ancestor(conn, root, 8192, |oid| {
-                Ok(lookup.query_row(params![oid, cache_name, os, arch, ver_tc, raw_tc], cache_entry_from_row).optional()?)
-            })? {
+            if let Some(rec) = crate::store::find_warm_ancestor_conn(conn, root, cache_name, os, arch, raw_tc)? {
                 kept_keys.insert(entry_key(&rec));
             }
         }
@@ -167,7 +152,7 @@ fn plan_reachable_entries(
         in_use_skipped: leased_only.iter().map(|tree| format!("_unpacked/{tree}")).collect(),
         ..Default::default()
     };
-    let mut evicted = Vec::new();
+    let mut evicted = vec![];
     let mut remaining_tree_ids = HashSet::new();
     for r in rows {
         if kept_keys.contains(&entry_key(&r)) {
@@ -253,7 +238,7 @@ impl CacheManager {
     pub fn sweep_orphan_work_slots(repo: &Repo, dry_run: bool) -> Result<usize> {
         let active: HashSet<String> =
             repo.list_lines_with_archived()?.into_iter().flat_map(|l| [l.storage_key().to_owned(), l.name]).collect();
-        let mut skipped = Vec::new();
+        let mut skipped = vec![];
         Ok(sweep_orphan_work_slots(repo, &active, dry_run, false, &mut skipped)?.0)
     }
 

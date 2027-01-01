@@ -170,7 +170,7 @@ pub(crate) fn git_ancestors(workspace: &Path) -> (Vec<String>, Option<String>) {
 
 pub(crate) fn mount_workspace_context(workspace: Option<&Path>) -> Result<(Option<PathBuf>, Vec<String>, Option<String>)> {
     let canon_ws = workspace.filter(|w| w.is_dir()).map(fs::canonicalize).transpose()?;
-    let (ancestors, head_oid) = canon_ws.as_deref().map(git_ancestors).unwrap_or_default();
+    let (ancestors, head_oid) = canon_ws.as_deref().map_or_default(git_ancestors);
     Ok((canon_ws, ancestors, head_oid))
 }
 
@@ -462,7 +462,12 @@ pub fn cmd_cache_publish(ctx: &CliCtx, args: CachePublishArgs) -> Result<()> {
 }
 
 pub(crate) fn print_cache_group(indent: &str, name: &str, fmt: &str, tc: &str, entries: usize, bytes: u64) {
-    let size = if bytes == 0 { "empty".to_owned() } else { format!("{:.1} MiB", mib(bytes)) };
+    let size = match bytes {
+        0 => "empty".into(),
+        1..1024 => format!("{bytes} B"),
+        1024..102_400 => format!("{:.1} KiB", bytes as f64 / 1024.0),
+        _ => format!("{:.1} MiB", mib(bytes)),
+    };
     println!("{indent}{name} [{fmt} / {tc}]: {entries} entries ({size})");
 }
 

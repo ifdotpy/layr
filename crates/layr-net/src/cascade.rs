@@ -8,12 +8,18 @@ use crate::wire::validate_raw_blob_frame;
 use anyhow::Result;
 use layr_cache::action_cache::{MAX_REMOTE_ERROR_BYTES, truncate_diagnostic};
 use layr_cache::{ActionCacheRemote, RemoteActionErrors, RemoteActionGet};
-use layr_core::{CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo};
+use layr_core::{CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo, now_unix};
+use layr_objects::cost::{self, Cost};
+use layr_objects::fsutil::unpoison;
+use layr_objects::fsutil::write_file_atomic;
 use layr_objects::{GitOid, ObjectId, ObjectPool, ReadThroughFetcher};
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const PEER_OFFLINE_BACKOFF: Duration = Duration::from_secs(10);
@@ -26,13 +32,13 @@ impl InflightSlot {
         Self(Mutex::new(None), Condvar::new())
     }
     fn finish(&self, val: Option<Vec<u8>>) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(val);
+        *unpoison(self.0.lock()) = Some(val);
         self.1.notify_all();
     }
     fn wait(&self) -> Option<Vec<u8>> {
-        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = unpoison(self.0.lock());
         while g.is_none() {
-            g = self.1.wait(g).unwrap_or_else(|e| e.into_inner());
+            g = unpoison(self.1.wait(g));
         }
         g.clone().flatten()
     }
@@ -69,8 +75,8 @@ pub struct ReadThroughCascade {
     misses: AtomicU64,
 }
 
-impl std::fmt::Debug for ReadThroughCascade {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for ReadThroughCascade {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReadThroughCascade")
             .field("remotes", &self.ordered_remote_names())
             .field("objects_dir", &self.objects_dir)
@@ -121,10 +127,10 @@ impl ReadThroughCascade {
 
     pub fn stats(&self) -> CascadeStats {
         CascadeStats {
-            blob_hits: self.blob_hits.load(Ordering::Relaxed),
-            git_hits: self.git_hits.load(Ordering::Relaxed),
-            prefetch_hits: self.prefetch_hits.load(Ordering::Relaxed),
-            misses: self.misses.load(Ordering::Relaxed),
+            blob_hits: self.blob_hits.load(Relaxed),
+            git_hits: self.git_hits.load(Relaxed),
+            prefetch_hits: self.prefetch_hits.load(Relaxed),
+            misses: self.misses.load(Relaxed),
         }
     }
     fn is_remote_backed_off(&self, name: &str) -> bool {
@@ -142,8 +148,8 @@ impl ReadThroughCascade {
             let backend = remote.backend.clone();
             match block_on_net(async move { backend.get(key).await }) {
                 Ok(Some(bytes)) if !key.is_blob() || validate_raw_blob_frame(&bytes).is_ok() => {
-                    layr_objects::cost::inc(layr_objects::cost::Cost::NetObjectsReceived);
-                    hits.fetch_add(1, Ordering::Relaxed);
+                    cost::inc(Cost::NetObjectsReceived);
+                    hits.fetch_add(1, Relaxed);
                     return Ok(Some(bytes));
                 }
                 Err(_) if matches!(remote.backend, ObjectBackend::Peer(_)) => self.mark_remote_backoff(&remote.name),
@@ -151,13 +157,13 @@ impl ReadThroughCascade {
             }
         }
 
-        self.misses.fetch_add(1, Ordering::Relaxed);
+        self.misses.fetch_add(1, Relaxed);
         Ok(None)
     }
 
     fn claim_inflight(&self, ids: &[ObjectId]) -> (Vec<(ObjectId, Arc<InflightSlot>)>, Vec<(ObjectId, Arc<InflightSlot>)>) {
-        let mut g = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut owned, mut wait) = (Vec::new(), Vec::new());
+        let mut g = unpoison(self.inflight.lock());
+        let (mut owned, mut wait) = (vec![], vec![]);
         for &id in ids {
             if let Some(s) = g.get(&id) {
                 wait.push((id, s.clone()));
@@ -176,7 +182,7 @@ impl ReadThroughCascade {
         for (id, slot) in owned {
             slot.finish(res.get(id).cloned());
         }
-        let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = unpoison(self.inflight.lock());
         for (id, _) in owned {
             guard.remove(id);
         }
@@ -190,8 +196,8 @@ impl ReadThroughFetcher for ReadThroughCascade {
             && pool.has_blob(id)
             && let Ok(frame) = pool.get_blob_raw_frame(id)
         {
-            self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
-            self.blob_hits.fetch_add(1, Ordering::Relaxed);
+            self.prefetch_hits.fetch_add(1, Relaxed);
+            self.blob_hits.fetch_add(1, Relaxed);
             return Ok(Some(frame));
         }
         Ok(self.fetch_blobs_batch(&[*id])?.remove(id))
@@ -227,7 +233,7 @@ impl ReadThroughFetcher for ReadThroughCascade {
                 let (backend, req_ids) = (remote.backend.clone(), remaining.clone());
                 match block_on_net(async move { fetch_raw_blob_frames(&backend, req_ids, conc).await }) {
                     Ok(got) => {
-                        self.blob_hits.fetch_add(got.len() as u64, Ordering::Relaxed);
+                        self.blob_hits.fetch_add(got.len() as u64, Relaxed);
                         for (id, frame) in got {
                             out.insert(id, frame);
                         }
@@ -238,14 +244,14 @@ impl ReadThroughFetcher for ReadThroughCascade {
                 }
             }
             if !remaining.is_empty() {
-                self.misses.fetch_add(remaining.len() as u64, Ordering::Relaxed);
+                self.misses.fetch_add(remaining.len() as u64, Relaxed);
             }
             self.release_inflight(&guard.1.take().unwrap(), &out);
         }
         for (id, slot) in wait {
             if let Some(frame) = slot.wait() {
-                self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
-                self.blob_hits.fetch_add(1, Ordering::Relaxed);
+                self.prefetch_hits.fetch_add(1, Relaxed);
+                self.blob_hits.fetch_add(1, Relaxed);
                 out.insert(id, frame);
             }
         }
@@ -358,12 +364,11 @@ impl PeerActionCache {
     }
 
     fn with_backoff_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
-        static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
-        let _mem = LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _mem = unpoison(LOCK.get_or_init(|| Mutex::new(())).lock());
         let _file = path.parent().and_then(|dir| {
-            let _ = std::fs::create_dir_all(dir);
-            let f =
-                std::fs::OpenOptions::new().create(true).read(true).append(true).open(dir.join("action-backoff.lock")).ok()?;
+            let _ = fs::create_dir_all(dir);
+            let f = OpenOptions::new().create(true).read(true).append(true).open(dir.join("action-backoff.lock")).ok()?;
             let _ = f.lock();
             Some(f)
         });
@@ -378,26 +383,21 @@ impl PeerActionCache {
     }
 
     fn read_backoff_state(path: &Path) -> (i64, u32) {
-        std::fs::read_to_string(path).map_or((0, 0), |raw| Self::parse_backoff(&raw))
+        fs::read_to_string(path).map_or((0, 0), |raw| Self::parse_backoff(&raw))
     }
 
     fn is_in_backoff(path: &Path) -> bool {
-        layr_core::now_unix() < Self::read_backoff_state(path).0
+        now_unix() < Self::read_backoff_state(path).0
     }
 
     fn is_write_storage_err(compact: &str) -> bool {
-        compact.contains("readonly_db")
-            || compact.contains("readonly database")
-            || compact.contains("storage_full")
-            || compact.contains("(503 ")
-            || compact.contains("(403 ")
-            || compact.contains("(507 ")
+        ["readonly_db", "readonly database", "storage_full", "(503 ", "(403 ", "(507 "].iter().any(|p| compact.contains(p))
     }
 
     fn record_backoff(path: &Path, base: u64, max: u64) -> (bool, u64) {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         Self::with_backoff_lock(path, || {
-            let now = layr_core::now_unix();
+            let now = now_unix();
             let (prev_until, prev_strikes) = Self::read_backoff_state(path);
             if now < prev_until {
                 return (true, (prev_until - now) as u64);
@@ -405,12 +405,12 @@ impl PeerActionCache {
             let strikes = prev_strikes.saturating_add(1);
             let secs = base.saturating_mul(1u64 << (strikes - 1).min(4)).min(max);
             if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                let _ = fs::create_dir_all(parent);
             }
-            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let seq = SEQ.fetch_add(1, Relaxed);
             let state = format!("{} {strikes} {}-{seq}", now + secs as i64, std::process::id());
-            if layr_objects::fsutil::write_file_atomic(path, state.as_bytes(), "backoff", None, false).is_err() {
-                let _ = std::fs::write(path, &state);
+            if write_file_atomic(path, state.as_bytes(), "backoff", None, false).is_err() {
+                let _ = fs::write(path, &state);
             }
             (false, secs)
         })
@@ -419,7 +419,7 @@ impl PeerActionCache {
     fn mark_backoff(&self, ep: &ActionPeerEndpoint, op: &str, err: &anyhow::Error) -> String {
         let raw = err.to_string();
         let first = raw.lines().next().unwrap_or("unreachable").trim();
-        let compact = first.find("failed (").map(|i| &first[i..]).unwrap_or(first);
+        let compact = first.find("failed (").map_or(first, |i| &first[i..]);
         let (was_active, backoff_secs) = if op == "put" {
             let (base, max) = if Self::is_write_storage_err(compact) {
                 (ACTION_PEER_RO_BACKOFF_SECS, ACTION_PEER_RO_MAX_BACKOFF_SECS)
@@ -466,10 +466,10 @@ impl PeerActionCache {
         for ep in &self.peers {
             let files: &[&Path] = if op == "put" { &[&ep.write_backoff] } else { &[&ep.read_backoff, &ep.read_proj_backoff] };
             let observed: Option<Vec<(&Path, Option<String>)>> = Self::with_backoff_lock(files[0], || {
-                let now = layr_core::now_unix();
+                let now = now_unix();
                 let mut seen = Vec::with_capacity(files.len());
                 for &f in files {
-                    let raw = std::fs::read_to_string(f).ok();
+                    let raw = fs::read_to_string(f).ok();
                     if raw.as_deref().is_some_and(|s| now < Self::parse_backoff(s).0) {
                         return None;
                     }
@@ -486,9 +486,9 @@ impl PeerActionCache {
                         Self::with_backoff_lock(files[0], || {
                             for (f, prev) in &observed {
                                 if let Some(prev_s) = prev
-                                    && std::fs::read_to_string(f).ok().as_deref() == Some(prev_s.as_str())
+                                    && fs::read_to_string(f).ok().as_deref() == Some(prev_s.as_str())
                                 {
-                                    let _ = std::fs::remove_file(f);
+                                    let _ = fs::remove_file(f);
                                 }
                             }
                         });

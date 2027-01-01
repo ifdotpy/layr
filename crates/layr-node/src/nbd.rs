@@ -6,8 +6,6 @@
 //! request handle.
 
 use crate::block_store::BlockBackend;
-#[cfg(target_os = "linux")]
-use anyhow::anyhow;
 use anyhow::{Context, Result, bail};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -132,20 +130,21 @@ mod linux_nbd {
     use std::fs::{self, OpenOptions};
     use std::os::unix::io::AsRawFd;
 
-    const NBD_SET_SOCK: libc::c_ulong = 0xab00;
-    const NBD_SET_BLKSIZE: libc::c_ulong = 0xab01;
-    const NBD_DO_IT: libc::c_ulong = 0xab03;
-    const NBD_CLEAR_SOCK: libc::c_ulong = 0xab04;
-    const NBD_CLEAR_QUE: libc::c_ulong = 0xab05;
-    const NBD_SET_SIZE_BLOCKS: libc::c_ulong = 0xab07;
-    const NBD_DISCONNECT: libc::c_ulong = 0xab08;
-    const NBD_SET_TIMEOUT: libc::c_ulong = 0xab09;
-    const NBD_SET_FLAGS: libc::c_ulong = 0xab0a;
+    use libc::c_ulong;
+    const NBD_SET_SOCK: c_ulong = 0xab00;
+    const NBD_SET_BLKSIZE: c_ulong = 0xab01;
+    const NBD_DO_IT: c_ulong = 0xab03;
+    const NBD_CLEAR_SOCK: c_ulong = 0xab04;
+    const NBD_CLEAR_QUE: c_ulong = 0xab05;
+    const NBD_SET_SIZE_BLOCKS: c_ulong = 0xab07;
+    const NBD_DISCONNECT: c_ulong = 0xab08;
+    const NBD_SET_TIMEOUT: c_ulong = 0xab09;
+    const NBD_SET_FLAGS: c_ulong = 0xab0a;
 
     static ALLOC_LOCK: Mutex<()> = Mutex::new(());
 
-    fn nbd_ioctl(fd: i32, request: libc::c_ulong, arg: u64, name: &str) -> Result<()> {
-        if unsafe { libc::ioctl(fd, request as _, arg as libc::c_ulong) } < 0 {
+    fn nbd_ioctl(fd: i32, request: c_ulong, arg: u64, name: &str) -> Result<()> {
+        if unsafe { libc::ioctl(fd, request as _, arg as c_ulong) } < 0 {
             bail!("{name} failed: {}", std::io::Error::last_os_error());
         }
         Ok(())
@@ -188,7 +187,7 @@ mod linux_nbd {
                 break;
             }
         }
-        let (dev_path, nbd_fd) = chosen.ok_or_else(|| anyhow!("no free /dev/nbd0..63 devices available"))?;
+        let (dev_path, nbd_fd) = chosen.context("no free /dev/nbd0..63 devices available")?;
 
         let (kernel_sock, user_sock) = UnixStream::pair().context("create NBD socketpair")?;
         let raw_nbd = nbd_fd.as_raw_fd();

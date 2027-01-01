@@ -1,6 +1,7 @@
 pub mod lifecycle;
 
 use crate::cc_daemon::spawn_cc_uds_server;
+use crate::cmd_cache_vol::print_cache_group;
 use crate::cmd_collab;
 use crate::cmd_release::{OFFICIAL_SOURCE, SelfUpdateArgs, self_update_install};
 use crate::context::{CliCtx, GIB, gib, mib};
@@ -8,6 +9,7 @@ use crate::host_vfs::{self, HostStateFile, VfsHostState, bind_host_control_serve
 use anyhow::{Context, Error, Result, anyhow, bail};
 use layr_cache::CacheManager;
 use layr_core::db::CURRENT_SCHEMA_VERSION;
+use layr_core::git::{LocalGitSubcmd, local_git_cmd};
 use layr_core::git::{PushMode, push_tracked};
 use layr_core::{
     CacheSyncPolicy, CloneProjectGuard, LineRecord, MAIN_LAYER, ProjectDb, RemotePolicyConfig, Repo, SyncMode, git_ls_remote_oid,
@@ -22,15 +24,17 @@ use layr_net::{
 };
 use layr_objects::{GitOid, ObjectPool};
 use layr_run::build_remote_run_handler;
-use serde_json::{Value, from_str, json, to_value};
+use lifecycle::{Lease, clear_owned_state, exec_in_place, owner_alive, retire_when_idle, state_matches, stop as stop_daemon};
+use rusqlite::params;
+use serde_json::{Value, from_str, json, to_string, to_value};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::env;
-use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
+use std::{env, fs, future, mem};
 use tokio::runtime::Runtime;
 use tokio::select;
 use tokio::sync::{Notify, oneshot};
@@ -107,6 +111,18 @@ impl PeerServeFlags {
     }
 }
 
+#[derive(clap::Args, Debug, Clone)]
+pub struct PairArgs {
+    #[arg(long, default_value = "0.0.0.0:7420")]
+    pub listen: String,
+    #[arg(long = "layer", value_delimiter = ',')]
+    pub layers: Vec<String>,
+    #[arg(long, default_value_t = 600)]
+    pub ttl: u64,
+    #[arg(long)]
+    pub pair_project: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct PeerServeOptions {
     pub listen: String,
@@ -115,21 +131,15 @@ pub struct PeerServeOptions {
 }
 
 impl PeerServeOptions {
-    pub fn for_pairing(
-        listen: String,
-        pair_caps: Option<Vec<String>>,
-        pair_layers: Vec<String>,
-        pair_ttl: u64,
-        pair_project: Option<String>,
-    ) -> Self {
+    pub fn for_pairing(pair: PairArgs, pair_caps: Option<Vec<String>>) -> Self {
         Self {
-            listen,
+            listen: pair.listen,
             pair_caps,
             flags: PeerServeFlags {
                 enable_pair: true,
-                pair_layers,
-                pair_ttl,
-                pair_project,
+                pair_layers: pair.layers,
+                pair_ttl: pair.ttl,
+                pair_project: pair.pair_project,
                 gc_watermark_percent: 85,
                 gc_grace_secs: 600,
                 ..Default::default()
@@ -181,7 +191,7 @@ fn prewarm_object_pool_page_cache(home: &Path, stop: &AtomicBool) {
             }
         }
     }
-    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    files.sort_by_key(|a| Reverse(a.0));
     let (mut warmed_files, mut warmed_bytes, mut capped) = (0usize, 0u64, false);
     let mut buf = vec![0u8; 256 * 1024];
     for (_, len, path) in files {
@@ -230,7 +240,7 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
     let cfg = ctx.global_config()?;
     let flags = opts.flags;
     let policy = flags.to_store_policy();
-    let _owner = (!flags.enable_pair).then(|| lifecycle::Lease::claim(&ctx.home, None)).transpose()?;
+    let _owner = (!flags.enable_pair).then(|| Lease::claim(&ctx.home, None)).transpose()?;
     let pair_state = flags.enable_pair.then(|| {
         let proj = flags.pair_project.or_else(|| ctx.project.clone());
         Arc::new(match opts.pair_caps.clone() {
@@ -308,7 +318,7 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
         stop_flag.store(true, Ordering::Relaxed);
         stop_notify.notify_waiters();
         if let Some(task) = gc_task { let _ = task.await; }
-        if owns_host_files { lifecycle::clear_owned_state(&ctx.home); }
+        if owns_host_files { clear_owned_state(&ctx.home); }
         if let Some((_, cc_shutdown)) = cc_uds { let _ = cc_shutdown.send(()); }
         server.shutdown();
         Ok::<_, Error>(())
@@ -322,7 +332,7 @@ pub fn cmd_peer_admin_status(ctx: &CliCtx, peer_url: String) -> Result<()> {
         for p in &rep.projects {
             println!("  {}: {:.1} MiB ({} cache groups)", p.project, mib(p.total_cache_bytes), p.caches.len());
             for c in &p.caches {
-                crate::cmd_cache_vol::print_cache_group("    ", &c.cache_name, &c.format, &c.toolchain, c.entries, c.bytes);
+                print_cache_group("    ", &c.cache_name, &c.format, &c.toolchain, c.entries, c.bytes);
             }
         }
         if let Some(ref gc) = rep.last_gc {
@@ -415,19 +425,12 @@ pub fn cmd_peer_grant(ctx: &CliCtx, peer_id: String, caps: Vec<String>) -> Resul
     ctx.emit_or(&json!({ "peer_id": peer_id, "caps": caps }), || println!("Granted caps {caps:?} to peer '{peer_id}'"))
 }
 
-pub fn cmd_trust_invite(
-    ctx: &CliCtx,
-    role: String,
-    listen: String,
-    layers: Vec<String>,
-    ttl: u64,
-    pair_project: Option<String>,
-) -> Result<()> {
+pub fn cmd_trust_invite(ctx: &CliCtx, role: String, pair: PairArgs) -> Result<()> {
     let caps = caps_for_role(&role)?;
     if !ctx.json {
-        println!("Creating one-time '{role}' invite (caps={caps:?}, layers={layers:?})");
+        println!("Creating one-time '{role}' invite (caps={caps:?}, layers={:?})", pair.layers);
     }
-    cmd_peer_serve(ctx, PeerServeOptions::for_pairing(listen, Some(caps), layers, ttl, pair_project))
+    cmd_peer_serve(ctx, PeerServeOptions::for_pairing(pair, Some(caps)))
 }
 
 pub fn cmd_trust_revoke(ctx: &CliCtx, peer_id: String, caps: Vec<String>, all: bool, rotate_layers: Vec<String>) -> Result<()> {
@@ -484,7 +487,7 @@ pub fn cmd_trust_revoke(ctx: &CliCtx, peer_id: String, caps: Vec<String>, all: b
                 println!("Revoked caps {caps:?} from peer '{peer_id}' (remaining={rem:?})");
             }
             for (proj, rep) in &rotations {
-                let scope = proj.as_deref().map(|p| format!(" in '{p}'")).unwrap_or_default();
+                let scope = proj.as_deref().map_or_default(|p| format!(" in '{p}'"));
                 println!(
                     "Rotated E2EE key for layer '{}'{scope}: {} -> {} (authorized_peers={}, revoked_peers={:?}, history={})",
                     rep.layer,
@@ -679,12 +682,7 @@ pub fn cmd_push_branch(ctx: &CliCtx, remote: Option<String>, branch: &str, force
     if matches!(branch, "main" | "master") {
         bail!("--branch {branch} refused: publish the default branch with `layr land` and `layr push`");
     }
-    if !layr_core::git::local_git_cmd(None, layr_core::git::LocalGitSubcmd::CheckRefFormat)
-        .args(["--branch", branch])
-        .output()?
-        .status
-        .success()
-    {
+    if !local_git_cmd(None, LocalGitSubcmd::CheckRefFormat).args(["--branch", branch]).output()?.status.success() {
         bail!("'{branch}' is not a valid Git branch name");
     }
     let (repo, line_name) = ctx.open_repo_line()?;
@@ -978,7 +976,7 @@ pub fn cmd_clone(ctx: &CliCtx, source: String, project: String, lazy: bool, remo
         });
     }
     let clone_guard = CloneProjectGuard::reserve(&ctx.home, &project)?;
-    let repo = Repo::init_reserved(&ctx.home, &project, &clone_guard)?;
+    let mut repo = Repo::init_reserved(&ctx.home, &project, &clone_guard)?;
     if let Some(url) = url_opt {
         let mut rcfg = repo.load_project_local_config()?;
         let default_layers = vec![if parsed_transport.is_some_and(|t| t.is_git()) { MAIN_LAYER } else { "*" }.into()];
@@ -996,7 +994,7 @@ pub fn cmd_clone(ctx: &CliCtx, source: String, project: String, lazy: bool, remo
             repo.db.write(|tx| {
                 tx.execute(
                     "UPDATE lines SET layer_heads_json = ?1 WHERE name = ?2",
-                    rusqlite::params![serde_json::to_string(&line.layer_heads)?, MAIN_LAYER],
+                    params![to_string(&line.layer_heads)?, MAIN_LAYER],
                 )?;
                 Ok(())
             })?;
@@ -1006,6 +1004,7 @@ pub fn cmd_clone(ctx: &CliCtx, source: String, project: String, lazy: bool, remo
     }
     pull_git_layers_into(&repo, MAIN_LAYER, &mut rep)?;
     clone_guard.commit();
+    CliCtx::attach_cascade(&mut repo);
     let (caches, cache_warning) = repo
         .get_line(MAIN_LAYER)?
         .filter(|l| l.layer_heads.contains_key(MAIN_LAYER))
@@ -1039,7 +1038,7 @@ pub fn cmd_host_start(
     // Thin optional OS host (`ADR-0002`, `ADR-0005`): runs live LayrFS/FUSE hub + HTTP/2 PeerServer
     // WITHOUT ever holding SQLite write locks or owning CLI transactions!
     let cfg = ctx.global_config()?;
-    let mut lease = lifecycle::Lease::claim(&ctx.home, replace_pid)?;
+    let mut lease = Lease::claim(&ctx.home, replace_pid)?;
     let enable_autoupdate =
         autoupdate || env::var("LAYR_AUTOUPDATE").ok().is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
     let autoupdate_interval_secs = autoupdate_interval_secs.max(60);
@@ -1071,7 +1070,7 @@ pub fn cmd_host_start(
                     Err(e) => bail!("cannot start handoff while mounts are changing: {e}"),
                 }
             }
-            if !lifecycle::state_matches(&ctx.home, old) {
+            if !state_matches(&ctx.home, old) {
                 bail!("daemon changed before handoff");
             }
             save_host_state(&ctx.home, &state_file)?;
@@ -1098,7 +1097,7 @@ pub fn cmd_host_start(
                     select! {
                         _ = sleep(Duration::from_secs(2)) => {}
                         _ = &mut shutdown => {
-                            lifecycle::clear_owned_state(&ctx.home);
+                            clear_owned_state(&ctx.home);
                             let _ = vfs_state.hub.unmount_all();
                             return Ok(None);
                         }
@@ -1179,12 +1178,12 @@ pub fn cmd_host_start(
         }
         let stop = select! {
             _ = &mut shutdown => HostStop::Shutdown,
-            gate = lifecycle::retire_when_idle(&vfs_state, &lease) => HostStop::Retire(gate),
+            gate = retire_when_idle(&vfs_state, &lease) => HostStop::Retire(gate),
             exe = async {
                 if let Some(rx) = &mut autoupdate_rx && let Ok(exe) = rx.await {
                     exe
                 } else {
-                    std::future::pending().await
+                    future::pending().await
                 }
             } => HostStop::Restart(exe),
         };
@@ -1210,7 +1209,7 @@ pub fn cmd_host_start(
     drop(rt);
     drop(lease);
     if let Some(exe) = restart_exe {
-        lifecycle::exec_in_place(&exe)?;
+        exec_in_place(&exe)?;
     }
     Ok(())
 }
@@ -1231,20 +1230,20 @@ pub fn cmd_host_status(ctx: &CliCtx) -> Result<()> {
     let complete = live.is_some() && (st.predecessor.is_none() || draining.is_some());
     let mounted = live.as_ref().or(draining.as_ref()).map_or(&[][..], |h| &h.mounted_lines);
     let recovery = host_vfs::recovery::status(&ctx.home, &st, mounted, complete);
-    let running = live.is_some() || (st.vfs_backend == "peer-only" && lifecycle::owner_alive(&ctx.home, &st));
+    let running = live.is_some() || (st.vfs_backend == "peer-only" && owner_alive(&ctx.home, &st));
     fn ver(v: Option<&str>) -> &str {
         v.unwrap_or("unknown")
     }
     ctx.emit_or(&json!({ "running": running, "state": st, "live": live, "draining": draining, "recovery": recovery }), || {
         if let Some(h) = &live {
-            let sync_suffix = h.sync.as_ref().filter(|s| s.enabled).map(|s| {
+            let sync_suffix = h.sync.as_ref().filter(|s| s.enabled).map_or_default(|s| {
                 let err_part = s.last_error.as_deref().map(|e| format!(", err={e}")).unwrap_or_default();
                 let c = &s.last_cycle;
                 format!(
                     " sync={}(cycles={}, projects={:?}, dirty={}, last cycle: {} pairs, {} unchanged, {} pulled, {} pushed, {} failed{err_part})",
                     s.mode, s.cycles, s.synced_projects, s.dirty_events_seen, c.pairs, c.unchanged, c.pulled, c.pushed, c.failed
                 )
-            }).unwrap_or_default();
+            });
             println!(
                 "layr-host: RUNNING pid={} version={} peer=http://{} control=http://{} vfs={} uring={} mounted={:?}{sync_suffix}",
                 h.pid, ver(h.version.as_deref()), st.listen_addr, st.control_addr, h.vfs_backend, h.uring_available, h.mounted_lines
@@ -1284,7 +1283,7 @@ pub fn cmd_host_stop(ctx: &CliCtx) -> Result<()> {
     let Some(st) = load_host_state(&ctx.home) else {
         return ctx.emit_or(&json!({ "stopped": false, "running": false }), || println!("layr-host: not running"));
     };
-    lifecycle::stop(&ctx.home, &st)?;
+    stop_daemon(&ctx.home, &st)?;
     ctx.emit_or(&json!({ "stopped": true, "pid": st.pid }), || println!("Stopped layr-host (pid {})", st.pid))
 }
 
@@ -1354,7 +1353,7 @@ fn home_disk_space(home: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let target = home.ancestors().find(|p| p.exists())?;
     let c = CString::new(target.as_os_str().as_bytes()).ok()?;
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let mut st: libc::statvfs = unsafe { mem::zeroed() };
     if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
         return None;
     }
@@ -1420,7 +1419,7 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
         }
     }
     let ((blob_count, blob_bytes), (git_count, git_bytes)) = pool_object_stats(&ctx.home);
-    let git_ver = layr_core::git::local_git_cmd(None, layr_core::git::LocalGitSubcmd::Version)
+    let git_ver = local_git_cmd(None, LocalGitSubcmd::Version)
         .output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
@@ -1840,5 +1839,51 @@ mod tests {
         assert!(after.last_remote_error.is_none());
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn clone_warms_ondemand_peer_cache_via_read_through_cascade() {
+        let base =
+            std::env::temp_dir().join(format!("layr-clone-cascade-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
+        let (home_a, home_b) = (base.join("a"), base.join("b"));
+        let repo_a = Repo::init(&home_a, "demo").unwrap();
+        let main_a = PathBuf::from(repo_a.get_line("main").unwrap().unwrap().path);
+        std::fs::write(main_a.join("layr.toml"), "[caches.sdk]\npath = \".sdk\"\nadapter = \"exec\"\n").unwrap();
+        std::fs::write(main_a.join("hello.txt"), "hi\n").unwrap();
+        let head = repo_a.commit("main", layr_core::CommitOptions { message: "seed".into(), ..Default::default() }).unwrap()[0]
+            .oid
+            .clone();
+        std::fs::create_dir_all(main_a.join(".sdk")).unwrap();
+        std::fs::write(main_a.join(".sdk/marker.txt"), "cascade-ok\n").unwrap();
+        let ctx_a = CliCtx { home: home_a.clone(), project: Some("demo".into()), cwd: main_a, ..Default::default() };
+        assert_eq!(crate::cmd_collab::cmd_cache_save(&ctx_a, Some("sdk".into()), None, false, false).unwrap(), 0);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pair_st = layr_net::PeerPairState::generate(300, vec![], Some("demo".into()));
+        let code = pair_st.code().to_string();
+        let server_a = rt.block_on(async {
+            PeerServer::bind(home_a.clone(), "127.0.0.1:0", Some(std::sync::Arc::new(pair_st)), None).await.unwrap()
+        });
+        let url_a = format!("http://{}", server_a.local_addr());
+        let _ = layr_net::pair_with_peer(&home_b, Some("demo"), &url_a, &code, vec![]).unwrap();
+        // Configure peer remote with `caches = on-demand` (metadata synced, cache blobs streamed on demand).
+        let mut cfg_b = GlobalConfig::load_or_init(&home_b).unwrap();
+        let rname = cfg_b.remotes.keys().next().cloned().unwrap();
+        cfg_b.remotes.get_mut(&rname).unwrap().caches = layr_core::CacheSyncPolicy::OnDemand;
+        cfg_b.save(&home_b).unwrap();
+
+        let ctx_b = CliCtx { home: home_b.clone(), cwd: base.clone(), ..Default::default() };
+        cmd_clone(&ctx_b, rname, "demo".into(), false, "origin".into(), 10).unwrap();
+
+        let repo_b = Repo::open(&home_b, "demo").unwrap();
+        let main_b = PathBuf::from(repo_b.get_line("main").unwrap().unwrap().path);
+        assert_eq!(repo_b.get_line("main").unwrap().unwrap().layer_heads.get("main").map(String::as_str), Some(head.as_str()));
+        assert_eq!(
+            std::fs::read_to_string(main_b.join(".sdk/marker.txt")).unwrap(),
+            "cascade-ok\n",
+            "cmd_clone must attach ReadThroughCascade so on-demand peer caches warm on clone"
+        );
+        server_a.shutdown();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

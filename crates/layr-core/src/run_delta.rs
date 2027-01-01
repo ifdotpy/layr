@@ -185,7 +185,7 @@ impl<'r> RunDelta<'r> {
         // Only the union of HEAD..base and the selection can differ from HEAD.
         let mut old = Entries::new();
         let mut new = Entries::new();
-        let mut dirty = Vec::new();
+        let mut dirty = vec![];
         for p in self.base.dirty_paths.iter().chain(selected).collect::<BTreeSet<_>>() {
             let a = self.head.get(p);
             let b = edits.get(p).map_or_else(|| self.before.get(p), Option::as_ref);

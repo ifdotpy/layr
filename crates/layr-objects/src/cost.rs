@@ -4,6 +4,7 @@
 //! by `--cost-out <path>` in `layr-cli` or `cost::enable()` in crate tests.
 //! Write-only in production code: business logic must never branch on counter values.
 
+use crate::fsutil::unpoison;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -126,7 +127,7 @@ pub fn inc(c: Cost) {
 pub fn record_net_op(op: NetOp) {
     if ENABLED.load(Ordering::Relaxed) {
         let map = NET_OPS.get_or_init(|| Mutex::new(BTreeMap::new()));
-        *map.lock().unwrap_or_else(|e| e.into_inner()).entry(op.as_str()).or_insert(0) += 1;
+        *unpoison(map.lock()).entry(op.as_str()).or_insert(0) += 1;
     }
 }
 
@@ -138,17 +139,11 @@ pub fn record_net_subprocess(op: NetOp, bytes_sent: u64, bytes_received: u64) {
 }
 
 pub fn net_ops_snapshot() -> BTreeSet<String> {
-    NET_OPS
-        .get()
-        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).keys().map(|s| (*s).to_owned()).collect())
-        .unwrap_or_default()
+    NET_OPS.get().map_or_default(|m| unpoison(m.lock()).keys().map(|s| (*s).to_owned()).collect())
 }
 
 pub fn net_op_counts_snapshot() -> BTreeMap<String, u64> {
-    NET_OPS
-        .get()
-        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(&k, &v)| (k.to_owned(), v)).collect())
-        .unwrap_or_default()
+    NET_OPS.get().map_or_default(|m| unpoison(m.lock()).iter().map(|(&k, &v)| (k.to_owned(), v)).collect())
 }
 
 /// Deterministic snapshot of all non-zero cost counters.

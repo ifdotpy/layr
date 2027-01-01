@@ -26,16 +26,21 @@ use crate::cache_common::{
     run_passthrough, touch_action_keys, upsert_action_row, write_json_file, write_output_file_atomic,
 };
 use crate::digest_cache::{hash_file_blake3_cached, hash_open_file_blake3};
-use anyhow::{Context, Result, anyhow, bail};
+use CounterKind::*;
+use anyhow::{Context, Result, bail};
 use layr_core::{ProjectDb, now_unix};
+use layr_objects::cost::{self, Cost};
 use layr_objects::fsutil::FileStatKey;
 use layr_objects::{ObjectId, ObjectPool};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::env;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::process;
 use std::process::Command;
+use std::str;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 
@@ -135,7 +140,7 @@ pub struct ActionCacheStats {
 }
 
 pub fn env_flag(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    env::var(name).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 /// Print the passthrough reason when `LAYR_CC_EXPLAIN=1` is set in the compiler's environment.
@@ -216,8 +221,8 @@ pub const CODEGEN_ENV_VARS: &[&str] = &[
 
 impl ActionExecCtx {
     pub fn from_current_process() -> Self {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let env = CODEGEN_ENV_VARS.iter().filter_map(|&var| Some((var.to_string(), std::env::var(var).ok()?))).collect();
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let env = CODEGEN_ENV_VARS.iter().filter_map(|&var| Some((var.to_string(), env::var(var).ok()?))).collect();
         Self {
             cwd,
             env,
@@ -274,7 +279,7 @@ pub enum ActionLookupOutcome {
 }
 
 fn passthrough(db: &ProjectDb, reasons: Vec<String>) -> Result<ActionLookupOutcome> {
-    let _ = bump_counter(db, CounterKind::Passthrough(&reasons));
+    let _ = bump_counter(db, Passthrough(&reasons));
     Ok(ActionLookupOutcome::Passthrough { reason: reasons.join("; ") })
 }
 
@@ -389,7 +394,7 @@ impl ActionCache {
         db: &ProjectDb,
         prepared: &PreparedCompileMiss,
     ) -> Result<Option<(String, ObjectId, Vec<u8>)>> {
-        let _ = bump_counter(db, CounterKind::Miss);
+        let _ = bump_counter(db, Miss);
         if !prepared.response_files.unchanged()
             || !prepared
                 .plugin_inputs
@@ -420,7 +425,7 @@ impl ActionCache {
     /// Record attempted remote RPC failures and their most recent concise reason.
     pub fn record_remote_errors(db: &ProjectDb, errors: &RemoteActionErrors) {
         if errors.count > 0 {
-            let _ = bump_counter(db, CounterKind::RemoteError(errors));
+            let _ = bump_counter(db, RemoteError(errors));
         }
     }
 
@@ -448,7 +453,7 @@ impl ActionCache {
                 let stored = if exit_code == 0 {
                     Self::store_prepared(pool, db, &prepared).ok().flatten()
                 } else {
-                    let _ = bump_counter(db, CounterKind::Miss);
+                    let _ = bump_counter(db, Miss);
                     None
                 };
                 let Some((key, object_id, payload)) = stored else {
@@ -500,11 +505,11 @@ impl ActionCache {
 }
 
 pub(super) fn env_action_cache_max_bytes() -> Option<u64> {
-    std::env::var(ACTION_CACHE_MAX_BYTES_ENV).ok().and_then(|raw| raw.trim().parse::<u64>().ok())
+    env::var(ACTION_CACHE_MAX_BYTES_ENV).ok().and_then(|raw| raw.trim().parse::<u64>().ok())
 }
 
 fn load_action_cache_cfg(db: &ProjectDb, cwd: &Path) -> layr_core::config::ActionCacheDecl {
-    db.path().parent().map(|p| layr_core::RepoConfig::load_action_cache(p, cwd)).unwrap_or_default()
+    db.path().parent().map_or_default(|p| layr_core::RepoConfig::load_action_cache(p, cwd))
 }
 
 pub(super) fn effective_action_cache_budget(db: &ProjectDb, cwd: &Path, override_bytes: Option<u64>) -> Option<u64> {
@@ -525,7 +530,7 @@ pub(super) fn action_row_bytes(db: &ProjectDb, key: &str) -> u64 {
 
 pub(super) fn prune_action_budget(db: &ProjectDb, cap: Option<u64>, items: &[(&str, u64)]) {
     let Some(cap) = cap else { return };
-    let (mut keep, mut used) = (Vec::new(), 0u64);
+    let (mut keep, mut used) = (vec![], 0u64);
     for &(key, bytes) in items {
         if bytes > 0 && used.saturating_add(bytes) <= cap {
             used = used.saturating_add(bytes);
@@ -720,7 +725,7 @@ fn plugin_path_candidates(val: &str) -> impl Iterator<Item = (usize, &str)> {
 }
 
 fn observe_plugin_value(db: &ProjectDb, cwd: &Path, next: &str, val: &str) -> Result<Vec<(usize, String)>, String> {
-    let mut files = Vec::new();
+    let mut files = vec![];
     for (offset, cand) in plugin_path_candidates(val) {
         let abs = resolve_under(cwd, Path::new(cand));
         match fs::metadata(&abs) {
@@ -760,7 +765,7 @@ fn parse_xclang_plugin(
     if plugin.is_empty() || !plugins.iter().any(|p| p == plugin) {
         return Err((unsupported(&if is_add { format!("-Xclang -add-plugin {val}") } else { xflag }), consumed));
     }
-    let obs = if is_add { Vec::new() } else { observe_plugin_value(db, cwd, next, val).map_err(|e| (e, consumed))? };
+    let obs = if is_add { vec![] } else { observe_plugin_value(db, cwd, next, val).map_err(|e| (e, consumed))? };
     plugin_args.push((next.into(), val.to_string(), obs));
     Ok(consumed)
 }
@@ -797,7 +802,7 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
 
     let (args, response_files) = ResponseFiles::expand(args, cwd).ok_or_else(|| vec!["unsupported response file".into()])?;
     let is_clang = is_clang_driver(compiler);
-    let mut obstacles: Vec<String> = Vec::new();
+    let mut obstacles: Vec<String> = vec![];
     let mut push_obstacle = |reason: String| {
         if !obstacles.contains(&reason) {
             obstacles.push(reason);
@@ -812,13 +817,13 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
     let mut output_spelling: Option<String> = None;
     let mut dep_file: Option<PathBuf> = None;
     let mut has_md = false;
-    let mut dep_flags: Vec<String> = Vec::new();
-    let mut dep_target_flags: Vec<String> = Vec::new();
+    let mut dep_flags: Vec<String> = vec![];
+    let mut dep_target_flags: Vec<String> = vec![];
     let mut input_file = None;
-    let mut canonical_args: Vec<String> = Vec::new();
-    let mut preprocess_args: Vec<String> = Vec::new();
-    let mut content_paths: Vec<String> = Vec::new();
-    let mut plugin_args: Vec<(String, String, Vec<(usize, String)>)> = Vec::new();
+    let mut canonical_args: Vec<String> = vec![];
+    let mut preprocess_args: Vec<String> = vec![];
+    let mut content_paths: Vec<String> = vec![];
+    let mut plugin_args: Vec<(String, String, Vec<(usize, String)>)> = vec![];
     let mut ac_cfg = None;
 
     let mut i = 0usize;
@@ -1004,7 +1009,7 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
     }
     let input_file = input_file.ok_or_else(|| vec!["no input file".into()])?;
     if !is_c_cpp_source(&input_file) {
-        let ext = input_file.extension().map(|e| e.to_string_lossy()).unwrap_or_default();
+        let ext = input_file.extension().map_or_default(|e| e.to_string_lossy());
         return Err(vec![format!("input is not a C/C++ source (.{ext})")]);
     }
     if !resolve_under(cwd, &input_file).is_file() {
@@ -1046,14 +1051,14 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
 }
 
 fn contains_time_macro(bytes: &[u8]) -> bool {
-    let Ok(s) = std::str::from_utf8(bytes) else {
+    let Ok(s) = str::from_utf8(bytes) else {
         return false;
     };
     s.contains("__DATE__") || s.contains("__TIME__") || s.contains("__TIMESTAMP__")
 }
 
 fn has_include_probe(bytes: &[u8], frameworks: bool) -> bool {
-    std::str::from_utf8(bytes).map_or(true, |s| s.contains("__has_include") || (frameworks && clang::hidden_probe(s)))
+    str::from_utf8(bytes).map_or(true, |s| s.contains("__has_include") || (frameworks && clang::hidden_probe(s)))
 }
 
 fn run_preprocessor(compiler: &str, parsed: &ParsedCompile, ctx: &ActionExecCtx, trace: bool) -> Option<PreprocessResult> {
@@ -1078,7 +1083,7 @@ fn preprocess(
     ctx: &ActionExecCtx,
     mode: &str,
     trace: bool,
-) -> Option<(std::process::Output, String)> {
+) -> Option<(process::Output, String)> {
     let mut cmd = layr_objects::fsutil::user_exec_cmd(compiler);
     cmd.current_dir(&ctx.cwd).arg("-E");
     ActionExecCtx::apply_env(&mut cmd, &ctx.env);
@@ -1091,7 +1096,7 @@ fn preprocess(
     let parent = dest.parent()?;
     fs::create_dir_all(parent).ok()?;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = parent.join(format!(".layr-cc-dep.{}.{seq}.tmp", std::process::id()));
+    let path = parent.join(format!(".layr-cc-dep.{}.{seq}.tmp", process::id()));
     fs::File::create_new(&path).ok()?;
     let tmp = TempFileGuard(path);
     cmd.arg(mode).arg("-MF").arg(&tmp.0);
@@ -1232,7 +1237,7 @@ fn extract_include_search_dirs(input_file: &Path, canonical_args: &[String], cwd
             }
             continue;
         };
-        let dir = if rest.is_empty() { args.next().map(String::as_str).unwrap_or("") } else { rest };
+        let dir = if rest.is_empty() { args.next().map_or("", String::as_str) } else { rest };
         if !dir.is_empty() && dir != "-" {
             // Preserve symlink spellings so a search directory can be retargeted.
             let path = resolve_under(cwd, Path::new(dir));
@@ -1246,7 +1251,7 @@ fn extract_include_search_dirs(input_file: &Path, canonical_args: &[String], cwd
 
 /// Parse a Makefile `.d` depfile into the ordered list of dependency paths (skipping the target).
 fn parse_makefile_deps(text: &str) -> Vec<String> {
-    let mut deps = Vec::new();
+    let mut deps = vec![];
     for_each_makefile_prereq(text, true, true, |tok| {
         deps.push(tok.to_owned());
         false
@@ -1262,12 +1267,12 @@ fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedC
         if !search.unchanged() {
             return Ok(0);
         }
-        Vec::new()
+        vec![]
     } else {
         extract_include_search_dirs(&prepared.input_file, &prepared.canonical_args, cwd)
     };
 
-    let mut headers = Vec::new();
+    let mut headers = vec![];
     let mut shadow_set = BTreeSet::new();
 
     for dep in dep_paths {
@@ -1389,7 +1394,7 @@ fn lookup_or_fetch_artifact(
             Some(dk) => touch_action_keys(db, &[key, dk]),
             None => touch_action_keys(db, &[key]),
         }
-        let _ = bump_counter(db, CounterKind::Hit { direct, remote: None });
+        let _ = bump_counter(db, Hit { direct, remote: None });
         return Ok(Some(oid));
     }
     let Some(rem) = remote else { return Ok(None) };
@@ -1433,7 +1438,7 @@ fn lookup_or_fetch_artifact(
     } else {
         prune_action_budget(db, cap, &[]);
     }
-    let _ = bump_counter(db, CounterKind::Hit { direct, remote: Some(&res.errors) });
+    let _ = bump_counter(db, Hit { direct, remote: Some(&res.errors) });
     Ok(Some(oid))
 }
 
@@ -1588,7 +1593,7 @@ fn decode_artifact(raw: &[u8]) -> Result<&[u8]> {
         bail!("invalid action cache artifact frame");
     }
     let obj_len = u64::from_le_bytes(raw[4..12].try_into()?) as usize;
-    let expected = 12usize.checked_add(obj_len).ok_or_else(|| anyhow!("overflow in action cache artifact length"))?;
+    let expected = 12usize.checked_add(obj_len).context("overflow in action cache artifact length")?;
     if raw.len() != expected {
         bail!("corrupted action cache artifact size");
     }
@@ -1618,13 +1623,13 @@ fn apply_remote_errors(c: &mut PersistedCounters, errors: &RemoteActionErrors) {
 
 fn bump_counter(db: &ProjectDb, kind: CounterKind<'_>) -> Result<()> {
     match kind {
-        CounterKind::Hit { .. } => layr_objects::cost::inc(layr_objects::cost::Cost::ActionHits),
-        CounterKind::Miss => layr_objects::cost::inc(layr_objects::cost::Cost::ActionMisses),
-        CounterKind::Passthrough(_) => layr_objects::cost::inc(layr_objects::cost::Cost::ActionPassthroughs),
-        CounterKind::RemoteError(..) => {}
+        Hit { .. } => cost::inc(Cost::ActionHits),
+        Miss => cost::inc(Cost::ActionMisses),
+        Passthrough(_) => cost::inc(Cost::ActionPassthroughs),
+        RemoteError(..) => {}
     }
     update_counters(db, |c| match kind {
-        CounterKind::Hit { direct, remote } => {
+        Hit { direct, remote } => {
             c.hits += 1;
             c.direct_hits += u64::from(direct);
             if let Some(errors) = remote {
@@ -1632,9 +1637,9 @@ fn bump_counter(db: &ProjectDb, kind: CounterKind<'_>) -> Result<()> {
                 apply_remote_errors(c, errors);
             }
         }
-        CounterKind::RemoteError(errors) => apply_remote_errors(c, errors),
-        CounterKind::Miss => c.misses += 1,
-        CounterKind::Passthrough(reasons) => {
+        RemoteError(errors) => apply_remote_errors(c, errors),
+        Miss => c.misses += 1,
+        Passthrough(reasons) => {
             c.passthroughs += 1;
             for reason in reasons {
                 let key = if c.passthrough_reasons.contains_key(reason.as_str())

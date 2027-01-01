@@ -8,6 +8,8 @@ use super::{
     parse_makefile_deps, prune_action_budget, run_preprocessor, store_direct_manifest,
 };
 use crate::cache_common::{lookup_action_oid, resolve_under, upsert_action_row};
+use EntryOutcome::*;
+use WorkItem::*;
 use anyhow::{Context, Result, bail};
 use layr_core::ProjectDb;
 use layr_objects::ObjectPool;
@@ -162,7 +164,7 @@ fn norm_rel(mut s: &str) -> String {
 
 /// Split a POSIX shell command string from `compile_commands.json` into argv tokens.
 pub fn split_shell_command(cmd: &str) -> Option<Vec<String>> {
-    let (mut out, mut cur, mut in_token, mut chars) = (Vec::new(), String::new(), false, cmd.chars().peekable());
+    let (mut out, mut cur, mut in_token, mut chars) = (vec![], String::new(), false, cmd.chars().peekable());
     while let Some(ch) = chars.next() {
         match ch {
             ' ' | '\t' | '\n' | '\r' if in_token => {
@@ -318,9 +320,9 @@ fn classify_entry(entry: &CompDbEntry, canon_dirs: &HashMap<&str, PathBuf>) -> O
             return None;
         }
         Some(if missing_out {
-            WorkItem::MissingOutput
+            MissingOutput
         } else {
-            WorkItem::Compile { dir: dir.clone(), out: entry.output.clone(), argv: argv.to_vec() }
+            Compile { dir: dir.clone(), out: entry.output.clone(), argv: argv.to_vec() }
         })
     };
     if let Some(args) = &entry.arguments
@@ -334,7 +336,7 @@ fn classify_entry(entry: &CompDbEntry, canon_dirs: &HashMap<&str, PathBuf>) -> O
     }
     // Skip full shell-word splitting for unbuilt Ninja edges whose `.o` is absent on disk.
     if missing_out && !cmd.starts_with(['"', '\'']) && cmd.split_ascii_whitespace().any(|t| t == "-c") {
-        return Some(WorkItem::MissingOutput);
+        return Some(MissingOutput);
     }
     compile_item(&split_shell_command(cmd)?)
 }
@@ -356,7 +358,7 @@ pub fn seed_compdb(pool: &ObjectPool, db: &ProjectDb, entries: &[CompDbEntry], o
             let (mut built, mut keep) = (0usize, 0usize);
             for item in &work {
                 keep += 1;
-                if matches!(item, WorkItem::Compile { .. }) {
+                if matches!(item, Compile { .. }) {
                     built += 1;
                     if built >= lim {
                         break;
@@ -367,15 +369,15 @@ pub fn seed_compdb(pool: &ObjectPool, db: &ProjectDb, entries: &[CompDbEntry], o
         }
         let mut ninja_deps: HashMap<PathBuf, NinjaDepsMap> = HashMap::new();
         for item in &work {
-            if let WorkItem::Compile { dir, .. } = item {
+            if let Compile { dir, .. } = item {
                 ninja_deps.entry(dir.clone()).or_insert_with(|| NinjaDepsMap::load(dir));
             }
         }
         let version_memo: Mutex<HashMap<(String, PathBuf), Option<String>>> = Mutex::new(HashMap::new());
         work.par_iter()
             .map(|item| match item {
-                WorkItem::MissingOutput => EntryOutcome::SkippedStale,
-                WorkItem::Compile { dir, out, argv } => {
+                MissingOutput => SkippedStale,
+                Compile { dir, out, argv } => {
                     seed_one(pool, db, dir, out.as_deref(), argv, &opts.env, &ninja_deps, &version_memo)
                 }
             })
@@ -392,10 +394,10 @@ pub fn seed_compdb(pool: &ObjectPool, db: &ProjectDb, entries: &[CompDbEntry], o
     let mut report = SeedReport { total: outcomes.len(), ..SeedReport::default() };
     for outcome in outcomes {
         match outcome {
-            EntryOutcome::Seeded => report.seeded += 1,
-            EntryOutcome::AlreadyCached => report.already_cached += 1,
-            EntryOutcome::SkippedStale => report.skipped_stale += 1,
-            EntryOutcome::SkippedPassthrough(reason) => {
+            Seeded => report.seeded += 1,
+            AlreadyCached => report.already_cached += 1,
+            SkippedStale => report.skipped_stale += 1,
+            SkippedPassthrough(reason) => {
                 report.skipped_passthrough += 1;
                 *report.passthrough_reasons.entry(reason).or_default() += 1;
             }
@@ -495,16 +497,16 @@ fn seed_one(
     if let Some(out) = entry_output.or_else(|| extract_output_arg(compiler_args))
         && !resolve_under(cwd, Path::new(out)).is_file()
     {
-        return EntryOutcome::SkippedStale;
+        return SkippedStale;
     }
     let parsed = match parse_cacheable_compile(db, compiler, compiler_args, cwd) {
         Ok(p) => p,
-        Err(reasons) => return EntryOutcome::SkippedPassthrough(reasons.join("; ")),
+        Err(reasons) => return SkippedPassthrough(reasons.join("; ")),
     };
-    let Some(obj_mtime) = check_object_fresh(cwd, &parsed, ninja_deps) else { return EntryOutcome::SkippedStale };
-    let Ok(raw_source) = fs::read(resolve_under(cwd, &parsed.input_file)) else { return EntryOutcome::SkippedStale };
+    let Some(obj_mtime) = check_object_fresh(cwd, &parsed, ninja_deps) else { return SkippedStale };
+    let Ok(raw_source) = fs::read(resolve_under(cwd, &parsed.input_file)) else { return SkippedStale };
     if contains_time_macro(&raw_source) {
-        return EntryOutcome::SkippedPassthrough("source uses __DATE__, __TIME__ or __TIMESTAMP__".into());
+        return SkippedPassthrough("source uses __DATE__, __TIME__ or __TIMESTAMP__".into());
     }
     let ctx = ActionExecCtx {
         cwd: cwd.to_path_buf(),
@@ -513,7 +515,7 @@ fn seed_one(
         action_cache_max_bytes: env_action_cache_max_bytes(),
     };
     let Some(ver) = memoized_compiler_version(db, compiler, cwd, env, version_memo) else {
-        return EntryOutcome::SkippedPassthrough("compiler --version failed".into());
+        return SkippedPassthrough("compiler --version failed".into());
     };
     let version = format!("{compiler}\0{ver}");
     let frameworks = clang::frameworks(&parsed.canonical_args);
@@ -521,45 +523,45 @@ fn seed_one(
     let source_hash = blake3::hash(&raw_source);
     let direct_key = compute_direct_key(&version, &parsed, &source_hash, &ctx);
     if direct && direct_manifest_valid_and_cached(pool, db, &parsed.canonical_args, &direct_key) {
-        return EntryOutcome::AlreadyCached;
+        return AlreadyCached;
     }
 
     let eligible = direct && !has_include_probe(&raw_source, frameworks);
     let Some(pp) = run_preprocessor(compiler, &parsed, &ctx, frameworks) else {
-        return EntryOutcome::SkippedPassthrough("preprocessor failed".into());
+        return SkippedPassthrough("preprocessor failed".into());
     };
     if !all_deps_not_newer(cwd, &pp.dependencies, obj_mtime) {
-        return EntryOutcome::SkippedStale;
+        return SkippedStale;
     }
     let Some(action_key) = compute_action_key(&version, &parsed, &pp, &source_hash, &ctx) else {
-        return EntryOutcome::SkippedPassthrough("dependency list unreadable".into());
+        return SkippedPassthrough("dependency list unreadable".into());
     };
     let prepared = PreparedCompileMiss::new(parsed, pp, &ctx, action_key, direct_key, eligible);
     let cc_already = artifact_cached(pool, db, &prepared.action_key);
     let dm_needed = prepared.dep_paths.is_some()
         && !direct_manifest_valid_and_cached(pool, db, &prepared.canonical_args, &prepared.direct_key);
     if cc_already && !dm_needed {
-        return EntryOutcome::AlreadyCached;
+        return AlreadyCached;
     }
 
     let cap = effective_action_cache_budget(db, cwd, ctx.action_cache_max_bytes);
     let obj_len = if !cc_already {
         let abs_output = resolve_under(cwd, &prepared.output_file);
-        let Ok(obj_bytes) = fs::read(&abs_output) else { return EntryOutcome::SkippedStale };
+        let Ok(obj_bytes) = fs::read(&abs_output) else { return SkippedStale };
         if fs::metadata(&abs_output).and_then(|m| m.modified()).ok() != Some(obj_mtime) {
-            return EntryOutcome::SkippedStale;
+            return SkippedStale;
         }
         let payload = encode_artifact(&obj_bytes);
         let len = payload.len() as u64;
         if cap.is_some_and(|c| len > c) {
             prune_action_budget(db, cap, &[]);
-            return EntryOutcome::SkippedPassthrough("artifact exceeds action cache budget".into());
+            return SkippedPassthrough("artifact exceeds action cache budget".into());
         }
         let Ok(oid) = pool.put_blob(&payload) else {
-            return EntryOutcome::SkippedPassthrough("failed to store object blob".into());
+            return SkippedPassthrough("failed to store object blob".into());
         };
         if upsert_action_row(db, &prepared.action_key, &oid, len as i64).is_err() {
-            return EntryOutcome::SkippedPassthrough("failed to record action cache row".into());
+            return SkippedPassthrough("failed to record action cache row".into());
         }
         len
     } else {
@@ -567,7 +569,7 @@ fn seed_one(
     };
     let dm_len = if dm_needed { store_direct_manifest(pool, db, &prepared, cap).unwrap_or(0) } else { 0 };
     prune_action_budget(db, cap, &[(&prepared.action_key, obj_len), (&prepared.direct_key, dm_len)]);
-    EntryOutcome::Seeded
+    Seeded
 }
 
 #[cfg(all(test, unix))]
@@ -582,7 +584,7 @@ mod tests {
     }
 
     fn build_ninja_deps_v4(paths: &[&str], out_id: u32, mtime_ns: u64, dep_ids: &[u32]) -> Vec<u8> {
-        let mut buf = Vec::new();
+        let mut buf = vec![];
         buf.extend_from_slice(b"# ninjadeps\n");
         buf.extend_from_slice(&4u32.to_le_bytes());
         for (idx, p) in paths.iter().enumerate() {

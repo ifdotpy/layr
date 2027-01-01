@@ -161,7 +161,7 @@ fn clone_from_ready(final_dir: &Path, id: &str, dst: &Path, into_existing: bool)
         let _ = fs::remove_file(dst.join(READY_MARKER));
         return Ok(());
     }
-    let mut entries = Vec::new();
+    let mut entries = vec![];
     for entry in fs::read_dir(final_dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -176,7 +176,7 @@ fn clone_from_ready(final_dir: &Path, id: &str, dst: &Path, into_existing: bool)
         entries.push((entry.path(), target));
     }
 
-    let mut created: Vec<(PathBuf, bool)> = Vec::new();
+    let mut created: Vec<(PathBuf, bool)> = vec![];
     let res = (|| -> Result<()> {
         for (src, target) in entries {
             let meta = fs::symlink_metadata(&src)?;
@@ -230,7 +230,7 @@ fn template_is_intact(dir: &Path) -> bool {
 }
 
 fn compute_tree_manifest(root: &Path) -> Result<String> {
-    let mut paths: Vec<(String, PathBuf)> = Vec::new();
+    let mut paths: Vec<(String, PathBuf)> = vec![];
     collect_paths(root, root, &mut paths)?;
     paths.sort_by(|a, b| a.0.cmp(&b.0));
 

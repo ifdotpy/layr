@@ -1,11 +1,13 @@
 //! Compare machine-readable rustc diagnostics as a multiset. The full log
 //! stays available by ID. Missing diagnostics may simply be masked by a parse error.
 use crate::{Output, syntax};
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use layr_core::run_delta::RunDelta;
 use serde::{Deserialize, Serialize};
+use serde_json::from_str;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::{iter, str, thread};
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 struct Site {
@@ -123,7 +125,7 @@ impl Diagnostic {
                 path: s.file_name,
                 line: s.line_start,
                 column: s.column_start,
-                code: self.code.map(|c| c.code).unwrap_or_default(),
+                code: self.code.map_or_default(|c| c.code),
             },
             end: s.column_end,
             source: s.text.into_iter().next()?.text,
@@ -141,11 +143,11 @@ fn parse(delta: &RunDelta, sample: &Output, current: bool) -> (Vec<(Error, Optio
     for line in sample.log.lines().map(str::trim).filter(|s| !s.is_empty()) {
         // Cargo interleaves progress lines with JSON. A malformed record
         // must never disappear just because Cargo reports completion.
-        if !line.starts_with('{') && serde_json::from_str::<serde::de::IgnoredAny>(line).is_err() {
+        if !line.starts_with('{') && from_str::<serde::de::IgnoredAny>(line).is_err() {
             other_output += 1;
             continue;
         }
-        let Ok(event) = serde_json::from_str::<Event>(line) else {
+        let Ok(event) = from_str::<Event>(line) else {
             unknown += 1;
             continue;
         };
@@ -159,7 +161,7 @@ fn parse(delta: &RunDelta, sample: &Output, current: bool) -> (Vec<(Error, Optio
             (Some("compiler-artifact" | "build-script-executed"), None) => continue,
             _ => None,
         };
-        let Some(item) = payload.and_then(|s| serde_json::from_str::<Diagnostic>(s).ok()) else {
+        let Some(item) = payload.and_then(|s| from_str::<Diagnostic>(s).ok()) else {
             unknown += 1;
             continue;
         };
@@ -208,23 +210,24 @@ impl Origins {
 }
 
 fn origins(delta: &RunDelta, path: &str) -> Result<Origins> {
-    let Some(before) = delta.content(false, path)? else { return Ok(Origins::Identity(0)) };
-    let Ok(before) = std::str::from_utf8(&before) else { return Ok(Origins::Identity(0)) };
+    use Origins::*;
+    let Some(before) = delta.content(false, path)? else { return Ok(Identity(0)) };
+    let Ok(before) = str::from_utf8(&before) else { return Ok(Identity(0)) };
     if delta.same_content(path) {
-        return Ok(Origins::Identity(before.lines().count()));
+        return Ok(Identity(before.lines().count()));
     }
-    let Some(after) = delta.content(true, path)? else { return Ok(Origins::Identity(0)) };
-    let Ok(after) = std::str::from_utf8(&after) else { return Ok(Origins::Identity(0)) };
+    let Some(after) = delta.content(true, path)? else { return Ok(Identity(0)) };
+    let Ok(after) = str::from_utf8(&after) else { return Ok(Identity(0)) };
     // proc_macro2 keeps source maps in thread-local storage. Bound their
     // lifetime even when a long-lived MCP server compares many large files.
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
+    thread::scope(|scope| {
+        thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn_scoped(scope, || syntax::origins(before, after))?
             .join()
-            .map_err(|_| anyhow::anyhow!("source comparison failed"))
+            .map_err(|_| anyhow!("source comparison failed"))
     })
-    .map(Origins::Changed)
+    .map(Changed)
 }
 
 pub fn compare(delta: &RunDelta, base: &Output, current: &Output) -> Result<Diagnostics> {
@@ -267,7 +270,7 @@ pub fn compare(delta: &RunDelta, base: &Output, current: &Output) -> Result<Diag
             });
         }
     }
-    let not_seen = remaining.into_iter().flat_map(|(e, n)| std::iter::repeat_n(e.site, n)).take(12).collect();
+    let not_seen = remaining.into_iter().flat_map(|(e, n)| iter::repeat_n(e.site, n)).take(12).collect();
     Ok(Diagnostics {
         new_count: after - existing_count,
         existing_count,
@@ -312,7 +315,7 @@ fn unique(delta: &RunDelta, current: bool, error: &Error, mut candidates: impl I
     let mut found = None;
     for key in [first, second].into_iter().chain(candidates) {
         let Some(bytes) = delta.content(current, &key).ok()? else { continue };
-        let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+        let Ok(text) = str::from_utf8(&bytes) else { continue };
         if text.lines().nth(error.site.line - 1) == Some(error.source.as_str()) && found.replace(key).is_some() {
             return None;
         }

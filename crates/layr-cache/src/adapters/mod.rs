@@ -63,7 +63,7 @@ pub(crate) fn unknown_toolchain(name: &str) -> String {
 /// Clamp a cache's recorded baseline timestamp at least `MTIME_SAFETY_MARGIN_SECS` in the past
 /// so newly edited files are strictly newer than cached build timestamps.
 pub fn clamp_baseline_mtime(recorded_baseline: i64) -> i64 {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let safe_cap = now.saturating_sub(MTIME_SAFETY_MARGIN_SECS).max(1);
     if recorded_baseline > 0 { recorded_baseline.min(safe_cap) } else { safe_cap }
 }
@@ -84,8 +84,8 @@ pub(crate) fn output_secs(path: &Path) -> Result<i64> {
 /// Cached output ahead of the clock or changed input whose mtime cannot be verified.
 #[derive(Debug)]
 pub(crate) struct MtimeUnavailable(pub(crate) String);
-impl std::fmt::Display for MtimeUnavailable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for MtimeUnavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
@@ -112,6 +112,8 @@ pub(crate) fn checkout_revisions(root: &Path, paths: &[&str]) -> Option<String> 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::env;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -129,7 +131,7 @@ impl PlatformKey {
     pub fn current(toolchain: impl Into<String>) -> Self {
         let raw = toolchain.into();
         let key = adapter_for_name(&raw).identity(&raw, Path::new(".")).unwrap_or(raw);
-        Self::exact(std::env::consts::OS, std::env::consts::ARCH, key)
+        Self::exact(env::consts::OS, env::consts::ARCH, key)
     }
 
     pub fn for_adapter(adapter: &str) -> Self {
@@ -140,7 +142,7 @@ impl PlatformKey {
         let key = adapter_for_name(adapter)
             .identity(adapter, root)
             .unwrap_or_else(|| if adapter.is_empty() { "none".into() } else { adapter.to_ascii_lowercase() });
-        Self::exact(std::env::consts::OS, std::env::consts::ARCH, key)
+        Self::exact(env::consts::OS, env::consts::ARCH, key)
     }
 
     pub fn exact(os: impl Into<String>, arch: impl Into<String>, toolchain: impl Into<String>) -> Self {
@@ -170,7 +172,7 @@ pub fn raw_toolchain(tc: &str) -> &str {
 }
 
 pub fn legacy_rows_enabled() -> bool {
-    !matches!(std::env::var("LAYR_CACHE_LEGACY_ROWS").ok().as_deref(), Some("0" | "false"))
+    !matches!(env::var("LAYR_CACHE_LEGACY_ROWS").ok().as_deref(), Some("0" | "false"))
 }
 
 /// Compatibility default for Git workspaces without a cache declaration.
@@ -187,7 +189,7 @@ fn version(mut command: Command) -> Option<String> {
 }
 
 pub(crate) fn executable_path(bin: &str, search: &str, root: &Path) -> Option<PathBuf> {
-    std::env::split_paths(search).map(|p| root.join(p).join(bin)).find(|p| {
+    env::split_paths(search).map(|p| root.join(p).join(bin)).find(|p| {
         let Ok(meta) = p.metadata() else { return false };
         #[cfg(unix)]
         if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 == 0 {
@@ -202,7 +204,7 @@ fn executable_digest(bin: &str, search: &str, root: &Path) -> Option<String> {
 }
 
 fn workspace_binary(bin: &str, root: &Path) -> Option<String> {
-    let path = executable_path(bin, &std::env::var("PATH").ok()?, root)?;
+    let path = executable_path(bin, &env::var("PATH").ok()?, root)?;
     workspace_binary_at(bin, root, &path)
 }
 
@@ -224,9 +226,9 @@ pub fn check_tools(
     mut command: impl FnMut(&str) -> Option<Command>,
 ) -> Option<Vec<String>> {
     if tools.is_empty() {
-        return Some(Vec::new());
+        return Some(vec![]);
     }
-    let path = env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok())?;
+    let path = env.get("PATH").cloned().or_else(|| env::var("PATH").ok())?;
     tools
         .iter()
         .map(|name| {
@@ -373,7 +375,7 @@ pub trait CacheAdapter: Send + Sync {
         if !unbumpable.is_empty() && self.uses_mtime() {
             bail!(MtimeUnavailable(format!("cannot mark changed input '{}' newer than cached outputs", unbumpable[0])));
         }
-        Ok(Vec::new())
+        Ok(vec![])
     }
 }
 
@@ -401,7 +403,7 @@ pub fn dir_disk_usage(path: &Path) -> u64 {
         .flatten()
         .map(|e| match e.file_type() {
             Ok(ft) if ft.is_dir() => dir_disk_usage(&e.path()),
-            Ok(_) => fs::symlink_metadata(e.path()).map(|m| m.len()).unwrap_or(0),
+            Ok(_) => fs::symlink_metadata(e.path()).map_or(0, |m| m.len()),
             Err(_) => 0,
         })
         .sum()

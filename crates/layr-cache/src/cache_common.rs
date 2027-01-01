@@ -2,6 +2,8 @@
 //! subprocess passthrough, response files and dep-file parsing for `layr-cc`
 //! (`action_cache.rs`) and the build-graph adapters.
 
+use Component::*;
+use ControlFlow::*;
 use anyhow::{Context, Result};
 use layr_core::{ProjectDb, now_unix};
 use layr_objects::ObjectId;
@@ -59,16 +61,16 @@ pub(crate) fn resolve_no_symlink(base: &Path, p: &str) -> std::result::Result<Op
     let mut cur = if Path::new(p).is_absolute() { PathBuf::new() } else { base.to_path_buf() };
     for c in Path::new(p).components() {
         match c {
-            Component::Prefix(pr) => cur.push(pr.as_os_str()),
-            Component::RootDir => cur.push(c.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
+            Prefix(pr) => cur.push(pr.as_os_str()),
+            RootDir => cur.push(c.as_os_str()),
+            CurDir => {}
+            ParentDir => {
                 if !cur.as_os_str().is_empty() && !check(&cur)? {
                     return Ok(None);
                 }
                 cur.pop();
             }
-            Component::Normal(s) => {
+            Normal(s) => {
                 cur.push(s);
                 if !check(&cur)? {
                     return Ok(None);
@@ -225,11 +227,11 @@ pub(crate) fn for_each_makefile_prereq(text: &str, ninja: bool, first_rule_only:
 pub(crate) fn push_path_components(p: &Path, base: &mut PathBuf, queue: &mut VecDeque<OsString>, keep_root: bool) {
     for c in p.components() {
         match c {
-            Component::Prefix(pr) if keep_root => base.push(pr.as_os_str()),
-            Component::RootDir if keep_root => base.push(c.as_os_str()),
-            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
-            Component::ParentDir => queue.push_back(OsString::from("..")),
-            Component::Normal(s) => queue.push_back(s.to_os_string()),
+            Prefix(pr) if keep_root => base.push(pr.as_os_str()),
+            RootDir if keep_root => base.push(c.as_os_str()),
+            Prefix(_) | RootDir | CurDir => {}
+            ParentDir => queue.push_back(OsString::from("..")),
+            Normal(s) => queue.push_back(s.to_os_string()),
         }
     }
 }
@@ -291,7 +293,7 @@ pub(crate) fn walk_symlink_queue<T>(
     while let Some(seg) = queue.pop_front() {
         if seg == ".." {
             if let Some(v) = on_parent_escape(&cur) {
-                return ControlFlow::Break(v);
+                return Break(v);
             }
             cur.pop();
         } else {
@@ -303,10 +305,10 @@ pub(crate) fn walk_symlink_queue<T>(
                 on_step(&cur, queue.is_empty(), true)?;
                 hops += 1;
                 if hops > MAX_SYMLINK_HOPS {
-                    return ControlFlow::Break(on_err());
+                    return Break(on_err());
                 }
                 let Ok(target) = fs::read_link(&cur) else {
-                    return ControlFlow::Break(on_err());
+                    return Break(on_err());
                 };
                 let mut next_base =
                     if target.is_absolute() { PathBuf::new() } else { cur.parent().unwrap_or(Path::new("/")).to_path_buf() };
@@ -319,10 +321,10 @@ pub(crate) fn walk_symlink_queue<T>(
             }
             Ok(_) => {}
             Err(e) if is_not_found_or_not_dir(&e) => on_missing(&cur, queue.is_empty(), e.kind())?,
-            Err(_) => return ControlFlow::Break(on_err()),
+            Err(_) => return Break(on_err()),
         }
     }
-    ControlFlow::Continue(cur)
+    Continue(cur)
 }
 
 /// Follow an on-disk path component-by-component (up to `MAX_SYMLINK_HOPS` symlink hops) checking
@@ -358,26 +360,26 @@ pub(crate) fn trace_symlink_queue(
         &|p| (fail_on_escape && p == canon_root).then(|| unbumpable.first().cloned()),
         &mut |p, at_end, is_link| {
             if is_link {
-                return ControlFlow::Continue(());
+                return Continue(());
             }
             if let Some(hit) = check_in_root(p, at_end) {
-                return ControlFlow::Break(Some(hit));
+                return Break(Some(hit));
             }
             if at_end && is_ignored_dir(p) {
-                return ControlFlow::Break(None);
+                return Break(None);
             }
-            ControlFlow::Continue(())
+            Continue(())
         },
         &|_, _, kind| {
-            if kind == ErrorKind::NotFound { ControlFlow::Continue(()) } else { ControlFlow::Break(unbumpable.first().cloned()) }
+            if kind == ErrorKind::NotFound { Continue(()) } else { Break(unbumpable.first().cloned()) }
         },
         &|| unbumpable.first().cloned(),
     );
     match res {
-        ControlFlow::Break(v) => v,
-        ControlFlow::Continue(cur) if is_ignored_dir(&cur) => None,
-        ControlFlow::Continue(cur) if cur.symlink_metadata().is_ok_and(|m| m.is_dir()) => on_terminal_dir(&cur),
-        ControlFlow::Continue(_) => None,
+        Break(v) => v,
+        Continue(cur) if is_ignored_dir(&cur) => None,
+        Continue(cur) if cur.symlink_metadata().is_ok_and(|m| m.is_dir()) => on_terminal_dir(&cur),
+        Continue(_) => None,
     }
 }
 
@@ -437,7 +439,7 @@ pub(crate) fn dep_matches_unbumpable<'a>(
     if let Some(hit) = symlink_chain_hits(root, &joined, unbumpable) {
         return unbumpable.iter().find(|u| **u == hit).map(String::as_str).or_else(first);
     }
-    let mut parts: Vec<&str> = Vec::new();
+    let mut parts: Vec<&str> = vec![];
     let mut had_leading_parent = false;
     for seg in joined.split('/') {
         match seg {
@@ -495,8 +497,8 @@ impl ResponseFiles {
             return Some((Cow::Borrowed(args), Self::default()));
         }
 
-        let mut files = Vec::new();
-        let mut expanded = Vec::new();
+        let mut files = vec![];
+        let mut expanded = vec![];
         // Bound total input to the daemon, including repeated references to the same file.
         let mut remaining = MAX_RESPONSE_FILE_BYTES;
         for arg in args {

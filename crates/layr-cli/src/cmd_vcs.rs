@@ -2,6 +2,8 @@ use crate::cmd_collab::{
     CacheOutcomes, cache_outcome, print_attachments, print_caches, report_missing, warm_line, warm_line_best_effort,
     warm_line_mode,
 };
+use crate::cmd_node::cmd_node_unmount;
+use crate::cmd_surface::{CloseArgs, ForkOptions};
 use crate::context::{CliCtx, canon_or, clip_chars, preview};
 use crate::host_vfs::{
     self, Detach, ForkLineRequest, MountLineRequest, SwitchBaseStatus, delete_with_fskit_manifest, fskit_live_dirty_all,
@@ -9,6 +11,12 @@ use crate::host_vfs::{
     host_try_mount_line, host_try_recover_line, host_try_rollback, host_try_switch_base, host_try_unmount_line,
     host_try_who_else_verified, host_unmount_checked, mount_fskit, trigger_trash_reap, write_macos_fskit_manifest,
 };
+use crate::jobs;
+use CloseOutcome::*;
+use ErrorKind::*;
+use ExpectedTip::*;
+use FileChangeKind::*;
+use LandOutcome::{Preview, Queued};
 use anyhow::{Context, Error, Result, anyhow, bail};
 use clap::Args;
 use layr_api::{BlameAtRev, CheckBrief, CheckpointBrief, StatusReport, WhoElseReport, WhyReport};
@@ -34,7 +42,7 @@ use serde_json::{Value, json, to_string, to_value};
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
-use std::fs;
+use std::fs::{self, create_dir_all, read_dir, remove_file, symlink_metadata};
 use std::io::{ErrorKind, Write};
 use std::mem;
 use std::path::{Component, Path, PathBuf};
@@ -192,7 +200,7 @@ pub fn query_status(ctx: &CliCtx, all_overlaps: bool) -> Result<(String, StatusR
 
     let mut dirty = st.changes_by_layer.iter().filter(|(_, files)| !files.is_empty()).map(|(layer, _)| layer);
     let layers = (dirty.next(), dirty.next());
-    if st.head_has_conflicts || st.changes_by_layer.values().flatten().any(|f| f.kind == FileChangeKind::Conflicted) {
+    if st.head_has_conflicts || st.changes_by_layer.values().flatten().any(|f| f.kind == Conflicted) {
         st.next.push("resolve conflicts, then `layr snap --amend`".into());
     } else if let (Some(a), Some(b)) = layers {
         for layer in [a, b] {
@@ -260,7 +268,7 @@ pub(crate) fn resolve_cli_repo_path(ctx: &CliCtx, repo: &Repo, line_name: &str, 
                 match fs::canonicalize(dir) {
                     Ok(base) => break base.join(p.strip_prefix(dir)?),
                     Err(e)
-                        if e.kind() == ErrorKind::NotFound
+                        if e.kind() == NotFound
                             && let Some(parent) = dir.parent() =>
                     {
                         dir = parent
@@ -352,7 +360,7 @@ pub fn cmd_status(ctx: &CliCtx, paths: Vec<String>, all_overlaps: bool) -> Resul
     let (project, st) = query_status(ctx, all_overlaps)?;
     ctx.emit_or(&st, || {
         let mut heads = st.layer_heads.clone();
-        let head = heads.remove(MAIN_LAYER).map(|h| format!("  Head: {}", short_oid(&h))).unwrap_or_default();
+        let head = heads.remove(MAIN_LAYER).map_or_default(|h| format!("  Head: {}", short_oid(&h)));
         println!("Project: {project}  Line: {}{head}", st.line);
         if !heads.is_empty() {
             let layers: Vec<_> = heads.iter().map(|(l, oid)| format!("{l}@{}", short_oid(oid))).collect();
@@ -365,7 +373,7 @@ pub fn cmd_status(ctx: &CliCtx, paths: Vec<String>, all_overlaps: bool) -> Resul
             println!("vs main: {} ahead, {} behind", st.base_ahead, st.base_behind);
         }
         if let Some(ref ck) = st.latest_checkpoint {
-            println!("Ckpt:    epoch {}{}", ck.epoch, ck.label.as_deref().map(|l| format!(" ({l})")).unwrap_or_default());
+            println!("Ckpt:    epoch {}{}", ck.epoch, ck.label.as_deref().map_or_default(|l| format!(" ({l})")));
         }
         if st.changes_by_layer.values().all(Vec::is_empty) {
             if st.head_has_conflicts {
@@ -468,7 +476,7 @@ impl DiffArgs {
         }
         let exists = |path: &str| match ctx.cwd.join(path).symlink_metadata() {
             Ok(_) => Ok(true),
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(false),
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(false),
             Err(e) => Err(e),
         };
         let resolve = |r: &str| repo.resolve_single_rev(Some(&line), lname, r);
@@ -578,7 +586,7 @@ fn execute_commit_with_prev(
 ) -> Result<(Vec<CommitRecord>, BTreeMap<String, String>)> {
     let _ws_lock = repo.lock_line_workspace(line)?;
     let pre_line = repo.get_line(line)?;
-    let prev_heads = pre_line.as_ref().map(|l| l.layer_heads.clone()).unwrap_or_default();
+    let prev_heads = pre_line.as_ref().map_or_default(|l| l.layer_heads.clone());
     let is_fuse = pre_line.as_ref().is_some_and(|l| l.mount_kind == "fuse");
     if is_fuse {
         let Some(fm) = host_try_fsmonitor(&ctx.home, &repo.project, line, "0") else {
@@ -599,10 +607,10 @@ fn execute_commit_with_prev(
         use SwitchBaseStatus::*;
         match host_try_switch_base(&ctx.home, &repo.project, line, now_unix(), updated_line.layer_heads, false, clear_paths) {
             Switched => {
-                if let Ok(rd) = fs::read_dir(repo.line_checkpoints_dir(line)) {
+                if let Ok(rd) = read_dir(repo.line_checkpoints_dir(line)) {
                     for e in rd.flatten() {
                         if e.file_name().to_str().is_some_and(|n| n.starts_with("v_") && n.ends_with(".meta.json")) {
-                            let _ = fs::remove_file(e.path());
+                            let _ = remove_file(e.path());
                         }
                     }
                 }
@@ -643,15 +651,15 @@ pub fn cmd_commit(
     )?;
     ctx.emit_or(&commits, || {
         for c in &commits {
-            let base = c.on_base.as_ref().map(|b| format!(" (on base {})", short_oid(&b.to_hex()))).unwrap_or_default();
+            let base = c.on_base.as_ref().map_or_default(|b| format!(" (on base {})", short_oid(&b.to_hex())));
             let scope = if c.layer == MAIN_LAYER { line.clone() } else { format!("{line}/{}", c.layer) };
             println!("[{scope} {}]{base} {}", short_oid(&c.oid), c.message.lines().next().unwrap_or(""));
             let cmp = if amend { prev_heads.get(&c.layer).map(String::as_str) } else { c.parents.first().map(String::as_str) };
             match repo.commit_file_changes_from(c, cmp) {
                 Ok(Some(mut files)) => {
                     files.sort_by_key(|(k, _)| match k {
-                        FileChangeKind::Added => 0u8,
-                        FileChangeKind::Modified => 1,
+                        Added => 0u8,
+                        Modified => 1,
                         _ => 2,
                     });
                     for (k, p) in files.iter().take(20) {
@@ -670,10 +678,10 @@ pub fn cmd_commit(
 
 fn change_code(kind: &FileChangeKind) -> &'static str {
     match kind {
-        FileChangeKind::Added => "A",
-        FileChangeKind::Modified => "M",
-        FileChangeKind::Deleted => "D",
-        FileChangeKind::Conflicted => "!",
+        Added => "A",
+        Modified => "M",
+        Deleted => "D",
+        Conflicted => "!",
     }
 }
 
@@ -799,7 +807,7 @@ pub fn cmd_log(ctx: &CliCtx, revset: Option<String>, layer: String, limit: usize
         }
         for c in &commits {
             let conf = if c.has_conflicts { " [CONFLICT]" } else { "" };
-            let date = jiff::Timestamp::from_second(c.timestamp).map(|t| t.strftime("%Y-%m-%d").to_string()).unwrap_or_default();
+            let date = jiff::Timestamp::from_second(c.timestamp).map_or_default(|t| t.strftime("%Y-%m-%d").to_string());
             println!(
                 "{}  {} [{}] ({}) {}{}",
                 short_oid(&c.oid),
@@ -844,9 +852,8 @@ pub(crate) fn query_show_commit(
     let (repo, line) = ctx.open_repo_line()?;
     let oid = repo.resolve_exact_rev(Some(&line), layer.unwrap_or(MAIN_LAYER), rev)?;
     let c = repo.get_commit(&oid)?.ok_or_else(|| anyhow!("commit {oid} not found"))?;
-    let changed_files = repo
-        .commit_changed_paths(&c)?
-        .unwrap_or_else(|| repo.read_commit_files(&c).map(|m| m.into_keys().collect()).unwrap_or_default());
+    let changed_files =
+        repo.commit_changed_paths(&c)?.unwrap_or_else(|| repo.read_commit_files(&c).map_or_default(|m| m.into_keys().collect()));
     let atts = list_attachments(&repo, Some("commit"), Some(&c.oid), None).unwrap_or_default();
     Ok((c, changed_files, atts))
 }
@@ -984,7 +991,7 @@ pub fn cmd_why(ctx: &CliCtx, path: String, rev: String, lines: Option<String>, l
     let range = lines.as_deref().map(parse_line_range).transpose()?;
     let rep = query_why(ctx, &rev, &path, layer.as_deref(), range)?;
     ctx.emit_or(&rep, || {
-        let range_hdr = rep.range.map(|r| format!(" L{}-{}", r.start_line, r.end_line)).unwrap_or_default();
+        let range_hdr = rep.range.map_or_default(|r| format!(" L{}-{}", r.start_line, r.end_line));
         println!("{} @ {} [{}]{range_hdr} (first parent)", rep.path, short_oid(&rep.oid), rep.layer);
         if rep.origins.is_empty() {
             println!("  (empty file — no lines attributed)");
@@ -1189,7 +1196,7 @@ pub(crate) fn execute_land(
             && let Some(existing) = layr_collab::get_change(&repo, r)?
         {
             check_queue_range(&existing.target_ref, &existing.head_oid)?;
-            return Ok(LandOutcome::Queued(layr_collab::queue_change_with_expect(&repo, r, expect.as_deref())?));
+            return Ok(Queued(layr_collab::queue_change_with_expect(&repo, r, expect.as_deref())?));
         }
         repo.check_rev_git_head_synced(Some(&line), rev_expr)?;
         let raw_target = target_ref.unwrap_or_else(|| "refs/heads/main".into());
@@ -1206,7 +1213,7 @@ pub(crate) fn execute_land(
         check_queue_range(&q_target, &oid)?;
         let ttl = title.unwrap_or_else(|| format!("Merge {} into {q_target}", short_oid(&oid)));
         let ch = layr_collab::open_change_with_expect(&repo, &oid, &q_target, expect.as_deref(), &ttl, "")?;
-        return Ok(LandOutcome::Queued(layr_collab::queue_change(&repo, &ch.id)?));
+        return Ok(Queued(layr_collab::queue_change(&repo, &ch.id)?));
     }
 
     let source = rev.as_deref().unwrap_or(&line);
@@ -1314,7 +1321,7 @@ pub(crate) fn execute_land(
                         bail!("candidate changed during preview");
                     }
                     failed |= res.exit_code != 0;
-                    let report = crate::jobs::finish(&repo, &job, Ok((res, None)))?;
+                    let report = jobs::finish(&repo, &job, Ok((res, None)))?;
                     checks.insert(
                         name.clone(),
                         json!({"exit_code":report["exit_code"],"log_ref":report["log_ref"],"run_id":job.id}),
@@ -1341,7 +1348,7 @@ pub(crate) fn execute_land(
             };
             let candidate = repo.get_commit(&prep.candidate_oid)?.context("preview candidate missing")?;
             let apply = (!failed).then_some(["land", &pinned_src_oid, "--target", &merge_dest_line, "--expect", &prep.base_oid]);
-            return Ok(LandOutcome::Preview(
+            return Ok(Preview(
                 json!({
                     "status": status, "source_oid": pinned_src_oid, "target_oid": prep.base_oid, "candidate_oid": prep.candidate_oid,
                     "tree": candidate.tree_id, "target": merge_dest_line,
@@ -1382,9 +1389,9 @@ pub(crate) fn execute_land(
     let close_target = if !extra.close || res.has_conflicts { None } else { source_line_name.filter(|s| s != MAIN_LAYER) };
     let (mut closed_line, mut kept_open_reason) = (None, None);
     if let Some(target_to_close) = close_target {
-        match close_line_checked_at_tip(ctx, &repo, &target_to_close, false, Some(&pinned_src_oid)) {
-            Ok(CloseOutcome::Closed) => closed_line = Some(target_to_close),
-            Ok(CloseOutcome::TipMoved(cur_tip)) => {
+        match close_line_checked_at_tip(ctx, &repo, &target_to_close, false, Main(&pinned_src_oid)) {
+            Ok(Closed) => closed_line = Some(target_to_close),
+            Ok(TipMoved(cur_tip)) => {
                 kept_open_reason = Some(format!(
                     "kept '{target_to_close}' open: tip ({}) differs from landed revision ({})",
                     fmt_opt_oid(cur_tip.as_deref()),
@@ -1418,11 +1425,11 @@ pub fn cmd_merge(
     extra: LandExtra,
 ) -> Result<i32> {
     match execute_land(ctx, rev, queue, target_ref, title, expect, extra)? {
-        LandOutcome::Preview(report, failed) => {
+        Preview(report, failed) => {
             ctx.emit_json(&report)?;
             return Ok(i32::from(failed));
         }
-        LandOutcome::Queued(ch) => {
+        Queued(ch) => {
             ctx.emit_or(&ch, || {
                 let needs_review = ctx
                     .open_repo()
@@ -1602,7 +1609,7 @@ fn line_rejection(repo: &Repo, line: &str) -> Result<(Option<String>, Vec<String
     let changes = repo.workspace_changes(line); // Repairs pending workspace updates before reading HEAD.
     let head = main_head(repo, line)?;
     let Ok(mut changes) = changes else { return Ok((head, vec![])) };
-    let mut paths = head.as_deref().map(|h| repo.unlanded_paths_against_ref("refs/heads/main", h)).unwrap_or_default();
+    let mut paths = head.as_deref().map_or_default(|h| repo.unlanded_paths_against_ref("refs/heads/main", h));
     paths.extend(changes.remove("main").into_iter().flatten().map(|e| e.path));
     Ok((head, paths))
 }
@@ -1737,10 +1744,10 @@ pub(crate) struct OwnedDirsGuard(Vec<PathBuf>);
 impl OwnedDirsGuard {
     pub(crate) fn create_fresh(&mut self, p: &Path) -> Result<()> {
         if let Some(par) = p.parent() {
-            fs::create_dir_all(par)?;
+            create_dir_all(par)?;
         }
         fs::create_dir(p).map_err(|e| {
-            if e.kind() == ErrorKind::AlreadyExists {
+            if e.kind() == AlreadyExists {
                 anyhow!("refusing to overwrite occupied destination '{}'", p.display())
             } else {
                 e.into()
@@ -1764,7 +1771,7 @@ impl Drop for OwnedDirsGuard {
 fn ensure_project_subdir_safe(repo: &Repo, sub: &str) -> Result<PathBuf> {
     let dir = repo.project_dir.join(sub);
     if dir.symlink_metadata().is_err() {
-        fs::create_dir_all(&dir)?;
+        create_dir_all(&dir)?;
     }
     repo.validated_project_subdir(sub).ok_or_else(|| anyhow!("refusing to use unsafe or symlinked project subdir '{sub}'"))
 }
@@ -1804,7 +1811,7 @@ fn validate_new_line_name(name: &str) -> Result<()> {
     Repo::validate_line_name(name)
 }
 
-pub(crate) fn create_line_with_policy(repo: &Repo, name: String, opts: crate::cmd_surface::ForkOptions) -> Result<CreatedLine> {
+pub(crate) fn create_line_with_policy(repo: &Repo, name: String, opts: ForkOptions) -> Result<CreatedLine> {
     validate_new_line_name(&name)?;
     let has_write_policy = opts.read_only || !opts.allow_write.is_empty() || !opts.deny_write.is_empty();
     let write_policy = WritePolicy { read_only: opts.read_only, allow_write: opts.allow_write, deny_write: opts.deny_write };
@@ -1863,9 +1870,9 @@ fn check_offline_state(repo: &Repo, line: &LineRecord) -> Result<()> {
         bail!("line '{}' has offline LayrFS state, mount it and preserve the edits first", line.name);
     }
     if epochs.try_exists()? {
-        for entry in fs::read_dir(epochs)? {
+        for entry in read_dir(epochs)? {
             let files = entry?.path().join("files");
-            if files.try_exists()? && fs::read_dir(files)?.next().is_some() {
+            if files.try_exists()? && read_dir(files)?.next().is_some() {
                 bail!("line '{}' has offline LayrFS files, mount it and preserve the edits first", line.name);
             }
         }
@@ -1890,43 +1897,84 @@ fn check_native_view(repo: &Repo, line: &LineRecord) -> Result<Option<String>> {
     Ok(Some(fm.token))
 }
 
+enum ExpectedTip<'a> {
+    Any,
+    Main(&'a str),
+    Merged(&'a LineRecord),
+}
+
+fn line_heads_merged_into_main(repo: &Repo, l: &LineRecord) -> Result<bool> {
+    let main_heads = repo.require_line(MAIN_LAYER)?.layer_heads;
+    if !l.layer_heads.contains_key(MAIN_LAYER) {
+        bail!("missing main head");
+    }
+    l.layer_heads.iter().try_fold(true, |ok, (layer, tip)| {
+        if !ok {
+            return Ok(false);
+        }
+        let target = main_heads
+            .get(layer)
+            .cloned()
+            .or_else(|| repo.get_ref(layer, &format!("refs/layers/{layer}/heads/main")).ok().flatten().map(|r| r.target_oid));
+        target.map_or(Ok(false), |t| repo.is_ancestor(tip, &t).with_context(|| format!("verify layer '{layer}'")))
+    })
+}
+
 enum CloseOutcome {
     Closed,
     TipMoved(Option<String>),
 }
 
 pub(crate) fn close_line_checked(ctx: &CliCtx, repo: &Repo, name: &str, force: bool) -> Result<()> {
-    let _ = close_line_checked_at_tip(ctx, repo, name, force, None)?;
+    let _ = close_line_checked_at_tip(ctx, repo, name, force, Any)?;
     Ok(())
 }
 
-/// Close line `name` cleanly. When `expected_tip` is `Some`, verifies `main` head matches
-/// under the workspace lock; returns `TipMoved` without closing if it moved.
+/// Close line `name` cleanly. Verifies the expected `main` tip or merged source generation
+/// under coordinated workspace locks; returns `TipMoved` without closing if anything moved.
 fn close_line_checked_at_tip(
     ctx: &CliCtx,
     repo: &Repo,
     name: &str,
     force: bool,
-    expected_tip: Option<&str>,
+    expected: ExpectedTip<'_>,
 ) -> Result<CloseOutcome> {
     if name == MAIN_LAYER {
         bail!("cannot delete primary line 'main'");
     }
-    let tip_moved = |lr: &LineRecord| -> Option<CloseOutcome> {
-        let exp = expected_tip?;
+    let tip_moved = |lr: &LineRecord| -> Result<Option<CloseOutcome>> {
         let cur = lr.layer_heads.get(MAIN_LAYER).cloned();
-        (cur.as_deref() != Some(exp)).then_some(CloseOutcome::TipMoved(cur))
+        Ok(match expected {
+            Any => None,
+            Main(exp) => (cur.as_deref() != Some(exp)).then_some(TipMoved(cur)),
+            Merged(orig) => {
+                let same_gen = lr.change_id == orig.change_id
+                    && lr.storage_id == orig.storage_id
+                    && lr.created_at == orig.created_at
+                    && lr.layer_heads == orig.layer_heads;
+                (!same_gen || !repo.line_moved_since_creation(lr)? || !line_heads_merged_into_main(repo, lr)?)
+                    .then_some(TipMoved(cur))
+            }
+        })
     };
-    let mut ws_lock = repo.lock_line_workspace(name)?;
+    let acquire_locks = || -> Result<Vec<layr_core::repo::LineWorkspaceGuard>> {
+        let mut names = vec![name];
+        if matches!(expected, Merged(_)) {
+            names.push(MAIN_LAYER);
+        }
+        names.sort_unstable();
+        names.into_iter().map(|n| repo.lock_line_workspace(n)).collect()
+    };
+    let mut ws_lock = acquire_locks()?;
     let mut lr = repo.require_line(name)?;
-    if let Some(moved) = tip_moved(&lr) {
+    if let Some(moved) = tip_moved(&lr)? {
         return Ok(moved);
     }
     let native = lr.mount_kind != "fuse";
     let closed = |ws_lock| {
         drop(ws_lock);
         trigger_trash_reap(&ctx.home);
-        Ok(CloseOutcome::Closed)
+        Ok(Closed)
     };
     if native && !repo.has_legacy_fskit_view(&lr)? {
         if !force {
@@ -1958,12 +2006,12 @@ fn close_line_checked_at_tip(
         let orig_id = (lr.storage_id.clone(), lr.mount_kind.clone(), lr.is_attached);
         drop(ws_lock);
         let recovered = host_try_recover_line(&ctx.home, &repo.project, name)?;
-        ws_lock = repo.lock_line_workspace(name)?;
+        ws_lock = acquire_locks()?;
         lr = repo.require_line(name)?;
         if (lr.storage_id.clone(), lr.mount_kind.clone(), lr.is_attached) != orig_id {
             bail!("line '{name}' was replaced concurrently while recovering; retry");
         }
-        if let Some(moved) = tip_moved(&lr) {
+        if let Some(moved) = tip_moved(&lr)? {
             return Ok(moved);
         }
         if recovered {
@@ -2064,16 +2112,71 @@ pub fn cmd_line_delete(
     let expected = expect_tip.map(validate_expect_tip).transpose()?;
     let repo = ctx.open_repo()?;
     refuse_close_if_cwd_inside(&repo, guard_cwd, &name)?;
-    let (_, warning) = discard(&repo, &name, reason, || match close_line_checked_at_tip(ctx, &repo, &name, force, expected)? {
-        CloseOutcome::Closed => Ok(()),
-        CloseOutcome::TipMoved(cur) => bail!(
+    let exp_tip = expected.map_or(Any, Main);
+    let (_, warning) = discard(&repo, &name, reason, || match close_line_checked_at_tip(ctx, &repo, &name, force, exp_tip)? {
+        Closed => Ok(()),
+        TipMoved(cur) => bail!(
             "kept '{name}' open: tip ({}) differs from --expect-tip ({})",
             fmt_opt_oid(cur.as_deref()),
-            expected.map(short_oid).unwrap_or_default()
+            expected.map_or_default(short_oid)
         ),
     })?;
     warn_reason_note("line closed", warning);
     ctx.emit_or(&json!({ "closed": name, "force": force }), || println!("Deleted line '{name}'"))
+}
+
+pub fn cmd_close(ctx: &CliCtx, guard_cwd: Option<&Path>, a: CloseArgs) -> Result<()> {
+    if let Some(pid) = a.pod_id {
+        return cmd_node_unmount(ctx, a.socket, pid);
+    }
+    if a.merged {
+        return cmd_close_merged(ctx, guard_cwd);
+    }
+    let name = a.name.context("specify a workspace name: `layr close <name>`")?;
+    cmd_line_delete(ctx, guard_cwd, name, a.force, a.reason.as_deref(), a.expect_tip.as_deref())
+}
+
+pub fn cmd_close_merged(ctx: &CliCtx, guard_cwd: Option<&Path>) -> Result<()> {
+    let repo = ctx.open_repo()?;
+    let (mut closed, mut skipped) = (Vec::<String>::new(), Vec::<(String, String)>::new());
+    for l in repo.list_lines()?.into_iter().filter(|l| l.name != MAIN_LAYER) {
+        if !repo.line_moved_since_creation(&l)? {
+            continue;
+        }
+        match line_heads_merged_into_main(&repo, &l) {
+            Err(e) => {
+                skipped.push((l.name, format!("{e:#}")));
+                continue;
+            }
+            Ok(false) => continue,
+            Ok(true) => {}
+        }
+        let head = l.layer_heads.get(MAIN_LAYER).map(String::as_str);
+        let res = refuse_close_if_cwd_inside(&repo, guard_cwd, &l.name).and_then(|()| {
+            match close_line_checked_at_tip(ctx, &repo, &l.name, false, Merged(&l))? {
+                Closed => Ok(()),
+                TipMoved(cur) => {
+                    bail!("changed concurrently ({} -> {})", fmt_opt_oid(head), fmt_opt_oid(cur.as_deref()))
+                }
+            }
+        });
+        match res {
+            Ok(()) => closed.push(l.name),
+            Err(e) => skipped.push((l.name, format!("{e:#}"))),
+        }
+    }
+    let skipped_json: Vec<Value> = skipped.iter().map(|(n, why)| json!({ "name": n, "reason": why })).collect();
+    ctx.emit_or(&json!({ "closed": closed, "skipped": skipped_json }), || {
+        for n in &closed {
+            println!("Deleted merged line '{n}'");
+        }
+        for (n, why) in &skipped {
+            eprintln!("skipped '{n}': {why}");
+        }
+        if closed.is_empty() && skipped.is_empty() {
+            println!("No merged lines to close.");
+        }
+    })
 }
 
 fn create_live_line(
@@ -2254,7 +2357,7 @@ struct CliCheckpointMeta {
 
 fn load_cli_checkpoints_checked(dir: &Path) -> (Vec<CliCheckpointMeta>, Vec<(String, String)>) {
     let (mut out, mut damaged, mut seen) = (vec![], vec![], HashSet::new());
-    let Ok(rd) = fs::read_dir(dir) else {
+    let Ok(rd) = read_dir(dir) else {
         return (out, damaged);
     };
     let entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
@@ -2313,12 +2416,12 @@ fn set_line_active_epoch(repo: &Repo, line_name: &str, epoch: u64) -> Result<()>
 
 fn copy_entry_file(src: &Path, dst: &Path, meta: &fs::Metadata) -> Result<()> {
     if let Some(p) = dst.parent() {
-        fs::create_dir_all(p)?;
+        create_dir_all(p)?;
     }
     if meta.file_type().is_symlink() {
         #[cfg(unix)]
         {
-            let _ = fs::remove_file(dst);
+            let _ = remove_file(dst);
             std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
         }
     } else if meta.is_file() {
@@ -2333,10 +2436,10 @@ pub(crate) fn execute_checkpoint_save(ctx: &CliCtx, message: Option<String>) -> 
     let label = message.clone().unwrap_or_default();
     let _ws_lock = repo.lock_line_workspace(&line_name)?;
     if line_pre.mount_kind == "fuse" {
-        fs::create_dir_all(&ckpt_root)?;
+        create_dir_all(&ckpt_root)?;
         let probe = ckpt_root.join(format!(".probe.{}.{}", std::process::id(), uuid::Uuid::now_v7().simple()));
         fs::write(&probe, b"")?;
-        let _ = fs::remove_file(&probe);
+        let _ = remove_file(&probe);
         let Some(epoch) = host_try_checkpoint(&ctx.home, &repo.project, &line_name, &label) else {
             bail!(
                 "live LayrFS checkpoint failed for line '{line_name}'; ensure `layr host` is running and state directory is writable"
@@ -2359,27 +2462,24 @@ pub(crate) fn execute_checkpoint_save(ctx: &CliCtx, message: Option<String>) -> 
         bail!("line '{line_name}' is a lazy (unmaterialized) clone; run `layr pull` to hydrate before creating checkpoints");
     }
     check_native_view(&repo, &line)?;
-    fs::create_dir_all(&ckpt_root)?;
+    create_dir_all(&ckpt_root)?;
     let mut next_epoch =
         load_cli_checkpoints_checked(&ckpt_root).0.iter().filter(|m| !m.live_vfs).map(|m| m.epoch).max().map_or(1, |e| e + 1);
     while ckpt_root.join(format!("e_{next_epoch}.meta.json")).exists() || ckpt_root.join(format!("e_{next_epoch}")).exists() {
         next_epoch += 1;
     }
     let tree_dir = ckpt_root.join(format!("e_{next_epoch}")).join("tree");
-    if tree_dir.symlink_metadata().is_ok() {
-        remove_stale_dir(&tree_dir)?;
-    }
-    fs::create_dir_all(&tree_dir)?;
+    create_dir_all(&tree_dir)?;
     let (root, mut deleted_paths) = (Path::new(&line.path), vec![]);
     for entry in repo.workspace_changes_unlocked(&line)?.values().flatten() {
-        if entry.kind == FileChangeKind::Deleted {
+        if entry.kind == Deleted {
             if root.join(&entry.path).symlink_metadata().is_err() {
                 deleted_paths.push(entry.path.clone());
             }
             continue;
         }
         let (src, dst) = (root.join(&entry.path), tree_dir.join(&entry.path));
-        if let Ok(meta) = fs::symlink_metadata(&src) {
+        if let Ok(meta) = symlink_metadata(&src) {
             copy_entry_file(&src, &dst, &meta)?;
         }
     }
@@ -2402,7 +2502,7 @@ pub fn cmd_checkpoint_save(ctx: &CliCtx, message: Option<String>) -> Result<()> 
         if val["live_vfs"] == true {
             println!("Saved 1-ms VFS checkpoint epoch {} for live line '{}'", val["epoch"], val["line"].as_str().unwrap_or(""));
         } else {
-            let lbl = val["label"].as_str().map(|l| format!(" ({l})")).unwrap_or_default();
+            let lbl = val["label"].as_str().map_or_default(|l| format!(" ({l})"));
             println!("Saved checkpoint epoch {} for line '{}'{}", val["epoch"], ctx.active_line(), lbl);
         }
     })
@@ -2417,7 +2517,7 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, repo: &Repo, epoch: Opti
         let Some(target) = host_try_rollback(&ctx.home, &repo.project, &line_name, epoch.map(u64::from)) else {
             bail!("live LayrFS host failed to roll back line '{line_name}'; ensure `layr host` is running and epoch exists");
         };
-        if let Ok(rd) = fs::read_dir(&ckpt_root) {
+        if let Ok(rd) = read_dir(&ckpt_root) {
             for e in rd.flatten() {
                 let name = e.file_name();
                 let Some(n) = name.to_str() else { continue };
@@ -2428,7 +2528,7 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, repo: &Repo, epoch: Opti
                     })
                 });
                 if live_ep.is_some_and(|ep| ep > target) {
-                    let _ = fs::remove_file(e.path());
+                    let _ = remove_file(e.path());
                 }
             }
         }
@@ -2476,7 +2576,7 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, repo: &Repo, epoch: Opti
     let (mut added_paths, mut dirty_tracked) = (vec![], vec![]);
     for (layer, entries) in changes {
         for entry in entries {
-            if entry.kind == FileChangeKind::Added {
+            if entry.kind == Added {
                 added_paths.push(root.join(entry.path));
             } else {
                 dirty_tracked.push((layer.clone(), entry.path));
@@ -2543,8 +2643,8 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, repo: &Repo, epoch: Opti
     })?;
     let remove_p = |p: &Path| {
         if p.symlink_metadata().is_ok() {
-            let _ = fs::remove_file(p);
-            prune_empty_ancestors(root, p);
+            let _ = remove_file(p);
+            Repo::prune_empty_parents(root, p);
         }
     };
     for p in &added_paths {
@@ -2564,7 +2664,7 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, repo: &Repo, epoch: Opti
         }
         for rel in &restore_gitlinks {
             Repo::validate_workspace_rel_path(root, rel)?;
-            fs::create_dir_all(root.join(rel))?;
+            create_dir_all(root.join(rel))?;
         }
     }
     for rel in &meta.deleted_paths {
@@ -2597,25 +2697,6 @@ pub fn cmd_checkpoint_rollback(ctx: &CliCtx, epoch: Option<u32>, reason: Option<
     })
 }
 
-fn remove_stale_dir(dir: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut stack = vec![dir.to_path_buf()];
-        while let Some(d) = stack.pop() {
-            if let Ok(m) = fs::symlink_metadata(&d)
-                && m.is_dir()
-            {
-                let _ = fs::set_permissions(&d, fs::Permissions::from_mode(m.permissions().mode() | 0o700));
-                if let Ok(rd) = fs::read_dir(&d) {
-                    stack.extend(rd.flatten().map(|e| e.path()));
-                }
-            }
-        }
-    }
-    fs::remove_dir_all(dir).with_context(|| format!("clean stale checkpoint dir {}", dir.display()))
-}
-
 pub fn cmd_checkpoint_list(ctx: &CliCtx) -> Result<()> {
     let (repo, line_name) = ctx.open_repo_line()?;
     let (list, damaged) = load_cli_checkpoints_checked(&repo.line_checkpoints_dir(&line_name));
@@ -2633,20 +2714,10 @@ pub fn cmd_checkpoint_list(ctx: &CliCtx) -> Result<()> {
     })
 }
 
-fn prune_empty_ancestors(root: &Path, path: &Path) {
-    let mut cur = path.parent();
-    while let Some(d) = cur {
-        if d == root || !d.starts_with(root) || fs::remove_dir(d).is_err() {
-            break;
-        }
-        cur = d.parent();
-    }
-}
-
 fn dir_all_files_removable(dir: &Path, removable: &HashSet<PathBuf>) -> Result<bool> {
-    for e in fs::read_dir(dir)? {
+    for e in read_dir(dir)? {
         let p = e?.path();
-        if fs::symlink_metadata(&p)?.is_dir() {
+        if symlink_metadata(&p)?.is_dir() {
             if !dir_all_files_removable(&p, removable)? {
                 return Ok(false);
             }
@@ -2658,7 +2729,7 @@ fn dir_all_files_removable(dir: &Path, removable: &HashSet<PathBuf>) -> Result<b
 }
 
 fn ensure_no_dir_collision(dp: &Path, removable: &HashSet<PathBuf>) -> Result<()> {
-    if fs::symlink_metadata(dp).is_ok_and(|m| m.is_dir()) && !dir_all_files_removable(dp, removable)? {
+    if symlink_metadata(dp).is_ok_and(|m| m.is_dir()) && !dir_all_files_removable(dp, removable)? {
         bail!("refusing checkpoint rollback: '{}' is a non-empty directory containing untracked or ignored files", dp.display());
     }
     Ok(())
@@ -2673,14 +2744,14 @@ fn walk_overlay_entries(
     if !src.is_dir() {
         return Ok(());
     }
-    for entry in fs::read_dir(src)? {
+    for entry in read_dir(src)? {
         let entry = entry?;
         let fname = entry.file_name();
         if !is_isolated_tree && (fname == ".checkpoint.json" || fname == ".epoch.json" || fname == ".tombstones") {
             continue;
         }
         let (sp, dp) = (entry.path(), dst.join(&fname));
-        on_entry(&sp, &dp, &fs::symlink_metadata(&sp)?)?;
+        on_entry(&sp, &dp, &symlink_metadata(&sp)?)?;
     }
     Ok(())
 }
@@ -2701,13 +2772,13 @@ fn check_overlay_collisions(src: &Path, dst: &Path, is_isolated_tree: bool, remo
 fn copy_overlay_dir(src: &Path, dst: &Path, is_isolated_tree: bool) -> Result<()> {
     walk_overlay_entries(src, dst, is_isolated_tree, |sp, dp, meta| {
         if meta.is_dir() {
-            if fs::symlink_metadata(dp).is_ok_and(|m| !m.is_dir()) {
-                let _ = fs::remove_file(dp);
+            if symlink_metadata(dp).is_ok_and(|m| !m.is_dir()) {
+                let _ = remove_file(dp);
             }
-            fs::create_dir_all(dp)?;
+            create_dir_all(dp)?;
             copy_overlay_dir(sp, dp, is_isolated_tree)?;
         } else if meta.file_type().is_symlink() || meta.is_file() {
-            if fs::symlink_metadata(dp).is_ok_and(|m| m.is_dir()) {
+            if symlink_metadata(dp).is_ok_and(|m| m.is_dir()) {
                 Repo::remove_empty_dir_tree(dp)?;
             }
             copy_entry_file(sp, dp, meta)?;
@@ -2844,7 +2915,7 @@ pub fn cmd_layer_create(ctx: &CliCtx, args: LayerCreateArgs) -> Result<()> {
             LayerVisibility::Git => println!(
                 "Created git-backed access layer '{}' ({}paths={:?}, remote={})",
                 l.name,
-                imported_tip.as_deref().map(|t| format!("imported tip={}, ", short_oid(t))).unwrap_or_default(),
+                imported_tip.as_deref().map_or_default(|t| format!("imported tip={}, ", short_oid(t))),
                 l.paths,
                 l.remote_url.as_deref().unwrap_or("(none)")
             ),
@@ -2852,7 +2923,7 @@ pub fn cmd_layer_create(ctx: &CliCtx, args: LayerCreateArgs) -> Result<()> {
                 "Created E2EE asset layer '{}' (paths={:?}{})",
                 l.name,
                 l.paths,
-                max_cache_gb.map(|gb| format!(", max_cache_gb={gb}GiB")).unwrap_or_default()
+                max_cache_gb.map_or_default(|gb| format!(", max_cache_gb={gb}GiB"))
             ),
             _ => println!("Created encrypted layer '{}' (paths={:?})", l.name, l.paths),
         }
@@ -3285,7 +3356,10 @@ pub fn cmd_restore(ctx: &CliCtx, names: Vec<String>) -> Result<()> {
 #[cfg(test)]
 mod from_git_scan_tests {
     use super::scan_git_working_tree_unimported;
-    use std::{fs, process::Command};
+    use std::{
+        fs::{self, create_dir_all},
+        process::Command,
+    };
 
     #[test]
     fn scan_git_working_tree_reports_uncommitted_and_gitignored() {
@@ -3295,8 +3369,8 @@ mod from_git_scan_tests {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("interview/candidates")).unwrap();
-        fs::create_dir_all(dir.join("target/debug")).unwrap();
+        create_dir_all(dir.join("interview/candidates")).unwrap();
+        create_dir_all(dir.join("target/debug")).unwrap();
         fs::write(dir.join(".gitignore"), "/interview/\n/target/\n.env\n.DS_Store\n").unwrap();
         fs::write(dir.join("README.md"), "v1\n").unwrap();
         let git = |args: &[&str]| {
@@ -3349,5 +3423,170 @@ mod git_fsmonitor_answer_tests {
     #[test]
     fn no_host_answer_gives_the_offline_token_and_a_full_check() {
         assert_eq!(git_fsmonitor_answer("layr:7:3", None), (OFFLINE_FSMONITOR_TOKEN.into(), vec!["/".into()]));
+    }
+
+    #[test]
+    fn close_merged_prunes_clean_merged_lines_and_keeps_fresh_unmerged_private_dirty_and_cwd() {
+        let dir =
+            std::env::temp_dir().join(format!("layr-close-merged-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
+        let home = dir.join("home");
+        let repo = super::Repo::init(&home, "demo").unwrap();
+        let main_dir = std::path::PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        std::fs::write(main_dir.join("base.txt"), "base\n").unwrap();
+        repo.commit("main", super::CommitOptions { message: "base".into(), ..Default::default() }).unwrap();
+        repo.create_private_layer("sec", vec!["secret/**".into()]).unwrap();
+        let base = repo
+            .commit("main", super::CommitOptions { message: "cfg".into(), layer: Some("main".into()), ..Default::default() })
+            .unwrap()[0]
+            .oid
+            .clone();
+        std::fs::create_dir_all(main_dir.join("secret")).unwrap();
+        std::fs::write(main_dir.join("secret/k.txt"), "s0\n").unwrap();
+        repo.commit("main", super::CommitOptions { message: "sec".into(), layer: Some("sec".into()), ..Default::default() })
+            .unwrap();
+
+        // Helper: fork at `base`, commit a file, and land it into `main` so the line has moved & merged.
+        let make_landed = |name: &str, file: &str| {
+            let l = repo.line_new(name, Some(&base), None).unwrap();
+            std::fs::write(std::path::Path::new(&l.path).join(file), format!("{name}\n")).unwrap();
+            repo.commit(name, super::CommitOptions { message: format!("add {file}"), ..Default::default() }).unwrap();
+            repo.merge("main", name).unwrap();
+            l
+        };
+        let l_merged = make_landed("clean-merged", "m1.txt");
+        let l_dirty = make_landed("dirty-merged", "m2.txt");
+        std::fs::write(std::path::Path::new(&l_dirty.path).join("wip.txt"), "dirty\n").unwrap();
+        let l_cwd = make_landed("cwd-merged", "m3.txt");
+        let l_priv = make_landed("priv-ahead", "m4.txt");
+        std::fs::create_dir_all(std::path::Path::new(&l_priv.path).join("secret")).unwrap();
+        std::fs::write(std::path::Path::new(&l_priv.path).join("secret/k.txt"), "s1\n").unwrap();
+        repo.commit(
+            "priv-ahead",
+            super::CommitOptions { message: "sec ahead".into(), layer: Some("sec".into()), ..Default::default() },
+        )
+        .unwrap();
+        let cur_main = repo.require_line("main").unwrap().layer_heads["main"].clone();
+        // A freshly forked line (or one rebased/FF-merged/stashed with zero commits of its own) must NOT be treated as merged!
+        let l_fresh = repo.line_new("fresh-fork", Some(&cur_main), None).unwrap();
+        let l_rebased = repo.line_new("rebased-empty", Some(&cur_main), None).unwrap();
+        let l_ff = repo.line_new("ff-empty", Some(&cur_main), None).unwrap();
+        let l_stashed = repo.line_new("stashed-empty", Some(&cur_main), None).unwrap();
+        std::fs::write(std::path::Path::new(&l_stashed.path).join("tmp_stash.txt"), "s\n").unwrap();
+        repo.stash_push(&l_stashed.name, Some("wip")).unwrap();
+        std::fs::write(main_dir.join("main_adv.txt"), "adv\n").unwrap();
+        repo.commit("main", super::CommitOptions { message: "advance main".into(), ..Default::default() }).unwrap();
+        let adv_main = repo.require_line("main").unwrap().layer_heads["main"].clone();
+        repo.rebase(&l_rebased.name, &adv_main).unwrap();
+        repo.merge(&l_ff.name, &adv_main).unwrap();
+
+        // A cherry-pick-only line that landed into main MUST be closed by `close --merged`.
+        let l_cp_src = repo.line_new("cp-src", Some(&adv_main), None).unwrap();
+        std::fs::write(std::path::Path::new(&l_cp_src.path).join("cp.txt"), "cp\n").unwrap();
+        let cp_oid = repo.commit(&l_cp_src.name, super::CommitOptions { message: "cp".into(), ..Default::default() }).unwrap()[0]
+            .oid
+            .clone();
+        repo.line_delete(&l_cp_src.name, true).unwrap();
+        let l_cp = repo.line_new("cp-merged", Some(&adv_main), None).unwrap();
+        repo.cherry_pick_with(&l_cp.name, &cp_oid, false).unwrap();
+        let cp_head = repo.require_line(&l_cp.name).unwrap().layer_heads["main"].clone();
+        repo.merge("main", &cp_head).unwrap();
+
+        // An empty fork rebased onto a sibling or `origin/main` (ahead of local `main`) must stay open once `main` catches up.
+        let l_sib = repo.line_new("sib-src", Some(&adv_main), None).unwrap();
+        std::fs::write(std::path::Path::new(&l_sib.path).join("sib.txt"), "sib\n").unwrap();
+        let sib_oid = repo.commit(&l_sib.name, super::CommitOptions { message: "sib".into(), ..Default::default() }).unwrap()[0]
+            .oid
+            .clone();
+        repo.set_ref("main", "refs/remotes/origin/main", &sib_oid, false).unwrap();
+        let l_rebased_remote = repo.line_new("rebased-origin", Some(&adv_main), None).unwrap();
+        repo.rebase(&l_rebased_remote.name, "refs/remotes/origin/main").unwrap();
+        repo.merge("main", &sib_oid).unwrap();
+        let post_sib_main = repo.require_line("main").unwrap().layer_heads["main"].clone();
+
+        // A genuine 2-parent merge-only integration line landed into main MUST be closed by `close --merged`.
+        let l_m_a = repo.line_new("m-a", Some(&post_sib_main), None).unwrap();
+        std::fs::write(std::path::Path::new(&l_m_a.path).join("ma.txt"), "a\n").unwrap();
+        let ma_oid =
+            repo.commit(&l_m_a.name, super::CommitOptions { message: "ma".into(), ..Default::default() }).unwrap()[0].oid.clone();
+        repo.line_delete(&l_m_a.name, true).unwrap();
+        let l_m_b = repo.line_new("m-b", Some(&post_sib_main), None).unwrap();
+        std::fs::write(std::path::Path::new(&l_m_b.path).join("mb.txt"), "b\n").unwrap();
+        let mb_oid =
+            repo.commit(&l_m_b.name, super::CommitOptions { message: "mb".into(), ..Default::default() }).unwrap()[0].oid.clone();
+        repo.line_delete(&l_m_b.name, true).unwrap();
+        let l_merge_only = repo.line_new("merge-only", Some(&ma_oid), None).unwrap();
+        repo.merge(&l_merge_only.name, &mb_oid).unwrap();
+        let mo_head = repo.require_line(&l_merge_only.name).unwrap().layer_heads["main"].clone();
+        repo.merge("main", &mo_head).unwrap();
+        // Fast-forwarding a zero-commit fork to a historical 2-parent merge commit must NOT look like own work.
+        let l_ff_hist_merge = repo.line_new("ff-hist-merge", Some(&ma_oid), None).unwrap();
+        std::fs::write(main_dir.join("post_mo.txt"), "d\n").unwrap();
+        repo.commit("main", super::CommitOptions { message: "advance past mo".into(), ..Default::default() }).unwrap();
+        repo.merge(&l_merge_only.name, "main").unwrap();
+        repo.merge(&l_ff_hist_merge.name, &mo_head).unwrap();
+
+        let l_unmerged = repo.line_new("unmerged", Some(&mo_head), None).unwrap();
+        std::fs::write(std::path::Path::new(&l_unmerged.path).join("u.txt"), "ahead\n").unwrap();
+        repo.commit("unmerged", super::CommitOptions { message: "ahead".into(), ..Default::default() }).unwrap();
+
+        // Private-layer concurrent commit must trigger TipMoved under ExpectedTip::Merged.
+        let l_race = make_landed("priv-race", "m5.txt");
+        let stale_race = repo.require_line(&l_race.name).unwrap();
+        std::fs::create_dir_all(std::path::Path::new(&l_race.path).join("secret")).unwrap();
+        std::fs::write(std::path::Path::new(&l_race.path).join("secret/k.txt"), "race\n").unwrap();
+        repo.commit(
+            &l_race.name,
+            super::CommitOptions { message: "race sec".into(), layer: Some("sec".into()), ..Default::default() },
+        )
+        .unwrap();
+        let ctx = super::CliCtx { home: home.clone(), project: Some("demo".into()), cwd: main_dir, ..Default::default() };
+        assert!(matches!(
+            super::close_line_checked_at_tip(&ctx, &repo, &l_race.name, false, super::ExpectedTip::Merged(&stale_race)).unwrap(),
+            super::CloseOutcome::TipMoved(_)
+        ));
+        assert!(repo.get_line(&l_race.name).unwrap().is_some(), "line with concurrent private commit must stay open");
+
+        // Concurrent replacement at identical heads must NOT delete the replacement!
+        let l_repl = make_landed("repl-race", "m6.txt");
+        let stale_repl = repo.require_line(&l_repl.name).unwrap();
+        repo.line_delete(&l_repl.name, true).unwrap();
+        let repl_new = repo.line_new(&l_repl.name, Some(&stale_repl.layer_heads["main"]), None).unwrap();
+        assert!(matches!(
+            super::close_line_checked_at_tip(&ctx, &repo, &l_repl.name, false, super::ExpectedTip::Merged(&stale_repl)).unwrap(),
+            super::CloseOutcome::TipMoved(_)
+        ));
+        assert_eq!(repo.require_line(&l_repl.name).unwrap().change_id, repl_new.change_id);
+
+        // Concurrent undo of merge on main must NOT delete the now-unmerged source!
+        let l_undo = make_landed("undo-race", "m7.txt");
+        let stale_undo = repo.require_line(&l_undo.name).unwrap();
+        repo.undo().unwrap();
+        assert!(matches!(
+            super::close_line_checked_at_tip(&ctx, &repo, &l_undo.name, false, super::ExpectedTip::Merged(&stale_undo)).unwrap(),
+            super::CloseOutcome::TipMoved(_)
+        ));
+        assert!(repo.get_line(&l_undo.name).unwrap().is_some(), "source whose merge was undone must stay open");
+
+        super::cmd_close_merged(&ctx, Some(std::path::Path::new(&l_cwd.path))).unwrap();
+
+        let remaining: std::collections::BTreeSet<String> = repo.list_lines().unwrap().into_iter().map(|l| l.name).collect();
+        assert!(!remaining.contains(&l_merged.name), "clean merged line must be closed");
+        assert!(!remaining.contains(&l_cp.name), "clean cherry-pick-only merged line must be closed");
+        assert!(!remaining.contains(&l_merge_only.name), "genuine 2-parent merge-only merged line must be closed");
+        assert!(!remaining.contains(&l_sib.name), "committed sibling line must be closed");
+        assert!(remaining.contains("main"));
+        assert!(remaining.contains(&l_fresh.name), "fresh fork with zero commits must be kept");
+        assert!(remaining.contains(&l_rebased.name), "rebased zero-commit fork must be kept");
+        assert!(remaining.contains(&l_rebased_remote.name), "empty fork rebased onto origin/main must be kept");
+        assert!(remaining.contains(&l_ff.name), "FF-merged zero-commit fork must be kept");
+        assert!(remaining.contains(&l_ff_hist_merge.name), "zero-commit fork FF-merged to historical merge commit must be kept");
+        assert!(remaining.contains(&l_stashed.name), "stashed zero-commit fork must be kept");
+        assert!(remaining.contains(&l_repl.name), "replaced fresh fork must be kept");
+        assert!(remaining.contains(&l_undo.name), "line whose merge was undone must be kept");
+        assert!(remaining.contains(&l_dirty.name), "dirty merged line must be kept");
+        assert!(remaining.contains(&l_cwd.name), "cwd-inside merged line must be kept");
+        assert!(remaining.contains(&l_unmerged.name), "unmerged line must be kept");
+        assert!(remaining.contains(&l_priv.name), "line with unlanded private layer must be kept");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

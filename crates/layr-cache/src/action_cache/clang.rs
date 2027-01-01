@@ -102,7 +102,7 @@ impl Search {
                 return None;
             }
         }
-        let mut roots = Vec::new();
+        let mut roots = vec![];
         let mut quote_only = true;
         for line in lines {
             match line {

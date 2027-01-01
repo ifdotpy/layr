@@ -7,19 +7,22 @@
 //! sticky index flags (`assume-unchanged` / `skip-worktree`), `.gitattributes`, or corrupt
 //! checksums so callers seamlessly fall back to native `git`.
 
+use crate::git::{detect_git_hash_algo_from_config, read_synced_index_head_checked, read_verified_index_sha};
 use crate::git_remotes;
+use crate::repo::Repo;
 use crate::repo_merge::GitTreeLeaf;
 use crate::stat_cache::StatEntry;
+use Ordering::*;
 use anyhow::{Context, Result, bail, ensure};
-use layr_objects::fsutil::{open_nofollow, write_file_atomic};
+use layr_objects::fsutil::{open_nofollow, unpoison, write_file_atomic};
 use layr_objects::{GitHashAlgo, GitOid, ObjectPool};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{array, fs, str};
 
 const SPLIT_MIN_ENTRIES: usize = 32;
 const SPLIT_MAX_DELTA: usize = 256;
@@ -35,7 +38,7 @@ static VERIFIED_INDEXES: Mutex<Vec<(PathBuf, GitOid, String)>> = Mutex::new(Vec:
 static TREE_DIFF_CACHE: Mutex<Vec<(GitOid, GitOid, BTreeMap<Vec<u8>, Option<GitTreeLeaf>>)>> = Mutex::new(Vec::new());
 
 fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    unpoison(m.lock())
 }
 
 fn push_ring<T>(m: &Mutex<Vec<T>>, cap: usize, same: impl Fn(&T) -> bool, item: T) {
@@ -67,10 +70,10 @@ pub(crate) fn verified_index_for(dg: &Path, head_oid: &str) -> Option<(GitOid, b
     if let Some(sha) = lock_unpoison(&VERIFIED_INDEXES).iter().find(|(p, _, h)| p == dg && h == head_oid).map(|(_, s, _)| *s) {
         return Some((sha, true));
     }
-    if crate::git::read_synced_index_head_checked(dg).ok()?.as_deref() != Some(head_oid) {
+    if read_synced_index_head_checked(dg).ok()?.as_deref() != Some(head_oid) {
         return None;
     }
-    crate::git::read_verified_index_sha(dg, head_oid).map(|sha| (sha, false))
+    read_verified_index_sha(dg, head_oid).map(|sha| (sha, false))
 }
 
 #[derive(Clone, Debug)]
@@ -145,7 +148,7 @@ fn decode_ewah(data: &[u8], max_bits: usize) -> Result<(Vec<usize>, usize)> {
     ensure!(bit_size <= max_bits, "EWAH bitmap of {bit_size} bits for {max_bits} entries");
     let rlw_pos = be32(data, total - 4) as usize;
     ensure!((nwords == 0 && rlw_pos == 0) || (nwords > 0 && rlw_pos < nwords), "corrupt EWAH bitmap");
-    let (mut bits, mut wi, mut bit_pos) = (Vec::new(), 0usize, 0usize);
+    let (mut bits, mut wi, mut bit_pos) = (vec![], 0usize, 0usize);
     while wi < nwords {
         let rlw = be64(data, 8 + wi * 8);
         wi += 1;
@@ -193,7 +196,7 @@ fn encode_ewah(bits: &[usize]) -> Vec<u8> {
     for &b in bits {
         dense[b / 64] |= 1u64 << (b % 64);
     }
-    let mut words: Vec<u64> = Vec::new();
+    let mut words: Vec<u64> = vec![];
     let mut last_rlw = 0u32;
     let mut i = 0usize;
     while i < dense.len() {
@@ -238,11 +241,11 @@ fn parse_raw_index(data: &[u8], algo: GitHashAlgo, allow_link: bool, allow_skip_
     if !(2..=4).contains(&ver) {
         return Ok(None);
     }
-    let (mut pos, mut entries, mut prev_path) = (12usize, Vec::with_capacity(count.min(65536)), Vec::new());
+    let (mut pos, mut entries, mut prev_path) = (12usize, Vec::with_capacity(count.min(65536)), vec![]);
     for _ in 0..count {
         let start = pos;
         ensure!(pos + entry_fixed <= body_end, "truncated Git index entry");
-        let stat = std::array::from_fn(|i| be32(data, pos + i * 4));
+        let stat = array::from_fn(|i| be32(data, pos + i * 4));
         let mode = stat[6];
         // Sparse-directory entries (0o040000) can hide gitlinks or staged edits: fall back to Git.
         if (mode & 0o170000) == 0o040000 {
@@ -356,11 +359,11 @@ fn unix_secs(t: SystemTime) -> u32 {
 }
 
 fn read_git_index_inner(dot_git_dir: &Path, allow_skip_hash: bool) -> Result<Option<DecodedIndex>> {
-    let algo = crate::git::detect_git_hash_algo_from_config(&common_git_dir(dot_git_dir))?;
+    let algo = detect_git_hash_algo_from_config(&common_git_dir(dot_git_dir))?;
     let mut f =
         fs::File::open(dot_git_dir.join("index")).with_context(|| format!("cannot read {}/index", dot_git_dir.display()))?;
     let mtime_sec = f.metadata().ok().and_then(|m| m.modified().ok()).map_or(0, unix_secs);
-    let mut data = Vec::new();
+    let mut data = vec![];
     f.read_to_end(&mut data)?;
     let Some((entries, index_sha1, link, top_obj_ext)) = parse_raw_index(&data, algo, true, allow_skip_hash)? else {
         return Ok(None);
@@ -381,7 +384,7 @@ fn read_git_index_inner(dot_git_dir: &Path, allow_skip_hash: bool) -> Result<Opt
         }
         let base_sticky = base_entries.iter().any(IndexEntry::has_sticky_flag);
         let (del_bits, rep_bits) = if ewah_bytes.is_empty() {
-            (Vec::new(), Vec::new())
+            (vec![], vec![])
         } else {
             let (del, c1) = decode_ewah(ewah_bytes, base_entries.len())?;
             let (rep, c2) = decode_ewah(&ewah_bytes[c1..], base_entries.len())?;
@@ -504,7 +507,7 @@ fn stat_for_leaf(work_tree: &Path, rel: &str, leaf: &GitTreeLeaf, stat_hint: Opt
             return stat_from_meta(&meta, leaf.mode);
         }
     }
-    if crate::repo::Repo::disk_matches_tree_leaf(&full, leaf) { stat_from_meta(&meta, leaf.mode) } else { zero }
+    if Repo::disk_matches_tree_leaf(&full, leaf) { stat_from_meta(&meta, leaf.mode) } else { zero }
 }
 
 /// Mirror Git's `ce_smudge_racily_clean_entry`: smudge carried-over (unverified) entries whose
@@ -654,9 +657,7 @@ pub(crate) fn sync_git_index_from_pool(
                     let benign = other
                         .zip(prev_tree)
                         .and_then(|(dec, pt)| {
-                            crate::repo::Repo::read_git_tree_entries_from_pool(pool, &pt)
-                                .ok()
-                                .map(|m| index_matches_tree(dec, &m))
+                            Repo::read_git_tree_entries_from_pool(pool, &pt).ok().map(|m| index_matches_tree(dec, &m))
                         })
                         .unwrap_or(false);
                     if !benign {
@@ -677,16 +678,10 @@ pub(crate) fn sync_git_index_from_pool(
                     Some(cached) => Ok(cached),
                     None => {
                         let mut m = BTreeMap::new();
-                        crate::repo::Repo::diff_git_tree_entries_from_pool(
-                            pool,
-                            b"",
-                            Some(prev_tree),
-                            Some(new_tree),
-                            &mut |p, _, b| {
-                                m.insert(p, b.map(|(o, mode)| GitTreeLeaf::from_git_mode(mode, o)));
-                                Ok(())
-                            },
-                        )
+                        Repo::diff_git_tree_entries_from_pool(pool, b"", Some(prev_tree), Some(new_tree), &mut |p, _, b| {
+                            m.insert(p, b.map(|(o, mode)| GitTreeLeaf::from_git_mode(mode, o)));
+                            Ok(())
+                        })
                         .map(|()| m)
                     }
                 };
@@ -695,7 +690,7 @@ pub(crate) fn sync_git_index_from_pool(
                         return Ok(None);
                     }
                     let make_entry = |path: Vec<u8>, leaf: GitTreeLeaf| {
-                        let rel = std::str::from_utf8(&path).unwrap_or("");
+                        let rel = str::from_utf8(&path).unwrap_or("");
                         let stat = if rel.is_empty() {
                             let mut z = [0u32; 10];
                             z[6] = leaf.mode;
@@ -709,13 +704,13 @@ pub(crate) fn sync_git_index_from_pool(
                     let (mut ei, mut di) = (dec.entries.into_iter().peekable(), diff_changes.into_iter().peekable());
                     while let (Some(e), Some((dp, _))) = (ei.peek(), di.peek()) {
                         match e.path.cmp(dp) {
-                            Ordering::Less => {
+                            Less => {
                                 let mut kept = ei.next().unwrap();
                                 smudge_racy_entry(&mut kept, old_mtime);
                                 merged.push(kept);
                             }
                             ord => {
-                                if ord == Ordering::Equal {
+                                if ord == Equal {
                                     let _ = ei.next();
                                 }
                                 if let (path, Some(leaf)) = di.next().unwrap() {
@@ -743,7 +738,7 @@ pub(crate) fn sync_git_index_from_pool(
     let owned_tree;
     let tree = match tree_hint {
         Some(t) => t,
-        None => match crate::repo::Repo::read_git_tree_entries_from_pool(pool, &new_tree) {
+        None => match Repo::read_git_tree_entries_from_pool(pool, &new_tree) {
             Ok(t) => {
                 owned_tree = t;
                 &owned_tree
@@ -812,19 +807,19 @@ fn write_entries_with_base(
         && base_oid.algo() == algo
         && base.len() >= SPLIT_MIN_ENTRIES
     {
-        let (mut del_bits, mut rep_bits, mut rep_entries, mut add_entries) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut del_bits, mut rep_bits, mut rep_entries, mut add_entries) = (vec![], vec![], vec![], vec![]);
         let (mut bi, mut ei) = (base.iter().enumerate().peekable(), entries.iter().peekable());
         while let (Some(&(idx, be)), Some(&e)) = (bi.peek(), ei.peek()) {
             match be.path.cmp(&e.path) {
-                Ordering::Less => {
+                Less => {
                     del_bits.push(idx);
                     bi.next();
                 }
-                Ordering::Greater => {
+                Greater => {
                     add_entries.push(e.clone());
                     ei.next();
                 }
-                Ordering::Equal => {
+                Equal => {
                     if be.mode != e.mode || be.oid != e.oid || be.stat != e.stat || be.stage() != 0 || be.is_intent_to_add() {
                         let mut rep = e.clone();
                         rep.path.clear();
@@ -882,7 +877,7 @@ fn write_tree_locked(
         return Ok(None);
     }
     let existing_map: HashMap<&[u8], &IndexEntry> =
-        existing.as_ref().map(|d| d.entries.iter().map(|e| (e.path.as_slice(), e)).collect()).unwrap_or_default();
+        existing.as_ref().map_or_default(|d| d.entries.iter().map(|e| (e.path.as_slice(), e)).collect());
     let old_mtime = existing.as_ref().map(|d| d.mtime_sec);
     let mut entries: Vec<IndexEntry> = tree
         .iter()

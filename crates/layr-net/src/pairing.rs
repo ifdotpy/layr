@@ -290,7 +290,7 @@ pub fn handle_pair_request(home: &Path, pair_state: &PeerPairState, req: PairReq
     }
 
     // 5. Wrap any granted private layer keys for the joining peer via X25519 `wrap_layer_key`.
-    let mut granted_layers_out = Vec::new();
+    let mut granted_layers_out = vec![];
     for proj in &target_projects {
         let Ok(repo) = Repo::open(home, proj) else {
             continue;
@@ -407,7 +407,7 @@ pub async fn pair_with_peer_async(
     // Verify & unwrap all granted private layer keys and store them into local meta.sqlite.
     let my_box_sec = cfg.peer.box_secret_bytes()?;
     let mut layers_allowed: BTreeSet<String> = ["main".to_string()].into_iter().collect();
-    let mut unlocked_layers = Vec::new();
+    let mut unlocked_layers = vec![];
 
     for gl in &pair_resp.granted_layers {
         layr_core::layer::validate_non_main_layer_name(&gl.layer_name)?;
