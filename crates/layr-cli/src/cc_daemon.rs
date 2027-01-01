@@ -584,13 +584,21 @@ mod loopback_tests {
             let mut s = TcpStream::connect(&state.addr).unwrap();
             let _ = s.write_all(payload.as_bytes()).and_then(|()| s.write_all(b"\n"));
             let mut out = String::new();
-            assert_eq!(BufReader::new(s).read_line(&mut out).unwrap(), 0);
+            match BufReader::new(s).read_line(&mut out) {
+                Ok(0) => {}
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+                other => panic!("expected EOF or ConnectionReset, got {other:?} (buf={out:?})"),
+            }
         }
         {
             let s = TcpStream::connect(&state.addr).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut out = String::new();
-            assert_eq!(BufReader::new(s).read_line(&mut out).unwrap(), 0);
+            match BufReader::new(s).read_line(&mut out) {
+                Ok(0) => {}
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+                other => panic!("expected EOF or ConnectionReset, got {other:?} (buf={out:?})"),
+            }
         }
         let _ = fs::remove_file(&out);
         assert_eq!(try_exec_via_cc_loopback(&home, "demo", &args), Some(0));

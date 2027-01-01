@@ -9,7 +9,7 @@ use GitHashAlgo::*;
 use GitPushOutcome::*;
 use anyhow::{Context, Result, anyhow, bail};
 use layr_objects::cost::{self, NetOp, net_op};
-use layr_objects::fsutil::{lossy, opt_io, write_file_atomic};
+use layr_objects::fsutil::{lossy, opt_io, strip_win_verbatim, write_file_atomic};
 use layr_objects::{GitHashAlgo, GitObjKind, GitOid, ObjectPool};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -75,7 +75,7 @@ pub(crate) fn clean_git_cmd() -> Command {
 pub fn local_git_cmd(dir: Option<&Path>, sub: LocalGitSubcmd) -> Command {
     let mut cmd = clean_git_cmd();
     if let Some(d) = dir {
-        cmd.arg("-C").arg(d);
+        cmd.arg("-C").arg(strip_win_verbatim(d).as_ref());
     }
     cmd.arg(sub.arg());
     cmd
@@ -84,7 +84,7 @@ pub fn local_git_cmd(dir: Option<&Path>, sub: LocalGitSubcmd) -> Command {
 fn git_in(git_dir: &Path) -> Command {
     #[expect(clippy::disallowed_methods)]
     let mut cmd = Command::new("git");
-    cmd.arg("--git-dir").arg(git_dir);
+    cmd.arg("--git-dir").arg(strip_win_verbatim(git_dir).as_ref());
     cmd
 }
 
@@ -240,8 +240,9 @@ pub fn mark_index_fsmonitor_valid(
 }
 
 pub(crate) fn clean_git_in(dot_git_dir: &Path) -> Command {
+    let dir = strip_win_verbatim(dot_git_dir);
     let mut cmd = clean_git_cmd();
-    cmd.current_dir(dot_git_dir).arg("--no-replace-objects").arg("--git-dir").arg(dot_git_dir);
+    cmd.current_dir(dir.as_ref()).arg("--no-replace-objects").arg("--git-dir").arg(dir.as_ref());
     cmd
 }
 

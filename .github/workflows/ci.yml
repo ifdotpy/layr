@@ -123,14 +123,16 @@ jobs:
           cargo test --locked --workspace --doc
   windows-check:
     name: Layr Windows clippy & clang-cl/loopback tests
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 30
+    env:
+      LAYR_REQUIRE_CLANG_CL: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Run cargo clippy (-D warnings)
-        run: cargo clippy --locked -p layr-objects -p layr-cache -p layr-cli --all-targets -- -D warnings
+        run: cargo clippy --locked -p layr-objects -p layr-cache -p layr-net -p layr-run -p layr-cli --all-targets -- -D warnings
       - name: Run clang-cl cache tests
         run: cargo test --locked -p layr-cache --lib clang_cl
       - name: Run loopback cc_daemon tests

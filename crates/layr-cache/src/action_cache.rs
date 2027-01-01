@@ -584,6 +584,7 @@ pub(super) struct ParsedCompile {
     dep_flags: Vec<String>,
     dep_target_flags: Vec<String>,
     explicit_compilation_dir: bool,
+    effective_relative_file_cd: bool,
     is_clang: bool,
     is_clang_cl: bool,
     show_includes: Option<ShowIncludes>,
@@ -959,6 +960,15 @@ fn flag_takes_separate_arg(f: &str) -> bool {
     .contains(&f)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompDir {
+    Empty,
+    DebugRel,
+    DebugAbs,
+    FileRel,
+    FileAbs,
+}
+
 fn is_abs_compilation_dir(dir: &str) -> bool {
     dir.starts_with(['/', '\\'])
         || (dir.len() >= 3
@@ -1113,12 +1123,12 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
             obstacles.push(r);
         }
     };
-    let (mut saw_unknown, mut has_c, mut explicit_compilation_dir, mut has_sys_header_deps, mut has_md) =
-        (false, false, false, false, false);
+    let (mut saw_unknown, mut has_c, mut has_sys_header_deps, mut has_md) = (false, false, false, false);
     let (mut direct_allowed, mut g_record, mut f_record, mut after_dd) = (true, false, false, false);
     let (mut debug_native, mut debug_pt): (bool, Option<bool>) = (false, None);
     let (mut no_cv_native, mut no_cv_pt): (bool, Option<bool>) = (false, None);
-    let (mut abs_cd_native, mut abs_cd_pt): (bool, Option<bool>) = (false, None);
+    let (mut cd_native, mut cd_pt): (Option<CompDir>, Option<CompDir>) = (None, None);
+    let mut has_gcodeview = false;
     let mut msvc_pins = 0u8;
     let mut output_spelling: Option<String> = None;
     let (mut dep_file, mut input_file, mut isysroot, mut ac_cfg, mut show_includes) = (None, None, None, None, None);
@@ -1354,22 +1364,28 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
                 target = Some(next);
             }
             (step, true)
-        } else if let Some(("-fdebug-compilation-dir" | "-ffile-compilation-dir", dir)) = tok.split_once('=') {
-            explicit_compilation_dir = !dir.is_empty();
-            let is_abs = is_abs_compilation_dir(dir);
-            if mode == GnuMode::ClangPassthrough {
-                abs_cd_pt = Some(is_abs);
+        } else if let Some((flag @ ("-fdebug-compilation-dir" | "-ffile-compilation-dir"), dir)) = tok.split_once('=') {
+            let cd = if dir.is_empty() {
+                CompDir::Empty
+            } else if flag == "-ffile-compilation-dir" {
+                if is_abs_compilation_dir(dir) { CompDir::FileAbs } else { CompDir::FileRel }
+            } else if is_abs_compilation_dir(dir) {
+                CompDir::DebugAbs
             } else {
-                abs_cd_native = is_abs;
+                CompDir::DebugRel
+            };
+            if mode == GnuMode::ClangPassthrough {
+                cd_pt = Some(cd);
+            } else {
+                cd_native = Some(cd);
             }
             (1, true)
         } else if tok.strip_prefix("--gcc-toolchain=").is_some_and(|v| !v.is_empty()) {
             direct_allowed = false;
             (1, true)
         } else if let Some((cdir, cdir_abs)) = assembler_flag(tok) {
-            explicit_compilation_dir |= cdir;
-            if cdir {
-                abs_cd_native = cdir_abs;
+            if !is_clang_cl && cdir {
+                cd_native = Some(if cdir_abs { CompDir::DebugAbs } else { CompDir::DebugRel });
             }
             canonical_args.push(a.clone());
             (1, false)
@@ -1402,6 +1418,7 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
                 _ => {}
             }
             if is_clang_cl {
+                has_gcodeview |= tok == "-gcodeview";
                 if matches!(
                     tok,
                     "-g" | "-g1" | "-g2" | "-g3" | "-ggdb" | "-gline-tables-only" | "-gcodeview" | "-gcodeview-ghash"
@@ -1506,8 +1523,12 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
     };
     let debug_info = debug_pt.unwrap_or(debug_native);
     let no_cv_cmd = no_cv_pt.unwrap_or(no_cv_native);
-    let key_output_spelling = is_clang_cl && debug_info;
-    let key_abs_output_path = key_output_spelling && abs_cd_pt.unwrap_or(abs_cd_native);
+    let effective_cd = cd_pt.or(cd_native);
+    let explicit_compilation_dir = !matches!(effective_cd, None | Some(CompDir::Empty));
+    let abs_cd = matches!(effective_cd, Some(CompDir::DebugAbs | CompDir::FileAbs));
+    let effective_relative_file_cd = effective_cd == Some(CompDir::FileRel);
+    let key_output_spelling = is_clang_cl && (debug_info || has_gcodeview);
+    let key_abs_output_path = key_output_spelling && abs_cd;
     let recorded_args = (g_record || f_record || (is_clang_cl && debug_info && !no_cv_cmd)).then(|| args.into_owned());
     Ok(ParsedCompile {
         recorded_args,
@@ -1519,6 +1540,7 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
         dep_flags,
         dep_target_flags,
         explicit_compilation_dir,
+        effective_relative_file_cd,
         is_clang,
         is_clang_cl,
         show_includes,
@@ -1735,7 +1757,9 @@ fn compute_action_key(
     ctx: &ActionExecCtx,
 ) -> ActionKeyOutcome {
     use ActionKeyOutcome::{TimeMacro, Unreadable};
-    let mut hasher = compile_key(b"layr-cc-v4\0", version, parsed, ctx, !parsed.explicit_compilation_dir);
+    let include_cwd = !parsed.explicit_compilation_dir
+        || (parsed.is_clang_cl && parsed.recorded_args.is_some() && !parsed.effective_relative_file_cd);
+    let mut hasher = compile_key(b"layr-cc-v4\0", version, parsed, ctx, include_cwd);
     if parsed.is_clang_cl {
         for line in String::from_utf8_lossy(&pp.stderr).lines().filter(|l| l.contains("-cc1")) {
             let mut it = line.split_whitespace();

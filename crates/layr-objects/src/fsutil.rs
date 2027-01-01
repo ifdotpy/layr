@@ -98,10 +98,34 @@ pub fn lstat_opt(path: &Path) -> io::Result<Option<Metadata>> {
     opt_io(fs::symlink_metadata(path))
 }
 
+/// Strip the Windows `\\?\` drive prefix when safe (< 248 chars, `X:\...`) so external tools
+/// (`git.exe`, `cmd.exe`) accept canonicalized paths.
+pub fn strip_win_verbatim(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(windows)]
+    if let Some(s) = path.to_str()
+        && let Some(rest) = s.strip_prefix(r"\\?\")
+        && rest.as_bytes().get(1) == Some(&b':')
+        && rest.len() < 248
+    {
+        return std::borrow::Cow::Owned(std::path::PathBuf::from(rest));
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
 /// Open `path` without following symlinks (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix;
 /// `FILE_FLAG_OPEN_REPARSE_POINT` plus `FILE_ATTRIBUTE_REPARSE_POINT` check on the opened handle on Windows),
 /// optionally writable or requiring a directory (`O_DIRECTORY`).
 pub fn open_nofollow(path: &Path, write: bool, dir: bool) -> io::Result<File> {
+    open_nofollow_with(path, write, dir, false)
+}
+
+/// Open `path` without following symlinks with attribute-write access so `set_modified`
+/// (`SetFileTime` on Windows, `futimens` on Unix) succeeds on regular files and directories.
+pub fn open_nofollow_for_mtime(path: &Path, dir: bool) -> io::Result<File> {
+    open_nofollow_with(path, false, dir, true)
+}
+
+fn open_nofollow_with(path: &Path, write: bool, dir: bool, mtime: bool) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     if write {
@@ -109,15 +133,21 @@ pub fn open_nofollow(path: &Path, write: bool, dir: bool) -> io::Result<File> {
     }
     #[cfg(unix)]
     {
+        let _ = mtime;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | if dir { libc::O_DIRECTORY } else { 0 });
         opts.open(path)
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if mtime {
+            opts.access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES);
+        }
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | if dir { FILE_FLAG_BACKUP_SEMANTICS } else { 0 });
         let f = opts.open(path)?;
         let m = f.metadata()?;
@@ -128,7 +158,7 @@ pub fn open_nofollow(path: &Path, write: bool, dir: bool) -> io::Result<File> {
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = dir;
+        let _ = (dir, mtime);
         let m = fs::symlink_metadata(path)?;
         if m.file_type().is_symlink() {
             return Err(io::Error::from(InvalidInput));
@@ -837,5 +867,22 @@ mod tests {
             std::os::unix::fs::symlink(dir.join("missing"), &dangling).unwrap();
             assert!(lstat_opt(&dangling).unwrap().is_some_and(|m| m.file_type().is_symlink()));
         }
+    }
+
+    #[test]
+    fn open_nofollow_for_mtime_updates_file_and_dir_times() {
+        let dir = std::env::temp_dir().join(format!("layr-fsutil-mtime-{}", rand::random::<u64>()));
+        let sub = dir.join("sub");
+        let file = sub.join("f.txt");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&file, b"ok").unwrap();
+        let target = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        let f = open_nofollow_for_mtime(&file, false).unwrap();
+        f.set_modified(target).unwrap();
+        assert_eq!(f.metadata().unwrap().modified().unwrap(), target);
+        let d = open_nofollow_for_mtime(&sub, true).unwrap();
+        d.set_modified(target).unwrap();
+        assert_eq!(d.metadata().unwrap().modified().unwrap(), target);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

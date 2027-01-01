@@ -322,6 +322,18 @@ impl CopyRoot {
     }
 }
 
+fn create_symlink(target: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, dst)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (target, dst);
+        Err(io::Error::new(ErrorKind::Unsupported, "symlink creation unsupported on this OS"))
+    }
+}
+
 impl CopyPlan {
     fn copy(&mut self, src: &Path, dst: &Path) -> Result<()> {
         self.collect(src, dst)?;
@@ -329,7 +341,7 @@ impl CopyPlan {
         self.files.par_iter().try_for_each(|(sp, dp)| reflink_file_mode(sp, dp, exact))?;
         for (dir, meta) in &self.dirs {
             if self.keep_times && (!self.skip_root_mtime || dir != dst) {
-                apply_file_mtime(&File::open(dir)?, dir, meta.modified()?, exact)?;
+                apply_file_mtime(&fsutil::open_nofollow_for_mtime(dir, true)?, dir, meta.modified()?, exact)?;
             }
             let _ = fs::set_permissions(dir, meta.permissions());
         }
@@ -351,8 +363,7 @@ impl CopyPlan {
                 if self.caches.is_some() && self.copy_link(src, &dp, &target)? {
                     continue;
                 }
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(target, &dp)?;
+                create_symlink(&target, &dp)?;
                 if self.keep_times {
                     fsutil::set_link_mtime_inner(&dp, entry.metadata()?.modified()?, self.exact_times)?;
                 }
@@ -387,10 +398,7 @@ impl CopyPlan {
                     if target.is_relative() && depth == 0 {
                         return Ok(false);
                     }
-                    #[cfg(unix)]
-                    std::os::unix::fs::symlink(root.dst.join(rel), dst)?;
-                    #[cfg(not(unix))]
-                    let _ = (rel, dst);
+                    create_symlink(&root.dst.join(rel), dst)?;
                     return Ok(true);
                 }
             }

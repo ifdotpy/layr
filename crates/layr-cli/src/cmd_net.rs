@@ -228,9 +228,10 @@ fn prewarm_object_pool_page_cache(home: &Path, stop: &AtomicBool) {
     );
 }
 
-async fn wait_for_shutdown_signal() -> Result<()> {
+async fn wait_for_shutdown_signal(home: &Path) -> Result<()> {
     #[cfg(unix)]
     {
+        let _ = home;
         use tokio::signal::unix::{SignalKind, signal};
         let mut term = signal(SignalKind::terminate())?;
         select! {
@@ -239,10 +240,40 @@ async fn wait_for_shutdown_signal() -> Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
+        let stop_file = lifecycle::stop_signal_path(home, std::process::id());
+        let _ = fs::remove_file(&stop_file);
+        let poll = async {
+            loop {
+                if fs::symlink_metadata(&stop_file).is_ok() {
+                    let _ = fs::remove_file(&stop_file);
+                    break;
+                }
+                sleep(Duration::from_millis(40)).await;
+            }
+        };
+        select! {
+            res = tokio::signal::ctrl_c() => { res?; }
+            () = poll => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = home;
         tokio::signal::ctrl_c().await?;
         Ok(())
+    }
+}
+
+async fn shutdown_cc_server(cc: Option<(PathBuf, oneshot::Sender<()>)>) {
+    if let Some((sock, tx)) = cc {
+        let _ = tx.send(());
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while sock.exists() && Instant::now() < deadline {
+            sleep(Duration::from_millis(10)).await;
+        }
     }
 }
 
@@ -324,12 +355,12 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
             })
         });
 
-        wait_for_shutdown_signal().await?;
+        wait_for_shutdown_signal(&ctx.home).await?;
         stop_flag.store(true, Ordering::Relaxed);
         stop_notify.notify_waiters();
         if let Some(task) = gc_task { let _ = task.await; }
         if owns_host_files { clear_owned_state(&ctx.home); }
-        if let Some((_, cc_shutdown)) = cc_uds { let _ = cc_shutdown.send(()); }
+        shutdown_cc_server(cc_uds).await;
         server.shutdown();
         Ok::<_, Error>(())
     })
@@ -1058,7 +1089,7 @@ pub fn cmd_host_start(
         let (control_addr, control_shutdown) = bind_host_control_server(vfs_state.clone()).await?;
         // One signal subscription spans publication, handoff and active service.
         let shutdown = async {
-            let _ = wait_for_shutdown_signal().await;
+            let _ = wait_for_shutdown_signal(&ctx.home).await;
         };
         tokio::pin!(shutdown);
         let mut state_file = HostStateFile {
@@ -1204,9 +1235,7 @@ pub fn cmd_host_start(
         sync_task.abort();
         vfs_state.hub.overlap_registry().set_dirty_listener(None);
         let result = if !matches!(stop, HostStop::Retire(_)) { lease.begin_shutdown(&ctx.home) } else { Ok(()) };
-        if let Some((_, cc_shutdown)) = cc_uds {
-            let _ = cc_shutdown.send(());
-        }
+        shutdown_cc_server(cc_uds).await;
         let _ = control_shutdown.send(());
         let _ = vfs_state.hub.unmount_all();
         server.shutdown();

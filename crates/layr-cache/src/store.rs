@@ -2921,6 +2921,20 @@ fn git_tree(root: &Path, rev: &str) -> Option<Listing> {
         .collect()
 }
 
+fn remove_non_dir(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return fs::remove_dir(path);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = meta;
+    fs::remove_file(path)
+}
+
 pub(crate) fn remove_path_any(path: &Path) -> Result<()> {
     match path.symlink_metadata() {
         Ok(m) if m.is_dir() => match fs::remove_dir_all(path) {
@@ -2931,7 +2945,7 @@ pub(crate) fn remove_path_any(path: &Path) -> Result<()> {
             }
             Err(e) => Err(e.into()),
         },
-        Ok(_) => Ok(fs::remove_file(path)?),
+        Ok(m) => Ok(remove_non_dir(path, &m)?),
         Err(e) if e.kind() == NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }
@@ -3006,8 +3020,12 @@ fn unlink_managed_symlinks_in(dir: &Path, line_caches_dir: &Path, depth: usize, 
         let path = entry.path();
         let Ok(meta) = path.symlink_metadata() else { continue };
         if meta.is_symlink() {
-            if Repo::is_symlink_into_dir(&path, line_caches_dir) && fs::remove_file(&path).is_ok() {
-                *removed += 1;
+            if Repo::is_symlink_into_dir(&path, line_caches_dir) {
+                match remove_non_dir(&path, &meta) {
+                    Ok(()) => *removed += 1,
+                    Err(e) if e.kind() == NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
         } else if meta.is_dir() {
             unlink_managed_symlinks_in(&path, line_caches_dir, depth + 1, removed)?;
@@ -4128,7 +4146,7 @@ impl RootDir {
     }
 
     fn file(&self) -> io::Result<fs::File> {
-        fsutil::open_nofollow(&self.0, false, true)
+        fsutil::open_nofollow_for_mtime(&self.0, true)
     }
 
     fn walk_path(&self, rel: &Path) -> io::Result<Option<PathBuf>> {
@@ -4169,7 +4187,7 @@ fn open_regular_nofollow(root: &RootDir, rel: &Path) -> io::Result<OpenRegular> 
     if meta.file_type().is_symlink() {
         return Ok(OpenRegular::Symlink);
     }
-    match fsutil::open_nofollow(&path, false, meta.is_dir()) {
+    match fsutil::open_nofollow_for_mtime(&path, meta.is_dir()) {
         Ok(f) => Ok(OpenRegular::File(f)),
         Err(e) if e.kind() == InvalidInput => Ok(OpenRegular::Symlink),
         Err(e) if e.kind() == NotFound => Ok(OpenRegular::Skipped),

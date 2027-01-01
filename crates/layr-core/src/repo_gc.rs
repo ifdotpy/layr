@@ -286,12 +286,19 @@ impl Repo {
             let name = name_os.to_string_lossy();
             let Ok(meta) = path.symlink_metadata() else { continue };
             if name.starts_with(".run-") && name.ends_with(".log") {
-                if meta.is_file()
-                    && older_than_grace(&meta, now, grace)
-                    && fs::File::open(&path).is_ok_and(|f| f.try_lock().is_ok())
-                {
-                    for ext in ["log", "cancel", "result", "result.tmp"] {
-                        let _ = fs::remove_file(path.with_extension(ext));
+                if meta.is_file() && older_than_grace(&meta, now, grace) {
+                    #[cfg(unix)]
+                    let unlocked = fs::File::open(&path).is_ok_and(|f| f.try_lock().is_ok());
+                    #[cfg(not(unix))]
+                    let unlocked = match fs::File::open(path.with_extension("log.lock")) {
+                        Ok(f) => f.try_lock().is_ok(),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                        Err(_) => false,
+                    };
+                    if unlocked {
+                        for ext in ["log", "log.lock", "cancel", "result", "result.tmp"] {
+                            let _ = fs::remove_file(path.with_extension(ext));
+                        }
                     }
                 }
                 continue;

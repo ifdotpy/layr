@@ -391,6 +391,17 @@ mod tests {
         None
     }
 
+    fn require_clang_cl(test_name: &str) -> Option<String> {
+        if let Some(cc) = find_clang_cl() {
+            return Some(cc);
+        }
+        if crate::env_flag("LAYR_REQUIRE_CLANG_CL") {
+            panic!("{test_name}: LAYR_REQUIRE_CLANG_CL=1 is set, but clang-cl was not found");
+        }
+        eprintln!("skipping {test_name}: clang-cl not found");
+        None
+    }
+
     fn pinned_env(work: &Path) -> BTreeMap<String, String> {
         let mut env = ActionExecCtx::from_current_process().env;
         env.insert("VCToolsInstallDir".into(), work.join("vc").to_string_lossy().into_owned());
@@ -542,6 +553,47 @@ mod tests {
         let p_rel = parse(&["/c", "/Z7", "-gno-codeview-command-line", "-fdebug-compilation-dir=.", "/Fox.obj", "a.cc"]).unwrap();
         assert!(!p_rel.key_abs_output_path, "relative compilation dir must stay checkout-portable");
 
+        // P2-R3-1: clang-cl ignores -Wa compilation dirs; /clang: overrides native including empty =.
+        for wa in ["-Wa,-fdebug-compilation-dir,.", "/clang:-Wa,-fdebug-compilation-dir,."] {
+            let p_wa = parse(&["/c", "/Z7", "-gno-codeview-command-line", wa, "/Fox.obj", "a.cc"]).unwrap();
+            assert!(!p_wa.explicit_compilation_dir, "{wa} must not set explicit_compilation_dir");
+            let p_abs_wa =
+                parse(&["/c", "/Z7", "-gno-codeview-command-line", "-fdebug-compilation-dir=/proj", wa, "/Fox.obj", "a.cc"])
+                    .unwrap();
+            assert!(p_abs_wa.explicit_compilation_dir && p_abs_wa.key_abs_output_path, "{wa} must not override abs dir");
+        }
+        let p_empty_pt = parse(&[
+            "/c",
+            "/Z7",
+            "-gno-codeview-command-line",
+            "/clang:-fdebug-compilation-dir=",
+            "-fdebug-compilation-dir=.",
+            "/Fox.obj",
+            "a.cc",
+        ])
+        .unwrap();
+        assert!(!p_empty_pt.explicit_compilation_dir, "/clang:-fdebug-compilation-dir= must clear native comp dir");
+
+        // P2-R3-2: recorded cmdline stays checkout-portable only for effective relative -ffile-compilation-dir.
+        let p_dbg_rec = parse(&["/c", "/Z7", "-fdebug-compilation-dir=.", "/Fox.obj", "a.cc"]).unwrap();
+        assert!(p_dbg_rec.recorded_args.is_some() && !p_dbg_rec.effective_relative_file_cd);
+        let p_file_rec = parse(&["/c", "/Z7", "-ffile-compilation-dir=.", "/Fox.obj", "a.cc"]).unwrap();
+        assert!(p_file_rec.recorded_args.is_some() && p_file_rec.effective_relative_file_cd);
+        let p_file_empty =
+            parse(&["/c", "/Z7", "-ffile-compilation-dir=.", "-ffile-compilation-dir=", "/Fox.obj", "a.cc"]).unwrap();
+        assert!(!p_file_empty.explicit_compilation_dir && !p_file_empty.effective_relative_file_cd);
+
+        // P3-R3-1: any -gcodeview remains path-bearing even when paired with /clang:-g0 in either order.
+        for flags in [
+            ["-gcodeview", "/clang:-g0"],
+            ["/clang:-g0", "-gcodeview"],
+            ["/clang:-gcodeview", "/clang:-g0"],
+            ["/clang:-g0", "/clang:-gcodeview"],
+        ] {
+            let p_gv = parse(&["/c", flags[0], flags[1], "/Foaaaa.obj", "a.cc"]).unwrap();
+            assert!(p_gv.key_output_spelling, "expected key_output_spelling for {flags:?}");
+        }
+
         // P3-8: CLANG_CL_ONLY_ENV_VARS slice matches the 12 MSVC env vars.
         assert_eq!(super::super::CLANG_CL_ONLY_ENV_VARS.len(), 12);
         assert_eq!(super::super::CLANG_CL_ONLY_ENV_VARS[0], "INCLUDE");
@@ -670,8 +722,7 @@ mod tests {
 
     #[test]
     fn real_clang_cl_e2e_fo_debug_depfile_toolset_shadows_and_builtins() {
-        let Some(cc) = find_clang_cl() else {
-            eprintln!("skipping real_clang_cl_e2e: clang-cl not found");
+        let Some(cc) = require_clang_cl("real_clang_cl_e2e_fo_debug_depfile_toolset_shadows_and_builtins") else {
             return;
         };
         let (repo, work) = temp_repo("live");
@@ -978,8 +1029,7 @@ mod tests {
 
     #[test]
     fn real_clang_cl_abs_comp_dir_and_clang_passthrough_codeview_precedence() {
-        let Some(cc) = find_clang_cl() else {
-            eprintln!("skipping real_clang_cl_abs_comp_dir: clang-cl not found");
+        let Some(cc) = require_clang_cl("real_clang_cl_abs_comp_dir_and_clang_passthrough_codeview_precedence") else {
             return;
         };
         let (repo, work) = temp_repo("abs-cd-cv");
@@ -1078,6 +1128,139 @@ mod tests {
             matches!(ActionCache::lookup_in_ctx(&repo.pool, &repo.db, &cv2, &ctx1, None).unwrap(), ActionLookupOutcome::Miss(_)),
             "differing /clang:-MF must miss when /clang:-gcodeview-command-line overrides native -gno-codeview-command-line"
         );
+
+        let _ = fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
+    fn real_clang_cl_wa_and_empty_passthrough_comp_dir_never_leak_co1() {
+        let Some(cc) = require_clang_cl("real_clang_cl_wa_and_empty_passthrough_comp_dir_never_leak_co1") else {
+            return;
+        };
+        let (repo, work) = temp_repo("wa-empty-cd");
+        let (co1, co2) = (work.join("co1"), work.join("co2"));
+        fs::create_dir_all(&co1).unwrap();
+        fs::create_dir_all(&co2).unwrap();
+        fs::write(co1.join("x.cc"), "int f() { return 42; }\n").unwrap();
+        fs::write(co2.join("x.cc"), "int f() { return 42; }\n").unwrap();
+        let env = pinned_env(&work);
+        let ctx1 = ActionExecCtx { cwd: co1.clone(), env: env.clone(), ..ActionExecCtx::from_current_process() };
+        let ctx2 = ActionExecCtx { cwd: co2.clone(), env: env.clone(), ..ActionExecCtx::from_current_process() };
+        let abs_flag = format!("-fdebug-compilation-dir={}", if cfg!(windows) { r"C:\proj" } else { "/proj" });
+        let cases: &[&[&str]] = &[
+            &[&abs_flag, "-Wa,-fdebug-compilation-dir,."],
+            &[&abs_flag, "/clang:-Wa,-fdebug-compilation-dir,."],
+            &["-Wa,-fdebug-compilation-dir,."],
+            &["/clang:-fdebug-compilation-dir=", "-fdebug-compilation-dir=."],
+        ];
+        for extra in cases {
+            let mut args = sv(&[&cc, "/nologo", "/c", "/Brepro", "/Z7", "-gno-codeview-command-line"]);
+            args.extend(sv(extra));
+            args.extend(sv(&["/Fox.obj", "x.cc"]));
+            let ActionLookupOutcome::Miss(m1) = ActionCache::lookup_in_ctx(&repo.pool, &repo.db, &args, &ctx1, None).unwrap()
+            else {
+                panic!("expected miss in co1 for {extra:?}");
+            };
+            run_cc(&co1, &args, &env);
+            assert!(ActionCache::store_prepared(&repo.pool, &repo.db, &m1).unwrap().is_some());
+            assert!(
+                matches!(
+                    ActionCache::lookup_in_ctx(&repo.pool, &repo.db, &args, &ctx2, None).unwrap(),
+                    ActionLookupOutcome::Miss(_)
+                ),
+                "co2 must miss for {extra:?}"
+            );
+            run_cc(&co2, &args, &env);
+            let obj2 = fs::read(co2.join("x.obj")).unwrap();
+            assert!(!obj2.windows(3).any(|w| w == b"co1"), "co2/x.obj leaked co1 for {extra:?}");
+            assert!(obj2.windows(3).any(|w| w == b"co2"), "co2/x.obj missing co2 for {extra:?}");
+            let _ = fs::remove_file(co1.join("x.obj"));
+            let _ = fs::remove_file(co2.join("x.obj"));
+        }
+        let _ = fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
+    fn real_clang_cl_recorded_cmdline_comp_dir_and_gcodeview_g0_ordering() {
+        let Some(cc) = require_clang_cl("real_clang_cl_recorded_cmdline_comp_dir_and_gcodeview_g0_ordering") else {
+            return;
+        };
+        let (repo, work) = temp_repo("rec-gv");
+        let (co1, co2) = (work.join("co1"), work.join("co2"));
+        fs::create_dir_all(&co1).unwrap();
+        fs::create_dir_all(&co2).unwrap();
+        fs::write(co1.join("x.cc"), "int f() { return 42; }\n").unwrap();
+        fs::write(co2.join("x.cc"), "int f() { return 42; }\n").unwrap();
+        let env = pinned_env(&work);
+        let ctx1 = ActionExecCtx { cwd: co1.clone(), env: env.clone(), ..ActionExecCtx::from_current_process() };
+        let ctx2 = ActionExecCtx { cwd: co2.clone(), env: env.clone(), ..ActionExecCtx::from_current_process() };
+
+        // P2-R3-2: /Z7 and /Zi with -fdebug-compilation-dir=. still embed cwd via -fcoverage-compilation-dir.
+        for dbg in ["/Z7", "/Zi"] {
+            let args = sv(&[&cc, "/nologo", "/c", "/Brepro", dbg, "-fdebug-compilation-dir=.", "/Fox.obj", "x.cc"]);
+            let ActionLookupOutcome::Miss(m1) = ActionCache::lookup_in_ctx(&repo.pool, &repo.db, &args, &ctx1, None).unwrap()
+            else {
+                panic!("expected miss in co1 for {dbg}");
+            };
+            run_cc(&co1, &args, &env);
+            let obj1 = fs::read(co1.join("x.obj")).unwrap();
+            assert!(ActionCache::store_prepared(&repo.pool, &repo.db, &m1).unwrap().is_some());
+            assert!(
+                matches!(
+                    ActionCache::lookup_in_ctx(&repo.pool, &repo.db, &args, &ctx2, None).unwrap(),
+                    ActionLookupOutcome::Miss(_)
+                ),
+                "co2 must miss for {dbg} -fdebug-compilation-dir=."
+            );
+            run_cc(&co2, &args, &env);
+            let obj2 = fs::read(co2.join("x.obj")).unwrap();
+            assert_ne!(obj1, obj2, "{dbg} -fdebug-compilation-dir=. outputs must differ across checkouts");
+            assert!(!obj2.windows(3).any(|w| w == b"co1"), "co2/x.obj leaked co1 for {dbg}");
+            let _ = fs::remove_file(co1.join("x.obj"));
+            let _ = fs::remove_file(co2.join("x.obj"));
+        }
+
+        // /Z7 -ffile-compilation-dir=. stays checkout-portable with identical bytes.
+        let file_cd = sv(&[&cc, "/nologo", "/c", "/Brepro", "/Z7", "-ffile-compilation-dir=.", "/Fox.obj", "x.cc"]);
+        let ActionLookupOutcome::Miss(mf) = ActionCache::lookup_in_ctx(&repo.pool, &repo.db, &file_cd, &ctx1, None).unwrap()
+        else {
+            panic!("expected miss in co1 for -ffile-compilation-dir=.");
+        };
+        run_cc(&co1, &file_cd, &env);
+        assert!(ActionCache::store_prepared(&repo.pool, &repo.db, &mf).unwrap().is_some());
+        assert!(
+            matches!(
+                ActionCache::lookup_in_ctx(&repo.pool, &repo.db, &file_cd, &ctx2, None).unwrap(),
+                ActionLookupOutcome::Hit { .. }
+            ),
+            "co2 must hit for /Z7 -ffile-compilation-dir=."
+        );
+        let cached = fs::read(co2.join("x.obj")).unwrap();
+        fs::remove_file(co2.join("x.obj")).unwrap();
+        run_cc(&co2, &file_cd, &env);
+        assert_eq!(cached, fs::read(co2.join("x.obj")).unwrap(), "cached bytes must match fresh co2 compile");
+
+        // P3-R3-1: -gcodeview paired with /clang:-g0 in either order still embeds output path.
+        for pair in [["-gcodeview", "/clang:-g0"], ["/clang:-g0", "-gcodeview"]] {
+            let a = sv(&[&cc, "/nologo", "/c", "/Brepro", pair[0], pair[1], "/Foaaaa.obj", "x.cc"]);
+            let b = sv(&[&cc, "/nologo", "/c", "/Brepro", pair[0], pair[1], "/Fobbbb.obj", "x.cc"]);
+            let ActionLookupOutcome::Miss(ma) = ActionCache::lookup_in_ctx(&repo.pool, &repo.db, &a, &ctx1, None).unwrap() else {
+                panic!("expected miss aaaa for {pair:?}");
+            };
+            run_cc(&co1, &a, &env);
+            assert!(ActionCache::store_prepared(&repo.pool, &repo.db, &ma).unwrap().is_some());
+            assert!(
+                matches!(
+                    ActionCache::lookup_in_ctx(&repo.pool, &repo.db, &b, &ctx1, None).unwrap(),
+                    ActionLookupOutcome::Miss(_)
+                ),
+                "bbbb must miss for {pair:?}"
+            );
+            run_cc(&co1, &b, &env);
+            assert_ne!(fs::read(co1.join("aaaa.obj")).unwrap(), fs::read(co1.join("bbbb.obj")).unwrap());
+            let _ = fs::remove_file(co1.join("aaaa.obj"));
+            let _ = fs::remove_file(co1.join("bbbb.obj"));
+        }
 
         let _ = fs::remove_dir_all(work.parent().unwrap());
     }
