@@ -162,20 +162,21 @@ fn scan_quoted(b: &[u8], open: usize) -> Option<usize> {
     None
 }
 
-fn skip_pp_num(b: &[u8], mut i: usize, seps: Option<bool>) -> Option<usize> {
+fn skip_pp_num(b: &[u8], start: usize, seps: Option<bool>) -> Option<usize> {
+    let hex = b[start] == b'0' && matches!(b.get(start + 1), Some(b'x' | b'X'));
+    let bin = b[start] == b'0' && matches!(b.get(start + 1), Some(b'b' | b'B'));
+    let (mut i, mut prev_sep) = (start + 1, false);
     while let Some(&c) = b.get(i) {
         if c == b'\'' {
-            let nx = if b.get(i + 1).is_some_and(u8::is_ascii_digit) {
-                i + 2
-            } else if b.get(i + 1) == Some(&b'$') {
-                i + 1
-            } else {
-                take_ident(b, i + 1)
-            };
-            if nx > i + 1 {
+            let Some(&n) = b.get(i + 1) else { break };
+            if n >= 0x80 || n == b'\\' {
+                return None;
+            }
+            if n.is_ascii_alphanumeric() || n == b'_' {
                 match seps {
                     Some(true) => {
-                        i = if b[i + 1] == b'\\' { nx } else { i + 1 };
+                        i += 1;
+                        prev_sep = true;
                         continue;
                     }
                     Some(false) => break,
@@ -183,8 +184,19 @@ fn skip_pp_num(b: &[u8], mut i: usize, seps: Option<bool>) -> Option<usize> {
                 }
             }
             break;
-        } else if (is_id(c) && c != b'$') || c == b'.' {
-            i += 1 + usize::from(b"eEpP".contains(&c) && b.get(i + 1).is_some_and(|n| b"+-".contains(n)));
+        } else if c >= 0x80 || c == b'\\' {
+            return None;
+        } else if c.is_ascii_alphanumeric() || c == b'_' || c == b'.' {
+            if b"eEpP".contains(&c) && b.get(i + 1).is_some_and(|n| b"+-".contains(n)) {
+                let valid_exp = if b"pP".contains(&c) { hex } else { !hex && !bin };
+                if prev_sep || !valid_exp || !b.get(i + 2).is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+            prev_sep = false;
         } else {
             break;
         }
@@ -204,7 +216,7 @@ fn skip_lit_num(b: &[u8], i: usize, m: LangMode) -> Result<Option<usize>, ()> {
         return scan_quoted(b, i).map(Some).ok_or(());
     }
     if is_num(b, i) {
-        return skip_pp_num(b, i + 1, m.seps).map(Some).ok_or(());
+        return skip_pp_num(b, i, m.seps).map(Some).ok_or(());
     }
     Ok(None)
 }
@@ -420,7 +432,14 @@ pub(crate) fn analyze_defines(dd: &str, mode: LangMode) -> DefineAnalysis {
                         b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |r| i + r)
                     }
                 } else {
-                    skip_lit_num(b, i, mode).ok().flatten().unwrap_or_else(|| take_ident(b, i).max(i + 1))
+                    match skip_lit_num(b, i, mode) {
+                        Ok(Some(ne)) => ne,
+                        Ok(None) => take_ident(b, i).max(i + 1),
+                        Err(()) => {
+                            ambiguous_raw = true;
+                            b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |r| i + r)
+                        }
+                    }
                 };
             }
         } else {
@@ -693,7 +712,8 @@ impl Lex {
             } else if b"\"'".contains(&line[i]) {
                 i = scan_quoted(line, i).unwrap_or(line.len());
             } else if is_num(line, i) {
-                i = skip_pp_num(line, i + 1, mode.seps).unwrap_or(i + 1);
+                let Some(ne) = skip_pp_num(line, i, mode.seps) else { return false };
+                i = ne;
             } else {
                 i = take_ident(line, i).max(i + 1);
             }
@@ -975,5 +995,33 @@ mod tests {
         assert!(!stdout_has_date_time_pragma(b"#pragma clang diagnostic default \"-Weverything\"\n"));
         assert!(!stdout_has_date_time_pragma(b"#pragma clang diagnostic fatal \"-Weverything\"\n"));
         assert!(!stdout_has_date_time_pragma(b"#pragma message(\"diagnostic ignored -Weverything\")\n"));
+
+        // Round 6 P3-1: skip_pp_num rejects ambiguous exponents, separators, non-ASCII, and UCNs.
+        for bad_num in [
+            "0x1'e+H",
+            "0x1'E-H",
+            "0x1'p+H",
+            "1'e+H",
+            "1'é'",
+            "1'\\u00e9'",
+            "1\u{00a0}'a'",
+            "0x1e+H",
+            "0x1e+5",
+            "1p+H",
+            "1p+5",
+            "1e+'5'",
+        ] {
+            let rw = format!(
+                "# 1 \"main.cc\"\n#if 0 /* disabled by -frewrite-includes */\n#if ({bad_num})\n#endif\n#endif /* disabled by -frewrite-includes */\n"
+            );
+            assert!(!scan_clang_rewrite(cwd, "", rw.as_bytes(), mode).1, "expected reject for pp-num {bad_num:?}");
+            let dd = format!("#define M ({bad_num})\n");
+            assert!(analyze_defines(&dd, mode).hazardous.contains("M"), "expected hazardous macro for {bad_num:?}");
+        }
+        let ok_num_rw = b"# 1 \"main.cc\"\n#if 0 /* disabled by -frewrite-includes */\n#if 1e+5 + 1.5E-10 + 0x1p+3 + 0x1.fp-4 + 1'000'000 + 0xDEAD'BEEF + 1'0e+5\n#endif\n#endif /* disabled by -frewrite-includes */\n";
+        assert!(scan_clang_rewrite(cwd, "", ok_num_rw, mode).1, "valid numeric literals must be accepted");
+        let ok_num_dd = "#define OK_NUM (1e+5 + 1.5E-10 + 0x1p+3 + 0x1.fp-4 + 1'000'000 + 0xDEAD'BEEF + 1'0e+5)\n";
+        let ok_defs = analyze_defines(ok_num_dd, mode);
+        assert!(!ok_defs.ambiguous_raw && !ok_defs.hazardous.contains("OK_NUM"));
     }
 }

@@ -38,7 +38,7 @@ use layr_objects::{ObjectId, ObjectPool};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
-use std::fs::{self, File, canonicalize, create_dir_all, metadata, read};
+use std::fs::{self, File, Metadata, canonicalize, create_dir_all, metadata, read};
 use std::io::{ErrorKind, Read};
 use std::mem::{replace, take};
 use std::path::{Path, PathBuf};
@@ -227,6 +227,13 @@ impl ActionExecCtx {
 }
 
 /// Pre-compile Direct Mode readiness snapshot captured at lookup time (before the real compiler runs).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum DirWatch {
+    Stat(FileStatKey),
+    Absent,
+    Entries { hash: String, skip: Vec<PathBuf> },
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 enum DirectPrep {
     Ready(Box<Search>),
@@ -258,7 +265,7 @@ pub struct PreparedCompileMiss {
     #[serde(default)]
     direct_prep: DirectPrep,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    absent_witnesses: Vec<PathBuf>,
+    watched_dirs: Vec<(PathBuf, DirWatch)>,
     #[serde(default)]
     depfile: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -609,33 +616,130 @@ pub(crate) fn stat_tainted_during_prep(stat: &FileStatKey, started: SystemTime, 
     (m > lo && m <= hi) || (c > lo && c <= hi)
 }
 
-fn build_absent_witnesses(
+fn dir_entries_digest(dir: &Path, skip: &[PathBuf], prep_window: Option<(SystemTime, SystemTime)>) -> Option<String> {
+    let mut entries = Vec::new();
+    for ent in fs::read_dir(dir).ok()? {
+        let ent = ent.ok()?;
+        let name = ent.file_name();
+        if skip.iter().any(|s| s.as_os_str() == name.as_os_str()) {
+            continue;
+        }
+        if let Some((lo, hi)) = prep_window {
+            let m = ent.metadata().ok()?;
+            if stat_tainted_during_prep(&FileStatKey::of(&m), lo, hi) {
+                return None;
+            }
+        }
+        let kind = ent.file_type().ok().map_or(0u8, |t| {
+            if t.is_dir() {
+                1
+            } else if t.is_file() {
+                2
+            } else {
+                3
+            }
+        });
+        entries.push((name.as_os_str().as_encoded_bytes().to_vec(), kind));
+    }
+    entries.sort();
+    let mut h = Hasher::new();
+    for (name, kind) in entries {
+        hash_sized(&mut h, &name);
+        h.update(&[kind]);
+    }
+    Some(h.finalize().to_hex().to_string())
+}
+
+fn build_watched_dirs(
     parsed: &ParsedCompile,
     ctx: &ActionExecCtx,
     stderr: &[u8],
+    search: Option<&Search>,
     headers: &[(String, String)],
-) -> Vec<PathBuf> {
-    let mut roots: Vec<_> = stderr_search_dirs(&ctx.cwd, stderr).into_iter().map(|d| normalize_lexical(&d)).collect();
-    if let Some(p) = resolve_under(&ctx.cwd, &parsed.input_file).parent() {
-        roots.push(normalize_lexical(p));
-    }
-    let canon_roots: Vec<_> = roots.iter().map(|r| canonicalize(r).ok()).collect();
-    let mut out = BTreeSet::new();
-    for (h, _) in headers {
-        let hp = normalize_lexical(Path::new(h));
-        let rel = roots.iter().find_map(|r| hp.strip_prefix(r).ok().map(Path::to_path_buf)).or_else(|| {
-            let hc = canonicalize(&hp).ok()?;
-            canon_roots.iter().find_map(|cr| hc.strip_prefix(cr.as_ref()?).ok().map(Path::to_path_buf))
-        });
-        let Some(rel) = rel else { continue };
-        for r in &roots {
-            let cand = r.join(&rel);
-            if matches!(cand.try_exists(), Ok(false)) {
-                out.insert(cand);
+    prep_started: SystemTime,
+    done: SystemTime,
+) -> Option<Vec<(PathBuf, DirWatch)>> {
+    let mut skip_map: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    for p in [Some(&parsed.output_file), parsed.dep_file.as_ref()].into_iter().flatten() {
+        let abs = resolve_under(&ctx.cwd, p);
+        if let (Some(par), Some(name)) = (abs.parent().and_then(|d| canonicalize(d).ok()), abs.file_name()) {
+            let names = skip_map.entry(par).or_default();
+            let nb = PathBuf::from(name);
+            if !names.contains(&nb) {
+                names.push(nb);
             }
         }
     }
-    out.into_iter().collect()
+    let roots: Vec<_> = stderr_search_dirs(&ctx.cwd, stderr).into_iter().map(|d| normalize_lexical(&d)).collect();
+    let canon_roots: Vec<_> = roots.iter().map(|r| canonicalize(r).ok()).collect();
+    let mut subs = BTreeSet::new();
+    for (h, _) in headers {
+        let hp = normalize_lexical(Path::new(h));
+        let hc = canonicalize(&hp).ok();
+        for (idx, r) in roots.iter().enumerate() {
+            let rel = hp.strip_prefix(r).ok().or_else(|| hc.as_ref()?.strip_prefix(canon_roots[idx].as_ref()?).ok());
+            if let Some(sub) = rel.and_then(Path::parent).filter(|p| !p.as_os_str().is_empty()) {
+                subs.insert(sub.to_path_buf());
+            }
+        }
+    }
+    let mut header_parents: BTreeSet<PathBuf> =
+        headers.iter().filter_map(|(p, _)| Path::new(p).parent().map(normalize_lexical)).collect();
+    if let Some(p) = resolve_under(&ctx.cwd, &parsed.input_file).parent() {
+        header_parents.insert(normalize_lexical(p));
+    }
+    let parent_subs = (header_parents.len().saturating_mul(subs.len()) <= 256)
+        .then(|| header_parents.iter().flat_map(|p| subs.iter().map(move |s| p.join(s))));
+    let inc_cwd = parsed.canonical_args.iter().any(|a| ["-include", "-imacros"].contains(&a.as_str())).then(|| ctx.cwd.clone());
+    let mut out = BTreeMap::new();
+    let rec = |out: &mut BTreeMap<PathBuf, DirWatch>, d: PathBuf, m: &Metadata| -> bool {
+        if let Some(skip_names) = canonicalize(&d).ok().and_then(|c| skip_map.get(&c)) {
+            let win = stat_tainted_during_prep(&FileStatKey::of(m), prep_started, done).then_some((prep_started, done));
+            let Some(hash) = dir_entries_digest(&d, skip_names, win) else { return false };
+            out.insert(d, DirWatch::Entries { hash, skip: skip_names.clone() });
+            return true;
+        }
+        let st = FileStatKey::of(m);
+        if stat_tainted_during_prep(&st, prep_started, done) {
+            return false;
+        }
+        out.insert(d, DirWatch::Stat(st));
+        true
+    };
+    for d in roots
+        .iter()
+        .cloned()
+        .chain(roots.iter().flat_map(|r| subs.iter().map(|s| r.join(s))))
+        .chain(header_parents.iter().cloned())
+        .chain(parent_subs.into_iter().flatten())
+        .chain(search.into_iter().flat_map(Search::dir_paths))
+        .chain(ctx.env.get("SDKROOT").map(PathBuf::from).filter(|p| p.is_absolute()))
+        .chain(inc_cwd)
+        .map(|d| normalize_lexical(&d))
+    {
+        if out.contains_key(&d) {
+            continue;
+        }
+        match metadata(&d) {
+            Ok(m) if m.is_dir() => {
+                if !rec(&mut out, d, &m) {
+                    return None;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                out.insert(d.clone(), DirWatch::Absent);
+                if let Some((a, m)) = d.ancestors().skip(1).find_map(|a| metadata(a).ok().filter(|m| m.is_dir()).map(|m| (a, m)))
+                    && !out.contains_key(a)
+                    && !rec(&mut out, a.into(), &m)
+                {
+                    return None;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    }
+    Some(out.into_iter().collect())
 }
 
 fn for_each_define_arg(args: &[String], mut f: impl FnMut(&str) -> bool) -> bool {
@@ -786,7 +890,7 @@ impl PreparedCompileMiss {
             AK::TimeMacro => return Passthrough(TIME_REASON),
             AK::Unreadable => return Passthrough("dependency list unreadable"),
         };
-        let dp = if scan.prep_tainted {
+        let mut dp = if scan.prep_tainted {
             Retryable
         } else if !eligible {
             Disabled
@@ -833,8 +937,19 @@ impl PreparedCompileMiss {
                 }
             }
         };
-        let absent_witnesses = if matches!(dp, Uncacheable(None) | Disabled) {
-            build_absent_witnesses(&parsed, ctx, &pp.stderr, &scan.headers)
+        let watched_dirs = if matches!(dp, Disabled | Uncacheable(_)) {
+            let ws = match &dp {
+                Uncacheable(Some(s)) => Some(&**s),
+                _ => None,
+            };
+            let done = SystemTime::now();
+            match build_watched_dirs(&parsed, ctx, &pp.stderr, ws, &scan.headers, prep_started, done) {
+                Some(w) => w,
+                None => {
+                    dp = Retryable;
+                    Vec::new()
+                }
+            }
         } else {
             Vec::new()
         };
@@ -850,7 +965,7 @@ impl PreparedCompileMiss {
             headers: scan.headers,
             header_stats: scan.header_stats,
             direct_prep: dp,
-            absent_witnesses,
+            watched_dirs,
             depfile: parsed.dep_file.is_some().then_some(pp.depfile),
             plugin_inputs: parsed
                 .plugin_args
@@ -1460,8 +1575,8 @@ fn compute_action_key(
 }
 
 fn compute_direct_key(version: &str, parsed: &ParsedCompile, source_hash: &Hash, ctx: &ActionExecCtx) -> String {
-    // Clang-native direct manifest format (invalidates pre-Round-5 manifests).
-    let mut hasher = compile_key(b"layr-cc-direct-v10\0", version, parsed, ctx, true);
+    // Clang-native direct manifest format (invalidates pre-Round-6 manifests).
+    let mut hasher = compile_key(b"layr-cc-direct-v11\0", version, parsed, ctx, true);
     // Direct hits replay the exact depfile. Object reuse across other target names
     // remains possible through the preprocessed key.
     hasher.update(b"\0deps\0");
@@ -1553,7 +1668,11 @@ fn inputs_unchanged(p: &PreparedCompileMiss) -> bool {
     (p.source_hash.is_empty() || ok(&resolve_under(&p.cwd, &p.input_file), &p.source_hash, p.source_stat.as_ref()))
         && p.headers.iter().enumerate().all(|(i, (path, wh))| ok(Path::new(path), wh, p.header_stats.get(i)))
         && search_ok
-        && p.absent_witnesses.iter().all(|w| matches!(w.try_exists(), Ok(false)))
+        && p.watched_dirs.iter().all(|(d, w)| match w {
+            DirWatch::Stat(want) => metadata(d).is_ok_and(|m| m.is_dir() && FileStatKey::of(&m) == *want),
+            DirWatch::Absent => matches!(d.try_exists(), Ok(false)),
+            DirWatch::Entries { hash, skip } => dir_entries_digest(d, skip, None).as_deref() == Some(hash.as_str()),
+        })
 }
 
 fn store_direct_manifest(

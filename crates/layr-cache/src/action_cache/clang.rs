@@ -94,6 +94,15 @@ impl Search {
         &self.absent
     }
 
+    pub(crate) fn dir_paths(&self) -> Vec<PathBuf> {
+        self.identities
+            .iter()
+            .filter(|(_, x)| x.2)
+            .map(|(p, _)| p.clone())
+            .chain(self.absent.iter().filter_map(|p| p.parent().map(Path::to_path_buf)))
+            .collect()
+    }
+
     pub(crate) fn unchanged(&self) -> bool {
         self.absent.iter().all(|p| matches!(p.try_exists(), Ok(false)))
             && self.identities.iter().all(|(p, &(d, i, dir))| {
@@ -318,6 +327,7 @@ pub(crate) struct TraceState {
     dependencies: BTreeSet<PathBuf>,
     header_roots: BTreeMap<PathBuf, i32>,
     msvc_include: bool,
+    prep_started: Option<SystemTime>,
 }
 
 impl TraceState {
@@ -351,6 +361,11 @@ impl TraceState {
             self.msvc_include,
             name,
         )? {
+            if self.prep_started.is_some_and(|t| {
+                metadata(&path).is_ok_and(|m| stat_tainted_during_prep(&FileStatKey::of(&m), t, SystemTime::now()))
+            }) {
+                return Err(Retryable);
+            }
             self.search.pin(&path, false)?;
             self.probed.insert(normalize_lexical(&path));
         }
@@ -547,7 +562,7 @@ pub(crate) fn trace(
     if stack.len() != 1 {
         return Err(Uncacheable);
     }
-    Ok(TraceState { search, roots, seen, probed: BTreeSet::new(), dependencies, header_roots, msvc_include })
+    Ok(TraceState { search, roots, seen, probed: BTreeSet::new(), dependencies, header_roots, msvc_include, prep_started })
 }
 
 #[cfg(test)]
