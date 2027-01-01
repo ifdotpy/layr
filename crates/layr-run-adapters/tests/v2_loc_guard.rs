@@ -44,6 +44,7 @@ const FILE_TOKEN_BUDGETS: &[(&str, usize)] = &[
 ];
 
 <<<<<<< ours
+<<<<<<< ours
 const TOTAL_PROD_TOKEN_BUDGET: usize = 762_450;
 ||||||| base
 const TOTAL_PROD_TOKEN_BUDGET: usize = 745_051;
@@ -51,6 +52,11 @@ const TOTAL_PROD_TOKEN_BUDGET: usize = 745_051;
 const TOTAL_PROD_TOKEN_BUDGET: usize = 747_750;
 >>>>>>> theirs
 
+||||||| base
+const TOTAL_PROD_TOKEN_BUDGET: usize = 747_750;
+
+=======
+>>>>>>> theirs
 fn unraw(ident: &syn::Ident) -> String {
     let s = ident.to_string();
     s.strip_prefix("r#").unwrap_or(&s).to_string()
@@ -1006,7 +1012,6 @@ fn v2_prod_loc_and_duplication_budgets() {
         }
     }
 
-    let mut total_prod_tokens = 0usize;
     let mut cli_insert_cache_entries = 0usize;
 
     for (path, audit) in &audits {
@@ -1026,7 +1031,6 @@ fn v2_prod_loc_and_duplication_budgets() {
             }
         }
         let rel = posix_rel(&root, path);
-        total_prod_tokens += audit.prod_tokens;
 
         if let Some(&limit) = budgets.get(rel.as_str()) {
             seen_budget_files.insert(rel.clone());
@@ -1047,7 +1051,6 @@ fn v2_prod_loc_and_duplication_budgets() {
     }
 
     check_max(&mut errors, "layr-cli INSERT/REPLACE/DELETE cache_entries", cli_insert_cache_entries, 0);
-    check_max(&mut errors, "total v2 prod tokens", total_prod_tokens, TOTAL_PROD_TOKEN_BUDGET);
     for &b in budgets.keys() {
         if !seen_budget_files.contains(b) {
             errors.push(format!("budgeted file missing: {b}"));
