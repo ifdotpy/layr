@@ -4456,6 +4456,10 @@ mod tests {
             (main_live.mtime, main_live.mtime_nsec) >= (src_moved.ctime, src_moved.ctime_nsec),
             "replaced dir descendant must advance mtime live: {main_live:?} vs {src_moved:?}"
         );
+        assert!(
+            (main_live.ctime, main_live.ctime_nsec) >= (main_live.mtime, main_live.mtime_nsec),
+            "snapped lower descendant must keep ctime >= mtime"
+        );
         assert_eq!(vfs.lookup(ROOT_INO, "keep.txt").unwrap().mtime, base);
         vfs.unmount();
         drop(vfs);
@@ -4466,40 +4470,74 @@ mod tests {
         assert_eq!(re.read(main_re.ino, 0, 16).unwrap(), b"B\n");
         re.unmount();
 
-        // 2. Retargeted symlink (`ln -sfn ../alt src/main.rs`): `alt` must advance its mtime
-        //    (and baseline advances) so Cargo/Ninja rebuild both live and after reopen.
+        // 2. Retargeted symlink (`ln -sfn ../alt src/main.rs`) + simultaneous same-second edit of
+        //    an ordinary file (`edit.rs`): BOTH the OLD canonical target `a` (Cargo's dep-info!),
+        //    the NEW target `alt` (Ninja!), AND `edit.rs` must advance strictly past the pre-snap
+        //    build timestamp AND emit invalidation targets live AND survive reopen even with older
+        //    `GitTree.default_mtime`!
         let sym_a = gblob(&pool, b"../a");
         let sym_alt = gblob(&pool, b"../alt");
+        let blob_e0 = gblob(&pool, b"e0\n");
+        let blob_e1 = gblob(&pool, b"e1\n");
         let t_slink0 = put_tree(&mut [GitTreeEntry { mode: 0o120000, name: "main.rs".into(), oid: sym_a }]);
         let t_slink1 = put_tree(&mut [GitTreeEntry { mode: 0o120000, name: "main.rs".into(), oid: sym_alt }]);
         let t_sym0 = put_tree(&mut [
             GitTreeEntry { mode: 0o100644, name: "a".into(), oid: blob_a },
             GitTreeEntry { mode: 0o100644, name: "alt".into(), oid: blob_b },
+            GitTreeEntry { mode: 0o100644, name: "edit.rs".into(), oid: blob_e0 },
             GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_slink0 },
         ]);
         let t_sym1 = put_tree(&mut [
             GitTreeEntry { mode: 0o100644, name: "a".into(), oid: blob_a },
             GitTreeEntry { mode: 0o100644, name: "alt".into(), oid: blob_b },
+            GitTreeEntry { mode: 0o100644, name: "edit.rs".into(), oid: blob_e1 },
             GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_slink1 },
         ]);
         let state2 = dir.join("state-sym");
         let svfs = open_vfs("sym-retarget", &state2, pool.clone(), tc.clone(), vec![LayerSpec::git("main", t_sym0, base)], base);
+        let a0 = svfs.lookup(ROOT_INO, "a").unwrap();
         let alt0 = svfs.lookup(ROOT_INO, "alt").unwrap();
-        assert_eq!(alt0.mtime, base);
+        assert_eq!((a0.mtime, alt0.mtime), (base, base));
+        // Edit `edit.rs` and retarget `src/main.rs` within the same second.
+        let edit_ino = svfs.lookup(ROOT_INO, "edit.rs").unwrap().ino;
+        svfs.write(edit_ino, 0, b"e1\n").unwrap();
+        let edit_ts = svfs.getattr(edit_ino).unwrap();
         let sdir = svfs.lookup(ROOT_INO, "src").unwrap().ino;
         svfs.unlink(sdir, "main.rs").unwrap();
         svfs.symlink(sdir, "main.rs", "../alt").unwrap();
-        svfs.switch_base_clearing_paths(vec![LayerSpec::git("main", t_sym1, base)], None, false, &["src/main.rs".into()])
+        let inval = svfs
+            .switch_base_clearing_paths(
+                vec![LayerSpec::git("main", t_sym1, edit_ts.mtime)],
+                None,
+                false,
+                &["edit.rs".into(), "src/main.rs".into()],
+            )
             .unwrap();
-        assert!(svfs.baseline_mtime() > base, "retargeted symlink must advance baseline_mtime");
-        let alt_live = svfs.lookup(ROOT_INO, "alt").unwrap();
-        assert!(alt_live.mtime > base, "retargeted symlink target must advance mtime live: {alt_live:?}");
         let new_bm = svfs.baseline_mtime();
+        assert!(
+            new_bm > edit_ts.mtime,
+            "symlink snap must advance baseline strictly past current second: {new_bm} vs {}",
+            edit_ts.mtime
+        );
+        assert!(inval.iter().any(|t| t.name == "a"), "loaded old canonical target `a` must be invalidated live");
+        assert!(inval.iter().any(|t| t.name == "alt"), "loaded new target `alt` must be invalidated live");
+        let a_live = svfs.getattr(a0.ino).unwrap();
+        let alt_live = svfs.getattr(alt0.ino).unwrap();
+        let edit_live = svfs.getattr(edit_ino).unwrap();
+        assert!(
+            (a_live.mtime, a_live.mtime_nsec) > (edit_ts.mtime, edit_ts.mtime_nsec)
+                && (alt_live.mtime, alt_live.mtime_nsec) > (edit_ts.mtime, edit_ts.mtime_nsec)
+                && (edit_live.mtime, edit_live.mtime_nsec) > (edit_ts.mtime, edit_ts.mtime_nsec),
+            "old target, new target, and same-second edit must all advance past pre-snap time: a={a_live:?} alt={alt_live:?} edit={edit_live:?}"
+        );
         svfs.unmount();
         drop(svfs);
-        let sre = open_vfs("sym-retarget", &state2, pool, tc, vec![LayerSpec::git("main", t_sym1, new_bm)], new_bm);
+        // Reopen with older commit timestamp `edit_ts.mtime < new_bm`: `layers_to_root_bindings` must floor GitTree mtime at `new_bm`.
+        let sre = open_vfs("sym-retarget", &state2, pool, tc, vec![LayerSpec::git("main", t_sym1, edit_ts.mtime)], new_bm);
+        let a_re = sre.lookup(ROOT_INO, "a").unwrap();
         let alt_re = sre.lookup(ROOT_INO, "alt").unwrap();
-        assert_eq!((alt_re.mtime, alt_re.mtime_nsec), (alt_live.mtime, alt_live.mtime_nsec));
+        let edit_re = sre.lookup(ROOT_INO, "edit.rs").unwrap();
+        assert_eq!((a_re.mtime, alt_re.mtime, edit_re.mtime), (new_bm, new_bm, new_bm));
         sre.unmount();
     }
 }

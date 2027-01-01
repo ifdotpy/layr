@@ -181,12 +181,15 @@ impl StorePolicy {
         let (pool_blobs, pool_bytes) = pool.disk_stats().unwrap_or((0, 0));
         let mut projects = vec![];
         for (project, db_path) in home_project_dbs(home)? {
-            let Ok(Some(db)) = open_for_sweep(&db_path, "admin status") else {
+            let Ok(conn) = ProjectDb::open_layr_probe(&db_path) else {
                 continue;
             };
-            let total_cache_bytes = db.total_cache_bytes().unwrap_or(0);
-            let caches = db
-                .cache_entries_summary()
+            let cache_bytes: i64 =
+                conn.query_row("SELECT COALESCE(SUM(bytes), 0) FROM cache_entries", [], |r| r.get(0)).unwrap_or(0);
+            let action_bytes: i64 =
+                conn.query_row("SELECT COALESCE(SUM(bytes), 0) FROM action_cache", [], |r| r.get(0)).unwrap_or(0);
+            let total_cache_bytes = cache_bytes.max(0) as u64 + action_bytes.max(0) as u64;
+            let caches = ProjectDb::cache_entries_summary_conn(&conn)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|(cache_name, format, toolchain, entries, bytes)| AdminCacheGroup {
@@ -286,8 +289,12 @@ pub fn prune_project_caches(home: &Path, project: &str, cache_name: Option<&str>
     if !db_path.is_file() {
         bail!("project '{project}' not found");
     }
-    let db = ProjectDb::open_existing_project(&db_path, Some("cache prune"), |v| {
-        anyhow!("cannot open project '{project}' database {} ({v:?})", db_path.display())
+    let db = ProjectDb::open_existing_project(&db_path, Some(""), |v| match v {
+        None => anyhow!(
+            "cannot read project '{project}' database {}: check permissions and locks, then run `layr --project {project} status` to recover the WAL",
+            db_path.display()
+        ),
+        Some(_) => anyhow!("invalid project '{project}' database {}", db_path.display()),
     })
     .map_err(|e| {
         if ProjectDb::is_newer_schema_err(&e) {

@@ -2101,6 +2101,9 @@ pub fn cmd_line_delete(
         bail!("invalid --expect-tip '{exp}': expected a full 40- or 64-character lowercase hex commit OID");
     }
     let repo = ctx.open_repo()?;
+    if reason.is_some_and(|s| !s.trim().is_empty()) {
+        refuse_close_if_cwd_inside(&repo, guard_cwd, &name)?;
+    }
     let exp_tip = expect_tip.map_or(Any, Main);
     let (_, warning) =
         discard(&repo, &name, reason, || match close_line_checked_at_tip(ctx, &repo, guard_cwd, &name, force, exp_tip)? {

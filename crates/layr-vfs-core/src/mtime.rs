@@ -36,6 +36,7 @@ impl MtimePolicy {
     #[inline]
     pub fn set_baseline_mtime(&self, baseline: i64) {
         self.baseline_mtime.store(baseline, Release);
+        self.default_lower_mtime.store(baseline, Release);
     }
 
     /// Compute deterministic `(secs, nsec)` for an unmodified read-only lower-layer entry.

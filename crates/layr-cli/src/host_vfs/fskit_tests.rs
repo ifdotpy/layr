@@ -394,6 +394,32 @@ fn legacy_fskit_host_without_keep_baseline_advances_baseline_and_manifest() -> R
     assert!(sent_bm > 42, "fallback baseline_mtime must advance past 42, got {sent_bm}");
     let manifest: Value = serde_json::from_slice(&fs::read(repo.project_dir.join("layrfs2-project.json"))?)?;
     assert_eq!(manifest["lines"][0]["baselineMtime"], sent_bm, "manifest must record fallback baseline_mtime");
+
+    // Also verify a modern FSKit host advertising `keep_baseline: true` whose `/_host/switch-base`
+    // auto-advances `baseline_mtime` (e.g. symlink change) propagates its reply `baseline_mtime` into the manifest.
+    let sock2 = fskit_sock_path(&repo.home, &repo.project);
+    let listener2 = std::os::unix::net::UnixListener::bind(&sock2)?;
+    let server2 = std::thread::spawn(move || {
+        reply_json(
+            listener2.accept().unwrap().0,
+            "GET /_host/health ",
+            serde_json::json!({ "partial_switch_base": true, "keep_baseline": true }),
+        );
+        reply_json(
+            listener2.accept().unwrap().0,
+            "POST /_host/switch-base ",
+            serde_json::json!({ "ok": true, "baseline_mtime": 999_999_999 }),
+        );
+        let _ = std::fs::remove_file(&sock2);
+    });
+    assert!(matches!(
+        host_try_switch_base(&repo.home, "p", "old", None, req.layer_heads.clone(), false, vec!["link".into()]),
+        SwitchBaseStatus::Switched
+    ));
+    server2.join().unwrap();
+    let manifest2: Value = serde_json::from_slice(&fs::read(repo.project_dir.join("layrfs2-project.json"))?)?;
+    assert_eq!(manifest2["lines"][0]["baselineMtime"], 999_999_999, "manifest must record host-returned baseline_mtime");
+
     std::fs::remove_dir_all(&repo.home)?;
     Ok(())
 }
