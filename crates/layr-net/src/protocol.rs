@@ -19,32 +19,35 @@ use crate::{
     util::project_db_path,
     wire::*,
 };
-use anyhow::Error as AnyError;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Error as AnyError, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full};
-use hyper::body::{Body as _, Incoming};
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
-use layr_core::git::validate_git_ref_name;
+use hyper::{
+    body::{Body as _, Incoming},
+    service::service_fn,
+};
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    server::conn::auto::Builder as AutoConnBuilder,
+};
 use layr_core::{
-    GlobalConfig, LayerRecord, LayerVisibility,
-    LayerVisibility::*,
+    GlobalConfig, LayerRecord,
+    LayerVisibility::{self, *},
     LocalPeerConfig, MAIN_LAYER, MirrorReconcile, PeerRecord, ProjectDb, RefRecord, Repo,
     SyncRefOutcome::*,
     db::{ATTACHMENT_SELECT_COLS, insert_attachment_ignore_tx},
+    git::validate_git_ref_name,
     layer::{strictly_widens_paths, validate_non_main_layer_name},
     now_unix, short_oid, verify_peer_signature,
 };
 use layr_objects::{
-    GitHashAlgo, GitObjKind, GitOid, ObjectId, ObjectPool, WrappedLayerKey, decode_git_commit, git_hash_with, unwrap_layer_key,
-};
-use layr_objects::{
+    GitHashAlgo, GitObjKind, GitOid, ObjectId, ObjectPool, WrappedLayerKey,
     cost::{self, Cost, NetOp, net_op::peer},
+    decode_git_commit,
     fsutil::unpoison,
+    git_hash_with, unwrap_layer_key,
 };
 use rusqlite::{OptionalExtension, Result as SqlResult, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -56,9 +59,10 @@ use std::{
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::atomic::Ordering::Relaxed,
-    sync::atomic::{AtomicU8, AtomicU64},
-    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicU8, AtomicU64, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 use tokio::{net::TcpListener, spawn, sync::oneshot, task::spawn_blocking};

@@ -4,19 +4,17 @@
 //!
 //! Shares a single `NodeImageEngine` with the optional in-process `containerd` snapshotter.
 
-use crate::block_store::{
-    BlockBackend, ChunkedBlockDevice, CowBlockDevice, RemoteChunkFetcher, peer_client_from_url, push_tree_closure_to_peer,
-};
-use crate::engine::{
-    AttachedBlockDevice, MAX_IDLE_RO_MOUNTS, NodeImageEngine, RoLeaseRequest, RoReleaseRequest, mount_fs, umount_lazy,
-};
-use crate::erofs::{
-    BlockImageKind, BlockImageManifest, DEFAULT_IMAGE_CHUNK_SIZE, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_MANIFEST,
-    build_erofs_tree_to_pool_filtered, extract_erofs_bytes,
-};
 use crate::{
+    block_store::{
+        BlockBackend, ChunkedBlockDevice, CowBlockDevice, RemoteChunkFetcher, peer_client_from_url, push_tree_closure_to_peer,
+    },
     client::{DEFAULT_CACHE_NAME, DEFAULT_NODE_SOCKET},
     debug::DebugSnapshotManifest,
+    engine::{AttachedBlockDevice, MAX_IDLE_RO_MOUNTS, NodeImageEngine, RoLeaseRequest, RoReleaseRequest, mount_fs, umount_lazy},
+    erofs::{
+        BlockImageKind, BlockImageManifest, DEFAULT_IMAGE_CHUNK_SIZE, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_MANIFEST,
+        build_erofs_tree_to_pool_filtered, extract_erofs_bytes,
+    },
     ublk::{BlockBackendMode, resolve_block_backend},
 };
 use Ordering::*;
@@ -36,8 +34,10 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{

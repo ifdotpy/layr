@@ -33,9 +33,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env,
     fs::{
-        self, File, Metadata, canonicalize, create_dir_all, metadata, read_dir, read_link, remove_dir_all, remove_file, rename,
+        self, File, Metadata, TryLockError, canonicalize, create_dir_all, metadata, read_dir, read_link, remove_dir_all,
+        remove_file, rename,
     },
-    io::{self, ErrorKind::*},
+    io::{self, Error as IoError, ErrorKind::*, Result as IoResult},
     mem,
     path::{Component, Path, PathBuf},
     process, slice,
@@ -645,7 +646,7 @@ enum Admission {
 pub(crate) const MAX_OBLIGATIONS: usize = 20_000;
 
 fn graph_is_empty_with(dir: &Path, skip_dir: &dyn Fn(&Path) -> bool) -> Result<bool> {
-    fn walk(dir: &Path, root: bool, skip_dir: &dyn Fn(&Path) -> bool) -> io::Result<bool> {
+    fn walk(dir: &Path, root: bool, skip_dir: &dyn Fn(&Path) -> bool) -> IoResult<bool> {
         for e in read_dir(dir)? {
             let e = e?;
             let ft = e.file_type()?;
@@ -858,7 +859,7 @@ impl CacheManager {
 /// Whether `dir` takes new entries: `Ok(false)` on a read-only mount, which refuses them even in
 /// a directory that already exists. The probe is a new file with a unique name, removed only
 /// because this call created it. A missing directory and other failures are errors.
-fn writable(dir: &Path) -> io::Result<bool> {
+fn writable(dir: &Path) -> IoResult<bool> {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let probe = dir.join(format!(".layr-write-probe.{}.{nanos}", process::id()));
     match File::options().write(true).create_new(true).open(&probe) {
@@ -2418,7 +2419,7 @@ pub(crate) fn probe_unpacked_lock_noncreating(repo: &Repo, tree_hex: &str, share
         Err(e) => return Err(e.into()),
     };
     let locked = if shared_only { file.try_lock_shared() } else { file.try_lock() };
-    Ok(matches!(locked, Err(fs::TryLockError::WouldBlock)))
+    Ok(matches!(locked, Err(TryLockError::WouldBlock)))
 }
 
 /// A directory itself, not a symlink to one.
@@ -2426,7 +2427,7 @@ pub(crate) fn is_real_dir(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|m| m.is_dir())
 }
 
-fn is_nonempty_real_dir(path: &Path) -> io::Result<bool> {
+fn is_nonempty_real_dir(path: &Path) -> IoResult<bool> {
     Ok(is_real_dir(path) && read_dir(path)?.next().is_some())
 }
 
@@ -2467,8 +2468,8 @@ fn lock_unpacked(repo: &Repo, tree_hex: &str, exclusive: bool) -> Result<Option<
         if exclusive {
             match file.try_lock() {
                 Ok(()) => {}
-                Err(fs::TryLockError::WouldBlock) => return Ok(None),
-                Err(fs::TryLockError::Error(e)) => return Err(e).with_context(|| format!("lock {}", path.display())),
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(e)) => return Err(e).with_context(|| format!("lock {}", path.display())),
             }
         } else {
             file.lock_shared().with_context(|| format!("lock {}", path.display()))?;
@@ -2738,7 +2739,7 @@ fn infer_origin_root(repo: &Repo, src_dir: &Path, real_src: &Path) -> Result<Opt
 }
 
 /// Directory times under `dir`, children first, as the restore copied them from the tree.
-pub(crate) fn dir_times(dir: &Path) -> io::Result<Vec<(PathBuf, SystemTime)>> {
+pub(crate) fn dir_times(dir: &Path) -> IoResult<Vec<(PathBuf, SystemTime)>> {
     let mut out = vec![];
     for e in read_dir(dir)? {
         let e = e?;
@@ -2758,7 +2759,7 @@ fn settle_restored_outputs(
     times: Vec<(PathBuf, SystemTime)>,
     fresh: SystemTime,
     replayed: &BTreeMap<String, SystemTime>,
-) -> io::Result<(Option<i64>, Vec<String>)> {
+) -> IoResult<(Option<i64>, Vec<String>)> {
     for (d, time) in times {
         // Relocation removes the directories of units it invalidates.
         match File::open(&d) {
@@ -2794,7 +2795,7 @@ fn settle_restored_outputs(
             };
             let modified = meta.modified()?;
             if modified >= fresh {
-                return Err(io::Error::other(format!("cached output {} is not older than this machine's clock", path.display())));
+                return Err(IoError::other(format!("cached output {} is not older than this machine's clock", path.display())));
             }
             if !replayed.is_empty() {
                 hit_exact.insert(modified);
@@ -3982,7 +3983,7 @@ fn bump_changed(
     Ok((targets, unbumpable, bumped_links))
 }
 
-fn open_dir_nofollow(root_dir: &RootDir, rel: &Path) -> io::Result<Option<(File, Metadata)>> {
+fn open_dir_nofollow(root_dir: &RootDir, rel: &Path) -> IoResult<Option<(File, Metadata)>> {
     let file = match open_regular_nofollow(root_dir, rel) {
         Ok(OpenRegular::File(f)) => f,
         Ok(OpenRegular::Skipped | OpenRegular::Symlink) => return Ok(None),
@@ -4042,18 +4043,18 @@ struct RootDir(OwnedFd);
 
 #[cfg(unix)]
 impl RootDir {
-    fn open(root: &Path) -> io::Result<Self> {
+    fn open(root: &Path) -> IoResult<Self> {
         let root_c =
-            CString::new(root.as_os_str().as_bytes()).map_err(|_| io::Error::new(InvalidInput, "root path contains NUL byte"))?;
+            CString::new(root.as_os_str().as_bytes()).map_err(|_| IoError::new(InvalidInput, "root path contains NUL byte"))?;
         // SAFETY: `root_c` is NUL-terminated; returned descriptor is immediately wrapped in `OwnedFd`.
         let fd = unsafe { libc::open(root_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
         if fd < 0 {
-            return Err(io::Error::last_os_error());
+            return Err(IoError::last_os_error());
         }
         Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
-    fn file(&self) -> io::Result<File> {
+    fn file(&self) -> IoResult<File> {
         Ok(self.0.try_clone()?.into())
     }
 
@@ -4064,8 +4065,8 @@ impl RootDir {
 
 /// Walk all parent directories of `rel` under `root` via `openat(..., O_DIRECTORY | O_NOFOLLOW)`,
 /// returning `(parent_dir_fd_or_none_for_root, leaf_component)` or `None` if an ancestor is missing.
-fn open_parent_dir(root: &RootDir, rel: &Path) -> io::Result<Option<(Option<OwnedFd>, CString)>> {
-    let inv = |msg: &str| io::Error::new(InvalidInput, msg);
+fn open_parent_dir(root: &RootDir, rel: &Path) -> IoResult<Option<(Option<OwnedFd>, CString)>> {
+    let inv = |msg: &str| IoError::new(InvalidInput, msg);
     let mut parts = vec![];
     for c in rel.components() {
         match c {
@@ -4084,7 +4085,7 @@ fn open_parent_dir(root: &RootDir, rel: &Path) -> io::Result<Option<(Option<Owne
             libc::openat(dir_fd, parent.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         };
         if fd < 0 {
-            let err = io::Error::last_os_error();
+            let err = IoError::last_os_error();
             return match err.raw_os_error() {
                 Some(libc::ENOENT) => Ok(None),
                 Some(libc::ELOOP) => Err(inv("ancestor component is a symbolic link")),
@@ -4105,7 +4106,7 @@ fn open_parent_dir(root: &RootDir, rel: &Path) -> io::Result<Option<(Option<Owne
     Ok(Some((owned_dir, leaf)))
 }
 
-fn read_link_nofollow(root: &RootDir, rel: &Path) -> io::Result<PathBuf> {
+fn read_link_nofollow(root: &RootDir, rel: &Path) -> IoResult<PathBuf> {
     let Some((owned_dir, leaf)) = open_parent_dir(root, rel)? else { return Err(NotFound.into()) };
     let dir_fd = root.dir_fd(owned_dir.as_ref());
     let mut buf = vec![0u8; 4096];
@@ -4113,7 +4114,7 @@ fn read_link_nofollow(root: &RootDir, rel: &Path) -> io::Result<PathBuf> {
         // SAFETY: `dir_fd` is a valid directory fd, `leaf` is NUL-terminated, `buf` is writable.
         let n = unsafe { libc::readlinkat(dir_fd, leaf.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
         if n < 0 {
-            return Err(io::Error::last_os_error());
+            return Err(IoError::last_os_error());
         }
         let n = n as usize;
         if n < buf.len() {
@@ -4126,7 +4127,7 @@ fn read_link_nofollow(root: &RootDir, rel: &Path) -> io::Result<PathBuf> {
 
 /// Pin `rel` under `root` via step-by-step `openat(..., O_NOFOLLOW)` so swapping an ancestor or
 /// leaf component cannot escape the workspace or race with the expected-mtime check.
-fn open_regular_nofollow(root: &RootDir, rel: &Path) -> io::Result<OpenRegular> {
+fn open_regular_nofollow(root: &RootDir, rel: &Path) -> IoResult<OpenRegular> {
     let Some((owned_dir, leaf)) = open_parent_dir(root, rel)? else { return Ok(OpenRegular::Skipped) };
     let dir_fd = root.dir_fd(owned_dir.as_ref());
     // `O_NONBLOCK` prevents blocking if a FIFO sits at the leaf before `fstat` rejects it.
@@ -4134,7 +4135,7 @@ fn open_regular_nofollow(root: &RootDir, rel: &Path) -> io::Result<OpenRegular> 
     let fd =
         unsafe { libc::openat(dir_fd, leaf.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
     if fd < 0 {
-        let err = io::Error::last_os_error();
+        let err = IoError::last_os_error();
         return match err.raw_os_error() {
             Some(libc::ELOOP) => Ok(OpenRegular::Symlink),
             Some(libc::ENOENT | libc::ENOTDIR) => Ok(OpenRegular::Skipped),
@@ -4145,7 +4146,7 @@ fn open_regular_nofollow(root: &RootDir, rel: &Path) -> io::Result<OpenRegular> 
     Ok(OpenRegular::File(unsafe { File::from_raw_fd(fd) }))
 }
 
-fn try_lower_mtime(file: &File, current: SystemTime, target: SystemTime, expected: SystemTime) -> io::Result<Option<Metadata>> {
+fn try_lower_mtime(file: &File, current: SystemTime, target: SystemTime, expected: SystemTime) -> IoResult<Option<Metadata>> {
     if current != expected || target >= expected || file.set_modified(target).is_err() {
         return Ok(None);
     }
@@ -4155,7 +4156,7 @@ fn try_lower_mtime(file: &File, current: SystemTime, target: SystemTime, expecte
     }
     file.set_modified(expected)?;
     if file.metadata()?.modified()? != expected {
-        return Err(io::Error::other("filesystem did not keep the modification time it had"));
+        return Err(IoError::other("filesystem did not keep the modification time it had"));
     }
     Ok(None)
 }
@@ -4173,7 +4174,7 @@ fn set_regular_file_mtime(
     target: SystemTime,
     expected: Option<SystemTime>,
     pin: Option<&FileStatKey>,
-) -> io::Result<SetMtime> {
+) -> IoResult<SetMtime> {
     let file = match open_regular_nofollow(root, rel)? {
         OpenRegular::File(f) => f,
         OpenRegular::Skipped => return Ok(SetMtime::Skipped),
@@ -4190,7 +4191,7 @@ fn set_regular_file_mtime(
         }
         file.set_modified(target)?;
         if file.metadata()?.modified()? < target {
-            return Err(io::Error::other("filesystem did not retain the required modification time"));
+            return Err(IoError::other("filesystem did not retain the required modification time"));
         }
         return Ok(Updated(None));
     };
@@ -4203,7 +4204,7 @@ fn set_regular_file_mtime(
 
 /// Optionally lower a clean subdirectory's mtime without following symlinks when it still holds
 /// `expected`. Restores `expected` if the filesystem does not keep `target` exactly.
-fn set_dir_mtime(root: &RootDir, rel: &Path, target: SystemTime, expected: SystemTime) -> io::Result<()> {
+fn set_dir_mtime(root: &RootDir, rel: &Path, target: SystemTime, expected: SystemTime) -> IoResult<()> {
     if let Some((dir, meta)) = open_dir_nofollow(root, rel)? {
         try_lower_mtime(&dir, meta.modified()?, target, expected)?;
     }

@@ -9,6 +9,7 @@ use crate::{
     model::{CommitRecord, FileChangeKind, LineRecord, WriteActivity},
     repo::Repo,
     repo_merge::{GitTreeLeaf, WorkspaceProbe},
+    short_oid,
 };
 use FileChangeKind::*;
 use GitObjKind::*;
@@ -20,17 +21,19 @@ use layr_objects::{
     EntryKind, GitHashAlgo, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, find_git_tree_entry_with, fsutil::lossy,
     git_hash_with, git_tree_entries_with,
 };
+use memchr::memmem::Finder;
 use rusqlite::{Connection, OptionalExtension, Statement, params};
 use serde_json::from_str;
 #[cfg(test)]
 use serde_json::to_string;
 use similar::{DiffTag, TextDiff};
-use std::cmp::Ordering;
-use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry},
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 pub(crate) type GitStep = Option<(GitOid, u32)>;
 
@@ -38,10 +41,10 @@ fn count_bytes_needle(hay: &[u8], needle: &[u8]) -> usize {
     if needle.is_empty() || hay.len() < needle.len() {
         return 0;
     }
-    count_with_finder(hay, &memchr::memmem::Finder::new(needle))
+    count_with_finder(hay, &Finder::new(needle))
 }
 
-fn count_with_finder(hay: &[u8], finder: &memchr::memmem::Finder<'_>) -> usize {
+fn count_with_finder(hay: &[u8], finder: &Finder<'_>) -> usize {
     let nlen = finder.needle().len();
     if nlen == 0 || hay.len() < nlen {
         return 0;
@@ -655,11 +658,7 @@ impl Repo {
             let mut rows = stmt.query_map(params![layer, format!("{}*", rev.to_ascii_lowercase())], |r| r.get::<_, String>(0))?;
             let first = rows.next().transpose()?;
             if let (Some(a), Some(b)) = (&first, rows.next().transpose()?) {
-                bail!(
-                    "revision prefix '{rev}' is ambiguous in layer '{layer}' (matches {} and {})",
-                    crate::short_oid(a),
-                    crate::short_oid(&b)
-                );
+                bail!("revision prefix '{rev}' is ambiguous in layer '{layer}' (matches {} and {})", short_oid(a), short_oid(&b));
             }
             Ok((first, true))
         })?;
@@ -812,7 +811,7 @@ impl Repo {
         if parent_trees.iter().any(|pt| pt == tree_id) {
             return Ok(false);
         }
-        let finder = memchr::memmem::Finder::new(nb);
+        let finder = Finder::new(nb);
         let mut differs = |pt: Option<&str>| -> Result<bool> {
             if !norm_paths.is_empty() {
                 for p in norm_paths {
@@ -847,7 +846,7 @@ impl Repo {
         &self,
         cur: GitStep,
         old: GitStep,
-        finder: &memchr::memmem::Finder<'_>,
+        finder: &Finder<'_>,
         cache: &mut HashMap<GitOid, usize>,
         shared: Option<&ShardedBlobCounts>,
     ) -> Result<bool> {
@@ -1368,7 +1367,7 @@ impl Repo {
                     for oid in top_oids {
                         let msg: Vec<u8> = msg_stmt.query_row([oid.as_ref()], |r| r.get(0)).optional()?.unwrap_or_default();
                         st.ahead_commits.push(layr_api::CompactCommit {
-                            oid: crate::short_oid(&oid),
+                            oid: short_oid(&oid),
                             subject: lossy(&msg).lines().next().unwrap_or("").trim().to_owned(),
                         });
                     }

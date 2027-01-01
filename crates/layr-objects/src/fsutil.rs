@@ -17,7 +17,7 @@ use std::{
     collections::BTreeMap,
     ffi::{CStr, CString, OsStr, OsString},
     fs::{self, File, Metadata, OpenOptions},
-    io::{self, ErrorKind, Read, Write},
+    io::{Error as IoError, ErrorKind, Read, Result as IoResult, Write},
     path::{Component, Path},
     process::Command,
     sync::{LockResult, PoisonError},
@@ -85,7 +85,7 @@ pub fn unpoison<T>(res: LockResult<T>) -> T {
 }
 
 /// Map `ErrorKind::NotFound` to `Ok(None)`, preserving all other I/O errors (fail-closed).
-pub fn opt_io<T>(res: io::Result<T>) -> io::Result<Option<T>> {
+pub fn opt_io<T>(res: IoResult<T>) -> IoResult<Option<T>> {
     match res {
         Ok(v) => Ok(Some(v)),
         Err(e) if e.kind() == NotFound => Ok(None),
@@ -94,13 +94,13 @@ pub fn opt_io<T>(res: io::Result<T>) -> io::Result<Option<T>> {
 }
 
 /// `symlink_metadata` returning `Ok(None)` when absent and propagating all other I/O errors.
-pub fn lstat_opt(path: &Path) -> io::Result<Option<Metadata>> {
+pub fn lstat_opt(path: &Path) -> IoResult<Option<Metadata>> {
     opt_io(fs::symlink_metadata(path))
 }
 
 /// Open `path` without following symlinks (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix),
 /// optionally writable or requiring a directory (`O_DIRECTORY`).
-pub fn open_nofollow(path: &Path, writable: bool, dir: bool) -> io::Result<File> {
+pub fn open_nofollow(path: &Path, writable: bool, dir: bool) -> IoResult<File> {
     use libc::*;
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -224,31 +224,31 @@ pub fn linux_kernel_at_least(min_major: u32, min_minor: u32) -> bool {
 /// Set the `mtime` of `file` and check the filesystem kept exactly that time. A later output time
 /// can hide an input edit from a build tool, and an earlier one can reorder outputs built within
 /// one second (Ninja `restat`), so a filesystem with coarser times fails the restore.
-pub fn set_mtime(file: &File, time: SystemTime) -> io::Result<()> {
+pub fn set_mtime(file: &File, time: SystemTime) -> IoResult<()> {
     file.set_modified(time)?;
     if file.metadata()?.modified()? != time {
-        return Err(io::Error::other("the filesystem did not keep the exact modification time"));
+        return Err(IoError::other("the filesystem did not keep the exact modification time"));
     }
     Ok(())
 }
 
 /// Set the `mtime` of the symlink `path` itself, never of its target. With `exact`, check the
 /// filesystem kept exactly that time.
-pub fn set_link_mtime(path: &Path, time: SystemTime) -> io::Result<()> {
+pub fn set_link_mtime(path: &Path, time: SystemTime) -> IoResult<()> {
     set_link_mtime_inner(path, time, true)
 }
 
-pub(crate) fn set_link_mtime_inner(path: &Path, mtime: SystemTime, exact: bool) -> io::Result<()> {
+pub(crate) fn set_link_mtime_inner(path: &Path, mtime: SystemTime, exact: bool) -> IoResult<()> {
     use libc::*;
     let (secs, nsec) = time_parts(mtime);
     let cpath = CString::new(path.as_os_str().as_bytes())?;
     let times = [timespec { tv_sec: 0, tv_nsec: UTIME_OMIT }, timespec { tv_sec: secs as time_t, tv_nsec: nsec as c_long }];
     // SAFETY: the path is NUL-terminated and `times` holds two initialized values.
     if unsafe { utimensat(AT_FDCWD, cpath.as_ptr(), times.as_ptr(), AT_SYMLINK_NOFOLLOW) } != 0 {
-        return Err(io::Error::last_os_error());
+        return Err(IoError::last_os_error());
     }
     if exact && path.symlink_metadata()?.modified()? != mtime {
-        return Err(io::Error::other("the filesystem did not keep the exact link time"));
+        return Err(IoError::other("the filesystem did not keep the exact link time"));
     }
     Ok(())
 }
@@ -491,7 +491,7 @@ pub fn http1_exchange<S: Read + Write>(
     auth_bearer: Option<&str>,
     payload: &[u8],
     verify_content_length: bool,
-) -> io::Result<(u16, Vec<u8>)> {
+) -> IoResult<(u16, Vec<u8>)> {
     let auth = auth_bearer.map_or_default(|t| format!("Authorization: Bearer {t}\r\n"));
     let mut head = format!(
         "{method} {path_and_query} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -517,7 +517,7 @@ pub fn http1_exchange<S: Read + Write>(
     let read = stream.read_to_end(&mut raw);
     let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         sent.and(read)?;
-        return Err(io::Error::new(InvalidData, "malformed HTTP response"));
+        return Err(IoError::new(InvalidData, "malformed HTTP response"));
     };
     let hdr = lossy(&raw[..pos]);
     let code: u16 = hdr
@@ -525,17 +525,17 @@ pub fn http1_exchange<S: Read + Write>(
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| io::Error::new(InvalidData, "missing HTTP status code"))?;
+        .ok_or_else(|| IoError::new(InvalidData, "missing HTTP status code"))?;
     let body = &raw[pos + 4..];
     let declared_len: Option<usize> = hdr.lines().skip(1).find_map(|l| {
         let (k, v) = l.split_once(':')?;
         k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
     });
     if verify_content_length || read.is_err() || declared_len.is_some() {
-        let expected = declared_len.ok_or_else(|| io::Error::new(InvalidData, "missing Content-Length"))?;
+        let expected = declared_len.ok_or_else(|| IoError::new(InvalidData, "missing Content-Length"))?;
         if body.len() != expected {
             read?;
-            return Err(io::Error::new(UnexpectedEof, "truncated HTTP body"));
+            return Err(IoError::new(UnexpectedEof, "truncated HTTP body"));
         }
     }
     Ok((code, body.to_vec()))
@@ -580,15 +580,15 @@ mod tests {
             response: std::io::Cursor<Vec<u8>>,
         }
         impl std::io::Read for EarlyCloseStream {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
                 self.response.read(buf)
             }
         }
         impl std::io::Write for EarlyCloseStream {
-            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "Socket is not connected"))
+            fn write(&mut self, _buf: &[u8]) -> IoResult<usize> {
+                Err(IoError::new(std::io::ErrorKind::NotConnected, "Socket is not connected"))
             }
-            fn flush(&mut self) -> std::io::Result<()> {
+            fn flush(&mut self) -> IoResult<()> {
                 Ok(())
             }
         }
@@ -611,7 +611,7 @@ mod tests {
     fn http1_exchange_accepts_only_a_whole_answer_before_a_read_reset() {
         struct ResetStream(std::io::Cursor<&'static [u8]>);
         impl std::io::Read for ResetStream {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
                 match self.0.read(buf)? {
                     0 => Err(std::io::ErrorKind::ConnectionReset.into()),
                     n => Ok(n),
@@ -619,10 +619,10 @@ mod tests {
             }
         }
         impl std::io::Write for ResetStream {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
                 Ok(buf.len())
             }
-            fn flush(&mut self) -> std::io::Result<()> {
+            fn flush(&mut self) -> IoResult<()> {
                 Ok(())
             }
         }
@@ -714,16 +714,16 @@ mod tests {
             resp: std::io::Cursor<Vec<u8>>,
         }
         impl std::io::Read for MockStream {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
                 self.resp.read(buf)
             }
         }
         impl std::io::Write for MockStream {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
                 self.written.extend_from_slice(buf);
                 Ok(buf.len())
             }
-            fn flush(&mut self) -> std::io::Result<()> {
+            fn flush(&mut self) -> IoResult<()> {
                 Ok(())
             }
         }

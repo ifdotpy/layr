@@ -1,29 +1,39 @@
-use crate::cdc::fastcdc_chunks;
-use crate::cost::{Cost, add, inc};
-use crate::crypto::LayerKey;
-use crate::fsutil::{FileStatKey, StatAt, ctime_marker, has_trusted_ctime, time_parts};
-use crate::git_codec::{GitObjKind, decode_loose_git_with, encode_loose_git_with, git_hash_with};
-use crate::git_pack::{
-    GitPackSet, GitPackWriter, MAX_PACKED_OBJECT, ObjectTooLarge, PackWrite, SourceGitObjects, encode_pack_entry, freshen_pack,
+use crate::{
+    GitCommitData,
+    cdc::fastcdc_chunks,
+    cost::{Cost, add, inc},
+    crypto::LayerKey,
+    decode_git_commit, decode_git_tag,
+    fsutil::{FileStatKey, StatAt, ctime_marker, has_trusted_ctime, time_parts},
+    git_codec::{GitObjKind, decode_loose_git_with, encode_loose_git_with, git_hash_with},
+    git_pack::{
+        GitPackSet, GitPackWriter, MAX_PACKED_OBJECT, ObjectTooLarge, PackWrite, SourceGitObjects, encode_pack_entry,
+        freshen_pack,
+    },
+    id::{GitHashAlgo, GitOid, ObjectId},
+    pack::{PackCompactReport, PackGcCandidate, PackGcReport, PackStore},
 };
-use crate::id::{GitHashAlgo, GitOid, ObjectId};
-use crate::pack::{PackCompactReport, PackGcCandidate, PackGcReport, PackStore};
-use crate::{GitCommitData, decode_git_commit, decode_git_tag};
 use DecodedBlobFrame::*;
 use GitHashAlgo::*;
 use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, to_vec};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{ErrorKind::*, Read, Write};
-use std::marker::PhantomData;
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, MutexGuard, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use std::{fmt, fs, process, str, thread};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt,
+    fs::{
+        self, File, OpenOptions, TryLockError, create_dir_all, metadata, read_dir, remove_file, rename, symlink_metadata, write,
+    },
+    io::{ErrorKind::*, Read, Write},
+    marker::PhantomData,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::{Path, PathBuf},
+    process, str,
+    sync::{Arc, MutexGuard, OnceLock, atomic::Ordering::Relaxed},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -48,7 +58,7 @@ const RAW_LEAF_INDEX_NAME: &str = ".gc-raw-index";
 /// True only when `path` is a regular file with at least `min_len` bytes, so truncated or
 /// zero-byte leftovers from a crash / read-only remount are never silently deduplicated against.
 fn is_valid_existing_file(path: &Path, min_len: u64) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() >= min_len)
+    metadata(path).is_ok_and(|m| m.is_file() && m.len() >= min_len)
 }
 
 /// Whether the file at `path` is valid and its mtime was refreshed (`UTIME_NOW`), so concurrent GC
@@ -333,9 +343,9 @@ impl ObjectPool {
 
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
-        fs::create_dir_all(root.join("blobs"))?;
-        fs::create_dir_all(root.join("git"))?;
-        fs::create_dir_all(root.join("tmp"))?;
+        create_dir_all(root.join("blobs"))?;
+        create_dir_all(root.join("git"))?;
+        create_dir_all(root.join("tmp"))?;
         let packs = PackStore::open(root.join("packs"), root.join("tmp"))?;
         Ok(Self::from_parts(root, packs))
     }
@@ -409,7 +419,7 @@ impl ObjectPool {
     }
 
     pub fn snapshot_barrier(&self) -> Result<fs::File> {
-        Ok(fs::OpenOptions::new().create(true).read(true).append(true).open(self.root.join(".snapshot.lock"))?)
+        Ok(OpenOptions::new().create(true).read(true).append(true).open(self.root.join(".snapshot.lock"))?)
     }
 
     pub fn lock_gc_shared(&self) -> Result<fs::File> {
@@ -422,7 +432,7 @@ impl ObjectPool {
     /// pack path stats. Never creates `.snapshot.lock` on read-only pools (`Ok(None)` if absent,
     /// unreadable, unsupported, or busy when `!blocking`).
     pub fn pin_git_packs(&self, blocking: bool) -> Result<Option<GitPackPinGuard>> {
-        let file = match fs::File::open(self.root.join(".snapshot.lock")) {
+        let file = match File::open(self.root.join(".snapshot.lock")) {
             Ok(f) => f,
             Err(e) if matches!(e.kind(), NotFound | PermissionDenied | Unsupported) => {
                 return Ok(None);
@@ -434,8 +444,8 @@ impl ObjectPool {
         } else {
             match file.try_lock_shared() {
                 Ok(()) => Ok(()),
-                Err(fs::TryLockError::WouldBlock) => return Ok(None),
-                Err(fs::TryLockError::Error(e)) => Err(e),
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(e)) => Err(e),
             }
         };
         match locked {
@@ -457,8 +467,8 @@ impl ObjectPool {
     pub fn fs_clock_cutoff(&self, grace: Duration) -> Result<SystemTime> {
         let sample = || -> Result<SystemTime> {
             let p = self.tmp_path("gc-clock");
-            let mtime = fs::File::create(&p)?.metadata()?.modified()?;
-            let _ = fs::remove_file(&p);
+            let mtime = File::create(&p)?.metadata()?.modified()?;
+            let _ = remove_file(&p);
             Ok(mtime)
         };
         let t0 = sample()?;
@@ -539,14 +549,14 @@ impl ObjectPool {
         let algo = oid.algo();
         let git_dir = self.git_objects_dir_for(algo);
         // A linked git directory would redirect the loose fallback too.
-        match fs::symlink_metadata(&git_dir) {
+        match symlink_metadata(&git_dir) {
             Ok(m) if m.is_dir() => {}
             Ok(_) => bail!("{} is a symlink or not a directory", git_dir.display()),
             Err(e) if e.kind() == NotFound => return Ok(false),
             Err(e) => return Err(e.into()),
         }
         let packs = self.git_packs_for(algo);
-        if !fs::symlink_metadata(packs.dir()).is_ok_and(|m| m.is_dir()) {
+        if !symlink_metadata(packs.dir()).is_ok_and(|m| m.is_dir()) {
             return Ok(false);
         }
         let Ok(_pin) = self.import_pin() else { return Ok(false) };
@@ -755,7 +765,7 @@ impl ObjectPool {
             return Ok(false);
         }
         #[cfg(unix)]
-        if private && (fs::metadata(path)?.permissions().mode() & 0o777) != 0o600 {
+        if private && (metadata(path)?.permissions().mode() & 0o777) != 0o600 {
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         }
         Ok(deduped(true))
@@ -784,11 +794,11 @@ impl ObjectPool {
             return Ok(());
         }
         if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
+            create_dir_all(parent)?;
         }
         let tmp = self.tmp_path("tmp");
         {
-            let mut opts = fs::OpenOptions::new();
+            let mut opts = OpenOptions::new();
             opts.write(true).create_new(true);
             #[cfg(unix)]
             if private {
@@ -803,8 +813,8 @@ impl ObjectPool {
             f.write_all(bytes)?;
         }
         // On concurrent identical content-addressed writes, rename is atomic on POSIX.
-        if let Err(e) = fs::rename(&tmp, dst) {
-            let _ = fs::remove_file(&tmp);
+        if let Err(e) = rename(&tmp, dst) {
+            let _ = remove_file(&tmp);
             if Self::freshen_existing(dst, private, min_len)? {
                 return Ok(());
             }
@@ -1168,7 +1178,7 @@ impl ObjectPool {
             Err(e) => pack_err = Some(e),
         }
         let path = self.git_path(oid);
-        match fs::File::open(&path) {
+        match File::open(&path) {
             Ok(mut f) => {
                 let mut zbuf = [0u8; 128];
                 let n = f.read(&mut zbuf)?;
@@ -1399,7 +1409,7 @@ impl ObjectPool {
 
         fn save_stat_index(path: &Path, all_files: &[PendingFile], results: &[(ObjectId, u64)]) {
             if let Some(parent) = path.parent()
-                && fs::create_dir_all(parent).is_err()
+                && create_dir_all(parent).is_err()
             {
                 return;
             }
@@ -1427,8 +1437,8 @@ impl ObjectPool {
                 );
             }
             let tmp = path.with_extension(format!("tmp.{}", process::id()));
-            if fs::write(&tmp, buf.as_bytes()).is_ok() {
-                let _ = fs::rename(&tmp, path);
+            if write(&tmp, buf.as_bytes()).is_ok() {
+                let _ = rename(&tmp, path);
             }
         }
 
@@ -1443,11 +1453,11 @@ impl ObjectPool {
             trust: &dyn Fn(&FileStatKey) -> bool,
         ) -> Result<PendingDir> {
             let mut node = PendingDir { name, mode, mtime, newest: None, symlinks: vec![], files: vec![], subdirs: vec![] };
-            for entry in fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
+            for entry in read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
                 let entry = entry?;
                 let ename = entry.file_name().to_string_lossy().to_string();
                 let path = entry.path();
-                let meta = fs::symlink_metadata(&path)?;
+                let meta = symlink_metadata(&path)?;
                 if skip(&path, meta.is_dir()) {
                     continue;
                 }
@@ -1491,7 +1501,7 @@ impl ObjectPool {
         let now = time_parts(SystemTime::now()).0;
         // Without a marker, a settled key on the directory's own device, if its filesystem keeps
         // `ctime` across commands. overlayfs keeps it only for one mount, so it gets no rows.
-        let opened = fs::File::open(dir).ok();
+        let opened = File::open(dir).ok();
         let marker = opened.as_ref().and_then(ctime_marker);
         let durable_dev = opened
             .filter(|d| marker.is_none() && has_trusted_ctime(StatAt::File(d)))
@@ -1604,7 +1614,7 @@ impl ObjectPool {
     }
 
     fn inspect_loose_blob_chunks(&self, id: &ObjectId) -> Result<Option<Vec<ObjectId>>> {
-        let mut f = fs::File::open(self.blob_path(id)).with_context(|| format!("open blob {id}"))?;
+        let mut f = File::open(self.blob_path(id)).with_context(|| format!("open blob {id}"))?;
         let len = f.metadata()?.len();
         if len < MIN_BLOB_FRAME_LEN {
             bail!("truncated object frame for {id}");
@@ -1733,8 +1743,8 @@ impl ObjectPool {
             buf.extend_from_slice(&id.0);
         }
         let tmp = self.tmp_path("rawidx");
-        if fs::write(&tmp, &buf).is_ok() && fs::rename(&tmp, self.root.join(RAW_LEAF_INDEX_NAME)).is_err() {
-            let _ = fs::remove_file(&tmp);
+        if write(&tmp, &buf).is_ok() && rename(&tmp, self.root.join(RAW_LEAF_INDEX_NAME)).is_err() {
+            let _ = remove_file(&tmp);
         }
     }
 
@@ -1788,11 +1798,11 @@ impl ObjectPool {
         is_live: &(dyn Fn(&K) -> bool + Sync),
     ) -> Option<(u64, u64, Vec<K>, Vec<(K, PathBuf, u64)>)> {
         let dir = self.root.join(subdir);
-        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        if !symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
             return None;
         }
         let mut buckets = vec![];
-        for entry in fs::read_dir(&dir).ok()? {
+        for entry in read_dir(&dir).ok()? {
             let b = entry.ok()?;
             let ft = b.file_type().ok()?;
             if ft.is_symlink() {
@@ -1809,13 +1819,13 @@ impl ObjectPool {
                 if require_prefix2 && prefix.len() != 2 {
                     return (0u64, 0u64, vec![], vec![]);
                 }
-                let Ok(files) = fs::read_dir(b.path()) else {
+                let Ok(files) = read_dir(b.path()) else {
                     return (0, 0, vec![], vec![]);
                 };
                 let (mut sc, mut kp, mut valid, mut dead) = (0u64, 0u64, vec![], vec![]);
                 for f in files.flatten() {
                     let path = f.path();
-                    let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+                    let Ok(meta) = symlink_metadata(&path) else { continue };
                     if !meta.is_file() {
                         continue;
                     }
@@ -1928,7 +1938,7 @@ impl ObjectPool {
         let dir = self.git_packs_for(algo).dir();
         let hex_len = algo.hex_len();
         for path in [self.git_objects_dir_for(algo), dir.to_owned()] {
-            match fs::symlink_metadata(&path) {
+            match symlink_metadata(&path) {
                 Ok(m) if m.is_dir() => {}
                 Ok(_) => bail!("{} is a symlink or not a directory", path.display()),
                 Err(e) if e.kind() == NotFound => return Ok(vec![]),
@@ -1936,7 +1946,7 @@ impl ObjectPool {
             }
         }
         let mut names = vec![];
-        for entry in fs::read_dir(dir).context("list the pack directory")? {
+        for entry in read_dir(dir).context("list the pack directory")? {
             let name = entry?.file_name().into_string().map_err(|n| anyhow!("file name {n:?} is not UTF-8"))?;
             if matches!(name.as_str(), "multi-pack-index" | "multi-pack-index.d") {
                 bail!("{name} exists, and GC does not handle packs it may cover");
@@ -1979,7 +1989,7 @@ impl ObjectPool {
             let (stem, ext) = fname.split_once('.').expect("validated pack file name");
             let group = groups.entry(stem.to_owned()).or_default();
             let path = dir.join(&fname);
-            let meta = match fs::symlink_metadata(&path) {
+            let meta = match symlink_metadata(&path) {
                 Ok(m) => m,
                 Err(e) => {
                     group.poison.get_or_insert(format!("cannot stat {fname}: {e}"));
@@ -2072,13 +2082,13 @@ impl ObjectPool {
             let prefix = format!("{}.", pack.name);
             let unchanged = listed.iter().filter(|n| n.starts_with(&prefix)).count() == pack.files.len()
                 && pack.files.iter().all(|(p, len, t)| {
-                    fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() == *len && m.modified().ok() == Some(*t))
+                    symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() == *len && m.modified().ok() == Some(*t))
                 });
             if !unchanged {
                 kept(rep, &pack, 0, "its files changed after GC planned (an import reused it)".into());
                 continue;
             }
-            match pack.files.iter().position(|(p, ..)| fs::remove_file(p).is_err_and(|e| e.kind() != NotFound)) {
+            match pack.files.iter().position(|(p, ..)| remove_file(p).is_err_and(|e| e.kind() != NotFound)) {
                 None => {
                     rep.git_packs_removed += 1;
                     rep.deleted_objects += pack.objects;
@@ -2138,8 +2148,8 @@ impl ObjectPool {
             for (id, path, len) in iter.by_ref().take(256) {
                 let stale = !skip.contains(&id)
                     && threshold
-                        .is_some_and(|t| fs::symlink_metadata(&path).ok().and_then(|m| m.modified().ok()).is_some_and(|m| m < t));
-                if stale && fs::remove_file(&path).is_ok() {
+                        .is_some_and(|t| symlink_metadata(&path).ok().and_then(|m| m.modified().ok()).is_some_and(|m| m < t));
+                if stale && remove_file(&path).is_ok() {
                     del += 1;
                     freed += len;
                 } else {
@@ -2179,20 +2189,20 @@ impl ObjectPool {
 
     pub fn subdir_stats_readonly(root: &Path, sub: &str) -> (u64, u64) {
         fn children(dir: &Path) -> impl Iterator<Item = PathBuf> {
-            fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
+            read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
         }
         fn sum(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
             (a.0 + b.0, a.1 + b.1)
         }
         fn walk(path: &Path) -> (u64, u64) {
-            match fs::symlink_metadata(path) {
+            match symlink_metadata(path) {
                 Ok(m) if m.is_file() => (1, m.len()),
                 Ok(m) if m.is_dir() => children(path).map(|p| walk(&p)).fold((0, 0), sum),
                 _ => (0, 0),
             }
         }
         let dir = root.join(sub);
-        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        if !symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
             return (0, 0);
         }
         children(&dir).collect::<Vec<_>>().par_iter().map(|p| walk(p)).reduce(|| (0, 0), sum)
@@ -2241,7 +2251,7 @@ pub(crate) fn touch_mtime(path: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        fs::OpenOptions::new().write(true).open(path).and_then(|f| f.set_modified(SystemTime::now())).is_ok()
+        OpenOptions::new().write(true).open(path).and_then(|f| f.set_modified(SystemTime::now())).is_ok()
     }
 }
 
@@ -2321,7 +2331,7 @@ pub fn materialize_cache_tree(
     let fd_budget = FdBudget(Mutex::new(MAX_GLOBAL_FDS), Condvar::new());
 
     let create_exclusive_nofollow = |p: &Path| -> Result<fs::File> {
-        let mut opts = fs::OpenOptions::new();
+        let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
         {
@@ -2361,7 +2371,7 @@ pub fn materialize_cache_tree(
     while !wave.is_empty() {
         let frames = load_frames(&wave.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
         for (tid, dir) in std::mem::take(&mut wave) {
-            fs::create_dir_all(&dir)?;
+            create_dir_all(&dir)?;
             let raw = match decode_and_verify_blob_frame(&tid, frames.get(&tid).ok_or_else(|| anyhow!("missing {tid}"))?)? {
                 Raw(b) => b,
                 Chunked(m) => {
@@ -2491,7 +2501,7 @@ pub fn materialize_cache_tree(
         }
     }
     for (p, t) in dirs.into_iter().rev() {
-        crate::fsutil::set_mtime(&fs::File::open(&p)?, t)?;
+        crate::fsutil::set_mtime(&File::open(&p)?, t)?;
     }
     Ok(written.load(Relaxed))
 }
@@ -2556,7 +2566,7 @@ mod git_pack_gc_tests {
 
     fn tmp(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("layr-pack-gc-{tag}-{}-{:x}", std::process::id(), rand::random::<u64>()));
-        fs::create_dir_all(&p).unwrap();
+        create_dir_all(&p).unwrap();
         p
     }
 
@@ -2564,7 +2574,7 @@ mod git_pack_gc_tests {
     fn pool_with_old_pack() -> (PathBuf, ObjectPool, Vec<GitOid>, PathBuf) {
         let base = tmp("src");
         let src = base.join("src");
-        fs::create_dir_all(&src).unwrap();
+        create_dir_all(&src).unwrap();
         let git = |args: &[&str]| {
             let out = Command::new("git")
                 .current_dir(&src)
@@ -2582,7 +2592,7 @@ mod git_pack_gc_tests {
         };
         git(&["init", "-q", "-b", "main"]);
         for i in 0..10 {
-            fs::write(src.join(format!("f{i}")), format!("file {i}\n")).unwrap();
+            write(src.join(format!("f{i}")), format!("file {i}\n")).unwrap();
         }
         git(&["add", "-A"]);
         git(&["commit", "-q", "-m", "c"]);
@@ -2592,7 +2602,7 @@ mod git_pack_gc_tests {
             .collect();
         let pool = ObjectPool::open(base.join("objects")).unwrap();
         pool.import_git_objects_packed(&src.join(".git/objects"), &oids, &|_, _| false).unwrap();
-        let pack = fs::read_dir(pool.git_packs.dir())
+        let pack = read_dir(pool.git_packs.dir())
             .unwrap()
             .flatten()
             .map(|e| e.path())
@@ -2648,7 +2658,7 @@ mod git_pack_gc_tests {
         }
         crate::git_pack::freshen_pack(&files[1]).unwrap();
         for path in files {
-            let meta = fs::metadata(path).unwrap();
+            let meta = metadata(path).unwrap();
             assert!(meta.modified().unwrap().elapsed().unwrap() < GRACE);
             assert_eq!(meta.permissions().mode() & 0o777, 0o444);
         }
@@ -2671,13 +2681,13 @@ mod git_pack_gc_tests {
 
     #[cfg(unix)]
     fn redirect(path: &Path, target: &Path) {
-        fs::rename(path, target).unwrap();
+        rename(path, target).unwrap();
         std::os::unix::fs::symlink(target, path).unwrap();
     }
 
     #[cfg(unix)]
     fn pack_times(pack: &Path) -> [SystemTime; 2] {
-        [pack.with_extension("idx"), pack.to_owned()].map(|p| fs::metadata(p).unwrap().modified().unwrap())
+        [pack.with_extension("idx"), pack.to_owned()].map(|p| metadata(p).unwrap().modified().unwrap())
     }
 
     #[cfg(unix)]
@@ -2740,11 +2750,11 @@ mod git_pack_gc_tests {
         let (base, pool, _, pack) = pool_with_old_pack();
         let pin = pool.import_pin().unwrap();
         let barrier = pool.snapshot_barrier().unwrap();
-        assert!(matches!(barrier.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        assert!(matches!(barrier.try_lock(), Err(TryLockError::WouldBlock)));
         drop(pin);
         let rep = pool
             .sweep_with_mark(Duration::ZERO, || {
-                assert!(matches!(barrier.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)));
+                assert!(matches!(barrier.try_lock_shared(), Err(TryLockError::WouldBlock)));
                 Ok((HashSet::new(), HashSet::new(), true, true))
             })
             .unwrap();
@@ -2817,21 +2827,21 @@ mod git_pack_gc_tests {
         };
         let hash = pack.file_stem().unwrap().to_str().unwrap().strip_prefix("pack-").unwrap();
         let upper = dir.join(format!("pack-{}.keep", hash.to_ascii_uppercase()));
-        fs::write(&upper, b"").unwrap();
+        write(&upper, b"").unwrap();
         kept("unknown file");
-        fs::remove_file(upper).unwrap();
-        fs::write(dir.join("unknown-layout"), b"").unwrap();
+        remove_file(upper).unwrap();
+        write(dir.join("unknown-layout"), b"").unwrap();
         kept("unknown file");
-        fs::remove_file(dir.join("unknown-layout")).unwrap();
-        fs::write(dir.join("multi-pack-index"), b"").unwrap();
+        remove_file(dir.join("unknown-layout")).unwrap();
+        write(dir.join("multi-pack-index"), b"").unwrap();
         kept("multi-pack-index");
-        fs::remove_file(dir.join("multi-pack-index")).unwrap();
+        remove_file(dir.join("multi-pack-index")).unwrap();
         fs::create_dir(dir.join("multi-pack-index.d")).unwrap();
         kept("multi-pack-index.d");
         fs::remove_dir(dir.join("multi-pack-index.d")).unwrap();
         for ext in ["promisor", "keep.lock", "keep"] {
             let extra = pack.with_extension(ext);
-            fs::write(&extra, b"").unwrap();
+            write(&extra, b"").unwrap();
             File::options()
                 .write(true)
                 .open(&extra)
@@ -2839,29 +2849,29 @@ mod git_pack_gc_tests {
                 .set_modified(SystemTime::now() - Duration::from_secs(7200))
                 .unwrap();
             kept(&format!(".{ext} file"));
-            fs::remove_file(&extra).unwrap();
+            remove_file(&extra).unwrap();
         }
         let idx = pack.with_extension("idx");
         let moved = base.join("held.idx");
-        fs::rename(&idx, &moved).unwrap();
+        rename(&idx, &moved).unwrap();
         kept("no .idx");
-        fs::rename(&moved, &idx).unwrap();
+        rename(&moved, &idx).unwrap();
 
         // Layout changes after the scan must also stop deletion.
         let before = pool.plan_git_pack_gc(&HashSet::new(), GRACE);
         assert_eq!(before.dead.len(), 1);
-        fs::write(dir.join("multi-pack-index"), b"").unwrap();
+        write(dir.join("multi-pack-index"), b"").unwrap();
         let mut rep = GcReport::default();
         pool.remove_git_packs(before.dead, &mut rep);
         assert!(rep.git_packs_kept.iter().any(|k| k.reason.contains("multi-pack-index")));
         assert!(pack.is_file() && idx.is_file());
-        fs::remove_file(dir.join("multi-pack-index")).unwrap();
+        remove_file(dir.join("multi-pack-index")).unwrap();
 
         // A symlinked pack directory: GC never deletes in the link target.
         #[cfg(unix)]
         let before = pool.plan_git_pack_gc(&HashSet::new(), GRACE);
         let outside = base.join("outside");
-        fs::rename(&dir, &outside).unwrap();
+        rename(&dir, &outside).unwrap();
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&outside, &dir).unwrap();

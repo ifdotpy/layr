@@ -14,16 +14,18 @@ use watch::{DirHits, WatchCtx, collect_cargo_unit_roots, fingerprint_json_hits};
 use anyhow::{Context, Result, bail};
 use layr_objects::fsutil::unpoison;
 use rayon::prelude::*;
-use serde_json::Value;
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, canonicalize, read, read_dir, read_to_string};
-use std::path::{Path, PathBuf};
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
+use serde_json::{Value, from_slice, from_str, to_vec};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet},
+    fs::{self, canonicalize, read, read_dir, read_to_string},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed},
+    },
+    time::SystemTime,
 };
-use std::time::SystemTime;
 
 pub use super::clamp_baseline_mtime;
 
@@ -190,13 +192,13 @@ impl CacheAdapter for CargoAdapter {
         work.par_iter().try_for_each(|(path, kind)| -> Result<()> {
             let _trim_guard = (*kind == TrimPathsJson).then(|| unpoison(trim_paths_lock.lock()));
             if !matches!(kind, Entry | Ignored) {
-                checked.fetch_add(1, Ordering::Relaxed);
+                checked.fetch_add(1, Relaxed);
             }
             let secs = super::output_secs(path)?;
-            all_oldest.fetch_min(secs, Ordering::Relaxed);
+            all_oldest.fetch_min(secs, Relaxed);
             if !matches!(kind, Ignored | StaleBuildCache) {
-                oldest.fetch_min(secs, Ordering::Relaxed);
-                has_comparison.store(true, Ordering::Relaxed);
+                oldest.fetch_min(secs, Relaxed);
+                has_comparison.store(true, Relaxed);
             }
             let corrupt = |problem: String| {
                 unpoison(broken.lock()).push((path.clone(), *kind, problem));
@@ -227,7 +229,7 @@ impl CacheAdapter for CargoAdapter {
                 Timestamp | Artifact | Entry | Ignored => false,
             };
             if changed {
-                rewritten.fetch_add(1, Ordering::Relaxed);
+                rewritten.fetch_add(1, Relaxed);
             }
             Ok(())
         })?;
@@ -295,11 +297,11 @@ impl CacheAdapter for CargoAdapter {
             let noun = if env_invalidated == 1 { "unit" } else { "units" };
             notes.push(format!("invalidated {env_invalidated} {noun} with compile-time env-dep referencing old root"));
         }
-        let baseline = if has_comparison.load(Ordering::Relaxed) { oldest.into_inner() } else { all_oldest.into_inner() };
+        let baseline = if has_comparison.load(Relaxed) { oldest.into_inner() } else { all_oldest.into_inner() };
         notes.push(format!("sources at or before {baseline}"));
         Ok(RelocateReport {
-            rewritten_files: rewritten.load(Ordering::Relaxed),
-            checked_files: checked.load(Ordering::Relaxed),
+            rewritten_files: rewritten.load(Relaxed),
+            checked_files: checked.load(Relaxed),
             baseline_mtime: Some(baseline),
             notes,
             warnings,
@@ -368,7 +370,7 @@ impl CacheAdapter for CargoAdapter {
                 }
                 FingerprintJson => {
                     let raw = read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-                    let val: Value = serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+                    let val: Value = from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
                     let is_run_bs = fname.starts_with("run-build-script-");
                     fingerprint_json_hits(&val, &wctx, unit_root, is_run_bs, &mut dir_cache)
                         .map(|u| (own_units(is_run_bs), u, false))
@@ -732,12 +734,11 @@ fn relocate_json_file(
     rewrite: impl FnOnce(&mut Value, &[(String, String)]) -> bool,
 ) -> Result<bool> {
     let (bytes, orig_mtime) = read_with_mtime(path)?;
-    let mut val: Value =
-        serde_json::from_slice(&bytes).with_context(|| format!("corrupted Cargo {label} JSON in {}", path.display()))?;
+    let mut val: Value = from_slice(&bytes).with_context(|| format!("corrupted Cargo {label} JSON in {}", path.display()))?;
     if pairs.is_empty() || !rewrite(&mut val, pairs) {
         return Ok(false);
     }
-    write_relocated(path, &serde_json::to_vec(&val)?, orig_mtime)
+    write_relocated(path, &to_vec(&val)?, orig_mtime)
 }
 
 fn relocate_fingerprint_json(path: &Path, pairs: &[(String, String)]) -> Result<bool> {

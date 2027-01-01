@@ -9,12 +9,17 @@
 //! - Compact revsets + cross-project GC + native `.git` sync.
 
 use crate::{
+    ConflictStop,
     config::{GlobalConfig, LayerDecl, RepoConfig, verify_peer_signature},
     conflict::{Diff, contains_conflict_markers, extract_conflict_hunks},
     db::{ProjectDb, WarmCacheAttach},
-    git::{self, git_fetch_public_with_have, git_push_public_with_lease, import_git_dir_objects, new_v7, parse_oid},
+    git::{
+        self, git_fetch_public_with_have, git_push_public_with_lease, import_git_dir_objects, new_v7, parse_oid,
+        validate_git_remote_url,
+    },
     git_index, git_remotes,
-    layer::{LayerRouter, MAIN_LAYER, unlock_peer_layers},
+    git_store::WorktreeUndo,
+    layer::{LayerRouter, LayerSyncOp, MAIN_LAYER, unlock_peer_layers, validate_non_main_layer_name},
     model::*,
     repo_gc,
     repo_merge::{GitTreeEntries, GitTreeLeaf, WorkspaceScan},
@@ -36,21 +41,24 @@ use rusqlite::{Connection, OptionalExtension, Result as SqlResult, Row, Transact
 use serde_json::{Value as JsonValue, from_str, json, to_string, to_vec, to_writer};
 #[cfg(test)]
 use std::cell::Cell;
-use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::env;
-use std::fmt;
-use std::fs::{
-    self, File, Metadata, Permissions, canonicalize, create_dir, create_dir_all, read_dir, read_link, read_to_string, remove_dir,
-    remove_dir_all, remove_file, rename, write,
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    env, fmt,
+    fs::{
+        self, File, Metadata, Permissions, canonicalize, create_dir, create_dir_all, read_dir, read_link, read_to_string,
+        remove_dir, remove_dir_all, remove_file, rename, write,
+    },
+    io::{self, ErrorKind},
+    mem,
+    path::{Component, Path, PathBuf},
+    process,
+    str::{self, from_utf8},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering::*},
+    },
 };
-use std::io::{self, ErrorKind};
-use std::mem;
-use std::path::{Component, Path, PathBuf};
-use std::process;
-use std::str;
-use std::sync::atomic::{AtomicU8, Ordering::*};
-use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
 use std::os::unix::{
@@ -822,7 +830,7 @@ impl Repo {
     ) -> Result<LayerRecord> {
         let vis_str = visibility.as_str();
         let mut patterns = patterns;
-        crate::layer::validate_non_main_layer_name(name)?;
+        validate_non_main_layer_name(name)?;
         let line_roots: Vec<PathBuf> = self.list_lines()?.into_iter().map(|l| PathBuf::from(l.path)).collect();
         for pat in &patterns {
             if pat.starts_with('/') || Path::new(pat).components().any(|c| matches!(c, ParentDir)) {
@@ -3249,7 +3257,7 @@ impl Repo {
         // on an uncommitted widening without committing `main`.
         if line_name != MAIN_LAYER
             && (!snapping_main || !path_matches("layr.toml"))
-            && prepared_sync.iter().any(|op| matches!(op, crate::layer::LayerSyncOp::UpdateEncryptedPaths { .. }))
+            && prepared_sync.iter().any(|op| matches!(op, LayerSyncOp::UpdateEncryptedPaths { .. }))
         {
             let committed_router =
                 LayerRouter::from_layers(&self.committed_layers_at_mode(orig_heads.get(MAIN_LAYER).map(String::as_str), true)?)?;
@@ -3557,10 +3565,10 @@ impl Repo {
             let Some(path_b) = it.next() else {
                 break;
             };
-            let cols: Vec<&str> = str::from_utf8(hdr_b).unwrap_or("").trim_start_matches(':').split_whitespace().collect();
+            let cols: Vec<&str> = from_utf8(hdr_b).unwrap_or("").trim_start_matches(':').split_whitespace().collect();
             let is_staged_gitlink = cols.get(1) == Some(&"160000");
             if path_limited {
-                let path = str::from_utf8(path_b).map_err(|_| {
+                let path = from_utf8(path_b).map_err(|_| {
                     anyhow!("line has staged non-UTF-8 path in .git/index; commit or unstage it before a path-limited snap")
                 })?;
                 if !path_matches(path) {
@@ -3580,7 +3588,7 @@ impl Repo {
             "failed to inspect intent-to-add entries in .git/index before snapping",
         )?;
         for p in ita_out.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-            let path = str::from_utf8(p).unwrap_or("<non-utf8>");
+            let path = from_utf8(p).unwrap_or("<non-utf8>");
             if path_limited && !path_matches(path) {
                 bail!(
                     "line has unrelated intent-to-add entry '{path}' in .git/index; finish staging or unstage it before a path-limited snap"
@@ -3594,7 +3602,7 @@ impl Repo {
             for rec in ls_v_out.split(|&b| b == 0).filter(|s| s.len() > 2 && s[1] == b' ') {
                 let (tag, path_b) = (rec[0], &rec[2..]);
                 if (tag == b'S' || tag.is_ascii_lowercase()) && staged_non_gl.contains(path_b) {
-                    let path = str::from_utf8(path_b).unwrap_or("<non-utf8>");
+                    let path = from_utf8(path_b).unwrap_or("<non-utf8>");
                     bail!(
                         "line has staged skip-worktree/assume-unchanged entry '{path}' in .git/index; clear flag or commit with git before snapping"
                     );
@@ -3608,7 +3616,7 @@ impl Repo {
             )?;
             for p in wt_out.split(|&b| b == 0).filter(|s| !s.is_empty()) {
                 if staged_non_gl.contains(p) {
-                    let path = str::from_utf8(p).unwrap_or("<non-utf8>");
+                    let path = from_utf8(p).unwrap_or("<non-utf8>");
                     bail!(
                         "line has staged index-only content for '{path}' differing from working tree; commit or unstage it with git before snapping"
                     );
@@ -4178,7 +4186,7 @@ impl Repo {
             }
             if stop_on_conflicts && !conflicted.is_empty() {
                 let subject = c.message.lines().next().unwrap_or_default();
-                return Err(crate::ConflictStop::new(
+                return Err(ConflictStop::new(
                     &format!("rebase onto {onto_rev}"),
                     line_name,
                     &short_oid(&c.oid),
@@ -4436,7 +4444,7 @@ impl Repo {
         expected_ref_oid: Option<&str>,
         new_oid: &str,
         op_summary: Option<&str>,
-        layer_sync: &[crate::layer::LayerSyncOp],
+        layer_sync: &[LayerSyncOp],
     ) -> Result<LayerHeads> {
         let (now, ref_name) = (now_unix(), Self::line_attached_ref(line));
         self.db.write(|tx| {
@@ -4582,7 +4590,7 @@ impl Repo {
         let (merged, conflicted, conflict_hunks, auto_resolved_paths, union_merged) =
             self.merge_git_tree_entries(&base_entries, &head_entries, &stash_entries)?;
         if stop_on_conflicts && !conflicted.is_empty() {
-            return Err(crate::ConflictStop::new("stash pop", line_name, &chosen.name, "", conflicted).into());
+            return Err(ConflictStop::new("stash pop", line_name, &chosen.name, "", conflicted).into());
         }
 
         let root = Path::new(&line.path);
@@ -5562,12 +5570,12 @@ impl Repo {
             tx.execute("DELETE FROM op_log WHERE seq = ?1", params![seq])?;
             for &l in &created {
                 self.release_worktree(l, l.layer_heads.get("main").map(String::as_str), false)?;
-                changes.push(crate::git_store::WorktreeUndo::Reattach(l.clone()));
+                changes.push(WorktreeUndo::Reattach(l.clone()));
             }
             for l in &lines {
                 if l.is_attached && !current_heads_by_line.contains_key(&l.name) {
                     self.reattach_worktree(l)?;
-                    changes.push(crate::git_store::WorktreeUndo::Release(l.clone()));
+                    changes.push(WorktreeUndo::Release(l.clone()));
                 }
             }
             Ok((OpLogEntry { seq, op_id, kind, summary, created_at }, lines, sync_from, moved_main_refs, removed_main_refs))
@@ -5917,10 +5925,7 @@ impl Repo {
             if !raw.is_empty() && !rcfg.remotes.contains_key("origin") {
                 let single = (local_origin(&["--push"]).as_ref() == Some(&raw))
                     .then(|| {
-                        str::from_utf8(&raw)
-                            .ok()
-                            .and_then(|s| s.strip_suffix('\n'))
-                            .filter(|s| !s.is_empty() && !s.contains('\n'))
+                        from_utf8(&raw).ok().and_then(|s| s.strip_suffix('\n')).filter(|s| !s.is_empty() && !s.contains('\n'))
                     })
                     .flatten();
                 let resolved = single.and_then(|url| {
@@ -6028,7 +6033,7 @@ impl Repo {
         git_dir: &Path,
         remote_url: Option<String>,
     ) -> Result<(LayerRecord, String)> {
-        crate::layer::validate_non_main_layer_name(name)?;
+        validate_non_main_layer_name(name)?;
         if !git_dir.exists() {
             bail!("git repository path does not exist: {}", git_dir.display());
         }
@@ -6037,12 +6042,13 @@ impl Repo {
         self.configure_git_hash_algo(tip.algo())?;
         let resolved_remote = match remote_url {
             Some(url) if !url.trim().is_empty() => {
-                crate::git::validate_git_remote_url(&url)?;
+                validate_git_remote_url(&url)?;
                 Some(url)
             }
-            _ => Self::run_git_stdout("-C", git_dir, &["remote", "get-url", "origin"]).ok().map(|s| s.trim().to_string()).filter(
-                |s| !s.is_empty() && crate::git::validate_git_remote_url(s).is_ok() && crate::git_remotes::origin_url_ok(s),
-            ),
+            _ => Self::run_git_stdout("-C", git_dir, &["remote", "get-url", "origin"])
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && validate_git_remote_url(s).is_ok() && crate::git_remotes::origin_url_ok(s)),
         };
         let layer = self.create_git_layer(name, patterns, resolved_remote)?;
         let import = import_git_dir_objects(&resolved_git_dir, &self.pool, &tip)?;

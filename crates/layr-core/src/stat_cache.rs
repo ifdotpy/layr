@@ -13,17 +13,16 @@ use layr_objects::{
     fsutil::{self, FileStatKey},
     git_hash_with, hash_git_blob_file_with,
 };
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, Result as SqlResult, Row, Transaction, params, params_from_iter, types::Value};
+use serde_json::to_string;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
     collections::HashMap,
     fs::{File, Metadata},
     io,
     path::Path,
 };
-
-use serde_json::to_string;
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StatEntry {
@@ -39,7 +38,7 @@ pub(crate) struct StatEntry {
 }
 
 impl StatEntry {
-    pub(crate) fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Self)> {
+    pub(crate) fn from_row(r: &Row<'_>) -> SqlResult<(String, Self)> {
         Ok((
             r.get(0)?,
             Self {
@@ -301,7 +300,7 @@ impl Repo {
                 sql.push_str("(?1,?,?,?,?,?,?,?,?,?,?)");
             }
             let mut stmt = tx.prepare(&sql)?;
-            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(1 + chunk.len() * 10);
+            let mut values: Vec<Value> = Vec::with_capacity(1 + chunk.len() * 10);
             values.push(line_name.to_owned().into());
             // `?1` binds `line_name`; subsequent `?` placeholders auto-increment from 2..=1+10*N.
             for (p, e) in chunk {
@@ -318,7 +317,7 @@ impl Repo {
                     e.git_oid.clone().into(),
                 ]);
             }
-            stmt.execute(rusqlite::params_from_iter(values))?;
+            stmt.execute(params_from_iter(values))?;
         }
         Ok(())
     }

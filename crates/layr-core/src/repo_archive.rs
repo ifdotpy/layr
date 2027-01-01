@@ -22,13 +22,11 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use layr_objects::fsutil::{lstat_opt, opt_io};
-use rusqlite::Result as SqlResult;
 use rusqlite::{
-    Connection, OptionalExtension, params,
+    Connection, OptionalExtension, Result as SqlResult, params,
     types::{Value, ValueRef},
 };
-use serde_json::Value as JsonValue;
-use serde_json::{Number, from_str, to_string};
+use serde_json::{Number, Value as JsonValue, from_str, to_string};
 use std::{
     collections::{BTreeMap, HashSet},
     ffi,

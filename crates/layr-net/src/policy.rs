@@ -289,6 +289,13 @@ pub fn prune_project_caches(home: &Path, project: &str, cache_name: Option<&str>
     if !db_path.is_file() {
         bail!("project '{project}' not found");
     }
+    let map_newer = |e: anyhow::Error| {
+        if ProjectDb::is_newer_schema_err(&e) {
+            anyhow!("{} was written by a newer Layr; upgrade Layr before running cache prune", db_path.display())
+        } else {
+            e
+        }
+    };
     let db = ProjectDb::open_existing_project(&db_path, Some(""), |v| match v {
         None => anyhow!(
             "cannot read project '{project}' database {}: check permissions and locks, then run `layr --project {project} status` to recover the WAL",
@@ -296,14 +303,8 @@ pub fn prune_project_caches(home: &Path, project: &str, cache_name: Option<&str>
         ),
         Some(_) => anyhow!("invalid project '{project}' database {}", db_path.display()),
     })
-    .map_err(|e| {
-        if ProjectDb::is_newer_schema_err(&e) {
-            anyhow!("{} was written by a newer Layr; upgrade Layr before running cache prune", db_path.display())
-        } else {
-            e
-        }
-    })?;
-    db.prune_cache_entries(cache_name)
+    .map_err(map_newer)?;
+    db.prune_cache_entries(cache_name).map_err(map_newer)
 }
 
 /// Every project of `home` that has a metadata database.
@@ -337,7 +338,11 @@ fn prune_each_project(home: &Path, what: &str, prune: impl Fn(&ProjectDb) -> Res
     let mut pruned = 0usize;
     for (_, db_path) in home_project_dbs(home)? {
         if let Some(db) = open_for_sweep(&db_path, what)? {
-            pruned += prune(&db)?;
+            match prune(&db) {
+                Ok(n) => pruned += n,
+                Err(e) if ProjectDb::is_newer_schema_err(&e) || ProjectDb::is_legacy_schema_err(&e) => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(pruned)
@@ -374,10 +379,13 @@ fn prune_oldest_home_cache_entry_keeping_one(home: &Path) -> Result<bool> {
     // Evict from the largest project first so one bloated repo bears eviction pressure first.
     projects_by_size.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
     for (_, db_path) in projects_by_size {
-        if let Some(db) = open_for_sweep(&db_path, "pool size prune")?
-            && db.prune_oldest_cache_entry_keeping_one()?
-        {
-            return Ok(true);
+        if let Some(db) = open_for_sweep(&db_path, "pool size prune")? {
+            match db.prune_oldest_cache_entry_keeping_one() {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(e) if ProjectDb::is_newer_schema_err(&e) || ProjectDb::is_legacy_schema_err(&e) => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(false)
@@ -597,6 +605,13 @@ mod legacy_skip_tests {
         assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before, "v24 WAL must not be checkpointed or removed");
         assert!(super::prune_project_caches(&dir, "b-newer-v24", None).is_err());
         assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before, "single-project prune must also keep v24 WAL intact");
+
+        // Admin `collect_status` stays strictly read-only on v24 projects with a live WAL.
+        let pool = layr_objects::ObjectPool::open(dir.join("pool")).unwrap();
+        let status = super::StorePolicy::default().collect_status(&dir, &pool, None).unwrap();
+        assert!(status.projects.iter().any(|p| p.project == "b-newer-v24"), "v24 project must be visible in status");
+        assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before, "collect_status must not checkpoint v24 WAL");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

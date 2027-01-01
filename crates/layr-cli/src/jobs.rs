@@ -3,7 +3,7 @@ use crate::{cmd_collab, cmd_surface::UnifiedRunOptions, context::CliCtx};
 use anyhow::{Context, Result, anyhow, bail};
 use layr_core::Repo;
 use layr_run::Job;
-use serde_json::{Value, json};
+use serde_json::{Value, from_str, json, to_string, to_value, to_writer};
 use std::{
     io::{BufRead, BufReader, Write},
     process::Stdio,
@@ -75,10 +75,10 @@ fn launch(ctx: &CliCtx, opts: &UnifiedRunOptions) -> Result<Value> {
     let mut worker = cmd.spawn()?;
     let (input, output) = (worker.stdin.take().unwrap(), worker.stdout.take().unwrap());
     std::thread::spawn(move || worker.wait());
-    serde_json::to_writer(input, opts)?;
+    to_writer(input, opts)?;
     let mut line = String::new();
     BufReader::new(output).read_line(&mut line)?;
-    let mut ack: Value = serde_json::from_str(&line).context("worker exited before capturing input")?;
+    let mut ack: Value = from_str(&line).context("worker exited before capturing input")?;
     if let Some(err) = ack["error"].as_str() {
         bail!("{err}");
     }
@@ -94,7 +94,7 @@ pub fn dispatch(ctx: &CliCtx, opts: UnifiedRunOptions) -> Result<Value> {
         crate::cmd_vcs::require_ctx_line(ctx, &repo, "--work, --compare and --minimize run the files of one line")?;
     }
     if opts.control.experiment() {
-        return Ok(serde_json::to_value(crate::experiment::run(ctx, opts)?)?);
+        return Ok(to_value(crate::experiment::run(ctx, opts)?)?);
     }
     let ctl = &opts.control;
     if let Some(id) = &ctl.id {
@@ -138,7 +138,7 @@ pub fn finish(repo: &Repo, job: &Job, execution: Result<(layr_run::RunResult, Op
             }
             let mut digest = crate::cmd_surface::build_run_digest(&res, job);
             digest.state_id = state_id;
-            let mut v = serde_json::to_value(digest)?;
+            let mut v = to_value(digest)?;
             if let Some(path) = res.workspace_path {
                 v["workspace_path"] = json!(path);
             }
@@ -169,7 +169,7 @@ pub fn finish(repo: &Repo, job: &Job, execution: Result<(layr_run::RunResult, Op
         if let Some(e) = job.log_error.get() {
             value["log_error"] = json!(e);
         }
-        let input = job.work.get().map(|w| serde_json::to_string(&(&w.tree_id, &w.layer_heads))).transpose()?;
+        let input = job.work.get().map(|w| to_string(&(&w.tree_id, &w.layer_heads))).transpose()?;
         repo.db.write(|tx| {
             tx.execute(
                 "INSERT INTO run_logs(commit_oid, object_id, run_id, report, work_input) VALUES (?1, ?2, ?3, ?4, ?5)",

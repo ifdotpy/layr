@@ -1,7 +1,7 @@
 //! Cross-project fail-closed garbage collection and ephemeral run-directory sweeping (ADR-0002).
 
 use crate::{
-    db::ProjectDb,
+    db::{CURRENT_SCHEMA_VERSION, ProjectDb},
     git::{clean_git_cmd, parse_obj, parse_oid},
     layer::MAIN_LAYER,
     model::{LineRecord, WriteActivity},
@@ -18,22 +18,21 @@ use layr_objects::{
     *,
 };
 use rusqlite::params;
-use serde_json::{Map, Value, from_str};
-#[cfg(test)]
-use std::collections::BTreeSet;
-use std::collections::{BTreeMap, HashMap, HashSet, hash_map};
-use std::fs;
-#[cfg(test)]
-use std::io::ErrorKind;
+use serde_json::{Map, Value, from_reader, from_str};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::result::Result as StdResult;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
 #[cfg(test)]
-use std::{env, slice};
-use std::{io, thread};
+use std::{collections::BTreeSet, env, io::ErrorKind, slice};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, hash_map},
+    fs::{self, File, canonicalize, read_dir, read_to_string, remove_file},
+    io,
+    path::{Path, PathBuf},
+    result::Result as StdResult,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    thread,
+    time::{Duration, SystemTime},
+};
 
 fn is_plain_dir(p: &Path) -> bool {
     p.symlink_metadata().is_ok_and(|m| m.is_dir())
@@ -44,7 +43,7 @@ fn is_plain_file(p: &Path) -> bool {
 }
 
 fn is_stopped(stop: Option<&AtomicBool>) -> bool {
-    stop.is_some_and(|s| s.load(Ordering::Relaxed))
+    stop.is_some_and(|s| s.load(Relaxed))
 }
 
 fn is_layr_project_dir(dir: &Path) -> bool {
@@ -78,14 +77,14 @@ pub const TRASH_DIR: &str = ".layr-trash";
 /// Canonicalize `project_dir` (following a symlinked project root) and validate that `sub` is a
 /// non-symlink direct child directory inside it.
 pub(crate) fn validated_subdir_under(project_dir: &Path, sub: &str) -> Option<(PathBuf, PathBuf)> {
-    let canon_proj = fs::canonicalize(project_dir).ok().filter(|p| p.is_dir())?;
+    let canon_proj = canonicalize(project_dir).ok().filter(|p| p.is_dir())?;
     let dir = canon_proj.join(sub);
-    let canon_dir = is_plain_dir(&dir).then(|| fs::canonicalize(&dir).ok()).flatten()?;
+    let canon_dir = is_plain_dir(&dir).then(|| canonicalize(&dir).ok()).flatten()?;
     (canon_dir.parent() == Some(canon_proj.as_path())).then_some((canon_proj, canon_dir))
 }
 
 fn try_lock_run_file(lock_path: &Path, run: &str) -> StdResult<Option<fs::File>, String> {
-    opt_io(fs::File::options().read(true).write(true).open(lock_path))
+    opt_io(File::options().read(true).write(true).open(lock_path))
         .map_err(|e| format!("cannot open runs/.{run}.lock: {e}"))?
         .map(|f| f.try_lock().map(|()| f).map_err(|_| format!("run lock runs/.{run}.lock is held")))
         .transpose()
@@ -98,8 +97,7 @@ fn older_than_grace(meta: &fs::Metadata, now: SystemTime, grace: Duration) -> bo
 // A probe can release its pin after read_dir, even with the snapshot barrier held.
 // Other I/O errors must still stop collection before anything is swept.
 fn open_run_pin(entry: &fs::DirEntry) -> io::Result<Option<fs::File>> {
-    opt_io(entry.file_type().and_then(|kind| kind.is_file().then(|| fs::File::open(entry.path())).transpose()))
-        .map(Option::flatten)
+    opt_io(entry.file_type().and_then(|kind| kind.is_file().then(|| File::open(entry.path())).transpose())).map(Option::flatten)
 }
 
 impl Repo {
@@ -276,18 +274,16 @@ impl Repo {
         #[cfg(not(unix))]
         let runs_dev = 0;
         let now = SystemTime::now();
-        let Ok(rd) = fs::read_dir(&canon_runs) else { return };
+        let Ok(rd) = read_dir(&canon_runs) else { return };
         for entry in rd.flatten() {
             let (path, name_os) = (entry.path(), entry.file_name());
             let name = name_os.to_string_lossy();
             let Ok(meta) = path.symlink_metadata() else { continue };
             if name.starts_with(".run-") && name.ends_with(".log") {
-                if meta.is_file()
-                    && older_than_grace(&meta, now, grace)
-                    && fs::File::open(&path).is_ok_and(|f| f.try_lock().is_ok())
+                if meta.is_file() && older_than_grace(&meta, now, grace) && File::open(&path).is_ok_and(|f| f.try_lock().is_ok())
                 {
                     for ext in ["log", "cancel", "result", "result.tmp"] {
-                        let _ = fs::remove_file(path.with_extension(ext));
+                        let _ = remove_file(path.with_extension(ext));
                     }
                 }
                 continue;
@@ -311,7 +307,7 @@ impl Repo {
             let removed = remove_dir_checked(&path, runs_dev, &mount_points).is_ok();
             drop(held_lock);
             if removed {
-                let _ = fs::remove_file(&lock_path);
+                let _ = remove_file(&lock_path);
             }
         }
     }
@@ -371,11 +367,11 @@ impl Repo {
     pub fn sweep_orphan_run_state(&self, grace: Duration, dry_run: bool) -> Result<RunStateSweep> {
         self.db.ensure_schema_not_newer("the run-state sweep")?;
         let mut report = RunStateSweep { dry_run, ..Default::default() };
-        let Ok(canon_proj) = fs::canonicalize(&self.project_dir) else { return Ok(report) };
+        let Ok(canon_proj) = canonicalize(&self.project_dir) else { return Ok(report) };
         let mut candidates = vec![];
         for (sub, suffix) in [("caches", ""), ("vfs-state", ""), ("git", ".git")] {
             let Some(root) = self.validated_project_subdir(sub) else { continue };
-            let Ok(rd) = fs::read_dir(&root) else { continue };
+            let Ok(rd) = read_dir(&root) else { continue };
             for entry in rd.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let Some(run) = name.strip_suffix(suffix).filter(|r| r.strip_prefix("run-").is_some_and(|id| !id.is_empty()))
@@ -459,7 +455,7 @@ impl Repo {
         mut failed: Option<&mut HashSet<PathBuf>>,
     ) -> usize {
         let mut removed = 0;
-        for entry in fs::read_dir(home.as_ref().join("projects")).into_iter().flatten().flatten() {
+        for entry in read_dir(home.as_ref().join("projects")).into_iter().flatten().flatten() {
             if is_stopped(stop) {
                 break;
             }
@@ -497,7 +493,7 @@ impl Repo {
         self.db.read(|conn| {
             // A newer Layr may keep roots this version does not read (for example archived lines).
             let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            if version > crate::db::CURRENT_SCHEMA_VERSION {
+            if version > CURRENT_SCHEMA_VERSION {
                 (complete_blob_mark, complete_git_mark) = (false, false);
                 return Ok(());
             }
@@ -581,7 +577,7 @@ impl Repo {
                 Ok(None) => {}
                 Ok(Some(m)) if m.is_dir() => match self.validated_project_subdir("runs") {
                     Some(runs) => {
-                        for entry in fs::read_dir(runs)? {
+                        for entry in read_dir(runs)? {
                             let entry = entry?;
                             let name = entry.file_name();
                             let name = name.to_string_lossy();
@@ -591,17 +587,17 @@ impl Repo {
                             }
                             let Some(file) = open_run_pin(&entry)? else { continue };
                             if file.try_lock().is_ok() {
-                                let _ = fs::remove_file(entry.path()); // Owner exited without dropping the pin.
+                                let _ = remove_file(entry.path()); // Owner exited without dropping the pin.
                                 continue;
                             }
                             if cache {
-                                for id in serde_json::from_reader::<_, Vec<ObjectId>>(file)? {
+                                for id in from_reader::<_, Vec<ObjectId>>(file)? {
                                     if !collect_cache_tree_oids(&self.pool, &id, live_blobs, &mut visited_cache_trees) {
                                         complete_blob_mark = false;
                                     }
                                 }
                             } else {
-                                mark_input(serde_json::from_reader(file)?)?;
+                                mark_input(from_reader(file)?)?;
                             }
                         }
                     }
@@ -793,7 +789,7 @@ pub struct RunStateSkip {
 fn dir_apparent_bytes(dir: &Path) -> u64 {
     let (mut total, mut stack) = (0, vec![dir.to_path_buf()]);
     while let Some(d) = stack.pop() {
-        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+        for e in read_dir(&d).into_iter().flatten().flatten() {
             let p = e.path();
             if let Ok(m) = p.symlink_metadata() {
                 if m.is_dir() {
@@ -823,8 +819,7 @@ fn dir_contains_mount_or_other_dev(dir: &Path, expected_dev: u64, mounts: &HashS
         return true;
     }
     meta.is_dir()
-        && fs::read_dir(dir)
-            .map_or(true, |rd| rd.flatten().any(|e| dir_contains_mount_or_other_dev(&e.path(), expected_dev, mounts)))
+        && read_dir(dir).map_or(true, |rd| rd.flatten().any(|e| dir_contains_mount_or_other_dev(&e.path(), expected_dev, mounts)))
 }
 
 fn is_trash_entry_name(name: &str) -> bool {
@@ -880,7 +875,7 @@ fn sweep_trash_dir(
     if dir_has_direct_project_db(trash) {
         return 0;
     }
-    let Ok(rd) = fs::read_dir(trash) else {
+    let Ok(rd) = read_dir(trash) else {
         return 0;
     };
     let entries: Vec<PathBuf> = rd
@@ -951,7 +946,7 @@ fn remove_dir_safe_inner(path: &Path, expected_dev: Option<u64>, mounts: &HashSe
         let _ = fs::set_permissions(path, permissions);
     }
     if !meta.is_dir() {
-        return opt_io(fs::remove_file(path)).is_ok();
+        return opt_io(remove_file(path)).is_ok();
     }
     if dir_has_direct_project_db(path) {
         return false;
@@ -967,7 +962,7 @@ fn remove_dir_safe_inner(path: &Path, expected_dev: Option<u64>, mounts: &HashSe
             return false;
         }
     }
-    let Ok(rd) = fs::read_dir(path) else {
+    let Ok(rd) = read_dir(path) else {
         return false;
     };
     let mut kept = false;
@@ -988,7 +983,7 @@ pub fn dir_contains_project_db(dir: &Path) -> bool {
         if dir_has_direct_project_db(&d) {
             return true;
         }
-        let Ok(rd) = fs::read_dir(&d) else {
+        let Ok(rd) = read_dir(&d) else {
             return true;
         };
         for entry in rd {
@@ -1015,7 +1010,7 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
     let mut visited_ino: HashMap<(u64, u64), PathBuf> = HashMap::new();
     let mut stack: Vec<(PathBuf, bool, bool)> = vec![(root.to_path_buf(), false, true)];
     while let Some((dir, inside_project, is_root)) = stack.pop() {
-        let rd = match opt_io(fs::read_dir(&dir)) {
+        let rd = match opt_io(read_dir(&dir)) {
             Ok(Some(r)) => r,
             Ok(None) => continue,
             Err(_) => {
@@ -1031,7 +1026,7 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
             let p = e.path();
             if ft.is_symlink() {
                 if is_root
-                    && let Ok(canon) = fs::canonicalize(&p)
+                    && let Ok(canon) = canonicalize(&p)
                     && canon.is_dir()
                     && is_layr_project_dir(&canon)
                 {
@@ -1042,7 +1037,7 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
                             continue;
                         };
                         if let Some(prev) = visited_ino.insert((cm.dev(), cm.ino()), canon.clone()) {
-                            let Ok(pc) = fs::canonicalize(&prev) else {
+                            let Ok(pc) = canonicalize(&prev) else {
                                 complete = false;
                                 continue;
                             };
@@ -1069,7 +1064,7 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
             match e
                 .metadata()
                 .ok()
-                .and_then(|m| dedup_dir_by_inode(&p, (m.dev(), m.ino()), &mut visited_ino, &mut visited, |x| fs::canonicalize(x)))
+                .and_then(|m| dedup_dir_by_inode(&p, (m.dev(), m.ino()), &mut visited_ino, &mut visited, |x| canonicalize(x)))
             {
                 Some(true) => {}
                 Some(false) => continue,
@@ -1079,7 +1074,7 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
                 }
             }
             #[cfg(not(unix))]
-            match fs::canonicalize(&p) {
+            match canonicalize(&p) {
                 Ok(canon) if !visited.insert(canon) => continue,
                 Ok(_) => {}
                 Err(_) => {
@@ -1133,7 +1128,7 @@ fn collect_checkpoint_roots(ckpt_dir: &Path, roots: &mut Vec<(String, String)>) 
         Ok(None) => return true,
         _ => return false,
     }
-    let Ok(lines_rd) = fs::read_dir(ckpt_dir) else {
+    let Ok(lines_rd) = read_dir(ckpt_dir) else {
         return false;
     };
     let mut complete = true;
@@ -1141,7 +1136,7 @@ fn collect_checkpoint_roots(ckpt_dir: &Path, roots: &mut Vec<(String, String)>) 
         if !is_plain_file(p) {
             return false;
         }
-        let Some(map) = fs::read_to_string(p).ok().and_then(|r| from_str::<Map<String, Value>>(&r).ok()) else {
+        let Some(map) = read_to_string(p).ok().and_then(|r| from_str::<Map<String, Value>>(&r).ok()) else {
             return false;
         };
         match map.get("base_heads") {
@@ -1173,7 +1168,7 @@ fn collect_checkpoint_roots(ckpt_dir: &Path, roots: &mut Vec<(String, String)>) 
             complete &= !lm.is_symlink();
             continue;
         }
-        let Ok(rd) = fs::read_dir(&lp) else {
+        let Ok(rd) = read_dir(&lp) else {
             complete = false;
             continue;
         };
@@ -1204,7 +1199,7 @@ fn walk_dir_files_checked(dir: &Path, mut on_file: impl FnMut(&fs::DirEntry) -> 
     }
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&cur) else {
+        let Ok(rd) = read_dir(&cur) else {
             return false;
         };
         for entry in rd {
@@ -1228,7 +1223,7 @@ fn walk_dir_files_checked(dir: &Path, mut on_file: impl FnMut(&fs::DirEntry) -> 
 /// the `.DS_Store` file that macOS adds.
 fn registered_worktrees(common: &Path) -> Option<Vec<PathBuf>> {
     let mut dirs = vec![];
-    for entry in fs::read_dir(common.join("worktrees")).ok()? {
+    for entry in read_dir(common.join("worktrees")).ok()? {
         let entry = entry.ok()?;
         let (path, kind) = (entry.path(), entry.file_type().ok()?);
         if path.ends_with(".DS_Store") && kind.is_file() {
@@ -1256,9 +1251,9 @@ fn valid_registration(dir: &Path) -> bool {
             _ => return false,
         }
     }
-    fs::read_to_string(dir.join("HEAD")).is_ok_and(|s| crate::git_store::parse_worktree_head(&s).is_ok())
-        && fs::read_to_string(dir.join("commondir")).is_ok_and(|s| s.trim() == "../..")
-        && fs::read_to_string(dir.join("gitdir")).is_ok_and(|s| !s.trim().is_empty())
+    read_to_string(dir.join("HEAD")).is_ok_and(|s| crate::git_store::parse_worktree_head(&s).is_ok())
+        && read_to_string(dir.join("commondir")).is_ok_and(|s| s.trim() == "../..")
+        && read_to_string(dir.join("gitdir")).is_ok_and(|s| !s.trim().is_empty())
 }
 
 /// Pure-Rust proof that every ref, reflog, HEAD, and index object `git rev-list --objects --all
@@ -1277,7 +1272,7 @@ fn native_git_roots_already_marked(
             if e.file_name().to_str().is_none_or(|n| n.ends_with(".lock")) {
                 return false;
             }
-            let Ok(raw) = fs::read_to_string(e.path()) else {
+            let Ok(raw) = read_to_string(e.path()) else {
                 return false;
             };
             raw.lines().filter(|l| !l.trim().is_empty()).all(|line| {
@@ -1289,9 +1284,8 @@ fn native_git_roots_already_marked(
             })
         })
     };
-    let head_ok = |d: &Path| {
-        fs::read_to_string(d.join("HEAD")).is_ok_and(|raw| raw.trim().starts_with("ref: refs/") || visited(raw.trim()))
-    };
+    let head_ok =
+        |d: &Path| read_to_string(d.join("HEAD")).is_ok_and(|raw| raw.trim().starts_with("ref: refs/") || visited(raw.trim()));
     let index_ok = |d: &Path| match lstat_opt(&d.join("index")) {
         Ok(None) => true,
         Ok(Some(m)) if m.is_file() => crate::git_index::read_git_index(d)
@@ -1309,7 +1303,7 @@ fn native_git_roots_already_marked(
     }
     let refs_ok = walk_dir_files_checked(&dg.join("refs"), |e| {
         e.file_name().to_str().is_some_and(|n| !n.ends_with(".lock"))
-            && fs::read_to_string(e.path()).is_ok_and(|raw| visited(raw.trim()))
+            && read_to_string(e.path()).is_ok_and(|raw| visited(raw.trim()))
     });
     if !refs_ok {
         return false;
@@ -1318,7 +1312,7 @@ fn native_git_roots_already_marked(
     let packed = dg.join("packed-refs");
     let packed_ok = match lstat_opt(&packed) {
         Ok(None) => true,
-        Ok(Some(m)) if m.is_file() => fs::read_to_string(&packed).is_ok_and(|raw| {
+        Ok(Some(m)) if m.is_file() => read_to_string(&packed).is_ok_and(|raw| {
             raw.lines()
                 .map(str::trim)
                 .filter(|l| !l.is_empty() && !l.starts_with('#'))
@@ -1372,7 +1366,7 @@ fn mark_native_git_roots(
         git_dirs.extend(worktrees);
     }
     let proj_git = project_dir.join("git");
-    match opt_io(fs::read_dir(&proj_git)) {
+    match opt_io(read_dir(&proj_git)) {
         Ok(Some(rd)) => {
             for entry in rd {
                 match entry {
@@ -1410,7 +1404,7 @@ fn mark_native_git_roots(
                 Ok(None) => return raw_dg.symlink_metadata().is_err(),
                 _ => return false,
             };
-            let canon = fs::canonicalize(&dg).unwrap_or_else(|_| dg.clone());
+            let canon = canonicalize(&dg).unwrap_or_else(|_| dg.clone());
             let is_common = common_canon.as_ref() == Some(&canon);
             let registered = registrations.as_ref().is_some_and(|root| canon.parent() == Some(root));
             if !seen.insert(canon) {
@@ -1422,7 +1416,7 @@ fn mark_native_git_roots(
             let mut args = vec!["rev-list", "--objects", "--all", "--indexed-objects", "--reflog"];
             let head_p = dg.join("HEAD");
             match lstat_opt(&head_p) {
-                Ok(Some(m)) if m.is_file() => match fs::read_to_string(&head_p) {
+                Ok(Some(m)) if m.is_file() => match read_to_string(&head_p) {
                     Ok(s) if parse_oid(s.trim()).is_ok() => args.push("HEAD"),
                     Ok(_) => {}
                     Err(_) => return false,
@@ -1434,7 +1428,7 @@ fn mark_native_git_roots(
             // and reflog in the common walk. Validate each directory above, but
             // avoid repeating that whole walk once per line.
             if registered {
-                match opt_io(fs::read_dir(dg.join("refs"))) {
+                match opt_io(read_dir(dg.join("refs"))) {
                     Ok(None) => return true,
                     Ok(Some(mut entries)) => match entries.next() {
                         None => return true,
@@ -1570,7 +1564,7 @@ fn cache_tree_objects_complete(pool: &ObjectPool, id: &ObjectId, seen: &mut Hash
 fn collect_debug_snapshot_blobs(dir: &Path, pool: &ObjectPool, live_blobs: &mut HashSet<ObjectId>) -> bool {
     let entries = match lstat_opt(dir) {
         Ok(None) => return true,
-        Ok(Some(m)) if m.is_dir() => fs::read_dir(dir),
+        Ok(Some(m)) if m.is_dir() => read_dir(dir),
         _ => return false,
     };
     let Ok(mut entries) = entries else {
@@ -1620,9 +1614,9 @@ fn a_released_pin_can_disappear_during_enumeration() -> io::Result<()> {
     fs::create_dir(&dir)?;
     let path = dir.join(".tree-test");
     fs::write(&path, "pin")?;
-    let entry = fs::read_dir(&dir)?.next().unwrap()?;
+    let entry = read_dir(&dir)?.next().unwrap()?;
     assert!(open_run_pin(&entry)?.is_some());
-    fs::remove_file(path)?;
+    remove_file(path)?;
     assert!(open_run_pin(&entry)?.is_none());
     fs::remove_dir(dir)
 }
@@ -1704,7 +1698,7 @@ fn import_pack_source(dir: &Path, tag: &str, files: usize) -> PathBuf {
 
 #[cfg(test)]
 fn import_pack_names(home: &Path) -> BTreeSet<String> {
-    fs::read_dir(home.join("objects/git/pack"))
+    read_dir(home.join("objects/git/pack"))
         .map(|rd| rd.flatten().filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".idx").map(str::to_owned)).collect())
         .unwrap_or_default()
 }
@@ -1721,7 +1715,7 @@ fn check_small_git_import(symlink_pack: bool, import: impl FnOnce(&Path, &Object
     let grace = Duration::from_secs(3600);
     let files = [pack.with_extension("idx"), pack.clone()];
     for path in &files {
-        fs::File::options().write(true).open(path).unwrap().set_modified(SystemTime::now() - grace * 2).unwrap();
+        File::options().write(true).open(path).unwrap().set_modified(SystemTime::now() - grace * 2).unwrap();
     }
     #[cfg(unix)]
     if symlink_pack {
@@ -1813,7 +1807,7 @@ fn gc_removes_unreachable_import_packs_only() {
     assert_eq!(rep.git_packs_removed, 1, "{rep:?}");
     assert!(rep.git_packs_kept.is_empty(), "{rep:?}");
     assert_eq!(import_pack_names(&home), pack_a);
-    let leftover: Vec<_> = fs::read_dir(home.join("objects/git/pack"))
+    let leftover: Vec<_> = read_dir(home.join("objects/git/pack"))
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -1864,7 +1858,7 @@ fn gc_keeps_import_packs_it_cannot_prove_dead() {
     let rep = Repo::gc_all_projects(&home, Duration::ZERO).unwrap();
     assert_eq!(rep.git_packs_removed, 0, "{rep:?}");
     assert!(rep.git_packs_kept.iter().any(|k| k.name == name && k.reason.contains(".keep")), "{rep:?}");
-    fs::remove_file(&keep).unwrap();
+    remove_file(&keep).unwrap();
 
     // An index that does not open.
     let idx = pack_dir.join(format!("{name}.idx"));
@@ -1876,7 +1870,7 @@ fn gc_keeps_import_packs_it_cannot_prove_dead() {
     assert!(pack_dir.join(format!("{name}.pack")).is_file());
 
     // A pack without an index.
-    fs::remove_file(&idx).unwrap();
+    remove_file(&idx).unwrap();
     let rep = Repo::gc_all_projects(&home, Duration::ZERO).unwrap();
     assert!(rep.git_packs_kept.iter().any(|k| k.name == name && k.reason.contains("no .idx")), "{rep:?}");
     assert!(pack_dir.join(format!("{name}.pack")).is_file());
@@ -1908,8 +1902,8 @@ fn gc_keeps_import_pack_whose_index_entry_for_a_live_object_is_damaged() {
     fs::remove_dir_all(home.join("projects/pa")).unwrap();
     // No native `.git` references (only the database walk marks the blob live), so the
     // pack's own index decides. A native `git rev-list` would fail on the damage and stop GC.
-    fs::remove_file(Path::new(&line.path).join(".git")).unwrap();
-    let _ = fs::remove_file(pc.common_git().join("refs/heads/main"));
+    remove_file(Path::new(&line.path).join(".git")).unwrap();
+    let _ = remove_file(pc.common_git().join("refs/heads/main"));
     let _ = fs::remove_dir_all(pc.common_git().join("worktrees"));
     fs::create_dir_all(pc.common_git().join("worktrees")).unwrap();
     let rep = Repo::gc_all_projects(&home, Duration::ZERO).unwrap();
@@ -1940,7 +1934,7 @@ fn gc_keeps_import_packs_when_a_project_database_is_newer() {
     Repo::init(&home, "pz").unwrap();
     fs::remove_dir_all(home.join("projects/pa")).unwrap();
     let conn = rusqlite::Connection::open(home.join("projects/pz/meta.sqlite")).unwrap();
-    conn.pragma_update(None, "user_version", crate::db::CURRENT_SCHEMA_VERSION + 1).unwrap();
+    conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 1).unwrap();
     drop(conn);
     let rep = Repo::gc_all_projects(&home, Duration::ZERO).unwrap();
     assert_eq!(rep.git_packs_removed, 0, "{rep:?}");
@@ -1974,24 +1968,24 @@ fn gc_rejects_broken_registrations_and_foreign_symlinks() -> Result<()> {
             if complete() {
                 accepted.push("empty gitdir");
             }
-            fs::remove_file(&path)?;
+            remove_file(&path)?;
         }
         if file == "HEAD" {
             fs::write(&path, "broken\n")?;
             if complete() {
                 accepted.push("corrupt HEAD");
             }
-            fs::remove_file(&path)?;
+            remove_file(&path)?;
         }
         symlink(&saved, &path)?;
         if complete() {
             accepted.push(file);
         }
-        fs::remove_file(&path)?;
+        remove_file(&path)?;
         fs::rename(saved, path)?;
     }
     let foreign = Repo::init(&home, "foreign")?;
-    fs::remove_file(main.join(".git"))?;
+    remove_file(main.join(".git"))?;
     symlink(foreign.common_git(), main.join(".git"))?;
     if complete() {
         accepted.push("foreign");
@@ -2011,7 +2005,7 @@ fn trash_sweep_and_safe_remove_invariants() {
                 let mut stack = vec![self.0.clone()];
                 while let Some(d) = stack.pop() {
                     let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
-                    if let Ok(rd) = fs::read_dir(&d) {
+                    if let Ok(rd) = read_dir(&d) {
                         for e in rd.flatten() {
                             if e.file_type().is_ok_and(|ft| ft.is_dir()) {
                                 stack.push(e.path());
@@ -2100,7 +2094,7 @@ fn trash_sweep_and_safe_remove_invariants() {
 
     // Live sweep removes moved victim + unrelated_db_dir, records nested_proj_dir in failed, and skips retry.
     let stop_false = AtomicBool::new(false);
-    let canon_nested = fs::canonicalize(&nested_proj_dir).unwrap();
+    let canon_nested = canonicalize(&nested_proj_dir).unwrap();
     assert_eq!(Repo::sweep_all_projects_trash(&home, Some(&stop_false), Some(&mut failed)), 2);
     assert!(!unrelated_db_dir.exists());
     assert!(nested_proj_dir.exists() && failed.contains(&canon_nested));
@@ -2326,7 +2320,7 @@ fn gc_root_matrix_and_fail_closed_invariants() {
     assert!(!mark_native_git_roots(&ng_proj, &[], &[], &mut HashSet::new(), false, &HashSet::new()));
     fs::write(wt.join(".git"), "gitdir: ../git/nonexistent.git\n").unwrap();
     assert!(!mark_native_git_roots(&ng_proj, slice::from_ref(&wt), &[], &mut HashSet::new(), false, &HashSet::new()));
-    fs::remove_file(bare_git.join("HEAD")).unwrap();
+    remove_file(bare_git.join("HEAD")).unwrap();
     fs::create_dir_all(bare_git.join("refs")).unwrap();
     assert!(!mark_native_git_roots(&ng_proj, &[], &[], &mut HashSet::new(), false, &HashSet::new()));
 
@@ -2336,7 +2330,7 @@ fn gc_root_matrix_and_fail_closed_invariants() {
         let (_, _, b_ok, g_ok, _) = Repo::collect_all_projects_live_objects(&home, None, &pins_b, &pins_g).unwrap();
         assert!(!b_ok && !g_ok, "malformed checkpoint must fail closed on both stores");
     }
-    fs::remove_file(ckpt_line.join("e_bad.meta.json")).unwrap();
+    remove_file(ckpt_line.join("e_bad.meta.json")).unwrap();
 
     // Corrupt debug snapshot (invalid JSON or array body) -> blob store fails closed while git mark stays complete!
     for bad_snap in [b"{corrupt".as_slice(), b"{\"body\":[null,null]}".as_slice(), b"[{\"body\":{}}]".as_slice()] {
@@ -2383,10 +2377,7 @@ fn gc_root_matrix_and_fail_closed_invariants() {
 
 #[test]
 fn snap_survives_concurrent_zero_grace_gc() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
+    use std::sync::{Arc, atomic::AtomicBool};
     let home = env::temp_dir().join(format!("layr-p0-gc-race-{}", uuid::Uuid::now_v7()));
     let _ = fs::remove_dir_all(&home);
     let repo = Repo::init(&home, "race").unwrap();
@@ -2402,7 +2393,7 @@ fn snap_survives_concurrent_zero_grace_gc() {
     let gc_stop = stop.clone();
     let gc_thread = thread::spawn(move || {
         let mut rounds = 0usize;
-        while !gc_stop.load(Ordering::Relaxed) {
+        while !gc_stop.load(Relaxed) {
             Repo::gc_all_projects(&gc_home, Duration::ZERO).unwrap();
             rounds += 1;
         }
@@ -2429,7 +2420,7 @@ fn snap_survives_concurrent_zero_grace_gc() {
         .collect();
 
     let all_oids: Vec<Vec<String>> = workers.into_iter().map(|w| w.join().unwrap()).collect();
-    stop.store(true, Ordering::Relaxed);
+    stop.store(true, Relaxed);
     let gc_rounds = gc_thread.join().unwrap();
     assert!(gc_rounds >= 1, "expected at least one concurrent GC round");
 
@@ -2476,7 +2467,7 @@ fn native_git_roots_fast_path_respects_extensions_worktrees_and_reflogs() {
     // 2. Pure-Rust Layr index (no TREE/REUC) -> fast path succeeds with 0 git spawns.
     let mut tree_map = BTreeMap::new();
     tree_map.insert("a.txt".into(), crate::repo_merge::GitTreeLeaf::from_git_mode(0o100644, blob_a));
-    fs::remove_file(dg.join("index")).unwrap();
+    remove_file(dg.join("index")).unwrap();
     assert!(crate::git_index::write_git_index(&dg, &repo_dir, &tree_map, None).unwrap());
     assert!(native_git_roots_already_marked(&dg, false, &live, &visited), "clean Layr index must hit fast path");
 
@@ -2487,7 +2478,7 @@ fn native_git_roots_fast_path_respects_extensions_worktrees_and_reflogs() {
     assert!(mark_native_git_roots(&root, slice::from_ref(&repo_dir), &[], &mut live, true, &visited));
     assert!(live.contains(&new_tree), "GC fallback must mark TREE extension oid {new_tree}");
     run_git(&repo_dir, &["mv", "b.txt", "a.txt"]);
-    fs::remove_file(dg.join("index")).unwrap();
+    remove_file(dg.join("index")).unwrap();
     assert!(crate::git_index::write_git_index(&dg, &repo_dir, &tree_map, None).unwrap());
     assert!(native_git_roots_already_marked(&dg, false, &live, &visited));
 
@@ -2595,7 +2586,7 @@ fn gc_sweeps_dead_sha256_objects_and_packs_and_keeps_deleted_git_layer_history()
     repo.pool.put_git_objects_batch(&batch_refs).unwrap();
     let pack_dir = repo.pool.git_objects_dir_for(layr_objects::GitHashAlgo::Sha256).join("pack");
     let packs_before: Vec<_> =
-        fs::read_dir(&pack_dir).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "pack")).collect();
+        read_dir(&pack_dir).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "pack")).collect();
     assert!(!packs_before.is_empty(), "batch must produce a SHA-256 pack");
 
     // Run GC with grace_secs = 0: dead SHA-256 loose + pack must be removed, live + deleted-layer op_log objects kept.
@@ -2603,7 +2594,7 @@ fn gc_sweeps_dead_sha256_objects_and_packs_and_keeps_deleted_git_layer_history()
     assert!(rep.deleted_objects >= 1, "{rep:?}");
     assert!(!repo.pool.has_git(&dead_loose), "dead loose SHA-256 blob must be swept");
     assert!(!repo.pool.has_git(&dead_bodies[0].0), "dead packed SHA-256 blob must be swept");
-    let packs_after: Vec<_> = fs::read_dir(&pack_dir)
+    let packs_after: Vec<_> = read_dir(&pack_dir)
         .into_iter()
         .flatten()
         .flatten()

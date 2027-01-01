@@ -11,8 +11,7 @@
 //! a cycle check.
 
 use crate::{
-    fsutil::opt_io,
-    fsutil::unpoison,
+    fsutil::{opt_io, unpoison},
     git_codec::{GitHasher, GitObjKind, git_digest, git_hash_with},
     id::{GitHashAlgo, GitOid},
 };
@@ -23,17 +22,21 @@ use GitObjKind::*;
 use Ordering::*;
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::{Compression, Crc, Decompress, FlushDecompress, Status, write::ZlibEncoder};
-use std::cell::RefCell;
-use std::cmp;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::OsString;
-use std::fmt;
-use std::fs::{self, File, OpenOptions, create_dir_all, metadata};
-use std::io::{self, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
-use std::time::SystemTime;
+use std::{
+    cell::RefCell,
+    cmp,
+    collections::{HashMap, HashSet, VecDeque},
+    ffi::OsString,
+    fmt,
+    fs::{self, File, OpenOptions, create_dir_all, metadata},
+    io::{self, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, RwLock, RwLockReadGuard,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::SystemTime,
+};
 
 const IDX_MAGIC: [u8; 4] = [0xff, b't', b'O', b'c'];
 const IDX_HEADER: usize = 8 + 256 * 4;

@@ -1,20 +1,19 @@
 //! Local line lifecycle (`line new/list/delete/attach/fork`) (ADR-0004).
 
-use crate::repo::{
-    LineWorkspaceGuard, MAIN_REF, NestedHazard, Repo, find_nested_git_or_project_db, resolve_path_with_symlinks, same_fs_dev,
-    short_oid,
-};
 use crate::{
     db::{CURRENT_SCHEMA_VERSION, ProjectDb},
+    git::{self, clean_git_in, parse_oid, read_synced_index_head_checked, resolve_git_head_checked},
+    git_index,
     history::split_parent_suffix,
     layer::{LayerRouter, MAIN_LAYER},
     model::*,
+    repo::{
+        LineWorkspaceGuard, MAIN_REF, NestedHazard, Repo, find_nested_git_or_project_db, resolve_path_with_symlinks, same_fs_dev,
+        short_oid,
+    },
+    repo_gc,
     repo_merge::{GitTreeLeaf, WorkspaceProbe},
     stat_cache::{StatEntry, StatFence},
-};
-use crate::{
-    git::{self, clean_git_in, parse_oid, read_synced_index_head_checked, resolve_git_head_checked},
-    git_index, repo_gc,
 };
 use ErrorKind::*;
 use anyhow::{Context, Result, anyhow, bail};

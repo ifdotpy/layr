@@ -39,12 +39,14 @@ mod imp {
     use super::{LEASE_TICKET_ENV, LeaseMode, LeaseMode::*, RUN_SLOTS_ENV};
     use crate::job::retry_eintr;
     use anyhow::{Context, Result, anyhow, bail};
-    use std::fs::{self, File, OpenOptions};
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::{Path, PathBuf};
     use std::time::Duration;
     use std::{env, process, thread};
+    use std::{
+        fs::{self, File, OpenOptions},
+        io::Write,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+    };
 
     const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
