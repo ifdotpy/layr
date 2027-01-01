@@ -35,10 +35,11 @@ use MountOption::*;
 use MountOwnership::*;
 use anyhow::{Context, Result, anyhow};
 use fuser::{
-    BackgroundSession, BsdFileFlags, Config as FuserConfig, Errno, FileAttr as FuseFileAttr, FileHandle,
-    FileType as FuseFileType, Filesystem, FopenFlags, Generation, INodeNo, InitFlags, KernelConfig, LockOwner, MountOption,
-    Notifier, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty,
-    ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, Session, SessionACL, TimeOrNow, WriteFlags, set_uring,
+    BackgroundSession, Config as FuserConfig, Errno, FileAttr as FuseFileAttr, FileHandle, FileType as FuseFileType, Filesystem,
+    FopenFlags, Generation, INodeNo, InitFlags, KernelConfig, LockOwner, Mode, MountOption, Notifier, OpenFlags, Owner,
+    RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen,
+    ReplyStatfs, ReplyWrite, Request, SecurityContext, Session, SessionACL, SetAttr as FuseSetAttr, TimeOrNow, WriteFlags,
+    set_uring,
 };
 use layr_objects::{
     fsutil::{LocalTool, linux_kernel_at_least, local_tool_cmd, time_parts},
@@ -308,10 +309,17 @@ impl LayrFuseFs {
     }
 
     /// Mode that strips the suid/sgid bits of regular file `ino`, or `None` if it has none to strip.
-    fn mode_without_suid_sgid(&self, ino: u64) -> Option<u32> {
-        let cur = self.vfs.getattr(ino).ok().filter(|attr| attr.kind == Regular)?;
+    fn mode_without_suid_sgid(&self, ino: u64) -> VfsResult<Option<u32>> {
+        let cur = self.vfs.getattr(ino)?;
         let cleared = clear_suid_sgid(cur.mode);
-        (cleared != cur.mode).then_some(cleared)
+        Ok((cur.kind == Regular && cleared != cur.mode).then_some(cleared))
+    }
+
+    fn kill_suid_sgid(&self, ino: u64, kill: bool) -> VfsResult<()> {
+        if kill && let Some(mode) = self.mode_without_suid_sgid(ino)? {
+            self.vfs.setattr(ino, SetAttr { mode: Some(mode), ..Default::default() })?;
+        }
+        Ok(())
     }
 
     /// Convert a `layr-vfs-core` [`FileAttr`] into a `fuser::FileAttr` guaranteeing
@@ -334,7 +342,6 @@ impl LayrFuseFs {
             rdev: 0,
             blksize: 4096,
             flags: 0,
-            st_ino: attr.ino,
         }
     }
 
@@ -411,6 +418,8 @@ impl Filesystem for LayrFuseFs {
         // Keep max_write and max_readahead within the 1 MiB io_uring payload window.
         let _ = config.set_max_write(MAX_IO_SIZE);
         let _ = config.set_max_readahead(MAX_IO_SIZE);
+        // Preserve partial direct-write prefix semantics instead of turning short writes into EIO.
+        config.remove_capabilities(InitFlags::FUSE_ASYNC_DIO);
 
         // Every open reaches `open`, which picks the handle's cache mode (no `FUSE_NO_OPEN_SUPPORT`).
         require_direct_io_mmap(caps)?;
@@ -444,7 +453,7 @@ impl Filesystem for LayrFuseFs {
         Ok(())
     }
 
-    fn destroy(&mut self) {
+    fn destroy(&self) {
         self.dir_cursors.clear();
     }
 
@@ -466,50 +475,67 @@ impl Filesystem for LayrFuseFs {
         &self,
         _req: &Request,
         ino: INodeNo,
-        mode: Option<u32>,
-        uid: Option<u32>,
-        gid: Option<u32>,
-        size: Option<u64>,
-        atime: Option<TimeOrNow>,
-        mtime: Option<TimeOrNow>,
-        _ctime: Option<SystemTime>,
+        changes: FuseSetAttr,
         _fh: Option<FileHandle>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        _flags: Option<BsdFileFlags>,
+        kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
-        let mut set = SetAttr { mode: mode.map(|m| m & 0o7777), size, ..Default::default() };
-        // `FUSE_HANDLE_KILLPRIV_V2` / `FATTR_KILL_SUIDGID`: a truncate or ownership change that
-        // names no mode clears the suid/sgid bits.
-        if mode.is_none() && (size.is_some() || uid.is_some() || gid.is_some()) {
-            set.mode = self.mode_without_suid_sgid(ino.0);
-        }
-        let to_unix = |t: TimeOrNow| match t {
-            TimeOrNow::SpecificTime(st) => time_parts(st),
-            TimeOrNow::Now => wall_clock_now(),
+        let set = || -> VfsResult<_> {
+            let mut set = SetAttr { mode: changes.mode.map(|m| m.bits().into()), size: changes.size, ..Default::default() };
+            // `FUSE_HANDLE_KILLPRIV_V2` / `FATTR_KILL_SUIDGID`: a truncate or ownership change that
+            // names no mode clears the suid/sgid bits.
+            if changes.mode.is_none()
+                && (kill_suid_gid || changes.size.is_some() || changes.uid.is_some() || changes.gid.is_some())
+            {
+                set.mode = self.mode_without_suid_sgid(ino.0)?;
+            }
+            let to_unix = |t| match t {
+                TimeOrNow::SpecificTime(st) => time_parts(st),
+                TimeOrNow::Now => wall_clock_now(),
+            };
+            (set.mtime, set.mtime_nsec) = changes.mtime.map(to_unix).unzip();
+            set.atime = changes.atime.map(|at| to_unix(at).0);
+            self.vfs.setattr(ino.0, set)
         };
-        (set.mtime, set.mtime_nsec) = mtime.map(to_unix).unzip();
-        set.atime = atime.map(|at| to_unix(at).0);
-        self.send_attr(self.vfs.setattr(ino.0, set), reply);
+        self.send_attr(set(), reply);
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
         Self::send_data(self.vfs.readlink(ino.0).map(String::into_bytes), reply);
     }
 
-    fn mknod(&self, _req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, _rdev: u32, reply: ReplyEntry) {
-        let ftype = mode & libc::S_IFMT;
-        if ftype != 0 && ftype != libc::S_IFREG {
+    fn mknod(
+        &self,
+        _req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        kind: FuseFileType,
+        mode: Mode,
+        _umask: Mode,
+        _rdev: u32,
+        _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
+        reply: ReplyEntry,
+    ) {
+        if kind != FuseFileType::RegularFile {
             reply.error(Errno::EPERM);
             return;
         }
-        self.send_entry(utf8(name).and_then(|name| self.vfs.create(parent.0, name, mode & 0o7777)), reply);
+        self.send_entry(utf8(name).and_then(|name| self.vfs.create(parent.0, name, mode.bits().into())), reply);
     }
 
-    fn mkdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, reply: ReplyEntry) {
-        self.send_entry(utf8(name).and_then(|name| self.vfs.mkdir(parent.0, name, mode & 0o7777)), reply);
+    fn mkdir(
+        &self,
+        _req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: Mode,
+        _umask: Mode,
+        _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
+        reply: ReplyEntry,
+    ) {
+        self.send_entry(utf8(name).and_then(|name| self.vfs.mkdir(parent.0, name, mode.bits().into())), reply);
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
@@ -520,7 +546,16 @@ impl Filesystem for LayrFuseFs {
         Self::send_empty(utf8(name).and_then(|name| self.vfs.rmdir(parent.0, name)), reply);
     }
 
-    fn symlink(&self, _req: &Request, parent: INodeNo, link_name: &OsStr, target: &Path, reply: ReplyEntry) {
+    fn symlink(
+        &self,
+        _req: &Request,
+        parent: INodeNo,
+        link_name: &OsStr,
+        target: &Path,
+        _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
+        reply: ReplyEntry,
+    ) {
         let create = || self.vfs.symlink(parent.0, utf8(link_name)?, utf8(target.as_os_str())?);
         self.send_entry(create(), reply);
     }
@@ -533,6 +568,7 @@ impl Filesystem for LayrFuseFs {
         newparent: INodeNo,
         newname: &OsStr,
         flags: RenameFlags,
+        _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
         if flags.intersects(RenameFlags::RENAME_EXCHANGE | RenameFlags::RENAME_WHITEOUT) {
@@ -552,7 +588,10 @@ impl Filesystem for LayrFuseFs {
         Self::send_empty(rename(), reply);
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, kill_suid_gid: bool, reply: ReplyOpen) {
+        if let Err(e) = self.kill_suid_sgid(ino.0, kill_suid_gid) {
+            return reply.error(vfs_err_to_errno(e));
+        }
         let (fh, open_flags) = self.open_handle(ino.0, flags.0);
         reply.opened(fh, open_flags);
     }
@@ -619,13 +658,10 @@ impl Filesystem for LayrFuseFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        if write_flags.contains(WriteFlags::FUSE_WRITE_KILL_SUIDGID)
-            && let Some(mode) = self.mode_without_suid_sgid(ino.0)
+        match self
+            .kill_suid_sgid(ino.0, write_flags.contains(WriteFlags::FUSE_WRITE_KILL_SUIDGID))
+            .and_then(|()| self.vfs.write(ino.0, offset, data))
         {
-            let _ = self.vfs.setattr(ino.0, SetAttr { mode: Some(mode), ..Default::default() });
-        }
-
-        match self.vfs.write(ino.0, offset, data) {
             Ok(written) => reply.written(u32::try_from(written).unwrap_or(u32::MAX)),
             Err(e) => reply.error(vfs_err_to_errno(e)),
         }
@@ -710,7 +746,7 @@ impl Filesystem for LayrFuseFs {
                 Ok(attr) => {
                     let fuse_attr = self.to_fuse_attr(&attr);
                     let next_off = page.offset_after(idx);
-                    if reply.add(INodeNo(attr.ino), next_off, name, &self.attr_ttl, &fuse_attr, Generation(attr.generation)) {
+                    if reply.add(next_off, name, &self.attr_ttl, &fuse_attr, Generation(attr.generation)) {
                         if is_lookup {
                             self.vfs.forget(attr.ino, 1);
                         }
@@ -745,10 +781,22 @@ impl Filesystem for LayrFuseFs {
         }
     }
 
-    fn create(&self, _req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, flags: i32, reply: ReplyCreate) {
-        match utf8(name).and_then(|name| self.vfs.create(parent.0, name, mode & 0o7777)) {
+    fn create(
+        &self,
+        _req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: Mode,
+        _umask: Mode,
+        flags: OpenFlags,
+        _kill_suid_gid: bool,
+        _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
+        reply: ReplyCreate,
+    ) {
+        match utf8(name).and_then(|name| self.vfs.create(parent.0, name, mode.bits().into())) {
             Ok(attr) => {
-                let (fh, open_flags) = self.open_handle(attr.ino, flags);
+                let (fh, open_flags) = self.open_handle(attr.ino, flags.0);
                 reply.created(&self.attr_ttl, &self.to_fuse_attr(&attr), Generation(attr.generation), fh, open_flags);
             }
             Err(e) => reply.error(vfs_err_to_errno(e)),
@@ -862,9 +910,8 @@ impl FuseHub {
         // Wait until the kernel mount is actively answering `getattr(ROOT_INO)` before
         // returning to the caller.
         if let Err(err) = wait_until_mount_ready(&cfg.mount_point) {
-            let _ = bg.umount();
-            // A session that refused the kernel (`init`) says why.
-            let err = bg.join().map_or_else(anyhow::Error::from, |()| err);
+            // Bounded unmount+join; a session that refused `init` reports why.
+            let err = bg.umount_and_join().err().filter(|e| e.raw_os_error() != Some(libc::EBUSY)).map_or(err, Into::into);
             return Err(err).with_context(|| mount_ctx("mount did not become ready for"));
         }
 
@@ -1461,6 +1508,40 @@ mod tests {
     }
 
     #[test]
+    fn uring_tracked_capture_reply_preserves_response() {
+        let dir = tmp_dir("uring-capture");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let main_root = build_sample_git_main(&pool);
+        let tc = Arc::new(TreeCache::new());
+        let vfs = Arc::new(
+            LineVfs::open(LineConfig::new(
+                "uring-test",
+                dir.join("state"),
+                pool,
+                tc,
+                vec![LayerSpec::git("main", main_root, 1_720_000_000)],
+                1_700_000_000,
+            ))
+            .unwrap(),
+        );
+        let fs_impl = LayrFuseFs::new(vfs, &FuseMountConfig::new(dir.join("mnt")), true);
+        // Synthetic 8-byte-aligned FUSE_STATFS (opcode 17) request header (40 bytes).
+        let mut words = [0u64; 5];
+        let raw: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), 40) };
+        raw[0..4].copy_from_slice(&40u32.to_ne_bytes()); // len
+        raw[4..8].copy_from_slice(&17u32.to_ne_bytes()); // FUSE_STATFS
+        raw[8..16].copy_from_slice(&0x1234_5678u64.to_ne_bytes()); // unique
+        raw[16..24].copy_from_slice(&1u64.to_ne_bytes()); // nodeid (ROOT_INO)
+        let reply = fuser::dispatch_captured_tracked(fs_impl, raw).unwrap();
+        assert!(reply.len() > 16, "captured reply must contain header + statfs payload, got {} bytes", reply.len());
+        let err = i32::from_ne_bytes(reply[4..8].try_into().unwrap());
+        let unique = u64::from_ne_bytes(reply[8..16].try_into().unwrap());
+        assert_eq!(err, 0, "tracked io_uring reply must succeed");
+        assert_eq!(unique, 0x1234_5678);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn dir_offset_encoding_and_suid_clearing_helpers() {
         assert_eq!(decode_dir_offset(0), None);
         assert_eq!(decode_dir_offset(EOF_OFFSET), None);
@@ -1604,6 +1685,15 @@ mod tests {
         fs::write(&created_path, b"hello new file\n").unwrap();
         assert_eq!(fs::read_to_string(&created_path).unwrap(), "hello new file\n");
         assert!(fs::metadata(&created_path).unwrap().mtime() > baseline);
+
+        // Creating a new file with O_CREAT|O_TRUNC must preserve requested suid/sgid bits.
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let suid_path = mnt_a.join("new-suid.bin");
+            let _ = fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o4755).open(&suid_path).unwrap();
+            assert_eq!(fs::metadata(&suid_path).unwrap().mode() & 0o7777, 0o4755);
+            fs::remove_file(&suid_path).unwrap();
+        }
 
         // Modifying a lower file promotes to upper with mtime > baseline.
         fs::write(mnt_a.join("README.md"), b"modified in line-a\n").unwrap();

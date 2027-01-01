@@ -1004,7 +1004,7 @@ impl Repo {
             }
             let (bkind, bytes) = self.pool.get_git_object(&blob_oid)?;
             if bkind != Blob {
-                bail!("expected Git blob for '{norm}', got {:?}", bkind);
+                bail!("expected Git blob for '{norm}', got {bkind:?}");
             }
             Ok(Some((bytes, mode)))
         } else {

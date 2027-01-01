@@ -19,6 +19,7 @@ use layr_objects::{
     fsutil::unpoison,
     fsutil::write_file_atomic,
 };
+use std::mem::DropGuard;
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
@@ -223,16 +224,8 @@ impl ReadThroughFetcher for ReadThroughCascade {
         let (owned, wait) = self.claim_inflight(ids);
         let mut out = HashMap::with_capacity(ids.len());
         if !owned.is_empty() {
-            struct Guard<'a>(&'a ReadThroughCascade, Option<Vec<(ObjectId, Arc<InflightSlot>)>>);
-            impl Drop for Guard<'_> {
-                fn drop(&mut self) {
-                    if let Some(o) = self.1.take() {
-                        self.0.release_inflight(&o, &HashMap::new());
-                    }
-                }
-            }
-            let mut guard = Guard(self, Some(owned));
-            let mut remaining: Vec<_> = guard.1.as_ref().unwrap().iter().map(|(id, _)| *id).collect();
+            let guard = DropGuard::new(owned, |o| self.release_inflight(&o, &HashMap::new()));
+            let mut remaining: Vec<_> = guard.iter().map(|(id, _)| *id).collect();
             let conc = sync_concurrency();
             for remote in self.remotes.iter().filter(|r| !self.is_remote_backed_off(&r.name)) {
                 if remaining.is_empty() {
@@ -254,7 +247,7 @@ impl ReadThroughFetcher for ReadThroughCascade {
             if !remaining.is_empty() {
                 self.misses.fetch_add(remaining.len() as u64, Relaxed);
             }
-            self.release_inflight(&guard.1.take().unwrap(), &out);
+            self.release_inflight(&DropGuard::dismiss(guard), &out);
         }
         for (id, slot) in wait {
             if let Some(frame) = slot.wait() {

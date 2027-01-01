@@ -19,6 +19,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, create_dir_all, read_dir, read_to_string, remove_dir_all, remove_file, rename},
     io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write},
+    mem::DropGuard,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -986,7 +987,6 @@ fn validate_git_remote_args(remote_url: &str, remote_ref: &str) -> Result<()> {
 pub fn git_ls_remote_oid(_pool: &ObjectPool, remote_url: &str, remote_ref: &str) -> Result<Option<GitOid>> {
     validate_git_remote_args(remote_url, remote_ref)?;
     let tmp = make_temp_git_bridge(Sha1)?;
-    let _guard = TempDirGuard(tmp.clone());
     git_ls_remote_oid_in_bridge(&tmp, remote_url, remote_ref)
 }
 
@@ -1070,7 +1070,6 @@ pub(crate) fn push_ref(
     validate_strict_git_ref_name(remote_ref)?;
     let algo = local_oid.algo();
     let tmp = make_temp_git_bridge(algo)?;
-    let _guard = TempDirGuard(tmp.clone());
     fs::write(tmp.join("objects/info/alternates"), format!("{}\n", pool.git_objects_dir_for(algo).display()))?;
     write_git_ref_checked(&tmp, remote_ref, &local_oid.to_hex())?;
     let mut cmd = git_in(&tmp);
@@ -1210,7 +1209,6 @@ pub fn git_fetch_public_with_have(
         git_ls_remote_oid(pool, remote_url, remote_ref)?.map_or(Sha1, |o| o.algo())
     };
     let tmp = make_temp_git_bridge(algo)?;
-    let _guard = TempDirGuard(tmp.clone());
 
     let mut seen = HashSet::new();
     let valid_tips: Vec<_> = known_tips
@@ -1485,8 +1483,16 @@ fn git_config_body(algo: GitHashAlgo, bare: bool) -> String {
     format!("[core]\n\trepositoryformatversion = {ver}\n\t{body}\n{ext}")
 }
 
-fn make_temp_git_bridge(algo: GitHashAlgo) -> Result<PathBuf> {
-    let tmp = std::env::temp_dir().join(format!("layr2-gitbridge-{}-{}", std::process::id(), rand::random::<u32>()));
+fn make_temp_git_bridge(algo: GitHashAlgo) -> Result<DropGuard<PathBuf, fn(PathBuf)>> {
+    let path = loop {
+        let p = std::env::temp_dir().join(format!("layr2-gitbridge-{}-{}", std::process::id(), rand::random::<u32>()));
+        match fs::create_dir(&p) {
+            Ok(()) => break p,
+            Err(e) if e.kind() == AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let tmp = DropGuard::new(path, (|p| _ = remove_dir_all(p)) as fn(PathBuf));
     create_dir_all(tmp.join("objects/info"))?;
     create_dir_all(tmp.join("refs/heads"))?;
     fs::write(tmp.join("HEAD"), "ref: refs/heads/main\n")?;
@@ -1640,13 +1646,6 @@ pub(crate) fn update_refs_inner<'a>(
             .collect()
     };
     apply(dg, &commands, atomic)
-}
-
-struct TempDirGuard(PathBuf);
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = remove_dir_all(&self.0);
-    }
 }
 
 #[cfg(test)]

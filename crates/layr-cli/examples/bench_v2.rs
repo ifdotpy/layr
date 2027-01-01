@@ -118,7 +118,7 @@ fn main() {
     let t_mat = Instant::now();
     let _mat_line = repo.line_new("mat-baseline", None, None).unwrap();
     let mat_ms = t_mat.elapsed().as_secs_f64() * 1000.0;
-    println!("2a. Disk-materialized line ({total_files} files): {:>7.2} ms", mat_ms);
+    println!("2a. Disk-materialized line ({total_files} files): {mat_ms:>7.2} ms");
 
     // 3. ProjectVfs (shared cross-OS engine used by macOS FSKit & Linux FUSE3)
     let tc = Arc::new(TreeCache::new());
@@ -200,7 +200,7 @@ fn main() {
     let t_fork = Instant::now();
     pvfs.fork_line("line-1", "line-1-fork", home.join("pvfs-state/line-1-fork")).unwrap();
     let fork_ms = t_fork.elapsed().as_secs_f64() * 1000.0;
-    println!("6. CoW ProjectVfs fork_line (dirty 5k line):   {:>7.2} ms", fork_ms);
+    println!("6. CoW ProjectVfs fork_line (dirty 5k line):   {fork_ms:>7.2} ms");
 
     // 7. Deterministic mtime incremental build check: untouched files <= cache baseline, 3 dirty > baseline!
     let mut need_rebuild = 0usize;
@@ -299,7 +299,7 @@ fn main() {
             let mnt_ms = t_mnt.elapsed().as_secs_f64() * 1000.0;
 
             let mode = if uring_avail { "io_uring" } else { "/dev/fuse" };
-            println!("8a. LIVE Linux FUSE3 ({mode}) mount ({total_files} files): {:>7.2} ms", mnt_ms);
+            println!("8a. LIVE Linux FUSE3 ({mode}) mount ({total_files} files): {mnt_ms:>7.2} ms");
 
             let t_fw1 = Instant::now();
             let (fd1, ff1) = walk_os_tree(&mnt);
