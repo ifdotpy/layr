@@ -898,26 +898,34 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
                         .into_iter()
                         .flat_map(|m| m.refs.iter().map(|r| (r.layer.as_str(), r.target_oid.as_str())))
                         .collect();
-                    let push_with_common =
-                        |common_oids: &[String], rrefs: &HashSet<(&str, &str)>| -> Result<(TransferCount, ProjectPushResponse)> {
-                            let (blobs, git_oids, delta_commits, pruned) =
-                                collect_push_objects(repo, &snapshot, include_caches, common_oids, rrefs)?;
-                            let skip_has = !common_oids.is_empty() && !include_caches;
-                            let mut objects =
-                                block_on_net(push_objects_peer(repo.pool.clone(), client.clone(), blobs, git_oids, skip_has))?;
-                            objects.skipped += pruned;
-                            let mut push_req = snapshot_to_push_req(snapshot.clone());
-                            push_req.commits = delta_commits;
-                            push_req.delta = !common_oids.is_empty();
-                            push_req.expected_main_oid = expected_resolved.clone();
-                            let push_resp = client.push_project_meta_blocking(&repo.project, &push_req)?;
-                            Ok((objects, push_resp))
-                        };
-                    let (objects, push_resp) = match push_with_common(&common, &remote_refs) {
+                    let remote_attachments: HashSet<&str> = existing
+                        .as_ref()
+                        .filter(|m| !m.common.is_empty())
+                        .into_iter()
+                        .flat_map(|m| m.attachments.iter().map(|a| a.id.as_str()))
+                        .collect();
+                    let push_with_common = |common_oids: &[String],
+                                            rrefs: &HashSet<(&str, &str)>,
+                                            ratts: &HashSet<&str>|
+                     -> Result<(TransferCount, ProjectPushResponse)> {
+                        let (blobs, git_oids, delta_commits, pruned) =
+                            collect_push_objects(repo, &snapshot, include_caches, common_oids, rrefs, ratts)?;
+                        let skip_has = !common_oids.is_empty() && !include_caches;
+                        let mut objects =
+                            block_on_net(push_objects_peer(repo.pool.clone(), client.clone(), blobs, git_oids, skip_has))?;
+                        objects.skipped += pruned;
+                        let mut push_req = snapshot_to_push_req(snapshot.clone());
+                        push_req.commits = delta_commits;
+                        push_req.delta = !common_oids.is_empty();
+                        push_req.expected_main_oid = expected_resolved.clone();
+                        let push_resp = client.push_project_meta_blocking(&repo.project, &push_req)?;
+                        Ok((objects, push_resp))
+                    };
+                    let (objects, push_resp) = match push_with_common(&common, &remote_refs, &remote_attachments) {
                         Ok(res) => res,
                         Err(e) if !common.is_empty() && e.to_string().contains("delta push parent commit") => {
                             // Server ref deleted + GC raced between negotiation and push: retry full push.
-                            push_with_common(&[], &HashSet::new())?
+                            push_with_common(&[], &HashSet::new(), &HashSet::new())?
                         }
                         Err(e) => return Err(e),
                     };
@@ -936,18 +944,27 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
                         );
                     }
                     let s3 = Arc::new(S3Store::from_transport(&transport, policy.auth_token.clone())?);
-                    let preflight_meta = s3.get_project_meta(&repo.project)?;
-                    if let Some(ref ex) = preflight_meta {
+                    let mut first_meta = Some(s3.get_project_meta_with_etag(&repo.project)?);
+                    if let Some(Some((ref ex, _))) = first_meta {
                         ensure_snapshot_matches_repo_algo(repo, ex, remote_name)?;
                     }
-                    prepare_push_snapshot(repo, remote_name, preflight_meta.as_ref(), &mut snapshot)?;
-                    let (blobs, git_oids, _, _) = collect_push_objects(repo, &snapshot, include_caches, &[], &HashSet::new())?;
+                    prepare_push_snapshot(
+                        repo,
+                        remote_name,
+                        first_meta.as_ref().and_then(|o| o.as_ref().map(|(m, _)| m)),
+                        &mut snapshot,
+                    )?;
+                    let (blobs, git_oids, _, _) =
+                        collect_push_objects(repo, &snapshot, include_caches, &[], &HashSet::new(), &HashSet::new())?;
                     let objects = block_on_net(push_objects_s3(repo.pool.clone(), s3.clone(), blobs, git_oids))?;
                     let mut cursor = load_cursor(repo, remote_name, &policy.url)?.unwrap_or_default();
                     let mut final_merged = None;
                     for _ in 0..4 {
-                        let (existing_meta, etag) =
-                            s3.get_project_meta_with_etag(&repo.project)?.map_or((None, None), |(m, e)| (Some(m), e));
+                        let fetched = match first_meta.take() {
+                            Some(cached) => cached,
+                            None => s3.get_project_meta_with_etag(&repo.project)?,
+                        };
+                        let (existing_meta, etag) = fetched.map_or((None, None), |(m, e)| (Some(m), e));
                         if let Some(ref ex) = existing_meta {
                             ensure_snapshot_matches_repo_algo(repo, ex, remote_name)?;
                         }

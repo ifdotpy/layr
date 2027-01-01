@@ -6,13 +6,14 @@ use crate::util::project_db_path;
 use anyhow::{Result, anyhow, bail};
 use ed25519_dalek::VerifyingKey;
 use layr_core::{GlobalConfig, LocalPeerConfig, PeerRecord, ProjectDb, Repo, now_unix, verify_peer_signature};
-use layr_objects::{LayerKey, decode_b64_array, wrap_layer_key};
+use layr_objects::{LayerKey, decode_b64_array, fsutil::unpoison, wrap_layer_key};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::to_string;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub const HEADER_PEER: &str = "x-layr-peer";
 pub const HEADER_SIG: &str = "x-layr-sig";
@@ -350,6 +351,15 @@ pub fn register_peer_in_home(home: &Path, project_opt: Option<&str>, peer: &Peer
 /// 3. Home-wide `peers.sqlite`
 /// 4. Any existing project's `meta.sqlite` (merging caps if found in multiple places)
 pub fn find_peer_in_home(home: &Path, project_opt: Option<&str>, peer_id: &str) -> Result<Option<PeerRecord>> {
+    find_peer_cached(home, project_opt, peer_id, None)
+}
+
+pub(crate) fn find_peer_cached(
+    home: &Path,
+    project_opt: Option<&str>,
+    peer_id: &str,
+    cached_db: Option<&Mutex<Option<ProjectDb>>>,
+) -> Result<Option<PeerRecord>> {
     if let Ok(cfg) = GlobalConfig::load_or_init(home)
         && cfg.peer.id == peer_id
     {
@@ -364,7 +374,20 @@ pub fn find_peer_in_home(home: &Path, project_opt: Option<&str>, peer_id: &str) 
     }
     let home_db_path = home.join("peers.sqlite");
     if home_db_path.is_file() {
-        return get_peer(&ProjectDb::open(&home_db_path)?, peer_id);
+        let db = match cached_db {
+            Some(slot) => {
+                let mut g = unpoison(slot.lock());
+                match &*g {
+                    Some(db) => db.clone(),
+                    None => g.insert(ProjectDb::open_existing(&home_db_path)?).clone(),
+                }
+            }
+            None => ProjectDb::open(&home_db_path)?,
+        };
+        return get_peer(&db, peer_id);
+    }
+    if let Some(slot) = cached_db {
+        *unpoison(slot.lock()) = None;
     }
     let in_project = |project: &str| -> Option<PeerRecord> {
         let db_path = project_db_path(home, project);

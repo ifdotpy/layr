@@ -15,6 +15,6 @@ fn contract() {
             )
             .measure()
             .unwrap();
-        assert_cost!(c, { ObjectsWritten >= 1, ObjectBytesWritten >= 100, DbOpens <= 10, SqlWriteTxns <= 4 });
+        assert_cost!(c, { ObjectsWritten >= 1, ObjectBytesWritten >= 100, DbOpens <= 3, SqlWriteTxns <= 2 });
     });
 }

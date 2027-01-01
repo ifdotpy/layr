@@ -18,6 +18,6 @@ fn contract() {
             .unwrap();
         let hit_val: serde_json::Value = serde_json::from_str(&hit_out.stdout).unwrap();
         assert_eq!(hit_val["hit"].as_bool(), Some(true), "persisted memo attestation must serve second run as HIT: {hit_val}");
-        assert_cost!(c, { ObjectsWritten <= 8, SqlWriteTxns <= 8, DbOpens <= 12 });
+        assert_cost!(c, { ObjectsWritten <= 4, SqlWriteTxns <= 2, DbOpens <= 2 });
     });
 }

@@ -20,6 +20,7 @@ use std::io::{ErrorKind::*, Read, Write};
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fmt, fs, process, str, thread};
@@ -81,8 +82,9 @@ pub trait ReadThroughFetcher: Send + Sync {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum EntryKind {
+    #[default]
     File,
     Executable,
     Symlink,
@@ -91,7 +93,7 @@ pub enum EntryKind {
     Conflict,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TreeEntry {
     pub name: String,
     pub kind: EntryKind,
@@ -2292,10 +2294,7 @@ pub fn materialize_cache_tree(
     dst: &Path,
     mut load_frames: impl FnMut(&[ObjectId]) -> Result<HashMap<ObjectId, Vec<u8>>>,
 ) -> Result<u64> {
-    use std::sync::{
-        Condvar, Mutex,
-        atomic::{AtomicU64, Ordering},
-    };
+    use std::sync::{Condvar, Mutex, atomic::AtomicU64};
     type Dest = (PathBuf, u32, Option<SystemTime>);
     const CHUNK_WAVE_MAX: usize = 256;
     const MAX_GLOBAL_FDS: usize = 64;
@@ -2345,7 +2344,7 @@ pub fn materialize_cache_tree(
             _ => bail!("nested chunk {id}"),
         }
     };
-    let write_dests = |dests: &[Dest], write_body: &dyn Fn(&mut [fs::File]) -> Result<()>| -> Result<()> {
+    let write_dests = |dests: &[Dest], write_body: &mut dyn FnMut(&mut [fs::File]) -> Result<()>| -> Result<()> {
         for group in dests.chunks(16) {
             let _perm = fd_budget.acquire(group.len());
             let mut files: Vec<_> = group.iter().map(|(p, _, _)| create_exclusive_nofollow(p)).collect::<Result<_>>()?;
@@ -2366,8 +2365,7 @@ pub fn materialize_cache_tree(
             let raw = match decode_and_verify_blob_frame(&tid, frames.get(&tid).ok_or_else(|| anyhow!("missing {tid}"))?)? {
                 Raw(b) => b,
                 Chunked(m) => {
-                    let mut buf = Vec::with_capacity((m.total_len as usize).min(4 << 20));
-                    let mut acc = 0u64;
+                    let (mut buf, mut acc) = (Vec::with_capacity((m.total_len as usize).min(4 << 20)), 0u64);
                     for (base, chunk_slice) in m.chunks.chunks(CHUNK_WAVE_MAX).enumerate() {
                         let cf = load_frames(chunk_slice)?;
                         for (off, c) in chunk_slice.iter().enumerate() {
@@ -2421,8 +2419,8 @@ pub fn materialize_cache_tree(
                 match decode_and_verify_blob_frame(&id, rf.get(&id).ok_or_else(|| anyhow!("missing {id}"))?)? {
                     Raw(b) => {
                         let ds = &by_id[&id];
-                        write_dests(ds, &|fs| fs.iter_mut().try_for_each(|f| Ok(f.write_all(&b)?)))?;
-                        written.fetch_add(b.len() as u64 * ds.len() as u64, Ordering::Relaxed);
+                        write_dests(ds, &mut |fs| fs.iter_mut().try_for_each(|f| Ok(f.write_all(&b)?)))?;
+                        written.fetch_add(b.len() as u64 * ds.len() as u64, Relaxed);
                         Ok(None)
                     }
                     Chunked(m) => Ok(Some((id, m))),
@@ -2438,28 +2436,22 @@ pub fn materialize_cache_tree(
                 // Stream single large manifests across bounded <=256-chunk waves so RAM stays bounded.
                 let (fid, m) = &chunked[i];
                 let ds = &by_id[fid];
-                for group in ds.chunks(16) {
-                    let _perm = fd_budget.acquire(group.len());
-                    let mut files: Vec<_> = group.iter().map(|(p, _, _)| create_exclusive_nofollow(p)).collect::<Result<_>>()?;
+                write_dests(ds, &mut |files| {
                     let mut acc = 0u64;
                     for (base, chunk_slice) in m.chunks.chunks(CHUNK_WAVE_MAX).enumerate() {
                         let cf = load_frames(chunk_slice)?;
                         for (off, c) in chunk_slice.iter().enumerate() {
                             let part = raw_chunk(c, &cf)?;
                             acc = verify_chunk_part(m, base * CHUNK_WAVE_MAX + off, c, &part, acc)?;
-                            for f in &mut files {
-                                f.write_all(&part)?;
-                            }
+                            files.iter_mut().try_for_each(|f| f.write_all(&part))?;
                         }
                     }
                     if acc != m.total_len {
                         bail!("chunked file {fid} length mismatch: manifest={}, actual={acc}", m.total_len);
                     }
-                    for (d, f) in group.iter().zip(files) {
-                        finish_dest(d, f)?;
-                    }
-                }
-                written.fetch_add(m.total_len * ds.len() as u64, Ordering::Relaxed);
+                    Ok(())
+                })?;
+                written.fetch_add(m.total_len * ds.len() as u64, Relaxed);
                 i += 1;
                 continue;
             }
@@ -2471,21 +2463,19 @@ pub fn materialize_cache_tree(
             let cf = load_frames(&chunked[s..i].iter().flat_map(|(_, m)| m.chunks.iter().copied()).collect::<Vec<_>>())?;
             chunked[s..i].par_iter().try_for_each(|(fid, m)| -> Result<()> {
                 let ds = &by_id[fid];
-                write_dests(ds, &|fs| {
+                write_dests(ds, &mut |fs| {
                     let mut acc = 0u64;
                     for (idx, c) in m.chunks.iter().enumerate() {
                         let b = raw_chunk(c, &cf)?;
                         acc = verify_chunk_part(m, idx, c, &b, acc)?;
-                        for f in fs.iter_mut() {
-                            f.write_all(&b)?;
-                        }
+                        fs.iter_mut().try_for_each(|f| f.write_all(&b))?;
                     }
                     if acc != m.total_len {
                         bail!("chunked file {fid} length mismatch: manifest={}, actual={acc}", m.total_len);
                     }
                     Ok(())
                 })?;
-                written.fetch_add(m.total_len * ds.len() as u64, Ordering::Relaxed);
+                written.fetch_add(m.total_len * ds.len() as u64, Relaxed);
                 Ok(())
             })?;
         }
@@ -2503,7 +2493,7 @@ pub fn materialize_cache_tree(
     for (p, t) in dirs.into_iter().rev() {
         crate::fsutil::set_mtime(&fs::File::open(&p)?, t)?;
     }
-    Ok(written.load(Ordering::Relaxed))
+    Ok(written.load(Relaxed))
 }
 
 /// Encode a `RAW1` or `CHK1` object frame (`magic || raw_len_le || zstd(payload)`).

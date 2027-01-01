@@ -287,7 +287,7 @@ fn live_fork_and_remount_keep_policy_and_child_links() -> Result<()> {
     assert!(write_macos_fskit_manifest(&repo.home, &req, || bail!("registration failed")).is_err());
     write_macos_fskit_manifest(&repo.home, &req, || Ok(()))?;
     assert!(matches!(
-        host_try_switch_base(&repo.home, "p", "child", 43, req.layer_heads.clone(), false, vec!["input".into()]),
+        host_try_switch_base(&repo.home, "p", "child", Some(43), req.layer_heads.clone(), false, vec!["input".into()]),
         SwitchBaseStatus::Switched
     ));
     let parent = volume.lookup(LAYR_VFS_LINES_DIR_INO, "child");

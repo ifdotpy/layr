@@ -368,7 +368,7 @@ fn transfer_live_cache(
                         if !uses_mtime {
                             return Ok((vec![], vec![]));
                         }
-                        trial.prepare(Layr(repo), dst_root, commit_ref.as_deref(), Some(eff), owed)
+                        trial.prepare(Layr(repo), dst_root, commit_ref.as_deref(), Some(eff), owed, None)
                     })?;
                 let newest = if uses_mtime { trial.settle_outputs(&dst_native, times, dst_root)? } else { None };
                 Ok((reloc, eff, newest))
@@ -383,8 +383,14 @@ fn transfer_live_cache(
                 relocate_dir(&staging, Some(meta), dst_root, &decl.path, &decl.adapter, baseline)?;
             let newest = replace_dir(&staging, &dst_native, |_| {
                 let newest = if uses_mtime {
-                    let (unbumpable, bumped_links) =
-                        trial.prepare(Layr(repo), dst_root, commit_ref.as_deref(), Some(eff), reloc_meta.obligations.as_ref())?;
+                    let (unbumpable, bumped_links) = trial.prepare(
+                        Layr(repo),
+                        dst_root,
+                        commit_ref.as_deref(),
+                        Some(eff),
+                        reloc_meta.obligations.as_ref(),
+                        None,
+                    )?;
                     if !unbumpable.is_empty() || !bumped_links.is_empty() {
                         reloc.warnings.extend(verify_unbumpable_dir(
                             &dst_native,
@@ -420,7 +426,7 @@ fn transfer_live_cache(
         }
     };
 
-    let replayed = if uses_mtime && let Some(ref c) = commit_ref { trial.restored_graph(c, eff, newest) } else { 0 };
+    let replayed = if uses_mtime && commit_ref.is_some() { trial.restored_graph(eff, newest) } else { 0 };
     *batch = trial;
 
     Ok(MaterializeReport {

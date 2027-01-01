@@ -80,17 +80,6 @@ struct NinjaDepsEntry {
     deps: Vec<String>,
 }
 
-impl NinjaDepsEntry {
-    fn matches_mtime(&self, obj_mtime: SystemTime) -> bool {
-        if self.whole_sec {
-            obj_mtime.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
-                == self.recorded_mtime.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
-        } else {
-            obj_mtime == self.recorded_mtime
-        }
-    }
-}
-
 #[derive(Default)]
 struct NinjaDepsMap(HashMap<String, NinjaDepsEntry>);
 
@@ -435,7 +424,13 @@ fn check_object_fresh(cwd: &Path, parsed: &ParsedCompile, ninja_deps: &HashMap<P
             }
         } else {
             let entry = ninja_deps.get(cwd).and_then(|m| m.get(&parsed.output_file))?;
-            if !entry.matches_mtime(obj_mtime) || !all_deps_not_newer(cwd, &entry.deps, obj_mtime) {
+            let mtime_ok = if entry.whole_sec {
+                obj_mtime.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+                    == entry.recorded_mtime.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+            } else {
+                obj_mtime == entry.recorded_mtime
+            };
+            if !mtime_ok || !all_deps_not_newer(cwd, &entry.deps, obj_mtime) {
                 return None;
             }
         }
@@ -474,14 +469,6 @@ fn memoized_compiler_version(
     probed
 }
 
-fn extract_output_arg(args: &[String]) -> Option<&str> {
-    let i = args.iter().position(|a| a.starts_with("-o"))?;
-    match &args[i][2..] {
-        "" => args.get(i + 1).map(String::as_str),
-        joined => Some(joined),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn seed_one(
     pool: &ObjectPool,
@@ -494,7 +481,14 @@ fn seed_one(
     version_memo: &Mutex<HashMap<(String, PathBuf), Option<String>>>,
 ) -> EntryOutcome {
     let (compiler, compiler_args) = (&argv[0], &argv[1..]);
-    if let Some(out) = entry_output.or_else(|| extract_output_arg(compiler_args))
+    let out = entry_output.or_else(|| {
+        let i = compiler_args.iter().position(|a| a.starts_with("-o"))?;
+        match &compiler_args[i][2..] {
+            "" => compiler_args.get(i + 1).map(String::as_str),
+            joined => Some(joined),
+        }
+    });
+    if let Some(out) = out
         && !resolve_under(cwd, Path::new(out)).is_file()
     {
         return SkippedStale;

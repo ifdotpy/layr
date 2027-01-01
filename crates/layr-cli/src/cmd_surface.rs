@@ -65,32 +65,34 @@ pub fn cmd_new(
 }
 
 #[derive(Args, Debug)]
+#[command(next_help_heading = "Advanced")]
 pub struct PushOciArgs {
-    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, hide_short_help = true)]
     pub oci_token: Option<String>,
-    #[arg(long, default_value = "arm64", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, default_value = "arm64", hide_short_help = true)]
     pub arch: String,
-    #[arg(long, default_value = "linux", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, default_value = "linux", hide_short_help = true)]
     pub os: String,
-    #[arg(long = "entrypoint", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long = "entrypoint", hide_short_help = true)]
     pub entrypoint: Vec<String>,
-    #[arg(long = "cmd", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long = "cmd", hide_short_help = true)]
     pub cmd: Vec<String>,
-    #[arg(long = "env", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long = "env", hide_short_help = true)]
     pub env: Vec<String>,
-    #[arg(long, default_value = "/", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, default_value = "/", hide_short_help = true)]
     pub workdir: String,
-    #[arg(long, default_value = "0:0", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, default_value = "0:0", hide_short_help = true)]
     pub user: String,
 }
 
 #[derive(Args, Debug)]
+#[command(next_help_heading = "Advanced")]
 pub struct ImageSpecArgs {
-    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, hide_short_help = true)]
     pub remote: Option<String>,
-    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, hide_short_help = true)]
     pub s3: Option<String>,
-    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, hide_short_help = true)]
     pub push_oci: Option<String>,
     #[command(flatten)]
     pub oci: PushOciArgs,

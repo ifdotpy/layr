@@ -10,6 +10,6 @@ fn contract() {
         std::fs::write(feat.join("feat.txt"), "feature\n").unwrap();
         sb.layr(layr_bin(), Some(&feat), ["snap", "-m", "feat work"]).ok().unwrap();
         let (_, c) = sb.layr(layr_bin(), Some(&feat), ["land"]).measure().unwrap();
-        assert_cost!(c, { DbOpens <= 10, SqlWriteTxns <= 6 });
+        assert_cost!(c, { DbOpens <= 3, SqlWriteTxns <= 3 });
     });
 }

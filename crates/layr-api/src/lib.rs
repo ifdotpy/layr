@@ -70,7 +70,7 @@ pub struct ConflictHunk {
     pub after: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StatusReport {
     pub line: String,
     pub layer_heads: BTreeMap<String, String>,

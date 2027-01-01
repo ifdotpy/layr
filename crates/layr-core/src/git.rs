@@ -105,11 +105,6 @@ fn git_output_checked(cmd: &mut Command, label: &str) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-fn rev_parse_oid(git_dir: &Path, spec: &str, label: &str) -> Result<GitOid> {
-    let stdout = git_output_checked(git_in(git_dir).args(["rev-parse", "--verify", spec]), &format!("git rev-parse {label}"))?;
-    parse_oid(std::str::from_utf8(&stdout)?)
-}
-
 pub(crate) const INDEX_SYNCED_MARKER: &str = "layr-index-synced";
 pub(crate) const INDEX_VERIFIED_MARKER: &str = "layr-index-verified";
 
@@ -143,15 +138,11 @@ pub(crate) fn with_fsmonitor_hook<'a>(cmd: &'a mut Command, hook: &str) -> &'a m
         .arg(format!("core.fsmonitor={hook}"))
 }
 
-pub(crate) fn quote_git_config_value(val: &str) -> String {
-    format!("\"{}\"", val.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\t', "\\t"))
-}
-
 /// Full `config.worktree` body for a live LayrFS line.
 pub(crate) fn live_worktree_config(hook: &str) -> String {
+    let q = hook.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\t', "\\t");
     format!(
-        "[core]\n\tfsmonitor = {}\n\tfsmonitorHookVersion = 2\n\tuntrackedCache = true\n[fsmonitor]\n\tallowRemote = true\n",
-        quote_git_config_value(hook)
+        "[core]\n\tfsmonitor = \"{q}\"\n\tfsmonitorHookVersion = 2\n\tuntrackedCache = true\n[fsmonitor]\n\tallowRemote = true\n"
     )
 }
 
@@ -1251,7 +1242,10 @@ pub fn git_fetch_public_with_have(
         &format!("git fetch from {remote_url}"),
     )?;
 
-    let tip = rev_parse_oid(&tmp, "refs/tmp/fetched", "refs/tmp/fetched")?;
+    let tip = parse_oid(std::str::from_utf8(&git_output_checked(
+        git_in(&tmp).args(["rev-parse", "--verify", "refs/tmp/fetched"]),
+        "git rev-parse refs/tmp/fetched",
+    )?)?)?;
     let exclude = (!valid_tips.is_empty()).then_some("refs/layr-have/*");
     let pin = pin.map_or_else(|| pool.import_pin(), Ok)?;
     let imported = import_git_dir_objects_inner(&tmp, pool, &[tip], exclude, Some(pin))?;
@@ -1496,14 +1490,6 @@ fn make_temp_git_bridge(algo: GitHashAlgo) -> Result<PathBuf> {
     Ok(tmp)
 }
 
-/// Use Git's ref locks and compare with the observed value, including packed
-/// refs. A zero old OID requires absence. A zero new OID removes the ref.
-pub(crate) fn update_mirrors<'a>(dg: &Path, edits: impl Iterator<Item = (&'a str, Option<&'a str>, &'a str)>) {
-    if let Err(e) = update_refs_inner(dg, edits, false, None) {
-        eprintln!("warning: cannot update refs in {}: {e:#}", dg.display());
-    }
-}
-
 pub(crate) fn update_refs<'a>(dg: &Path, edits: impl Iterator<Item = (&'a str, Option<&'a str>, &'a str)>) -> Result<()> {
     update_refs_inner(dg, edits, true, None)
 }
@@ -1595,7 +1581,7 @@ pub(crate) fn set_symbolic_head(dir: &Path, target: &str) -> Result<()> {
     Ok(())
 }
 
-fn update_refs_inner<'a>(
+pub(crate) fn update_refs_inner<'a>(
     dg: &Path,
     edits: impl Iterator<Item = (&'a str, Option<&'a str>, &'a str)>,
     atomic: bool,

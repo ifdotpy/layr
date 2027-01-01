@@ -605,7 +605,7 @@ fn execute_commit_with_prev(
     if is_fuse && let Ok(Some(updated_line)) = repo.get_line(line) {
         let clear_paths = repo.committed_changed_paths(&prev_heads, &updated_line.layer_heads, &commits);
         use SwitchBaseStatus::*;
-        match host_try_switch_base(&ctx.home, &repo.project, line, now_unix(), updated_line.layer_heads, false, clear_paths) {
+        match host_try_switch_base(&ctx.home, &repo.project, line, None, updated_line.layer_heads, false, clear_paths) {
             Switched => {
                 if let Ok(rd) = read_dir(repo.line_checkpoints_dir(line)) {
                     for e in rd.flatten() {
@@ -1467,25 +1467,6 @@ pub(crate) fn print_union_merged(list: &[UnionMerge]) {
     }
 }
 
-/// With `--json`, print a stop as JSON on stdout. The command still fails with exit code 1.
-fn emit_conflict_stop(ctx: &CliCtx, err: Error) -> Error {
-    if ctx.json
-        && let Some(stop) = err.downcast_ref::<ConflictStop>()
-    {
-        let _ = ctx.emit_json(stop);
-    }
-    err
-}
-
-/// A result that did not stop: `stopped: false` next to `has_conflicts` and `conflicted_paths`.
-fn emit_unstopped_json<T: Serialize>(ctx: &CliCtx, res: &T) -> Result<()> {
-    let mut v = to_value(res)?;
-    if let Some(obj) = v.as_object_mut() {
-        obj.insert("stopped".into(), false.into());
-    }
-    ctx.emit_json(&v)
-}
-
 /// One greppable line for every operation that kept conflict markers.
 fn print_conflicts_kept(how: &str, paths: &[String], has_conflicts: bool) {
     if has_conflicts {
@@ -1510,9 +1491,19 @@ fn run_conflict_op<T>(
 ) -> Result<()> {
     let (repo, line) = ctx.open_repo_line()?;
     let stop = stop_rebase_on_conflicts(&repo, &line, stop_on_conflicts)?;
-    let (res, extra) = op(&repo, &line, stop).map_err(|e| emit_conflict_stop(ctx, e))?;
+    let (res, extra) = op(&repo, &line, stop).inspect_err(|e| {
+        if ctx.json
+            && let Some(stop) = e.downcast_ref::<ConflictStop>()
+        {
+            let _ = ctx.emit_json(stop);
+        }
+    })?;
     if ctx.json {
-        return emit_unstopped_json(ctx, &res);
+        let mut v = to_value(&res)?;
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("stopped".into(), false.into());
+        }
+        return ctx.emit_json(&v);
     }
     human(&line, &res, extra);
     Ok(())
@@ -1699,7 +1690,7 @@ pub(crate) fn undo_with_fuse_sync(
             clear.extend(repo.committed_changed_paths(&l.layer_heads, prev, &[]));
             clear.sort();
             clear.dedup();
-            let _ = host_try_switch_base(&ctx.home, &repo.project, &l.name, now_unix(), l.layer_heads, false, clear);
+            let _ = host_try_switch_base(&ctx.home, &repo.project, &l.name, Some(now_unix()), l.layer_heads, false, clear);
         }
     }
     let warning = reason.and_then(|reason| {
@@ -1766,14 +1757,6 @@ impl Drop for OwnedDirsGuard {
             let _ = fs::remove_dir_all(p);
         }
     }
-}
-
-fn ensure_project_subdir_safe(repo: &Repo, sub: &str) -> Result<PathBuf> {
-    let dir = repo.project_dir.join(sub);
-    if dir.symlink_metadata().is_err() {
-        create_dir_all(&dir)?;
-    }
-    repo.validated_project_subdir(sub).ok_or_else(|| anyhow!("refusing to use unsafe or symlinked project subdir '{sub}'"))
 }
 
 #[derive(Serialize)]
@@ -2070,13 +2053,6 @@ fn close_line_checked_at_tip(
     closed(ws_lock)
 }
 
-fn validate_expect_tip(exp: &str) -> Result<&str> {
-    if !(exp.len() == 40 || exp.len() == 64) || !exp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        bail!("invalid --expect-tip '{exp}': expected a full 40- or 64-character lowercase hex commit OID");
-    }
-    Ok(exp)
-}
-
 pub(crate) fn main_line_dir(repo: &Repo) -> String {
     repo.get_line(MAIN_LAYER)
         .ok()
@@ -2109,16 +2085,20 @@ pub fn cmd_line_delete(
     reason: Option<&str>,
     expect_tip: Option<&str>,
 ) -> Result<()> {
-    let expected = expect_tip.map(validate_expect_tip).transpose()?;
+    if let Some(exp) = expect_tip
+        && (!(exp.len() == 40 || exp.len() == 64) || !exp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    {
+        bail!("invalid --expect-tip '{exp}': expected a full 40- or 64-character lowercase hex commit OID");
+    }
     let repo = ctx.open_repo()?;
     refuse_close_if_cwd_inside(&repo, guard_cwd, &name)?;
-    let exp_tip = expected.map_or(Any, Main);
+    let exp_tip = expect_tip.map_or(Any, Main);
     let (_, warning) = discard(&repo, &name, reason, || match close_line_checked_at_tip(ctx, &repo, &name, force, exp_tip)? {
         Closed => Ok(()),
         TipMoved(cur) => bail!(
             "kept '{name}' open: tip ({}) differs from --expect-tip ({})",
             fmt_opt_oid(cur.as_deref()),
-            expected.map_or_default(short_oid)
+            expect_tip.map_or_default(short_oid)
         ),
     })?;
     warn_reason_note("line closed", warning);
@@ -2199,24 +2179,26 @@ fn create_live_line(
             dir
         }
     };
-    let state = ensure_project_subdir_safe(repo, "vfs-state")?.join(&sid);
+    let vfs_dir = repo.project_dir.join("vfs-state");
+    if vfs_dir.symlink_metadata().is_err() {
+        create_dir_all(&vfs_dir)?;
+    }
+    let state = repo
+        .validated_project_subdir("vfs-state")
+        .context("refusing to use unsafe or symlinked project subdir 'vfs-state'")?
+        .join(&sid);
     owned.create_fresh(&state)?;
     let line = LineRecord {
         name: name.clone(),
         path: mount.to_string_lossy().into_owned(),
         mount_kind: "fuse".into(),
         layer_heads,
-        active_epoch: 0,
         attached_ref: Some(format!("refs/heads/{name}")),
         change_id: new_change_id(),
-        dirty_paths: vec![],
-        unlanded_paths: vec![],
         storage_id: Some(sid),
         is_attached: volume.is_some(),
         created_at: now_unix(),
-        write_activity: Default::default(),
-        write_activity_gen: 0,
-        pending_workspace_op: false,
+        ..Default::default()
     };
     let head = line.layer_heads.get(MAIN_LAYER).map(String::as_str);
     let git = repo.prepare_fuse_git(&line)?;

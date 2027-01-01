@@ -4238,4 +4238,131 @@ mod tests {
         v_cap.forget(f_attr.ino, 1);
         v_cap.unmount();
     }
+
+    #[test]
+    fn switch_base_none_baseline_preserves_untouched_ctime_and_snapped_mtime() {
+        let dir = TempDir(std::env::temp_dir().join(format!("layr-vfs-snapwarm-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let b_a0 = gblob(&pool, b"a0\n");
+        let b_a1 = gblob(&pool, b"a1\n");
+        let b_b = gblob(&pool, b"b0\n");
+        let b_c = gblob(&pool, b"c0\n");
+        let b_n1 = gblob(&pool, b"n1\n");
+        let b_n2 = gblob(&pool, b"n2\n");
+        let t0 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "a.txt".into(), oid: b_a0 },
+                    GitTreeEntry { mode: 0o100644, name: "b.txt".into(), oid: b_b },
+                    GitTreeEntry { mode: 0o100644, name: "c.txt".into(), oid: b_c },
+                ]),
+            )
+            .unwrap();
+        let sub1 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "new.txt".into(), oid: b_n1 }]),
+            )
+            .unwrap();
+        let t1 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "a.txt".into(), oid: b_a1 },
+                    GitTreeEntry { mode: 0o100644, name: "b.txt".into(), oid: b_b },
+                    GitTreeEntry { mode: 0o100644, name: "c.txt".into(), oid: b_c },
+                    GitTreeEntry { mode: 0o040000, name: "sub".into(), oid: sub1 },
+                ]),
+            )
+            .unwrap();
+        let sub2 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "new.txt".into(), oid: b_n1 },
+                    GitTreeEntry { mode: 0o100644, name: "other.txt".into(), oid: b_n2 },
+                ]),
+            )
+            .unwrap();
+        let t2 = pool
+            .put_git_object(
+                GitObjKind::Tree,
+                &encode_git_tree(&[
+                    GitTreeEntry { mode: 0o100644, name: "a.txt".into(), oid: b_a1 },
+                    GitTreeEntry { mode: 0o100644, name: "b.txt".into(), oid: b_b },
+                    GitTreeEntry { mode: 0o100644, name: "c.txt".into(), oid: b_c },
+                    GitTreeEntry { mode: 0o040000, name: "sub".into(), oid: sub2 },
+                ]),
+            )
+            .unwrap();
+
+        let state = dir.join("state");
+        let base = 1_700_000_100i64;
+        let vfs = open_vfs("snap-warm", state.clone(), pool.clone(), tc.clone(), vec![LayerSpec::git("main", t0, base)], base);
+
+        let b_before = vfs.lookup(ROOT_INO, "b.txt").unwrap();
+        let a_ino = vfs.lookup(ROOT_INO, "a.txt").unwrap().ino;
+        vfs.write(a_ino, 0, b"a1\n").unwrap();
+        let a_edited = vfs.getattr(a_ino).unwrap();
+        let sub_ino = vfs.mkdir(ROOT_INO, "sub", 0o755).unwrap().ino;
+        let new_ino = vfs.create(sub_ino, "new.txt", 0o644).unwrap().ino;
+        vfs.write(new_ino, 0, b"n1\n").unwrap();
+        let new_edited = vfs.getattr(new_ino).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        // 1. Snap (`baseline_mtime = None`, `reset_upper = false`) must preserve untouched file
+        //    ctime/mtime, keep snapped files' pre-snap mtime, and leave `dirty_paths` empty.
+        vfs.switch_base_clearing_paths(
+            vec![LayerSpec::git("main", t1, base)],
+            None,
+            false,
+            &["a.txt".into(), "sub/new.txt".into()],
+        )
+        .unwrap();
+        assert!(vfs.dirty_paths().is_empty(), "dirty_paths must be empty after snap: {:?}", vfs.dirty_paths());
+        let b_after = vfs.getattr(b_before.ino).unwrap();
+        assert_eq!((b_after.mtime, b_after.ctime, b_after.ctime_nsec), (b_before.mtime, b_before.ctime, b_before.ctime_nsec));
+        let c_after = vfs.lookup(ROOT_INO, "c.txt").unwrap();
+        assert_eq!(c_after.mtime, base, "unlooked-up file must keep original baseline_mtime");
+        assert_eq!((c_after.ctime, c_after.ctime_nsec), (b_before.ctime, b_before.ctime_nsec), "snap must not restart ctime");
+        let a_after = vfs.getattr(a_ino).unwrap();
+        assert_eq!((a_after.mtime, a_after.mtime_nsec), (a_edited.mtime, a_edited.mtime_nsec));
+        let new_after = vfs.getattr(new_ino).unwrap();
+        assert_eq!((new_after.mtime, new_after.mtime_nsec), (new_edited.mtime, new_edited.mtime_nsec));
+
+        // 2. Second snap in `sub/` must still demote `sub/` cleanly despite `sub/new.txt` keeping explicit mtime.
+        let other_ino = vfs.create(sub_ino, "other.txt", 0o644).unwrap().ino;
+        vfs.write(other_ino, 0, b"n2\n").unwrap();
+        vfs.switch_base_clearing_paths(vec![LayerSpec::git("main", t2, base)], None, false, &["sub/other.txt".into()]).unwrap();
+        assert!(vfs.dirty_paths().is_empty(), "second snap in sub/ must leave dirty_paths empty: {:?}", vfs.dirty_paths());
+
+        // 3. Reopen after compacted journal preserves snapped pre-snap mtime on `a.txt` and `sub/new.txt`.
+        vfs.unmount();
+        drop(vfs);
+        let re = open_vfs("snap-warm", state, pool, tc, vec![LayerSpec::git("main", t2, base)], base);
+        let a_re = re.lookup(ROOT_INO, "a.txt").unwrap();
+        assert_eq!((a_re.mtime, a_re.mtime_nsec), (a_edited.mtime, a_edited.mtime_nsec));
+        let sub_re = re.lookup(ROOT_INO, "sub").unwrap();
+        let new_re = re.lookup(sub_re.ino, "new.txt").unwrap();
+        assert_eq!((new_re.mtime, new_re.mtime_nsec), (new_edited.mtime, new_edited.mtime_nsec));
+        assert!(re.dirty_paths().is_empty());
+
+        // 4. Undo-style base switch (`Some(new_baseline)`) DOES advance baseline_mtime and restart ctime.
+        let new_base = base + 500;
+        let b_re_before = re.lookup(ROOT_INO, "b.txt").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        re.switch_base_clearing_paths(vec![LayerSpec::git("main", t0, new_base)], Some(new_base), false, &["a.txt".into()])
+            .unwrap();
+        assert_eq!(re.baseline_mtime(), new_base);
+        let c_re_after = re.lookup(ROOT_INO, "c.txt").unwrap();
+        assert_eq!(c_re_after.mtime, new_base);
+        assert!(
+            (c_re_after.ctime, c_re_after.ctime_nsec) > (b_re_before.ctime, b_re_before.ctime_nsec),
+            "Some(new_base) switch must restart ctime for newly looked-up inodes"
+        );
+        re.unmount();
+    }
 }

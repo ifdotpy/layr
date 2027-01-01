@@ -502,6 +502,7 @@ pub(crate) fn collect_push_objects(
     caches: bool,
     common: &[String],
     remote_refs: &HashSet<(&str, &str)>,
+    remote_attachments: &HashSet<&str>,
 ) -> Result<(BTreeMap<ObjectId, bool>, BTreeSet<GitOid>, Vec<WireCommitRecord>, usize)> {
     let (pool, mut blobs, mut git) = (&repo.pool, BTreeMap::new(), BTreeSet::new());
     let keys = repo.all_layer_keys().unwrap_or_default();
@@ -584,7 +585,14 @@ pub(crate) fn collect_push_objects(
             }
         }
     }
-    let mut pubs: Vec<&String> = snap.attachments.iter().flat_map(|a| &a.blobs).collect();
+    let mut pubs: Vec<&String> = vec![];
+    for a in &snap.attachments {
+        if remote_attachments.contains(a.id.as_str()) {
+            skipped += a.blobs.len();
+        } else {
+            pubs.extend(&a.blobs);
+        }
+    }
     if caches {
         for ce in &snap.cache_entries {
             collect_cache_tree_closure(pool, &ce.tree_id, &mut blobs, false)?;

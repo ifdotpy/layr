@@ -9,6 +9,6 @@ fn contract() {
             .layr(layr_bin(), Some(&main), ["memo", "run", "--name", "m1", "--remote", &peer.url(), "--", "sh", "-c", "echo ok"])
             .measure()
             .unwrap();
-        assert_cost!(c, { NetRequests <= 6, NetObjectsSent >= 1, NetBytesSent >= 64 });
+        assert_cost!(c, { NetRequests <= 4, NetObjectsSent >= 1, NetBytesSent >= 64 });
     });
 }

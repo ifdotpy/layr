@@ -792,7 +792,9 @@ impl DaemonState {
         if req.push_to_peer
             && let Some(u) = req.remote_url.as_deref().or(self.cfg.peer_url.as_deref())
         {
-            chunks_pushed = self.push_erofs_tree_to_peer(u, rep.tree_id)?;
+            let client = peer_client_from_url(&self.cfg.layr_home, u)?
+                .ok_or_else(|| anyhow!("freeze push requires a peer:// or layr:// remote"))?;
+            chunks_pushed = push_tree_closure_to_peer(&self.engine.pool, client, rep.tree_id, Some(&self.engine.rt))?;
         }
         Ok(FreezeResponse {
             ok: true,
@@ -802,12 +804,6 @@ impl DaemonState {
             chunks_pushed,
             freeze_ms: t0.elapsed().as_millis() as u64,
         })
-    }
-
-    fn push_erofs_tree_to_peer(&self, peer_url: &str, tree_id: ObjectId) -> Result<usize> {
-        let client = peer_client_from_url(&self.cfg.layr_home, peer_url)?
-            .ok_or_else(|| anyhow!("freeze push requires a peer:// or layr:// remote"))?;
-        push_tree_closure_to_peer(&self.engine.pool, client, tree_id, Some(&self.engine.rt))
     }
 
     pub fn handle_health(&self) -> NodeHealthResponse {
@@ -872,7 +868,10 @@ pub async fn spawn_metrics_server(addr: &str, state: Arc<DaemonState>) -> Result
             let st = state.clone();
             spawn(async move {
                 let io = TokioIo::new(stream);
-                let svc = service_fn(move |req| handle_metrics_http(req, st.clone()));
+                let svc = service_fn(move |req| {
+                    let st = st.clone();
+                    async move { Ok::<_, hyper::Error>(build_http_resp(observability_reply(req.method(), req.uri().path(), &st))) }
+                });
                 let _ = http1::Builder::new().serve_connection(io, svc).await;
             });
         }
@@ -1094,13 +1093,6 @@ pub(crate) async fn handle_http(
     state: Arc<DaemonState>,
 ) -> std::result::Result<Response<Full<Bytes>>, hyper::Error> {
     Ok(build_http_resp(handle_http_inner(req, state).await))
-}
-
-async fn handle_metrics_http(
-    req: Request<Incoming>,
-    state: Arc<DaemonState>,
-) -> std::result::Result<Response<Full<Bytes>>, hyper::Error> {
-    Ok(build_http_resp(observability_reply(req.method(), req.uri().path(), &state)))
 }
 
 pub(crate) fn prune_old_state_dirs(states_root: &Path, max_keep: usize) {

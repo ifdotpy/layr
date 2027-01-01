@@ -298,7 +298,8 @@ impl CommitGraph {
 /// One read view for a status request. All caches are scoped to this main tip.
 struct LineQuery<'a> {
     repo: &'a Repo,
-    conn: Connection,
+    conn: &'a Connection,
+    git_layers: HashSet<String>,
     main: Option<String>,
     graph: CommitGraph,
     bases: HashMap<String, String>,
@@ -307,14 +308,15 @@ struct LineQuery<'a> {
 }
 
 impl<'a> LineQuery<'a> {
-    fn new(repo: &'a Repo, target_ref: &str) -> Result<Self> {
-        let conn = repo.db.connect()?;
+    fn new(repo: &'a Repo, conn: &'a Connection, target_ref: &str) -> Result<Self> {
         let main = conn
             .query_row("SELECT target_oid FROM refs WHERE layer='main' AND name=?1", [target_ref], |r| r.get(0))
             .optional()?;
+        let git_layers = Repo::git_layers_conn(conn)?;
         Ok(Self {
             repo,
             conn,
+            git_layers,
             main,
             graph: CommitGraph::default(),
             bases: HashMap::new(),
@@ -323,13 +325,25 @@ impl<'a> LineQuery<'a> {
         })
     }
 
+    fn is_git_layer(&self, layer: &str) -> bool {
+        layer == crate::MAIN_LAYER || self.git_layers.contains(layer)
+    }
+
+    fn commit_tree(&mut self, oid: &str) -> Result<Option<(String, String)>> {
+        self.conn
+            .prepare_cached("SELECT layer, tree_id FROM commits WHERE oid = ?1")?
+            .query_row([oid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(Into::into)
+    }
+
     fn base(&mut self, head: &str) -> Result<String> {
         let Some(main) = &self.main else { return Ok(head.to_owned()) };
         if head == main {
             return Ok(main.clone());
         }
         if !self.bases.contains_key(head) {
-            let base = self.graph.merge_base(&self.conn, main, head)?.unwrap_or_else(|| main.clone());
+            let base = self.graph.merge_base(self.conn, main, head)?.unwrap_or_else(|| main.clone());
             self.bases.insert(head.to_owned(), base);
         }
         Ok(self.bases[head].clone())
@@ -337,11 +351,8 @@ impl<'a> LineQuery<'a> {
 
     fn walk_entry(&mut self, oid: &str, path: &str) -> Result<Option<(GitOid, u32)>> {
         if !self.trees.contains_key(oid) {
-            let (layer, tree): (String, String) = self
-                .conn
-                .prepare_cached("SELECT layer, tree_id FROM commits WHERE oid = ?1")?
-                .query_row([oid], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            if layer != crate::MAIN_LAYER && !self.repo.layer_uses_git_objects(&layer) && oid.len() != 40 {
+            let (layer, tree) = self.commit_tree(oid)?.ok_or_else(|| anyhow!("missing commit {oid}"))?;
+            if !self.is_git_layer(&layer) && oid.len() != 40 {
                 let commit = self.repo.get_commit(oid)?.ok_or_else(|| anyhow!("missing commit {oid}"))?;
                 return Ok(self
                     .repo
@@ -374,17 +385,14 @@ impl<'a> LineQuery<'a> {
     fn has_tracked_dir(&mut self, oid: &str, dir: &str) -> bool {
         let is_git = self.trees.contains_key(oid)
             || oid.len() == 40
-            || self
-                .conn
-                .prepare_cached("SELECT layer FROM commits WHERE oid = ?1")
-                .ok()
-                .and_then(|mut s| s.query_row([oid], |r| r.get::<_, String>(0)).ok())
-                .is_some_and(|l| l == crate::MAIN_LAYER || self.repo.layer_uses_git_objects(&l));
+            || self.commit_tree(oid).ok().flatten().is_some_and(|(l, _)| self.is_git_layer(&l));
         if !is_git {
-            let Ok(Some(commit)) = self.repo.get_commit(oid) else {
-                return false;
-            };
-            return self.repo.has_private_dir(&commit.layer, &commit.tree_id, dir).unwrap_or(false);
+            let Ok(Some(commit)) = self.repo.get_commit(oid) else { return false };
+            let prefix = format!("{dir}/");
+            return self
+                .repo
+                .read_private_tree(&commit.layer, &commit.tree_id)
+                .is_ok_and(|(_, tree)| tree.entries.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix)));
         }
         self.walk_entry(oid, dir).ok().flatten().is_some_and(|(_, mode)| mode == 0o040000)
     }
@@ -394,7 +402,19 @@ impl<'a> LineQuery<'a> {
         if head == base {
             return Ok(vec![]);
         }
-        let mut paths = self.repo.changed_paths_between(&base, head)?.unwrap_or_default();
+        let mut paths = match (self.commit_tree(&base)?, self.commit_tree(head)?) {
+            (Some((la, ta)), Some((lb, tb))) if la == lb && ta == tb => vec![],
+            (Some((la, ta)), Some((lb, tb))) if self.is_git_layer(&la) && self.is_git_layer(&lb) => {
+                let (Ok(ta), Ok(tb)) = (parse_oid(&ta), parse_oid(&tb)) else { return Ok(vec![]) };
+                let mut out = vec![];
+                self.repo.diff_git_tree_entries(b"", Some(ta), Some(tb), &mut |p, _, _| {
+                    out.push(lossy(&p).into_owned());
+                    Ok(())
+                })?;
+                out
+            }
+            _ => self.repo.changed_paths_between(&base, head)?.unwrap_or_default(),
+        };
         if let Some(main) = self.main.clone().filter(|m| m != &base) {
             let mut pending = vec![];
             for path in paths {
@@ -460,7 +480,7 @@ impl<'a> LineQuery<'a> {
                     }
                 }
             }
-            match probe.dirty(self.repo, &self.conn, line, layer, path, current.as_ref(), &mut |d| tracked_dirs.contains(d)) {
+            match probe.dirty(self.repo, self.conn, line, layer, path, current.as_ref(), &mut |d| tracked_dirs.contains(d)) {
                 Ok(true) => return Ok(Some(source)),
                 Ok(false) => {}
                 // An unreadable working file leaves coverage incomplete; saved work still counts.
@@ -969,24 +989,15 @@ impl Repo {
         Ok(true)
     }
 
-    pub(crate) fn resolve_git_entry_in_commit(&self, commit: &CommitRecord, path: &str) -> Result<GitStep> {
-        let entry = self.resolve_git_path_oid(&commit.tree_id, path)?;
-        if let Some((_, 0o040000)) = entry {
-            bail!("path '{path}' at commit {} is a directory", commit.oid);
-        }
-        Ok(entry)
-    }
-
-    /// Read a single file's exact bytes and file mode from a committed tree (walking Git tree
-    /// components directly without materializing the entire tree, or looking up the decrypted
-    /// entry in a private tree). Returns `Ok(None)` if the path does not exist in `commit`;
-    /// missing objects or missing decryption keys propagate as `Err`.
     pub fn read_file_in_commit(&self, commit: &CommitRecord, rel_path: &str) -> Result<Option<(Vec<u8>, u32)>> {
         let norm = normalize_repo_path(rel_path)?;
         if commit.tree_id.len() == 40 || self.layer_uses_git_objects(&commit.layer) {
-            let Some((blob_oid, mode)) = self.resolve_git_entry_in_commit(commit, &norm)? else {
+            let Some((blob_oid, mode)) = self.resolve_git_path_oid(&commit.tree_id, &norm)? else {
                 return Ok(None);
             };
+            if mode == 0o040000 {
+                bail!("path '{norm}' at commit {} is a directory", commit.oid);
+            }
             let (bkind, bytes) = self.pool.get_git_object(&blob_oid)?;
             if bkind != Blob {
                 bail!("expected Git blob for '{norm}', got {:?}", bkind);
@@ -1001,12 +1012,6 @@ impl Repo {
         let key = self.layer_keys()?.remove(layer);
         let plain = self.get_private_object_any_key(layer, "tree", &ObjectId::from_hex(tree_id)?, key.as_ref())?;
         Ok((key, serde_json::from_slice(&plain)?))
-    }
-
-    fn has_private_dir(&self, layer: &str, tree_id: &str, dir: &str) -> Result<bool> {
-        let (_, tree) = self.read_private_tree(layer, tree_id)?;
-        let prefix = format!("{dir}/");
-        Ok(tree.entries.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix)))
     }
 
     fn read_private_file(&self, layer: &str, tree_id: &str, norm: &str) -> Result<Option<(Vec<u8>, u32)>> {
@@ -1071,196 +1076,199 @@ impl Repo {
             tree_id: String,
             author: String,
         }
-        let conn = self.db.connect()?;
-        conn.execute_batch("BEGIN")?;
-        let mut chain_stmt = conn.prepare(
-            "WITH RECURSIVE chain(oid, layer, parent, tree_id, author, bad) AS (
-                SELECT oid, layer, json_extract(parents_json, '$[0]'), tree_id, author,
-                       (json_type(parents_json)!='array' OR (json_type(parents_json,'$[0]') IS NOT NULL AND json_type(parents_json,'$[0]')!='text'))
-                FROM commits WHERE oid = ?1
-                UNION ALL
-                SELECT c.oid, c.layer, json_extract(c.parents_json, '$[0]'), c.tree_id, c.author,
-                       (json_type(c.parents_json)!='array' OR (json_type(c.parents_json,'$[0]') IS NOT NULL AND json_type(c.parents_json,'$[0]')!='text'))
-                FROM chain ch JOIN commits c ON c.oid = ch.parent AND ch.bad = 0
-             ) SELECT oid, layer, parent, tree_id, author, bad FROM chain"
-        )?;
-        let mut point_stmt = conn.prepare("SELECT layer, parents_json, tree_id, author FROM commits WHERE oid = ?1")?;
-        let mut chain_rows = chain_stmt.query([oid])?;
-        let mut chain_live = true;
-        let mut next_step = |expected_oid: &str, parent_layer: Option<&str>| -> Result<Step> {
-            if chain_live {
-                if let Some(r) = chain_rows.next()? {
-                    if r.get::<_, i64>(5)? != 0 {
-                        bail!("malformed parents_json on commit {expected_oid}");
+        self.db.read_snapshot(|conn| {
+            let git_layers = Repo::git_layers_conn(conn)?;
+            let is_git_layer = |l: &str| l == MAIN_LAYER || git_layers.contains(l);
+            let mut chain_stmt = conn.prepare(
+                "WITH RECURSIVE chain(oid, layer, parent, tree_id, author, bad) AS (
+                    SELECT oid, layer, json_extract(parents_json, '$[0]'), tree_id, author,
+                           (json_type(parents_json)!='array' OR (json_type(parents_json,'$[0]') IS NOT NULL AND json_type(parents_json,'$[0]')!='text'))
+                    FROM commits WHERE oid = ?1
+                    UNION ALL
+                    SELECT c.oid, c.layer, json_extract(c.parents_json, '$[0]'), c.tree_id, c.author,
+                           (json_type(c.parents_json)!='array' OR (json_type(c.parents_json,'$[0]') IS NOT NULL AND json_type(c.parents_json,'$[0]')!='text'))
+                    FROM chain ch JOIN commits c ON c.oid = ch.parent AND ch.bad = 0
+                 ) SELECT oid, layer, parent, tree_id, author, bad FROM chain"
+            )?;
+            let mut point_stmt = conn.prepare("SELECT layer, parents_json, tree_id, author FROM commits WHERE oid = ?1")?;
+            let mut chain_rows = chain_stmt.query([oid])?;
+            let mut chain_live = true;
+            let mut next_step = |expected_oid: &str, parent_layer: Option<&str>| -> Result<Step> {
+                if chain_live {
+                    if let Some(r) = chain_rows.next()? {
+                        if r.get::<_, i64>(5)? != 0 {
+                            bail!("malformed parents_json on commit {expected_oid}");
+                        }
+                        return Ok(Step {
+                            oid: r.get(0)?,
+                            layer: r.get(1)?,
+                            parent: r.get(2)?,
+                            tree_id: r.get(3)?,
+                            author: r.get(4)?,
+                        });
                     }
-                    return Ok(Step {
-                        oid: r.get(0)?,
-                        layer: r.get(1)?,
-                        parent: r.get(2)?,
-                        tree_id: r.get(3)?,
-                        author: r.get(4)?,
+                    chain_live = false;
+                } else if let Some((l, pj, tid, au)) = point_stmt
+                    .query_row([expected_oid], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+                    })
+                    .optional()?
+                {
+                    let ps: Vec<String> =
+                        from_str(&pj).with_context(|| format!("malformed parents_json on commit {expected_oid}"))?;
+                    return Ok(Step { oid: expected_oid.into(), layer: l, parent: ps.into_iter().next(), tree_id: tid, author: au });
+                }
+                // Only follow a parent of the selected history. A caller-supplied start
+                // must belong to this project, even when the shared pool contains its OID.
+                let Some(layer) = parent_layer.filter(|l| is_git_layer(l)) else {
+                    bail!("commit {expected_oid} is not in the local index");
+                };
+                let c = self.pool.get_git_commit(&parse_oid(expected_oid)?)?;
+                Ok(Step {
+                    oid: expected_oid.into(),
+                    layer: layer.into(),
+                    tree_id: c.tree.to_hex(),
+                    parent: c.parents.first().map(GitOid::to_hex),
+                    author: format!("{} <{}>", c.author_name, c.author_email),
+                })
+            };
+            let mut current = next_step(oid, None)?;
+            let layer = current.layer.clone();
+            let mut tree_cache = HashMap::new();
+            let mut last_blob = None;
+            enum File {
+                Same,
+                Missing,
+                Bytes(Vec<u8>),
+            }
+            let mut read = |commit: &Step| -> Result<File> {
+                if !is_git_layer(&commit.layer) && commit.oid.len() != 40 {
+                    last_blob = None;
+                    return Ok(match self.read_private_file(&commit.layer, &commit.tree_id, &norm)? {
+                        Some((bytes, _)) => File::Bytes(bytes),
+                        None => File::Missing,
                     });
                 }
-                chain_live = false;
-            } else if let Some((l, pj, tid, au)) = point_stmt
-                .query_row([expected_oid], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+                let entry = self.resolve_git_path_cached(&commit.tree_id, &norm, &mut tree_cache).context("tree unavailable")?;
+                if let Some((_, 0o040000)) = entry {
+                    bail!("path '{norm}' at commit {} is a directory", commit.oid);
+                }
+                let Some((blob, _)) = entry else {
+                    return Ok(File::Missing);
+                };
+                if last_blob.replace(blob) == Some(blob) {
+                    return Ok(File::Same);
+                }
+                let (kind, bytes) = self.pool.get_git_object(&blob).context("blob unavailable")?;
+                if kind != Blob {
+                    bail!("expected Git blob for '{norm}', got {kind:?}");
+                }
+                Ok(File::Bytes(bytes))
+            };
+            let File::Bytes(head) = read(&current)? else {
+                bail!("path '{norm}' not found at commit {oid}");
+            };
+            let decode = |bytes| String::from_utf8(bytes).unwrap_or_else(|e| lossy(e.as_bytes()).into_owned());
+            let mut text = decode(head);
+            let lines: Vec<_> = text.lines().collect();
+            let selected = match range {
+                None => 0..lines.len(),
+                Some((s, e)) if s == 0 || e == 0 => bail!("line range must be 1-based (got {s}..={e})"),
+                Some((s, e)) if s > e => bail!("reversed line range {s}..={e}"),
+                Some((s, e)) if e > lines.len() => {
+                    bail!("line range {s}..={e} is out of bounds for '{norm}' ({} lines)", lines.len())
+                }
+                Some((s, e)) => s - 1..e,
+            };
+            let mut rows: Vec<_> = selected
+                .clone()
+                .map(|idx| BlameRow {
+                    line: idx + 1,
+                    text: lines[idx].to_owned(),
+                    oid: String::new(),
+                    author: String::new(),
+                    unresolved: false,
                 })
-                .optional()?
-            {
-                let ps: Vec<String> =
-                    from_str(&pj).with_context(|| format!("malformed parents_json on commit {expected_oid}"))?;
-                return Ok(Step { oid: expected_oid.into(), layer: l, parent: ps.into_iter().next(), tree_id: tid, author: au });
-            }
-            // Only follow a parent of the selected history. A caller-supplied start
-            // must belong to this project, even when the shared pool contains its OID.
-            let Some(layer) = parent_layer.filter(|l| self.layer_uses_git_objects(l)) else {
-                bail!("commit {expected_oid} is not in the local index");
-            };
-            let c = self.pool.get_git_commit(&parse_oid(expected_oid)?)?;
-            Ok(Step {
-                oid: expected_oid.into(),
-                layer: layer.into(),
-                tree_id: c.tree.to_hex(),
-                parent: c.parents.first().map(GitOid::to_hex),
-                author: format!("{} <{}>", c.author_name, c.author_email),
-            })
-        };
-        let mut current = next_step(oid, None)?;
-        let layer = current.layer.clone();
-        let mut tree_cache = HashMap::new();
-        let mut last_blob = None;
-        enum File {
-            Same,
-            Missing,
-            Bytes(Vec<u8>),
-        }
-        let mut read = |commit: &Step| -> Result<File> {
-            if commit.layer != MAIN_LAYER && !self.layer_uses_git_objects(&commit.layer) && commit.oid.len() != 40 {
-                last_blob = None;
-                return Ok(match self.read_private_file(&commit.layer, &commit.tree_id, &norm)? {
-                    Some((bytes, _)) => File::Bytes(bytes),
-                    None => File::Missing,
-                });
-            }
-            let entry = self.resolve_git_path_cached(&commit.tree_id, &norm, &mut tree_cache).context("tree unavailable")?;
-            if let Some((_, 0o040000)) = entry {
-                bail!("path '{norm}' at commit {} is a directory", commit.oid);
-            }
-            let Some((blob, _)) = entry else {
-                return Ok(File::Missing);
-            };
-            if last_blob.replace(blob) == Some(blob) {
-                return Ok(File::Same);
-            }
-            let (kind, bytes) = self.pool.get_git_object(&blob).context("blob unavailable")?;
-            if kind != Blob {
-                bail!("expected Git blob for '{norm}', got {kind:?}");
-            }
-            Ok(File::Bytes(bytes))
-        };
-        let File::Bytes(head) = read(&current)? else {
-            bail!("path '{norm}' not found at commit {oid}");
-        };
-        let decode = |bytes| String::from_utf8(bytes).unwrap_or_else(|e| lossy(e.as_bytes()).into_owned());
-        let mut text = decode(head);
-        let lines: Vec<_> = text.lines().collect();
-        let selected = match range {
-            None => 0..lines.len(),
-            Some((s, e)) if s == 0 || e == 0 => bail!("line range must be 1-based (got {s}..={e})"),
-            Some((s, e)) if s > e => bail!("reversed line range {s}..={e}"),
-            Some((s, e)) if e > lines.len() => {
-                bail!("line range {s}..={e} is out of bounds for '{norm}' ({} lines)", lines.len())
-            }
-            Some((s, e)) => s - 1..e,
-        };
-        let mut rows: Vec<_> = selected
-            .clone()
-            .map(|idx| BlameRow {
-                line: idx + 1,
-                text: lines[idx].to_owned(),
-                oid: String::new(),
-                author: String::new(),
-                unresolved: false,
-            })
-            .collect();
-        let mut pending: Vec<_> = selected.enumerate().collect();
-        let mut seen = HashSet::from([oid.to_owned()]);
-        let mut truncated_reason = None;
-        while !pending.is_empty() {
-            check_deadline()?;
-            let Some(parent_oid) = &current.parent else {
-                break;
-            };
-            if !seen.insert(parent_oid.clone()) {
-                truncated_reason = Some(format!("cycle detected at commit {parent_oid}"));
-                break;
-            }
-            let parent = match next_step(parent_oid, Some(&current.layer)) {
-                Ok(c) => c,
-                Err(e) => {
-                    truncated_reason = Some(format!("parent commit {parent_oid}: {e:#}"));
+                .collect();
+            let mut pending: Vec<_> = selected.enumerate().collect();
+            let mut seen = HashSet::from([oid.to_owned()]);
+            let mut truncated_reason = None;
+            while !pending.is_empty() {
+                check_deadline()?;
+                let Some(parent_oid) = &current.parent else {
+                    break;
+                };
+                if !seen.insert(parent_oid.clone()) {
+                    truncated_reason = Some(format!("cycle detected at commit {parent_oid}"));
                     break;
                 }
-            };
-            if parent.layer == current.layer && parent.tree_id == current.tree_id {
-                current = parent;
-                continue;
-            }
-            let bytes = match read(&parent) {
-                Ok(File::Missing) => break,
-                Ok(File::Same) => {
+                let parent = match next_step(parent_oid, Some(&current.layer)) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        truncated_reason = Some(format!("parent commit {parent_oid}: {e:#}"));
+                        break;
+                    }
+                };
+                if parent.layer == current.layer && parent.tree_id == current.tree_id {
                     current = parent;
                     continue;
                 }
-                Ok(File::Bytes(bytes)) => bytes,
-                Err(e) => {
-                    truncated_reason = Some(format!("parent commit {parent_oid} {e:#}"));
-                    break;
-                }
-            };
-            if deadline.is_some() && (bytes.len() > 2 * 1024 * 1024 || bytes.split(|&b| b == b'\n').take(32_770).count() > 32_769)
-            {
-                bail!("history lookup exceeds text budget");
-            }
-            let parent_text = decode(bytes);
-            let before: Vec<_> = parent_text.lines().collect();
-            let after: Vec<_> = text.lines().collect();
-            if before != after {
-                // Both pending positions and equal hunks are sorted. Walk the two together,
-                // without building a hash table for every unchanged line in the file.
-                let mut config = TextDiff::configure();
-                if let Some(end) = deadline {
-                    config.deadline(end);
-                }
-                let diff = config.diff_slices(&before, &after);
-                check_deadline()?;
-                let mut equal = diff.ops().iter().filter(|op| op.tag() == DiffTag::Equal).peekable();
-                pending.retain_mut(|(slot, pos)| {
-                    while equal.peek().is_some_and(|op| op.new_range().end <= *pos) {
-                        equal.next();
+                let bytes = match read(&parent) {
+                    Ok(File::Missing) => break,
+                    Ok(File::Same) => {
+                        current = parent;
+                        continue;
                     }
-                    if let Some(op) = equal.peek().filter(|op| op.new_range().start <= *pos) {
-                        *pos = op.old_range().start + (*pos - op.new_range().start);
-                        true
-                    } else {
-                        rows[*slot].oid = current.oid.clone();
-                        rows[*slot].author = current.author.clone();
-                        false
+                    Ok(File::Bytes(bytes)) => bytes,
+                    Err(e) => {
+                        truncated_reason = Some(format!("parent commit {parent_oid} {e:#}"));
+                        break;
                     }
-                });
+                };
+                if deadline.is_some()
+                    && (bytes.len() > 2 * 1024 * 1024 || bytes.split(|&b| b == b'\n').take(32_770).count() > 32_769)
+                {
+                    bail!("history lookup exceeds text budget");
+                }
+                let parent_text = decode(bytes);
+                let before: Vec<_> = parent_text.lines().collect();
+                let after: Vec<_> = text.lines().collect();
+                if before != after {
+                    // Both pending positions and equal hunks are sorted. Walk the two together,
+                    // without building a hash table for every unchanged line in the file.
+                    let mut config = TextDiff::configure();
+                    if let Some(end) = deadline {
+                        config.deadline(end);
+                    }
+                    let diff = config.diff_slices(&before, &after);
+                    check_deadline()?;
+                    let mut equal = diff.ops().iter().filter(|op| op.tag() == DiffTag::Equal).peekable();
+                    pending.retain_mut(|(slot, pos)| {
+                        while equal.peek().is_some_and(|op| op.new_range().end <= *pos) {
+                            equal.next();
+                        }
+                        if let Some(op) = equal.peek().filter(|op| op.new_range().start <= *pos) {
+                            *pos = op.old_range().start + (*pos - op.new_range().start);
+                            true
+                        } else {
+                            rows[*slot].oid = current.oid.clone();
+                            rows[*slot].author = current.author.clone();
+                            false
+                        }
+                    });
+                }
+                current = parent;
+                text = parent_text;
             }
-            current = parent;
-            text = parent_text;
-        }
-        // A root or a missing file in the parent proves authorship. Missing history does not.
-        for (slot, _) in pending {
-            let row = &mut rows[slot];
-            row.unresolved = truncated_reason.is_some();
-            row.oid = if row.unresolved { "unknown".into() } else { current.oid.clone() };
-            row.author = if row.unresolved { "unknown".into() } else { current.author.clone() };
-        }
-        Ok(BlameAtRev { oid: oid.to_owned(), layer, path: norm, rows, truncated_reason })
+            // A root or a missing file in the parent proves authorship. Missing history does not.
+            for (slot, _) in pending {
+                let row = &mut rows[slot];
+                row.unresolved = truncated_reason.is_some();
+                row.oid = if row.unresolved { "unknown".into() } else { current.oid.clone() };
+                row.author = if row.unresolved { "unknown".into() } else { current.author.clone() };
+            }
+            Ok(BlameAtRev { oid: oid.to_owned(), layer, path: norm, rows, truncated_reason })
+        })
     }
 
     /// Pre-edit overlap awareness: find sibling lines (dirty or committed-but-unlanded)
@@ -1277,30 +1285,35 @@ impl Repo {
         let active_head = lines.iter().find(|l| l.name == active_line).and_then(|l| l.layer_heads.get("main")).cloned();
         let (mut by_line, mut uncovered_lines, mut covered_heads) = (BTreeMap::new(), vec![], HashSet::new());
 
-        let mut query = LineQuery::new(self, "refs/heads/main")?;
-        for line in lines.iter().filter(|l| l.name != active_line) {
-            let live = live_covered.and_then(|m| m.get(&line.name)).copied();
-            if let Some(source) = query.source(line, &layer, &norm, live, &mut WorkspaceProbe::default(), &mut uncovered_lines) {
-                by_line.insert(line.name.clone(), source);
-                if let Some(head) = line.layer_heads.get("main") {
-                    covered_heads.insert(head.clone());
+        self.db.read(|conn| {
+            let mut query = LineQuery::new(self, conn, "refs/heads/main")?;
+            for line in lines.iter().filter(|l| l.name != active_line) {
+                let live = live_covered.and_then(|m| m.get(&line.name)).copied();
+                if let Some(source) =
+                    query.source(line, &layer, &norm, live, &mut WorkspaceProbe::default(), &mut uncovered_lines)
+                {
+                    by_line.insert(line.name.clone(), source);
+                    if let Some(head) = line.layer_heads.get("main") {
+                        covered_heads.insert(head.clone());
+                    }
                 }
             }
-        }
-        // Also check open/queued changes touching `norm` (main layer) so already-closed or remote
-        // queued work is still visible before editing.
-        if layer == "main" {
-            let mut stmt = query.conn.prepare(
-                "SELECT id, head_oid FROM changes WHERE status IN ('open', 'queued')
-                 AND EXISTS (SELECT 1 FROM json_each(paths_json) WHERE value = ?1)",
-            )?;
-            for hit in stmt.query_map([&norm], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-                let (id, head) = hit?;
-                if active_head.as_ref() != Some(&head) && !covered_heads.contains(&head) {
-                    by_line.insert(format!("change:{id}"), Queued);
+            // Also check open/queued changes touching `norm` (main layer) so already-closed or remote
+            // queued work is still visible before editing.
+            if layer == "main" {
+                let mut stmt = query.conn.prepare(
+                    "SELECT id, head_oid FROM changes WHERE status IN ('open', 'queued')
+                     AND EXISTS (SELECT 1 FROM json_each(paths_json) WHERE value = ?1)",
+                )?;
+                for hit in stmt.query_map([&norm], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                    let (id, head) = hit?;
+                    if active_head.as_ref() != Some(&head) && !covered_heads.contains(&head) {
+                        by_line.insert(format!("change:{id}"), Queued);
+                    }
                 }
             }
-        }
+            Ok(())
+        })?;
         let matches = by_line.into_iter().map(|(line, source)| WhoElseEntry { line, source }).collect();
         Ok(WhoElseReport { path: norm, active_line: active_line.to_string(), matches, uncovered_lines, notes: vec![] })
     }
@@ -1308,18 +1321,21 @@ impl Repo {
     /// Compute line summaries only for consumers that need committed path lists.
     pub fn line_summaries(&self) -> Result<Vec<LineRecord>> {
         let mut lines = self.list_lines()?;
-        let mut query = LineQuery::new(self, "refs/heads/main")?;
-        let mut paths = HashMap::new();
-        for line in &mut lines {
-            if line.mount_kind != "lazy"
-                && let Some(head) = line.layer_heads.get("main")
-            {
-                if !paths.contains_key(head) {
-                    paths.insert(head.clone(), query.unlanded(head)?);
+        self.db.read(|conn| {
+            let mut query = LineQuery::new(self, conn, "refs/heads/main")?;
+            let mut paths = HashMap::new();
+            for line in &mut lines {
+                if line.mount_kind != "lazy"
+                    && let Some(head) = line.layer_heads.get("main")
+                {
+                    if !paths.contains_key(head) {
+                        paths.insert(head.clone(), query.unlanded(head)?);
+                    }
+                    line.unlanded_paths = paths[head].clone();
                 }
-                line.unlanded_paths = paths[head].clone();
             }
-        }
+            Ok(())
+        })?;
         Ok(lines)
     }
 
@@ -1329,97 +1345,99 @@ impl Repo {
         all_overlaps: bool,
         live: impl Fn(&str) -> Option<HashSet<String>>,
     ) -> Result<()> {
-        let mut query = LineQuery::new(self, "refs/heads/main")?;
-        if let Some(head) = st.layer_heads.get("main") {
-            st.head_has_conflicts = query
-                .conn
-                .query_row("SELECT has_conflicts FROM commits WHERE oid = ?1", [head], |r| r.get(0))
-                .optional()?
-                .unwrap_or(false);
-            st.unlanded_paths = query.unlanded(head)?;
-            if let Some(main) = query.main.clone()
-                && main != *head
-            {
-                let (ahead, behind, top_oids) = query.graph.ahead_behind(&query.conn, head, &main)?;
-                st.base_ahead = ahead;
-                st.base_behind = behind;
-                let mut msg_stmt = query.conn.prepare_cached("SELECT message_blob FROM commits WHERE oid = ?1")?;
-                for oid in top_oids {
-                    let msg: Vec<u8> = msg_stmt.query_row([oid.as_ref()], |r| r.get(0)).optional()?.unwrap_or_default();
-                    st.ahead_commits.push(layr_api::CompactCommit {
-                        oid: crate::short_oid(&oid),
-                        subject: lossy(&msg).lines().next().unwrap_or("").trim().to_owned(),
-                    });
-                }
-            }
-        }
-        if st.changes_by_layer.is_empty() {
-            return Ok(());
-        }
-        let stale_before = crate::model::now_unix() - crate::model::STALE_OVERLAP_SECS;
-        for line in self.list_lines()?.iter().filter(|l| l.name != st.line) {
-            let dirty = if line.mount_kind == "fuse" { live(&line.name) } else { None };
-            let root = Path::new(&line.path);
-            let mut probe = WorkspaceProbe::default();
-            let mut hits: Vec<(&str, WhoElseSource)> = vec![];
-            for (layer, files) in &st.changes_by_layer {
-                for file in files {
-                    let path = file.path.as_str();
-                    // Check `path` and every non-empty ancestor directory so renamed directories match.
-                    let live_hit = dirty.as_ref().map(|paths| {
-                        std::iter::successors(Some(path), |p| p.rfind('/').map(|i| &p[..i])).any(|p| paths.contains(p))
-                    });
-                    if let Some(source) = query.source(line, layer, path, live_hit, &mut probe, &mut st.uncovered_lines) {
-                        hits.push((path, source));
+        self.db.read(|conn| {
+            let mut query = LineQuery::new(self, conn, "refs/heads/main")?;
+            if let Some(head) = st.layer_heads.get("main") {
+                st.head_has_conflicts = query
+                    .conn
+                    .query_row("SELECT has_conflicts FROM commits WHERE oid = ?1", [head], |r| r.get(0))
+                    .optional()?
+                    .unwrap_or(false);
+                st.unlanded_paths = query.unlanded(head)?;
+                if let Some(main) = query.main.clone()
+                    && main != *head
+                {
+                    let (ahead, behind, top_oids) = query.graph.ahead_behind(query.conn, head, &main)?;
+                    st.base_ahead = ahead;
+                    st.base_behind = behind;
+                    let mut msg_stmt = query.conn.prepare_cached("SELECT message_blob FROM commits WHERE oid = ?1")?;
+                    for oid in top_oids {
+                        let msg: Vec<u8> = msg_stmt.query_row([oid.as_ref()], |r| r.get(0)).optional()?.unwrap_or_default();
+                        st.ahead_commits.push(layr_api::CompactCommit {
+                            oid: crate::short_oid(&oid),
+                            subject: lossy(&msg).lines().next().unwrap_or("").trim().to_owned(),
+                        });
                     }
                 }
             }
-            if hits.is_empty() {
-                continue;
+            if st.changes_by_layer.is_empty() {
+                return Ok(());
             }
-            let mut unrecorded = false;
-            let mut activity = line.created_at.max(probe.latest_dirty_mtime);
-            let is_stale = |p: &WorkspaceProbe, act| !all_overlaps && !p.uncertain_dirty && act < stale_before;
-            if is_stale(&probe, activity) {
-                let mut ts_stmt = query.conn.prepare_cached("SELECT timestamp FROM commits WHERE oid = ?1")?;
-                for oid in line.layer_heads.values() {
-                    if let Some(ts) = ts_stmt.query_row([oid], |r| r.get(0)).optional()? {
-                        activity = activity.max(ts);
+            let stale_before = crate::model::now_unix() - crate::model::STALE_OVERLAP_SECS;
+            for line in self.list_lines_conn(conn)?.iter().filter(|l| l.name != st.line) {
+                let dirty = if line.mount_kind == "fuse" { live(&line.name) } else { None };
+                let root = Path::new(&line.path);
+                let mut probe = WorkspaceProbe::default();
+                let mut hits: Vec<(&str, WhoElseSource)> = vec![];
+                for (layer, files) in &st.changes_by_layer {
+                    for file in files {
+                        let path = file.path.as_str();
+                        // Check `path` and every non-empty ancestor directory so renamed directories match.
+                        let live_hit = dirty.as_ref().map(|paths| {
+                            std::iter::successors(Some(path), |p| p.rfind('/').map(|i| &p[..i])).any(|p| paths.contains(p))
+                        });
+                        if let Some(source) = query.source(line, layer, path, live_hit, &mut probe, &mut st.uncovered_lines) {
+                            hits.push((path, source));
+                        }
+                    }
+                }
+                if hits.is_empty() {
+                    continue;
+                }
+                let mut unrecorded = false;
+                let mut activity = line.created_at.max(probe.latest_dirty_mtime);
+                let is_stale = |p: &WorkspaceProbe, act| !all_overlaps && !p.uncertain_dirty && act < stale_before;
+                if is_stale(&probe, activity) {
+                    let mut ts_stmt = query.conn.prepare_cached("SELECT timestamp FROM commits WHERE oid = ?1")?;
+                    for oid in line.layer_heads.values() {
+                        if let Some(ts) = ts_stmt.query_row([oid], |r| r.get(0)).optional()? {
+                            activity = activity.max(ts);
+                        }
+                    }
+                }
+                if is_stale(&probe, activity) {
+                    // Check non-overlapping dirty files before declaring the whole sibling inactive >7d.
+                    // A native line's own scans record them (`write_activity_at`), so this costs no sibling
+                    // workspace walk. A line with no trusted record stays visible.
+                    if let Some(live_paths) = &dirty {
+                        if !live_paths.is_empty() {
+                            probe.uncertain_dirty = true;
+                        }
+                    } else if line.mount_kind == "native" && root.is_dir() {
+                        match line.write_activity {
+                            WriteActivity::Untrusted => probe.uncertain_dirty = true,
+                            WriteActivity::Recorded(at) => probe.latest_dirty_mtime = probe.latest_dirty_mtime.max(at),
+                            WriteActivity::Unrecorded => (probe.uncertain_dirty, unrecorded) = (true, true),
+                        }
+                    }
+                    activity = activity.max(probe.latest_dirty_mtime);
+                }
+                if is_stale(&probe, activity) {
+                    st.stale_overlap_lines.push(line.name.clone());
+                } else {
+                    if unrecorded && activity < stale_before {
+                        st.unrecorded_overlap_lines.push(line.name.clone());
+                    }
+                    for (path, source) in hits {
+                        st.overlaps.entry(path.to_owned()).or_default().push(line.name.clone());
+                        if source == Unlanded {
+                            st.unlanded_overlaps.entry(path.to_owned()).or_default().push(line.name.clone());
+                        }
                     }
                 }
             }
-            if is_stale(&probe, activity) {
-                // Check non-overlapping dirty files before declaring the whole sibling inactive >7d.
-                // A native line's own scans record them (`write_activity_at`), so this costs no sibling
-                // workspace walk. A line with no trusted record stays visible.
-                if let Some(live_paths) = &dirty {
-                    if !live_paths.is_empty() {
-                        probe.uncertain_dirty = true;
-                    }
-                } else if line.mount_kind == "native" && root.is_dir() {
-                    match line.write_activity {
-                        WriteActivity::Untrusted => probe.uncertain_dirty = true,
-                        WriteActivity::Recorded(at) => probe.latest_dirty_mtime = probe.latest_dirty_mtime.max(at),
-                        WriteActivity::Unrecorded => (probe.uncertain_dirty, unrecorded) = (true, true),
-                    }
-                }
-                activity = activity.max(probe.latest_dirty_mtime);
-            }
-            if is_stale(&probe, activity) {
-                st.stale_overlap_lines.push(line.name.clone());
-            } else {
-                if unrecorded && activity < stale_before {
-                    st.unrecorded_overlap_lines.push(line.name.clone());
-                }
-                for (path, source) in hits {
-                    st.overlaps.entry(path.to_owned()).or_default().push(line.name.clone());
-                    if source == Unlanded {
-                        st.unlanded_overlaps.entry(path.to_owned()).or_default().push(line.name.clone());
-                    }
-                }
-            }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Return repo-relative paths that differ between two commits (fast OID-only Git tree diff
@@ -1515,7 +1533,7 @@ impl Repo {
 
     /// Compute committed main-layer paths ahead of `merge_base(target_ref, head_oid)`.
     pub fn unlanded_paths_against_ref(&self, target_ref: &str, head_oid: &str) -> Vec<String> {
-        LineQuery::new(self, target_ref).and_then(|mut q| q.unlanded(head_oid)).unwrap_or_default()
+        self.db.read(|conn| LineQuery::new(self, conn, target_ref)?.unlanded(head_oid)).unwrap_or_default()
     }
 
     pub fn committed_changed_paths(
@@ -1624,11 +1642,14 @@ fn bulk_status_reuses_one_index_per_git_directory() -> Result<()> {
         std::fs::write(root.join(i.to_string()), "x")?;
     }
     let head = &repo.commit("main", crate::CommitOptions { message: "bulk".into(), ..Default::default() })?[0].oid;
-    let mut query = LineQuery::new(&repo, "refs/heads/main")?;
-    for i in 0..1024 {
-        assert!(query.entry(head, &format!("src/{i}"))?.is_some());
-    }
-    assert_eq!(query.dirs.len(), 2);
+    repo.db.read(|conn| {
+        let mut query = LineQuery::new(&repo, conn, "refs/heads/main")?;
+        for i in 0..1024 {
+            assert!(query.entry(head, &format!("src/{i}"))?.is_some());
+        }
+        assert_eq!(query.dirs.len(), 2);
+        Ok(())
+    })?;
     std::fs::remove_dir_all(home)?;
     Ok(())
 }

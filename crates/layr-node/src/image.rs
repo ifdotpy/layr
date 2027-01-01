@@ -15,10 +15,9 @@ use layr_core::now_unix;
 use layr_net::{MeteredHttpClient, run_aws};
 use layr_objects::ObjectPool;
 use layr_objects::cost::net_op::oci;
-use layr_objects::fsutil::{LocalTool, local_tool_cmd};
+use layr_objects::fsutil::{LocalTool, local_tool_cmd, sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, to_vec};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::unix::fs::symlink;
@@ -158,7 +157,7 @@ fn copy_dir_merge(src: &Path, dst: &Path) -> Result<()> {
 }
 
 fn sha256_digest(bytes: &[u8]) -> String {
-    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+    format!("sha256:{}", sha256_hex(bytes))
 }
 
 fn oci_headers<'a>(ct: Option<&'a str>, auth: Option<&'a str>) -> Vec<(&'a str, &'a str)> {

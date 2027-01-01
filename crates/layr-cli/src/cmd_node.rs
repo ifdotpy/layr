@@ -235,19 +235,20 @@ pub fn cmd_snapshotter_serve(
 // =============================================================================
 
 #[derive(clap::Args, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[command(next_help_heading = "Advanced")]
 #[serde(default)]
 pub struct MemoOptions {
-    #[arg(long, default_value = ".", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, default_value = ".", hide_short_help = true)]
     pub workspace: PathBuf,
-    #[arg(long = "env-key", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long = "env-key", hide_short_help = true)]
     pub env_keys: Vec<String>,
-    #[arg(long = "exclude", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long = "exclude", hide_short_help = true)]
     pub exclude: Vec<String>,
-    #[arg(long = "input", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long = "input", hide_short_help = true)]
     pub extra_inputs: Vec<String>,
-    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, hide_short_help = true)]
     pub cache_failures: bool,
-    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, hide_short_help = true)]
     pub no_cache: bool,
 }
 

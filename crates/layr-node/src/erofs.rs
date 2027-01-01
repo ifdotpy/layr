@@ -11,7 +11,7 @@
 use NodePayload::*;
 use anyhow::{Context, Result, anyhow, bail};
 use layr_cache::adapters::{CacheAdapter, adapter_for_cache_dir, cache_hotness_tier};
-use layr_objects::{EntryKind, ObjectId, ObjectPool, Tree, TreeEntry, fsutil::lossy};
+use layr_objects::{ObjectId, ObjectPool, Tree, TreeEntry, fsutil::lossy};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::to_vec_pretty;
@@ -449,15 +449,11 @@ fn finalize_block_image_tree(
     let manifest_oid = pool.put_blob(&manifest_bytes)?;
     let make_entry = |name: &str, size: u64, oid: ObjectId| TreeEntry {
         name: name.to_string(),
-        kind: EntryKind::File,
         mode: 0o644,
         size,
         mtime: manifest.baseline_mtime,
-        mtime_nsec: 0,
-        epoch_mtime: false,
-        git_oid: None,
         object_id: Some(oid),
-        symlink_target: None,
+        ..Default::default()
     };
     let mut entries = BTreeMap::new();
     entries.insert(image_entry_name.to_string(), make_entry(image_entry_name, manifest.total_bytes, image_oid));

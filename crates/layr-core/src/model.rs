@@ -96,7 +96,7 @@ pub struct RefRecord {
     pub updated_at: i64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LineRecord {
     pub name: String,
     pub path: String,
@@ -266,7 +266,7 @@ pub enum SyncRefOutcome {
     Refused(String),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MergeResult {
     pub commit_oid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

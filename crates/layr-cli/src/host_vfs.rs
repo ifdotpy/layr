@@ -108,7 +108,8 @@ dto! {
     pub struct SwitchBaseRequest {
         pub project: String,
         pub line_name: String,
-        pub baseline_mtime: i64,
+        #[serde(default)]
+        pub baseline_mtime: Option<i64>,
         pub layer_heads: BTreeMap<String, String>,
         #[serde(default = "default_true")]
         pub reset_upper: bool,
@@ -560,9 +561,7 @@ async fn handle_control_req(state: Arc<VfsHostState>, req: Request<Incoming>) ->
             let (key, vfs) = mounted_vfs!(&r.project, &r.line_name);
             ok_or_500(
                 resolve_layer_specs(&state.home, &r.project, &r.layer_heads)
-                    .and_then(|specs| {
-                        state.hub.switch_base_line(&key, specs, Some(r.baseline_mtime), r.reset_upper, &r.clear_paths)
-                    })
+                    .and_then(|specs| state.hub.switch_base_line(&key, specs, r.baseline_mtime, r.reset_upper, &r.clear_paths))
                     .and_then(|_| recovery::save_baseline(&vfs))
                     .map(|_| json!({ "ok": true })),
             )
@@ -1163,7 +1162,7 @@ fn update_macos_fskit_manifest_heads(
     home: &Path,
     project: &str,
     line_name: &str,
-    baseline_mtime: i64,
+    baseline_mtime: Option<i64>,
     layers: &str,
 ) -> Result<()> {
     edit_fskit_lines(
@@ -1180,7 +1179,9 @@ fn update_macos_fskit_manifest_heads(
                 config = from_str(layers)?;
             }
             entry["layersJSON"] = config.to_string().into();
-            entry["baselineMtime"] = baseline_mtime.into();
+            if let Some(bm) = baseline_mtime {
+                entry["baselineMtime"] = bm.into();
+            }
             Ok(true)
         },
         || Ok(()),
@@ -1208,7 +1209,7 @@ pub fn host_try_switch_base(
     home: &Path,
     project: &str,
     line_name: &str,
-    baseline_mtime: i64,
+    baseline_mtime: Option<i64>,
     layer_heads: BTreeMap<String, String>,
     reset_upper: bool,
     clear_paths: Vec<String>,

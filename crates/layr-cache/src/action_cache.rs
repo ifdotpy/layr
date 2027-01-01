@@ -647,12 +647,6 @@ fn is_clang_driver(compiler: &str) -> bool {
     Path::new(compiler).file_name().and_then(|s| s.to_str()).is_some_and(|base| base.starts_with("clang"))
 }
 
-fn is_c_cpp_source(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| matches!(ext, "c" | "cc" | "cpp" | "cxx" | "C" | "m" | "mm" | "i" | "ii"))
-}
-
 fn flag_takes_separate_arg(flag: &str) -> bool {
     matches!(
         flag,
@@ -697,12 +691,6 @@ fn assembler_flag(arg: &str) -> Option<bool> {
         }
     }
     Some(has_comp_dir)
-}
-
-fn xclang_target_feature(value: &str) -> bool {
-    value.strip_prefix(['+', '-']).is_some_and(|feat| {
-        !feat.is_empty() && feat.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-    })
 }
 
 fn xclang_next(args: &[String], i: usize) -> Option<(&str, usize)> {
@@ -911,7 +899,9 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
                     i += step;
                     continue;
                 };
-                if !xclang_target_feature(feat) {
+                if !feat.strip_prefix(['+', '-']).is_some_and(|f| {
+                    !f.is_empty() && f.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+                }) {
                     push_obstacle(unsupported(&format!("-Xclang {next} -Xclang {feat}")));
                     i += step + step2;
                     continue;
@@ -1008,7 +998,11 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
         return Err(obstacles);
     }
     let input_file = input_file.ok_or_else(|| vec!["no input file".into()])?;
-    if !is_c_cpp_source(&input_file) {
+    if !input_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext, "c" | "cc" | "cpp" | "cxx" | "C" | "m" | "mm" | "i" | "ii"))
+    {
         let ext = input_file.extension().map_or_default(|e| e.to_string_lossy());
         return Err(vec![format!("input is not a C/C++ source (.{ext})")]);
     }

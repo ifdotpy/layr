@@ -6,6 +6,7 @@ use crate::repo::{MAIN_REF, Repo, push_unique};
 use crate::short_oid;
 use CommittedToml::*;
 use LayerSyncOp::*;
+use LayerVisibility::*;
 use anyhow::{Result, anyhow, bail};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use layr_objects::{
@@ -263,7 +264,7 @@ impl Repo {
         allow_widen_paths: bool,
     ) -> Result<()> {
         if layer.name == MAIN_LAYER {
-            if layer.visibility != LayerVisibility::Public {
+            if layer.visibility != Public {
                 bail!("layer 'main' must be public");
             }
         } else {
@@ -655,16 +656,8 @@ impl Repo {
     /// intermediate branch history!) that contain paths owned by an encrypted layer or narrow/drop
     /// an effective encrypted declaration. Always derives baseline from committed `old_main_head`.
     pub fn verify_main_commit_routing_safe(&self, old_main_head: Option<&str>, candidate_main_oid: &str) -> Result<()> {
-        self.db.read(|conn| self.verify_main_commit_routing_safe_conn(conn, old_main_head, candidate_main_oid))
-    }
-
-    pub fn verify_main_commit_routing_safe_conn(
-        &self,
-        conn: &Connection,
-        old_main_head: Option<&str>,
-        candidate_main_oid: &str,
-    ) -> Result<()> {
-        self.verify_main_commit_routing_inner(conn, old_main_head, candidate_main_oid, false, false).map(|_| ())
+        self.db
+            .read(|conn| self.verify_main_commit_routing_inner(conn, old_main_head, candidate_main_oid, false, false).map(|_| ()))
     }
 
     pub fn has_encrypted_layers_conn(&self, conn: &Connection, main_head: Option<&str>) -> bool {
@@ -767,7 +760,7 @@ impl Repo {
             .filter(|nl| nl.name != MAIN_LAYER)
             .filter_map(|nl| {
                 let db_l = db_layers.iter().find(|l| l.name == nl.name);
-                if nl.visibility == LayerVisibility::Git {
+                if nl.visibility == Git {
                     let local_remote = local_cfg.layers.get(&nl.name).and_then(|d| d.remote.clone());
                     let should_sync = match db_l {
                         Some(d) => d.paths != nl.paths || (local_remote.is_some() && d.remote_url != local_remote),
@@ -850,20 +843,18 @@ impl Repo {
                         paths_updated = true;
                     }
                 }
-                if vis == LayerVisibility::Git
-                    && (paths_updated || !in_db || (local_remote.is_some() && ex.remote_url != local_remote))
-                {
+                if vis == Git && (paths_updated || !in_db || (local_remote.is_some() && ex.remote_url != local_remote)) {
                     ops.push(UpsertGit { name: name.clone(), paths: ex.paths.clone(), insert_remote, local_remote });
                 } else if vis.is_encrypted() && in_db && paths_updated {
                     ops.push(UpdateEncryptedPaths { name: name.clone(), vis, paths: ex.paths.clone() });
                 }
             } else if let Some(vis) = resolve_decl_vis(&decl.visibility, None)
-                && (vis == LayerVisibility::Git || !decl.paths.is_empty())
+                && (vis == Git || !decl.paths.is_empty())
             {
-                let rem = (vis == LayerVisibility::Git).then(|| decl.remote.clone()).flatten();
+                let rem = (vis == Git).then(|| decl.remote.clone()).flatten();
                 candidate.push(synthetic_layer(name.clone(), vis.clone(), decl.paths.clone(), rem));
                 routing_changed = true;
-                if vis == LayerVisibility::Git {
+                if vis == Git {
                     ops.push(UpsertGit { name: name.clone(), paths: decl.paths.clone(), insert_remote, local_remote });
                 }
             }
@@ -976,9 +967,7 @@ impl Repo {
             let mut post_layers: Vec<LayerRecord> = self
                 .list_layers()?
                 .into_iter()
-                .filter(|l| {
-                    !(l.visibility == LayerVisibility::Git && after_lp.contains_key(&l.name) && !before_lp.contains_key(&l.name))
-                })
+                .filter(|l| !(l.visibility == Git && after_lp.contains_key(&l.name) && !before_lp.contains_key(&l.name)))
                 .collect();
             let mut shrunk_enc = HashSet::new();
             for l in &mut post_layers {
@@ -1085,7 +1074,7 @@ impl Repo {
         if !ops.is_empty() {
             self.db.write(|tx| self.apply_prepared_layer_sync_tx(tx, &ops))?;
         }
-        Ok(self.list_layers()?.into_iter().filter(|l| l.visibility == LayerVisibility::Git).collect())
+        Ok(self.list_layers()?.into_iter().filter(|l| l.visibility == Git).collect())
     }
 
     /// Zero-leak routing guard shared by config sync and wire/pairing layer merges:

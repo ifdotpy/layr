@@ -107,23 +107,6 @@ pub fn fuse_uring_available() -> bool {
     }
 }
 
-/// Determine whether FUSE3 mounts should attempt `allow_other` + `default_permissions`.
-fn fuse_allow_other_enabled() -> bool {
-    if let Ok(val) = std::env::var("LAYR_FUSE_ALLOW_OTHER") {
-        let t = val.trim();
-        if t == "0" || t.eq_ignore_ascii_case("false") {
-            return false;
-        }
-        if t == "1" || t.eq_ignore_ascii_case("true") {
-            return true;
-        }
-    }
-    if unsafe { libc::geteuid() == 0 } {
-        return true;
-    }
-    fs::read_to_string("/etc/fuse.conf").is_ok_and(|c| parse_fuse_conf_allow_other(&c))
-}
-
 fn build_fuser_config(name: &str, allow_other: bool) -> FuserConfig {
     let mut fuser_cfg = FuserConfig::default();
     fuser_cfg.acl = if allow_other { SessionACL::All } else { SessionACL::Owner };
@@ -252,15 +235,6 @@ impl DirCursorCache {
         Self { next_id: AtomicU32::new(1), inner: Mutex::new(StampedLru::with_capacity(64)) }
     }
 
-    fn alloc_id(&self) -> u32 {
-        loop {
-            let id = self.next_id.fetch_add(1, Ordering::Relaxed) & 0x7FFF_FFFF;
-            if CURSOR_IDS.contains(&id) {
-                return id;
-            }
-        }
-    }
-
     fn get(&self, key: DirCursorKey) -> Option<DirSnapshot> {
         self.inner.lock().unwrap().touch(&key).cloned()
     }
@@ -380,7 +354,13 @@ impl LayrFuseFs {
         }
         let entries = Arc::new(self.vfs.readdir(dir_ino, 0, 0).map_err(vfs_err_to_errno)?.entries);
         let snapshot = DirSnapshot { parent_ino: self.vfs.parent_of(dir_ino).unwrap_or(ROOT_INO), entries };
-        let key = DirCursorKey { dir_ino, cursor_id: self.dir_cursors.alloc_id() };
+        let cursor_id = loop {
+            let id = self.dir_cursors.next_id.fetch_add(1, Ordering::Relaxed) & 0x7FFF_FFFF;
+            if CURSOR_IDS.contains(&id) {
+                break id;
+            }
+        };
+        let key = DirCursorKey { dir_ino, cursor_id };
         Ok(Some(DirPage { key, start, snapshot, from_cache: false }))
     }
 
@@ -837,7 +817,15 @@ impl FuseHub {
             return Err(anyhow!("mount_point must not be empty"));
         }
 
-        let try_allow_other = cfg.allow_other || fuse_allow_other_enabled();
+        let try_allow_other = cfg.allow_other
+            || match std::env::var("LAYR_FUSE_ALLOW_OTHER").ok().as_deref().map(str::trim) {
+                Some(t) if t == "0" || t.eq_ignore_ascii_case("false") => false,
+                Some(t) if t == "1" || t.eq_ignore_ascii_case("true") => true,
+                _ => {
+                    (unsafe { libc::geteuid() == 0 })
+                        || fs::read_to_string("/etc/fuse.conf").is_ok_and(|c| parse_fuse_conf_allow_other(&c))
+                }
+            };
 
         // Serialize duplicate check + global `fuser::set_uring` + session handshake + mount
         // identity verification + hub registration so two mounts of the same name never race.
@@ -882,7 +870,11 @@ impl FuseHub {
         let mount_dev = device_of(&mount_point).unwrap_or(0);
         // Open fusectl abort fd while this session still holds `/dev/fuse` open, then verify
         // `(mount_dev, layr:<name>)` in mountinfo so `abort_fd` is bound to this kernel `fuse_conn`.
-        let abort_fd = open_fusectl_abort(mount_dev);
+        let abort_fd = (mount_dev != 0 && libc::major(mount_dev) == 0)
+            .then(|| {
+                fs::OpenOptions::new().write(true).open(format!("/sys/fs/fuse/connections/{}/abort", libc::minor(mount_dev))).ok()
+            })
+            .flatten();
         let verified = mount_dev != 0
             && mountinfo::read().is_ok_and(|rows| family_state(&rows, mount_dev, &name) == Owned)
             && device_of(&mount_point).is_ok_and(|dev| dev == mount_dev);
@@ -1043,7 +1035,15 @@ impl FuseHub {
             .map(|m| (m.vfs.clone(), m.notifier.clone()))
             .ok_or_else(|| anyhow!("line '{name}' is not mounted"))?;
         let targets = op(&vfs)?;
-        invalidate_kernel_caches(&notifier, &targets)?;
+        for t in &targets {
+            if t.parent_ino != 0 && !t.name.is_empty() {
+                ignore_inval_err(notifier.inval_entry(INodeNo(t.parent_ino), OsStr::new(&t.name)))?;
+            }
+            if let Some(ino) = t.ino {
+                ignore_inval_err(notifier.inval_inode(INodeNo(ino), 0, 0))?;
+            }
+        }
+        ignore_inval_err(notifier.inval_inode(INodeNo(ROOT_INO), 0, 0))?;
         Ok(targets.len())
     }
 }
@@ -1054,20 +1054,6 @@ fn ignore_inval_err(res: io::Result<()>) -> io::Result<()> {
         Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTCONN | libc::ENODEV)) => Ok(()),
         res => res,
     }
-}
-
-fn invalidate_kernel_caches(notifier: &Notifier, targets: &[InvalidationTarget]) -> Result<()> {
-    for t in targets {
-        if t.parent_ino != 0 && !t.name.is_empty() {
-            ignore_inval_err(notifier.inval_entry(INodeNo(t.parent_ino), OsStr::new(&t.name)))?;
-        }
-        if let Some(ino) = t.ino {
-            ignore_inval_err(notifier.inval_inode(INodeNo(ino), 0, 0))?;
-        }
-    }
-    // Also purge root directory attributes / cached readdir pages.
-    ignore_inval_err(notifier.inval_inode(INodeNo(ROOT_INO), 0, 0))?;
-    Ok(())
 }
 
 impl Drop for FuseHub {
@@ -1167,29 +1153,6 @@ fn family_state(rows: &[MountRow], dev: u64, key: &str) -> MountOwnership {
     if rows.iter().filter(|r| ours(r)).all(|r| row_is_visible(rows, r, dev, key)) { Owned } else { Ambiguous }
 }
 
-fn open_fusectl_abort(mount_dev: u64) -> Option<fs::File> {
-    if mount_dev == 0 || libc::major(mount_dev) != 0 {
-        return None;
-    }
-    fs::OpenOptions::new().write(true).open(format!("/sys/fs/fuse/connections/{}/abort", libc::minor(mount_dev))).ok()
-}
-
-fn read_stderr_nonblocking(mut stderr: std::process::ChildStderr) -> String {
-    use io::Read;
-    use std::os::fd::AsRawFd;
-    let fd = stderr.as_raw_fd();
-    // SAFETY: `fd` is an open pipe descriptor owned by `stderr`.
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags >= 0 {
-            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-    }
-    let mut buf = [0u8; 4096];
-    let n = stderr.read(&mut buf).unwrap_or(0);
-    String::from_utf8_lossy(&buf[..n]).trim().to_owned()
-}
-
 fn reap_child_bounded(mut child: std::process::Child) {
     let _ = child.kill();
     let deadline = Instant::now() + Duration::from_millis(50);
@@ -1226,7 +1189,21 @@ fn run_cmd_bounded_inner(mut cmd: std::process::Command, bin: &str, args: &[&OsS
                 if status.success() {
                     return Ok(());
                 }
-                let err = child.stderr.take().map_or_default(read_stderr_nonblocking);
+                let err = child.stderr.take().map_or_default(|mut stderr| {
+                    use io::Read;
+                    use std::os::fd::AsRawFd;
+                    let fd = stderr.as_raw_fd();
+                    // SAFETY: `fd` is an open pipe descriptor owned by `stderr`.
+                    unsafe {
+                        let flags = libc::fcntl(fd, libc::F_GETFL);
+                        if flags >= 0 {
+                            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                        }
+                    }
+                    let mut buf = [0u8; 4096];
+                    let n = stderr.read(&mut buf).unwrap_or(0);
+                    String::from_utf8_lossy(&buf[..n]).trim().to_owned()
+                });
                 return Err(format!("{bin} exited {:?}: {err}", status.code()));
             }
             Ok(None) => {

@@ -483,7 +483,7 @@ impl Repo {
             }
             return Err(e);
         }
-        self.finish_line_creation(rec);
+        let _ = fs::remove_file(self.line_workspace_lock_path(&rec.name).with_extension("creating"));
         Ok(())
     }
 
@@ -705,8 +705,6 @@ impl Repo {
             active_epoch: source.map_or(0, |s| s.active_epoch),
             attached_ref: Some(format!("refs/heads/{name}")),
             change_id: new_change_id(),
-            dirty_paths: vec![],
-            unlanded_paths: vec![],
             storage_id: Some(Self::new_line_storage_id()),
             is_attached: attach.is_some(),
             created_at: now_unix(),
@@ -717,8 +715,7 @@ impl Repo {
             } else {
                 WriteActivity::Unrecorded
             },
-            write_activity_gen: 0,
-            pending_workspace_op: false,
+            ..Default::default()
         };
         let registration = self.registration_path(&rec)?;
         if registration.try_exists()? {
@@ -743,7 +740,7 @@ impl Repo {
                 ("line_new", format!("create line {name}"), None, raw_seeds, main_tree)
             };
             let seed_map: HashMap<String, StatEntry> = raw_seeds.iter().cloned().collect();
-            self.refresh_line_git_for_record_with_hints(&rec, (!seed_map.is_empty()).then_some(&seed_map), main_tree.as_ref())?;
+            self.sync_worktree_with_hints(&rec, None, false, (!seed_map.is_empty()).then_some(&seed_map), main_tree.as_ref())?;
             // Advance the fs clock before `prepare` so any edit made during `prepare` gets a
             // newer ctime and fails the post-prepare metadata check below.
             let pre_prepare_fence =
@@ -845,16 +842,6 @@ impl Repo {
     }
 
     pub(crate) fn check_no_staged_git_index_edits(
-        &self,
-        line: &LineRecord,
-        head_oid: Option<&str>,
-        require_synced: bool,
-        allow_target: Option<&str>,
-    ) -> Result<()> {
-        self.check_no_staged_git_index_edits_with_tree(line, head_oid, require_synced, allow_target, None)
-    }
-
-    pub(crate) fn check_no_staged_git_index_edits_with_tree(
         &self,
         line: &LineRecord,
         head_oid: Option<&str>,
@@ -1239,13 +1226,7 @@ impl Repo {
         {
             bail!("line '{name}' has a modified .git link; restore it or pass --force");
         }
-        self.check_no_staged_git_index_edits_with_tree(
-            line,
-            line.layer_heads.get(MAIN_LAYER).map(String::as_str),
-            false,
-            None,
-            main_tree,
-        )?;
+        self.check_no_staged_git_index_edits(line, line.layer_heads.get(MAIN_LAYER).map(String::as_str), false, None, main_tree)?;
         let native = self.scan_line_native_only_refs(line, false, false)?;
         let blocking: Vec<&ScannedNativeRef> = native.iter().filter(|r| is_private_worktree_ref(&r.info.name)).collect();
         if !blocking.is_empty() {

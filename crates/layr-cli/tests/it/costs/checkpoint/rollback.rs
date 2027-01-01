@@ -8,6 +8,6 @@ fn contract() {
         sb.layr(layr_bin(), Some(&main), ["snap", "--checkpoint", "-m", "cp1"]).ok().unwrap();
         std::fs::write(main.join("a.txt"), "mutated\n").unwrap();
         let (_, c) = sb.layr(layr_bin(), Some(&main), ["checkpoint", "rollback", "1"]).measure().unwrap();
-        assert_cost!(c, { ObjectsWritten <= 4, SqlWriteTxns <= 6, DbOpens <= 10 });
+        assert_cost!(c, { ObjectsWritten <= 1, SqlWriteTxns <= 3, DbOpens <= 3 });
     });
 }

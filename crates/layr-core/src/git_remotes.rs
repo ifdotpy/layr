@@ -126,20 +126,13 @@ pub fn render_remote_config(remotes: &BTreeMap<String, String>) -> String {
     text
 }
 
-/// Whether a config line starts a section, and if so whether it is a `remote` section
-/// (`[remote "x"]` or the old `[remote.x]`; the section name is case-insensitive).
-fn section_kind(line: &str) -> Option<bool> {
-    let rest = line.trim_start().strip_prefix('[')?;
-    let end = rest.find(|c: char| c == ']' || c == '"' || c == '.' || c.is_whitespace()).unwrap_or(rest.len());
-    Some(rest[..end].eq_ignore_ascii_case("remote"))
-}
-
 /// The config text `text` without its `remote` sections. Every other section stays as it is.
 pub fn without_remotes(text: &str) -> String {
     let (mut out, mut in_remote) = (String::new(), false);
     for line in text.split_inclusive('\n') {
-        if let Some(remote) = section_kind(line) {
-            in_remote = remote;
+        if let Some(rest) = line.trim_start().strip_prefix('[') {
+            let end = rest.find(|c: char| c == ']' || c == '"' || c == '.' || c.is_whitespace()).unwrap_or(rest.len());
+            in_remote = rest[..end].eq_ignore_ascii_case("remote");
         }
         if !in_remote {
             out.push_str(line);
@@ -392,15 +385,6 @@ fn scan_effective_git_configs_with(
     !wt_enabled || scan_git_config_paths(&[wt_config.to_path_buf()], &mut f)
 }
 
-/// Scan `/etc/gitconfig` (Linux), default global configs, `common/config`, and (only when
-/// `extensions.worktreeConfig` is enabled in `common/config`) `dg/config.worktree` in Git
-/// precedence order (ignoring `GIT_CONFIG_*`, matching `clean_git_in`).
-fn scan_effective_git_configs(dg: &Path, f: impl FnMut(&str, &str, Option<&str>) -> bool) -> bool {
-    let base = default_base_git_configs();
-    let common = common_git_dir(dg);
-    scan_effective_git_configs_with(&base, &common.join("config"), &dg.join("config.worktree"), f)
-}
-
 fn inspect_git_index_config_with(
     base_configs: &[PathBuf],
     common_config: &Path,
@@ -480,7 +464,9 @@ fn no_external_excludes_configured(dg: &Path, managed_path: &Path) -> bool {
         return false;
     };
     let managed_canon = managed_path.canonicalize().ok();
-    scan_effective_git_configs(dg, |sec, k, raw_v| {
+    let base = default_base_git_configs();
+    let common = common_git_dir(dg);
+    scan_effective_git_configs_with(&base, &common.join("config"), &dg.join("config.worktree"), |sec, k, raw_v| {
         if sec != "core" || k != "excludesfile" {
             return true;
         }

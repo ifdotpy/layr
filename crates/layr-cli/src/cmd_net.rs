@@ -17,8 +17,8 @@ use layr_core::{
 };
 use layr_net::{
     AdminPruneRequest, PeerPairState, PeerServer, PushOptions, RemoteTransport, StorePolicy, SyncReport, caps_for_role,
-    compute_allowed_layers, effective_remotes, find_peer_in_home, grant_caps, has_layer_cap_for_project, lazy_clone_project,
-    list_peers, open_home_peers_db, pair_with_peer, resolve_peer_client_url, resolve_remote_policy, revoke_caps, revoke_peer,
+    compute_allowed_layers, effective_remotes, get_peer, grant_caps, has_layer_cap_for_project, lazy_clone_project, list_peers,
+    open_home_peers_db, pair_with_peer, resolve_peer_client_url, resolve_remote_policy, revoke_caps, revoke_peer,
     rotate_private_layer_key, sync_fetch, sync_pull, sync_pull_git_layers, sync_push_git_layers_with_expect, sync_push_tags,
     sync_push_with_options,
 };
@@ -442,11 +442,11 @@ pub fn cmd_trust_revoke(ctx: &CliCtx, peer_id: String, caps: Vec<String>, all: b
     let explicit_layer_caps: BTreeSet<_> =
         caps.iter().filter_map(|c| c.trim().strip_prefix("layer:")).filter(|l| !l.is_empty() && *l != "*").collect();
     let (mut rotated, mut rotations) = (BTreeSet::new(), vec![]);
+    let peer_after = if full_revoke { None } else { get_peer(&db, &peer_id)? };
     for proj in Repo::list_projects(&ctx.home)? {
         let Ok(repo) = Repo::open(&ctx.home, &proj) else {
             continue;
         };
-        let peer_after = find_peer_in_home(&ctx.home, Some(&proj), &peer_id)?;
         let keys = repo.layer_keys().unwrap_or_default();
         for l in repo.list_layers()? {
             if !l.visibility.is_encrypted() || !keys.contains_key(&l.name) {
@@ -574,7 +574,7 @@ pub fn cmd_remote_add(ctx: &CliCtx, args: RemoteAddArgs) -> Result<()> {
     };
     let transport = RemoteTransport::parse(&url)?;
     let final_layers = if layers.is_empty() { vec![if transport.is_git() { MAIN_LAYER } else { "*" }.into()] } else { layers };
-    let remote_cfg = RemotePolicyConfig {
+    let mut remote_cfg = RemotePolicyConfig {
         url: url.clone(),
         priority,
         layers: final_layers,
@@ -583,6 +583,10 @@ pub fn cmd_remote_add(ctx: &CliCtx, args: RemoteAddArgs) -> Result<()> {
         ..Default::default()
     };
     let (scope, project) = edit_remotes(ctx, local, |remotes| {
+        if let Some(prev) = remotes.get(&name).filter(|p| p.url == remote_cfg.url) {
+            remote_cfg.peer_id = prev.peer_id.clone();
+            remote_cfg.auth_token = prev.auth_token.clone();
+        }
         remotes.insert(name.clone(), remote_cfg);
         Ok(())
     })?;
@@ -602,29 +606,37 @@ pub fn cmd_remote_list(ctx: &CliCtx) -> Result<()> {
     {
         merged.extend(rcfg.remotes.into_iter().map(|(k, v)| (k, (v, "project"))));
     }
-    if ctx.json {
-        return ctx.emit_json(&merged.into_iter().map(|(k, (v, _))| (k, v)).collect::<BTreeMap<_, _>>());
-    }
-    if merged.is_empty() {
-        println!("(no remotes configured)");
-        return Ok(());
-    }
-    let mut items: Vec<_> = merged.iter().collect();
-    items.sort_by_key(|(_, (r, _))| r.priority);
-    for (name, (r, scope)) in items {
-        let sync = if r.sync == SyncMode::Continuous { "continuous" } else { "manual" };
-        println!(
-            "{:<16} [{:<7}] prio={:<3} sync={:<10} layers={:?} caches={:?}  {}",
-            name, scope, r.priority, sync, r.layers, r.caches, r.url
-        );
-    }
-    Ok(())
+    let json_map: BTreeMap<_, _> = merged.iter().map(|(k, (v, _))| (k, v)).collect();
+    ctx.emit_or(&json_map, || {
+        if merged.is_empty() {
+            println!("(no remotes configured)");
+            return;
+        }
+        let mut items: Vec<_> = merged.iter().collect();
+        items.sort_by_key(|(_, (r, _))| r.priority);
+        for (name, (r, scope)) in items {
+            let sync = if r.sync == SyncMode::Continuous { "continuous" } else { "manual" };
+            println!(
+                "{:<16} [{:<7}] prio={:<3} sync={:<10} layers={:?} caches={:?}  {}",
+                name, scope, r.priority, sync, r.layers, r.caches, r.url
+            );
+        }
+    })
 }
 
 pub fn cmd_remote_remove(ctx: &CliCtx, name: String, local: bool) -> Result<()> {
     let prefix = if local { "project-local " } else { "" };
     let (scope, _) = edit_remotes(ctx, local, |remotes| {
         if remotes.remove(&name).is_none() {
+            if !local
+                && ctx
+                    .open_repo()
+                    .ok()
+                    .and_then(|r| r.load_project_local_config().ok())
+                    .is_some_and(|rc| rc.remotes.contains_key(&name))
+            {
+                bail!("remote '{name}' is defined in project-local config, not global config; pass --local");
+            }
             bail!("{prefix}remote '{name}' not found");
         }
         Ok(())
@@ -1885,5 +1897,85 @@ mod tests {
         );
         server_a.shutdown();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remote_add_preserves_credentials_on_same_url_and_remove_hints_local() {
+        let home =
+            std::env::temp_dir().join(format!("layr-remote-cred-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
+        let _ = std::fs::remove_dir_all(&home);
+        let repo = Repo::init(&home, "demo").unwrap();
+        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        let ctx = CliCtx { home: home.clone(), project: Some("demo".into()), cwd: main_dir, ..Default::default() };
+
+        // Seed a global remote with peer_id & auth_token.
+        let mut gcfg = GlobalConfig::load_or_init(&home).unwrap();
+        gcfg.remotes.insert(
+            "hub".into(),
+            RemotePolicyConfig {
+                url: "http://127.0.0.1:7420".into(),
+                peer_id: Some("peer-abc".into()),
+                auth_token: Some("tok-xyz".into()),
+                ..Default::default()
+            },
+        );
+        gcfg.save(&home).unwrap();
+
+        // Updating policy on the SAME URL preserves peer_id & auth_token.
+        cmd_remote_add(
+            &ctx,
+            RemoteAddArgs {
+                name: "hub".into(),
+                url: "http://127.0.0.1:7420".into(),
+                priority: 10,
+                caches: "auto".into(),
+                layers: vec!["*".into()],
+                sync: "continuous".into(),
+                local: false,
+            },
+        )
+        .unwrap();
+        let g2 = GlobalConfig::load_or_init(&home).unwrap();
+        assert_eq!(g2.remotes["hub"].peer_id.as_deref(), Some("peer-abc"));
+        assert_eq!(g2.remotes["hub"].auth_token.as_deref(), Some("tok-xyz"));
+        assert_eq!(g2.remotes["hub"].caches, CacheSyncPolicy::Auto);
+
+        // Changing the URL clears old peer_id & auth_token (prevents credential leak to new host).
+        cmd_remote_add(
+            &ctx,
+            RemoteAddArgs {
+                name: "hub".into(),
+                url: "http://127.0.0.1:9999".into(),
+                priority: 10,
+                caches: "on-demand".into(),
+                layers: vec![],
+                sync: "manual".into(),
+                local: false,
+            },
+        )
+        .unwrap();
+        let g3 = GlobalConfig::load_or_init(&home).unwrap();
+        assert!(g3.remotes["hub"].peer_id.is_none() && g3.remotes["hub"].auth_token.is_none());
+
+        // B078: removing a project-local remote without `--local` hints `--local`, and `--local` removes it.
+        cmd_remote_add(
+            &ctx,
+            RemoteAddArgs {
+                name: "loconly".into(),
+                url: "http://127.0.0.1:8888".into(),
+                priority: 50,
+                caches: "on-demand".into(),
+                layers: vec![],
+                sync: "manual".into(),
+                local: true,
+            },
+        )
+        .unwrap();
+        let err = cmd_remote_remove(&ctx, "loconly".into(), false).unwrap_err();
+        assert!(err.to_string().contains("--local"), "must hint --local: {err:#}");
+        cmd_remote_remove(&ctx, "loconly".into(), true).unwrap();
+        assert!(!repo.load_project_local_config().unwrap().remotes.contains_key("loconly"));
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

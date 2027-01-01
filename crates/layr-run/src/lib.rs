@@ -668,17 +668,10 @@ fn run_local(
         path: run_root.to_string_lossy().to_string(),
         mount_kind: "ephemeral".to_string(),
         layer_heads: layer_heads.clone(),
-        active_epoch: 0,
-        attached_ref: None,
         change_id: new_change_id(),
         dirty_paths: work.as_ref().map_or_default(|w| w.dirty_paths.clone()),
-        unlanded_paths: vec![],
-        storage_id: None,
-        is_attached: false,
         created_at: now_unix(),
-        write_activity: Default::default(),
-        write_activity_gen: 0,
-        pending_workspace_op: false,
+        ..Default::default()
     };
     let mut effective_sandbox = spec.sandbox.clone();
     #[cfg(unix)]
@@ -905,6 +898,11 @@ fn run_local(
                     if !dir.try_exists()? {
                         return Ok(None);
                     }
+                    if layr_cache::adapter_evidence(&decl.adapter) == layr_cache::Evidence::None
+                        && dir_is_empty(&decl.adapter, &dir)
+                    {
+                        return Ok(Some((dir, None)));
+                    }
                     CacheManager::stage_cache(
                         repo,
                         commit_oid,
@@ -918,15 +916,16 @@ fn run_local(
                         run_start,
                         &mut checks,
                     )
-                    .map(|out| Some((dir, out)))
+                    .map(|out| Some((dir, Some(out))))
                 });
                 match staged {
-                    Ok(Some((dir, SaveOutcome::Published(rec)))) => {
+                    Ok(Some((_, None))) => {}
+                    Ok(Some((dir, Some(SaveOutcome::Published(rec))))) => {
                         if rec.bytes > 0 || !dir_is_empty(&decl.adapter, &dir) {
                             entries.push(rec);
                         }
                     }
-                    Ok(Some((_, SaveOutcome::Skipped(skip)))) => {
+                    Ok(Some((_, Some(SaveOutcome::Skipped(skip))))) => {
                         let detail = skip.detail.as_deref().map_or_default(|d| format!(" ({d})"));
                         cache_warning(
                             job,

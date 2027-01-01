@@ -12,6 +12,6 @@ fn contract() {
             .layr(layr_bin(), Some(&main), ["image", "compose", "--layer", layer_dir.to_str().unwrap(), "--json"])
             .measure()
             .unwrap();
-        assert_cost!(c, { ObjectsWritten >= 1, SqlWriteTxns <= 4, DbOpens <= 10 });
+        assert_cost!(c, { ObjectsWritten >= 1, SqlWriteTxns <= 1, DbOpens <= 2 });
     });
 }

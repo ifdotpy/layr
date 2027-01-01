@@ -217,13 +217,12 @@ impl Repo {
                 created_at: req_int(&row, "created_at")?,
                 active_epoch: req_int(&row, "active_epoch")?.max(0) as u64,
                 attached_ref: opt_str(&row, "attached_ref")?,
-                is_attached: false,
                 storage_id,
                 dirty_paths: dirty,
-                unlanded_paths: vec![],
                 pending_workspace_op: pending_heads.is_some(),
                 write_activity: WriteActivity::from_db(at),
                 write_activity_gen: req_int(&row, "write_activity_gen")?,
+                ..Default::default()
             };
             Ok(ArchivedLine {
                 name: name.clone(),
@@ -278,10 +277,6 @@ impl Repo {
     /// `lines/<name>` folder if a crash interrupted the move after the DB update.
     pub(crate) fn archived_workspace_candidates(&self, a: &ArchivedLine) -> Vec<PathBuf> {
         vec![a.archive_dir.clone(), self.project_dir.join("lines").join(&a.name)]
-    }
-
-    pub(crate) fn line_is_archived_tx(tx: &Connection, name: &str) -> Result<bool> {
-        Ok(tx.query_row("SELECT 1 FROM archived_lines WHERE name = ?1", params![name], |_| Ok(())).optional()?.is_some())
     }
 
     /// True when an older macOS client left an FSKit view of this line (an upper folder under

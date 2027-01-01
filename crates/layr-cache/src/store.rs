@@ -7,16 +7,19 @@ use crate::adapters::{
     node::{InstallChecks, StagedInstall, installed, installed_at, installed_at_with, legacy_lockfile_sidecar},
     raw_toolchain, registry, stamp_to_system_time,
 };
-use crate::inputs::{capture_obligations, lower_to, stamp_of};
+use crate::inputs::{InputFloor, capture_obligations, lower_to, stamp_of};
 use Admission::*;
 use History::*;
 use SkipReason::*;
 use anyhow::{Context, Result, anyhow, bail};
-use layr_core::{CacheDecl, LineRecord, Repo, RepoConfig, WORK_SLOTS_DIR, db::WarmCacheAttach, normalize_repo_path, now_unix};
+use layr_core::{
+    CacheDecl, LineRecord, Repo, RepoConfig, WORK_SLOTS_DIR, db::WarmCacheAttach, git::LocalGitSubcmd, normalize_repo_path,
+    now_unix,
+};
 use layr_objects::cost::{self, Cost};
 use layr_objects::fsutil::{self, FileStatKey};
 use layr_objects::reflink::{make_tree_removable, reflink_file_exact, reflink_workspace};
-use layr_objects::{EntryKind, GitHashAlgo, GitObjKind, GitOid, ObjectId, Tree, TreeEntry, git_hash_with, reflink_dir};
+use layr_objects::{GitHashAlgo, GitObjKind, GitOid, ObjectId, Tree, TreeEntry, git_hash_with, reflink_dir};
 use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, Result as SqlResult, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -748,14 +751,14 @@ impl CacheManager {
                 detail: Some(truncate_diagnostic(detail, 256)),
             }))
         };
-        if evidence == Evidence::None {
-            return Ok(Publish(None, BTreeMap::new()));
-        }
-        if evidence == Evidence::Install {
+        if evidence != Evidence::History {
             match graph_is_empty(dir) {
                 Ok(true) => return skip(Unverified, "cache directory is empty"),
                 Ok(false) => {}
                 Err(e) => return skip(Unknown, &format!("cannot read cache directory '{}': {e:#}", rel.display())),
+            }
+            if evidence == Evidence::None {
+                return Ok(Publish(None, BTreeMap::new()));
             }
             if let Some(o) = origin {
                 if o.check_path(rel).is_err() {
@@ -888,7 +891,14 @@ impl MaterializeReport {
 
 /// Preserve the declared basename for tools resolving paths through managed links.
 pub fn cache_native_dir(project_dir: &Path, scope: &str, cache_name: &str, decl_path: &str) -> PathBuf {
-    let safe_name = sanitize_cache_dir_name(cache_name);
+    let t = cache_name.trim_matches('/');
+    let safe_name = if t.is_empty() {
+        "cache".into()
+    } else if matches!(t, "." | "..") {
+        format!("_{t}")
+    } else {
+        t.replace(['/', '\\'], "__")
+    };
     let leaf = Path::new(decl_path).file_name().and_then(|s| s.to_str());
     let base = project_dir.join("caches").join(scope).join(&safe_name);
     match leaf {
@@ -1425,10 +1435,10 @@ impl CacheManager {
                 &decl.path,
                 &decl.adapter,
                 meta.baseline_mtime,
-                |eff, owed| batch.prepare(Layr(repo), run_root, Some(commit_oid), Some(eff), owed),
+                |eff, owed| batch.prepare(Layr(repo), run_root, Some(commit_oid), Some(eff), owed, None),
             )?;
             let newest = batch.settle_outputs(&tmp, times, run_root)?;
-            let replayed = batch.restored_graph(commit_oid, eff, newest);
+            let replayed = batch.restored_graph(eff, newest);
             remove_path_any(&backing)?;
             fs::rename(&tmp, &backing)?;
             let link = run_root.join(&decl.path);
@@ -1596,7 +1606,7 @@ impl CacheManager {
                 meta.obligations.get_or_insert_default().extend(captured);
             }
             meta.origin_root = Some(from.to_string_lossy().into_owned());
-            meta.baseline_mtime = floor.map(|f| f.min_output.0.min(clamp_baseline_mtime(0))).unwrap_or_else(now_unix);
+            meta.baseline_mtime = floor.as_ref().map(|f| f.min_output.0.min(clamp_baseline_mtime(0))).unwrap_or_else(now_unix);
             let (commit, baseline) = (meta.source_commit.clone(), meta.baseline_mtime);
             if uses_mtime {
                 verify_donor_copy_mtimes(dir, &from.join(&decl.path))?;
@@ -1607,7 +1617,7 @@ impl CacheManager {
                     return Ok((vec![], vec![]));
                 }
                 batch
-                    .prepare(Layr(repo), to, commit.as_deref(), None, owed)
+                    .prepare(Layr(repo), to, commit.as_deref(), None, owed, floor.as_ref())
                     .context("mtime_unavailable: cannot verify changed inputs. Rebuild required")
             })
             .map_err(|err| if err.is::<MtimeUnavailable>() { err.context("mtime_unavailable: rebuild required") } else { err })?;
@@ -1749,12 +1759,17 @@ impl CacheManager {
             let uses_mtime = adapter_is_mtime_based(&decl.adapter);
             if uses_mtime { batch.read_workspace(repo)?; }
             let mut blocked = false;
-            match stage_warm_entry(repo, &entry, &rep.native_dir, workspace_root, decl, direct_unpack, batch, |batch, eff, owed| {
+            match stage_warm_entry(repo, &entry, &rep.native_dir, workspace_root, decl, direct_unpack, batch, |batch, dir, eff, owed| {
                 if !uses_mtime { return Ok((vec![], vec![])); }
-                batch.prepare(Layr(repo), workspace_root, Some(&entry.commit_oid), Some(eff), owed).inspect_err(|_| blocked = true)
+                let floor = (entry.commit_oid != commit_oid)
+                    .then(|| adapter_for_name(&decl.adapter).input_floor(dir, Some(workspace_root), &decl.path).ok().flatten())
+                    .flatten();
+                batch
+                    .prepare(Layr(repo), workspace_root, Some(&entry.commit_oid), Some(eff), owed, floor.as_ref())
+                    .inspect_err(|_| blocked = true)
             }) {
                 Ok((reloc, eff_baseline, newest)) => {
-                    if uses_mtime { rep.replayed_obligations = batch.restored_graph(&entry.commit_oid, eff_baseline, newest); }
+                    if uses_mtime { rep.replayed_obligations = batch.restored_graph(eff_baseline, newest); }
                     rep.warm_hit = true;
                     rep.exact_hit = entry.commit_oid == commit_oid;
                     cost::inc(if rep.exact_hit {
@@ -2010,17 +2025,6 @@ fn resolve_cache_name(repo: &Repo, line_name: &str, cache_decl: &CacheDecl) -> R
     Ok(cache_decl.path.clone())
 }
 
-fn sanitize_cache_dir_name(name: &str) -> String {
-    let t = name.trim_matches('/');
-    if t.is_empty() {
-        "cache".into()
-    } else if matches!(t, "." | "..") {
-        format!("_{t}")
-    } else {
-        t.replace(['/', '\\'], "__")
-    }
-}
-
 fn direct_unpack_enabled() -> bool {
     env::var("LAYR_CACHE_DIRECT_UNPACK")
         .ok()
@@ -2123,15 +2127,6 @@ fn update_last_used(repo: &Repo, e: &CacheEntryRecord, now: i64, monotonic: bool
     })
 }
 
-/// Mark an entry as used when a restore starts, so eviction treats it as recent.
-fn touch_entry(repo: &Repo, entry: &CacheEntryRecord) -> Result<()> {
-    let now = now_unix();
-    if entry.last_used_at < now {
-        update_last_used(repo, entry, now, true)?;
-    }
-    Ok(())
-}
-
 /// Unpack and relocate `entry` in a staging sibling of `native_dir`, then swap it in.
 /// On any error the staging copy is removed and `native_dir` is left as it was.
 #[allow(clippy::too_many_arguments)]
@@ -2143,9 +2138,12 @@ fn stage_warm_entry(
     decl: &CacheDecl,
     direct_unpack: bool,
     batch: &mut RestoreBatch,
-    check_sources: impl FnOnce(&mut RestoreBatch, i64, Option<&BTreeMap<String, Stamp>>) -> Result<(Vec<String>, Vec<String>)>,
+    check_sources: impl FnOnce(&mut RestoreBatch, &Path, i64, Option<&BTreeMap<String, Stamp>>) -> Result<(Vec<String>, Vec<String>)>,
 ) -> Result<(RelocateReport, i64, Option<i64>)> {
-    touch_entry(repo, entry)?;
+    let now = now_unix();
+    if entry.last_used_at < now {
+        update_last_used(repo, entry, now, true)?;
+    }
     // Hold the tree for the whole copy so an eviction cannot remove it under us.
     let _lease = lock_unpacked_shared(repo, &entry.tree_id.to_hex())?;
     let staging = tmp_sibling(native_dir, "restore")?;
@@ -2181,7 +2179,7 @@ fn stage_warm_entry(
                 &decl.path,
                 &decl.adapter,
                 entry.baseline_mtime,
-                |eff, owed| check_sources(batch, eff, owed),
+                |eff, owed| check_sources(batch, dir, eff, owed),
             )?;
             let newest = if mtime { batch.settle_outputs(dir, times, workspace_root)? } else { None };
             Ok((rep, eff, newest))
@@ -2400,11 +2398,6 @@ pub fn lock_unpacked_shared(repo: &Repo, tree_hex: &str) -> Result<UnpackedLock>
     lock_unpacked(repo, tree_hex, false).map(|l| l.expect("a shared lock waits"))
 }
 
-/// Take the exclusive lock for an eviction without waiting. `None` means a restore uses the tree.
-pub(crate) fn try_lock_unpacked_exclusive(repo: &Repo, tree_hex: &str) -> Result<Option<UnpackedLock>> {
-    lock_unpacked(repo, tree_hex, true)
-}
-
 /// Non-creating probe of an existing `_unpacked/<tree>.lock` file. Never creates directories or
 /// lock files. With `shared_only = true` (`--dry-run`), takes only a non-blocking shared lock so
 /// concurrent builds/saves are never disrupted; with `shared_only = false`, tests exclusive lock
@@ -2509,7 +2502,7 @@ pub(crate) fn remove_unpacked_if_unused(repo: &Repo, tree_hex: &str) -> Result<b
     if !is_real_dir(&dir) {
         return Ok(true);
     }
-    let Some(lock) = try_lock_unpacked_exclusive(repo, tree_hex)? else { return Ok(false) };
+    let Some(lock) = lock_unpacked(repo, tree_hex, true)? else { return Ok(false) };
     let aside = tmp_sibling(&dir, "evict")?;
     let moved = repo.db.write(|tx| {
         let used = tree_has_row(tx, tree_hex)?;
@@ -2699,15 +2692,11 @@ fn attach_origin_meta_to_tree(repo: &Repo, raw_tree_id: &ObjectId, meta: &CacheO
         CACHE_META_FILE.to_string(),
         TreeEntry {
             name: CACHE_META_FILE.to_string(),
-            kind: EntryKind::File,
             mode: 0o644,
             size: meta_bytes.len() as u64,
             mtime: meta.baseline_mtime,
-            mtime_nsec: 0,
-            epoch_mtime: false,
-            git_oid: None,
             object_id: Some(meta_oid),
-            symlink_target: None,
+            ..Default::default()
         },
     );
     let encoded = tree.encode()?;
@@ -2879,7 +2868,7 @@ pub(crate) fn verify_donor_copy_mtimes(copy_dir: &Path, donor_dir: &Path) -> Res
     Ok(())
 }
 
-fn git_stdout(root: &Path, sub: layr_core::git::LocalGitSubcmd, args: &[&str]) -> Option<String> {
+fn git_stdout(root: &Path, sub: LocalGitSubcmd, args: &[&str]) -> Option<String> {
     let out = layr_core::git::local_git_cmd(Some(root), sub).args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8(out.stdout).ok()).flatten()
 }
@@ -2893,7 +2882,7 @@ fn git_tree(root: &Path, rev: &str) -> Option<Listing> {
     if !safe_git_rev(rev) {
         return None;
     }
-    let tree = git_stdout(root, layr_core::git::LocalGitSubcmd::LsTree, &["-r", "-z", "--end-of-options", rev])?;
+    let tree = git_stdout(root, LocalGitSubcmd::LsTree, &["-r", "-z", "--end-of-options", rev])?;
     tree.split_terminator('\0')
         .filter_map(|row| {
             let (header, path) = row.split_once('\t')?;
@@ -3003,7 +2992,7 @@ impl History<'_> {
                 } else {
                     git_stdout(
                         root,
-                        layr_core::git::LocalGitSubcmd::Diff,
+                        LocalGitSubcmd::Diff,
                         &["--name-only", "--no-renames", "-z", "--end-of-options", from, to, "--"],
                     )
                     .map(|d| d.split_terminator('\0').map(str::to_owned).collect())
@@ -3065,12 +3054,10 @@ pub struct RestoreBatch {
     replay: BTreeMap<String, SystemTime>,
     /// Latest replayed obligation timestamp propagated to each ancestor directory.
     dir_replay: BTreeMap<String, SystemTime>,
-    /// Directories whose membership changed between each restored graph's commit and HEAD.
-    membership_changed: BTreeMap<String, BTreeSet<String>>,
-    /// `(commit, baseline, newest output second, owed paths)` of each restored graph. `None`: no outputs.
-    restored: Vec<(String, i64, Option<i64>, HashSet<String>)>,
-    /// Obligation paths of the graph most recently prepared, attached in `restored_graph`.
-    last_owed: HashSet<String>,
+    /// `(baseline, newest output second, owed, diff, mem_dirs)` of each restored graph.
+    restored: Vec<(i64, Option<i64>, HashSet<String>, Option<HashSet<String>>, BTreeSet<String>)>,
+    /// `(owed, diff, mem_dirs)` of the graph most recently prepared.
+    last_graph: Option<(HashSet<String>, HashSet<String>, BTreeSet<String>)>,
     unbumpable: HashSet<String>,
     /// Changed links whose in-workspace target got the fresh time (Cargo still checks dep-info).
     bumped_links: HashSet<String>,
@@ -3123,20 +3110,31 @@ impl RestoreBatch {
         warm: Option<&str>,
         eff: Option<i64>,
         owed: Option<&BTreeMap<String, Stamp>>,
+        floor: Option<&InputFloor>,
     ) -> Result<(Vec<String>, Vec<String>)> {
         let fresh = self.fresh();
         let head = self.head.clone();
         let (warm, head) = (warm.or(head.as_deref()), head.as_deref());
-        let diff = match (warm, head) {
+        let raw_diff = match (warm, head) {
             (Some(w), _) if self.diffs.contains_key(w) => self.diffs[w].clone(),
             (Some(w), Some(h)) => history.diff(w, h)?,
             _ => HashSet::new(),
         };
         if let Some(w) = warm {
-            self.diffs.insert(w.to_owned(), diff.clone());
+            self.diffs.insert(w.to_owned(), raw_diff.clone());
         }
-        self.last_owed = owed.into_iter().flatten().map(|(p, _)| p.clone()).collect();
-        let mut uncertain: HashSet<String> = self.dirty.iter().cloned().collect();
+        let diff: HashSet<String> = match floor.filter(|f| f.global.is_none()) {
+            Some(f) => raw_diff.iter().filter(|p| f.for_file(p).is_some()).cloned().collect(),
+            None => raw_diff,
+        };
+        let owed_paths: HashSet<String> = owed.into_iter().flatten().map(|(p, _)| p.clone()).collect();
+        // A live fork (`eff == None`) with `floor` already verified donor dirty files via
+        // `capture_obligations`: keep them fixed without bumping clean already-built edits to `fresh`.
+        let live_verified = eff.is_none() && floor.is_some();
+        let mut uncertain: HashSet<String> = if live_verified { HashSet::new() } else { self.dirty.iter().cloned().collect() };
+        if live_verified {
+            self.fixed.extend(self.dirty.iter().cloned());
+        }
         let mut owed_times = vec![];
         for (p, &stamp) in owed.into_iter().flatten() {
             if stamp == (0, 0) {
@@ -3203,9 +3201,7 @@ impl RestoreBatch {
         }
         let (old, new) = (warm.map(|w| &self.listings[w]), head.map(|h| &self.listings[h]));
         let mem_dirs = old.zip(new).map(|(old, new)| membership_dirs(old, new, &diff)).unwrap_or_default();
-        if let Some(w) = warm {
-            self.membership_changed.insert(w.to_owned(), mem_dirs.clone());
-        }
+        self.last_graph = Some((owed_paths, diff, mem_dirs.clone()));
         let is_source = |rel: &str| new.and_then(|l| l.get(rel)).is_some_and(|e| !e.1);
         // An uncertain path may be a directory whose entries changed: it and every directory above it.
         let fixed_d: BTreeSet<String> = uncertain
@@ -3239,12 +3235,13 @@ impl RestoreBatch {
         Ok((unbump, links))
     }
 
-    /// A restored mtime graph: its commit, baseline and newest output second (`None`: no outputs).
+    /// A restored mtime graph: its baseline and newest output second (`None`: no outputs).
     /// Returns how many pending inputs it carries, all replayed.
-    pub(crate) fn restored_graph(&mut self, from: &str, baseline: i64, newest: Option<i64>) -> usize {
-        let owed = mem::take(&mut self.last_owed);
+    pub(crate) fn restored_graph(&mut self, baseline: i64, newest: Option<i64>) -> usize {
+        let (owed, diff, mem_dirs) =
+            self.last_graph.take().map_or_else(|| (HashSet::new(), None, BTreeSet::new()), |(o, d, m)| (o, Some(d), m));
         let replayed = owed.len();
-        self.restored.push((from.to_owned(), baseline, newest, owed));
+        self.restored.push((baseline, newest, owed, diff, mem_dirs));
         replayed
     }
 
@@ -3391,10 +3388,15 @@ impl RestoreBatch {
         Ok(())
     }
 
-    fn lower_target(&self, path: &str, p_time: Option<SystemTime>, changed_in: impl Fn(&str) -> bool) -> Option<SystemTime> {
+    fn lower_target(
+        &self,
+        path: &str,
+        p_time: Option<SystemTime>,
+        changed_in: impl Fn(&Option<HashSet<String>>, &BTreeSet<String>) -> bool,
+    ) -> Option<SystemTime> {
         let (mut floor, mut upper) = (None::<i64>, self.live_floor);
-        for (commit, baseline, newest, owed) in &self.restored {
-            if changed_in(commit) {
+        for (baseline, newest, owed, diff, mem_dirs) in &self.restored {
+            if changed_in(diff, mem_dirs) {
                 let Some(newest) = newest else { continue };
                 floor = floor.max(Some((*newest).max(*baseline)));
             } else if !owed.contains(path) {
@@ -3444,7 +3446,7 @@ impl RestoreBatch {
         candidates.par_iter().filter(|(rel, _, _)| !self.fixed.contains(rel)).try_for_each(
             |(rel, orig_time, pin)| -> Result<()> {
                 let p_time = self.replay.get(rel).copied();
-                let Some(target) = self.lower_target(rel, p_time, |c| self.diffs.get(c).is_none_or(|d| d.contains(rel))) else {
+                let Some(target) = self.lower_target(rel, p_time, |diff, _| diff.as_ref().is_none_or(|d| d.contains(rel))) else {
                     return Ok(());
                 };
                 let expected =
@@ -3475,9 +3477,7 @@ impl RestoreBatch {
                     continue;
                 }
                 let p_time = self.dir_replay.get(dir).copied();
-                let Some(target) =
-                    self.lower_target(dir, p_time, |c| self.membership_changed.get(c).is_some_and(|m| m.contains(dir)))
-                else {
+                let Some(target) = self.lower_target(dir, p_time, |_, mem| mem.contains(dir)) else {
                     continue;
                 };
                 let expected = self.bumped_dirs.get(dir).copied().or(p_time).map_or(*orig_time, |t| (*orig_time).max(t));
@@ -3493,7 +3493,7 @@ impl RestoreBatch {
 }
 
 fn lock_git_cache(root: &Path) -> Result<fs::File> {
-    let git_path = git_stdout(root, layr_core::git::LocalGitSubcmd::RevParse, &["--git-path", "layr-git-caches.lock"])
+    let git_path = git_stdout(root, LocalGitSubcmd::RevParse, &["--git-path", "layr-git-caches.lock"])
         .ok_or_else(|| anyhow!(no_history()))?;
     let lock_path = root.join(git_path.trim());
     let lock = open_lock_rw(&lock_path)?;
@@ -3580,7 +3580,7 @@ fn discover_git_siblings(
     }
     let displaced = displaced.map(|d| d.trim_end_matches('/'));
     let mut unreadable = false;
-    match git_stdout(root, layr_core::git::LocalGitSubcmd::LsFiles, &["--others", "--directory", "-z"]) {
+    match git_stdout(root, LocalGitSubcmd::LsFiles, &["--others", "--directory", "-z"]) {
         None => unreadable = true,
         Some(text) => {
             let sidecar_suffix = format!("/{CACHE_META_FILE}");
@@ -3633,7 +3633,7 @@ fn plan_git_workspace_mtimes(
     let git = |sub, args: &[&str]| git_stdout(root, sub, args).ok_or_else(|| anyhow!(no_history()));
     let cache_norm = normalize_repo_path(cache.trim_end_matches('/'))?;
     let (siblings, unreadable) = discover_git_siblings(root, &cache_norm, displaced)?;
-    let status = git(layr_core::git::LocalGitSubcmd::Status, &["--porcelain", "--no-renames", "--untracked-files=no", "-z"])?;
+    let status = git(LocalGitSubcmd::Status, &["--porcelain", "--no-renames", "--untracked-files=no", "-z"])?;
     let dirty = status
         .split_terminator('\0')
         .map(|e| e.get(3..).map(str::to_owned))
@@ -3647,7 +3647,7 @@ fn plan_git_workspace_mtimes(
         .collect();
     let args: Vec<&str> =
         ["--others", "--exclude-standard", "-z", "--"].into_iter().chain(excludes.iter().map(String::as_str)).collect();
-    let untracked = git(layr_core::git::LocalGitSubcmd::LsFiles, &args)?.split_terminator('\0').map(str::to_owned).collect();
+    let untracked = git(LocalGitSubcmd::LsFiles, &args)?.split_terminator('\0').map(str::to_owned).collect();
     let mut batch = RestoreBatch { head: Some(head.to_owned()), dirty, untracked, ..Default::default() };
     if unreadable {
         batch.live_floor = Some(0);
@@ -3660,13 +3660,15 @@ fn plan_git_workspace_mtimes(
             batch.preserve(cfg_adapter.as_deref(), &sib_path, None);
         }
     }
-    let (unbumpable, links) = batch.prepare(Git(root), root, Some(warm), Some(baseline), owed)?;
+    let (unbumpable, links) = batch.prepare(Git(root), root, Some(warm), Some(baseline), owed, None)?;
     if !unbumpable.is_empty() || !links.is_empty() {
         verify(&unbumpable, &links)?;
     }
-    batch.fixed.extend(batch.diffs.get(warm).into_iter().flatten().cloned());
-    batch.fixed_dirs.extend(batch.membership_changed.get(warm).into_iter().flatten().cloned());
-    batch.restored_graph(warm, baseline, None);
+    if let Some((_, d, m)) = &batch.last_graph {
+        batch.fixed.extend(d.iter().cloned());
+        batch.fixed_dirs.extend(m.iter().cloned());
+    }
+    batch.restored_graph(baseline, None);
     Ok(batch)
 }
 
@@ -3954,14 +3956,17 @@ enum OpenRegular {
 /// Pinned workspace root descriptor (`O_NOFOLLOW`) reused across all files in a batch so replacing
 /// the workspace root cannot redirect timestamp updates outside the workspace.
 #[cfg(unix)]
-struct RootDir(std::os::fd::OwnedFd);
+use std::ffi::CString;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(unix)]
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+#[cfg(unix)]
+struct RootDir(OwnedFd);
 
 #[cfg(unix)]
 impl RootDir {
     fn open(root: &Path) -> io::Result<Self> {
-        use std::ffi::CString;
-        use std::os::fd::FromRawFd;
-        use std::os::unix::ffi::OsStrExt;
         let root_c =
             CString::new(root.as_os_str().as_bytes()).map_err(|_| io::Error::new(InvalidInput, "root path contains NUL byte"))?;
         // SAFETY: `root_c` is NUL-terminated; returned descriptor is immediately wrapped in `OwnedFd`.
@@ -3969,26 +3974,21 @@ impl RootDir {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }))
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
     fn file(&self) -> io::Result<fs::File> {
         Ok(self.0.try_clone()?.into())
     }
 
-    fn dir_fd(&self, sub: Option<&std::os::fd::OwnedFd>) -> std::os::fd::RawFd {
-        use std::os::fd::AsRawFd;
+    fn dir_fd(&self, sub: Option<&OwnedFd>) -> RawFd {
         sub.map_or(self.0.as_raw_fd(), AsRawFd::as_raw_fd)
     }
 }
 
 /// Walk all parent directories of `rel` under `root` via `openat(..., O_DIRECTORY | O_NOFOLLOW)`,
 /// returning `(parent_dir_fd_or_none_for_root, leaf_component)` or `None` if an ancestor is missing.
-fn open_parent_dir(root: &RootDir, rel: &Path) -> io::Result<Option<(Option<std::os::fd::OwnedFd>, std::ffi::CString)>> {
-    use std::ffi::CString;
-    use std::os::fd::{FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
-
+fn open_parent_dir(root: &RootDir, rel: &Path) -> io::Result<Option<(Option<OwnedFd>, CString)>> {
     let inv = |msg: &str| io::Error::new(InvalidInput, msg);
     let mut parts = vec![];
     for c in rel.components() {
@@ -4030,7 +4030,6 @@ fn open_parent_dir(root: &RootDir, rel: &Path) -> io::Result<Option<(Option<std:
 }
 
 fn read_link_nofollow(root: &RootDir, rel: &Path) -> io::Result<PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
     let Some((owned_dir, leaf)) = open_parent_dir(root, rel)? else { return Err(NotFound.into()) };
     let dir_fd = root.dir_fd(owned_dir.as_ref());
     let mut buf = vec![0u8; 4096];
@@ -4052,7 +4051,6 @@ fn read_link_nofollow(root: &RootDir, rel: &Path) -> io::Result<PathBuf> {
 /// Pin `rel` under `root` via step-by-step `openat(..., O_NOFOLLOW)` so swapping an ancestor or
 /// leaf component cannot escape the workspace or race with the expected-mtime check.
 fn open_regular_nofollow(root: &RootDir, rel: &Path) -> io::Result<OpenRegular> {
-    use std::os::fd::FromRawFd;
     let Some((owned_dir, leaf)) = open_parent_dir(root, rel)? else { return Ok(OpenRegular::Skipped) };
     let dir_fd = root.dir_fd(owned_dir.as_ref());
     // `O_NONBLOCK` prevents blocking if a FIFO sits at the leaf before `fstat` rejects it.

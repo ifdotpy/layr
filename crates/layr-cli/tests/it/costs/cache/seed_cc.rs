@@ -24,14 +24,14 @@ fn contract() {
                 .layr(layr_bin(), Some(&main), ["cache", "seed-cc", "--compdb", "build/compile_commands.json", "-j", "1"])
                 .measure()
                 .unwrap();
-            assert_cost!(c, { ObjectsWritten >= 1, DbOpens <= 10, SqlWriteTxns <= 4 });
+            assert_cost!(c, { ObjectsWritten >= 1, DbOpens <= 3, SqlWriteTxns <= 3 });
         } else {
             std::fs::write(out_dir.join("compile_commands.json"), "[]").unwrap();
             let (_, c) = sb
                 .layr(layr_bin(), Some(&main), ["cache", "seed-cc", "--compdb", "build/compile_commands.json"])
                 .measure()
                 .unwrap();
-            assert_cost!(c, { ObjectsWritten == 0, DbOpens <= 8, SqlWriteTxns == 0 });
+            assert_cost!(c, { ObjectsWritten == 0, DbOpens <= 3, SqlWriteTxns == 0 });
         }
     });
 }

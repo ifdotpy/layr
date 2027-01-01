@@ -1081,8 +1081,10 @@ impl Repo {
             }
             return Ok(out);
         }
-        if !edits.is_empty() {
-            git::update_mirrors(dg, edits.into_iter());
+        if !edits.is_empty()
+            && let Err(e) = git::update_refs_inner(dg, edits.into_iter(), false, None)
+        {
+            eprintln!("warning: cannot update refs in {}: {e:#}", dg.display());
         }
         Ok(out)
     }

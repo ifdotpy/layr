@@ -1384,7 +1384,7 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
         }
         let ts = base_ts(path);
         let val = fs::read_to_string(path).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
-        let Some(local) = val.as_ref().and_then(|v| v.get("local")?.as_array()) else {
+        let Some(local) = val.as_ref().and_then(|v| v.get("local")?.as_array()).filter(|a| !a.is_empty()) else {
             rec.floor.min_global(ts);
             continue;
         };

@@ -1224,9 +1224,10 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
     let home_unset = cli.home.is_none();
     let mut ctx = CliCtx::explicit(cli.home, cli.project, cli.line, cli.json, cwd)?;
     let discover_mode = match &cli.cmd {
-        Daemon { sub: DaemonCmd::Status { .. } } | Sys { sub: SysCmd::Doctor | SysCmd::Version } | New { .. } | Clone { .. } => {
-            None
-        }
+        Daemon { sub: DaemonCmd::Status { .. } }
+        | Sys { sub: SysCmd::Doctor | SysCmd::Version | SysCmd::Gc { stats: false, .. } }
+        | New { .. }
+        | Clone { .. } => None,
         Daemon { .. } | Peer { .. } | Sys { sub: SysCmd::Update(_) | SysCmd::Gc { .. } } => Some((false, true)),
         Trust { sub }
             if !matches!(

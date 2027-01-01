@@ -7136,4 +7136,102 @@ mod tests {
         assert_eq!(meta.refs.iter().find(|r| r.name == "refs/heads/feat").unwrap().target_oid, c2);
         let _ = (fs::remove_dir_all(&a), fs::remove_dir_all(&s3_dir));
     }
+
+    #[test]
+    fn repeat_peer_push_skips_remote_attachments_and_reuses_peers_db() {
+        let (hub_h, peer_h) = (init_named_home("b077-hub", "hub"), init_named_home("b077-peer", "peer"));
+        let hub = Repo::init(&hub_h, "demo").unwrap();
+        let _ = Repo::init(&peer_h, "demo").unwrap();
+        let peer_cfg = GlobalConfig::load_or_init(&peer_h).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let srv = rt.block_on(PeerServer::bind(&hub_h, "127.0.0.1:0", None, None)).unwrap();
+        let url = format!("http://{}", srv.local_addr());
+        let hub_peers = open_home_peers_db(&hub_h).unwrap();
+        register_peer(
+            &hub_peers,
+            &PeerRecord {
+                peer_id: peer_cfg.peer.id.clone(),
+                name: peer_cfg.peer.name.clone(),
+                pub_sign: peer_cfg.peer.sign_public_b64.clone(),
+                pub_box: peer_cfg.peer.box_public_b64.clone(),
+                caps: vec!["read".into(), "write".into(), "layer:*".into()],
+                added_at: 1,
+            },
+        )
+        .unwrap();
+        let mut pcfg = peer_cfg.clone();
+        pcfg.remotes
+            .insert("hub".into(), RemotePolicyConfig { url: url.clone(), caches: CacheSyncPolicy::Never, ..Default::default() });
+        pcfg.save(&peer_h).unwrap();
+        let peer = Repo::open(&peer_h, "demo").unwrap();
+
+        let m = review_line(&peer);
+        fs::write(m.join("f.txt"), "hello\n").unwrap();
+        let c0 = commit_layer(&peer, "main", "init", None)[0].oid.clone();
+        let blob_id = peer.pool.put_blob(b"attachment-blob-payload-b077").unwrap();
+        let att = AttachmentRecord {
+            id: "att-b077".into(),
+            target_kind: "commit".into(),
+            target_id: c0,
+            kind: "check".into(),
+            author_peer: peer_cfg.peer.id.clone(),
+            signature: "sig".into(),
+            payload_json: serde_json::json!({ "check": "fast", "exit_code": 0 }).to_string(),
+            blobs: vec![blob_id.to_hex()],
+            created_at: 1,
+        };
+        peer.db.write(|tx| att.insert_ignore_tx(tx)).unwrap();
+
+        let rep1 = sync_push(&peer, "hub", Some(false)).unwrap();
+        assert!(rep1.transferred_blobs >= 1, "initial push must upload attachment blob: {rep1:?}");
+        assert!(hub.pool.has_blob(&blob_id));
+
+        // B077: repeat identical push must transfer 0 blobs and 0 git objects (skips already-remote attachment).
+        let rep2 = sync_push(&peer, "hub", Some(false)).unwrap();
+        assert_eq!(rep2.transferred_blobs, 0, "repeat push must skip remote attachment blobs: {rep2:?}");
+        assert_eq!(rep2.transferred_git, 0, "repeat push must skip remote git objects: {rep2:?}");
+
+        // Cached ServerState.peers_db must immediately observe peer revocation!
+        revoke_peer(&hub_peers, &peer_cfg.peer.id).unwrap();
+        let err = sync_push(&peer, "hub", Some(false)).unwrap_err();
+        assert!(err.to_string().contains("401") || err.to_string().contains("unknown peer"), "revoked peer must fail: {err:#}");
+
+        srv.shutdown();
+        let _ = (fs::remove_dir_all(&hub_h), fs::remove_dir_all(&peer_h));
+    }
+
+    #[test]
+    fn s3_push_reuses_preflight_meta_and_retries_on_concurrent_update() {
+        let (a, b, s3_dir) = (init_named_home("s3cas-a", "a"), init_named_home("s3cas-b", "b"), tmp_dir("s3cas-bucket"));
+        let url = format!("s3+file://{}", s3_dir.display());
+        for h in [&a, &b] {
+            let _ = Repo::init(h, "demo").unwrap();
+            let mut cfg = GlobalConfig::load_or_init(h).unwrap();
+            cfg.remotes.insert("s3".into(), RemotePolicyConfig { url: url.clone(), ..Default::default() });
+            cfg.save(h).unwrap();
+        }
+        let ra = Repo::open(&a, "demo").unwrap();
+        let rb = Repo::open(&b, "demo").unwrap();
+        fs::write(review_line(&ra).join("a.txt"), "a1\n").unwrap();
+        let ca = commit_layer(&ra, "main", "a1", None)[0].oid.clone();
+        sync_push(&ra, "s3", Some(false)).unwrap();
+        sync_pull(&rb, "s3", Some(false)).unwrap();
+
+        // Advance peer B on an independent branch, push to S3, then push A (still converges cleanly).
+        let lb = rb.line_new("b-feat", Some(&ca), None).unwrap();
+        fs::write(Path::new(&lb.path).join("b.txt"), "b1\n").unwrap();
+        let cb = commit_layer(&rb, "b-feat", "b1", None)[0].oid.clone();
+        sync_push(&rb, "s3", Some(false)).unwrap();
+
+        let la = ra.line_new("a-feat", Some(&ca), None).unwrap();
+        fs::write(Path::new(&la.path).join("a2.txt"), "a2\n").unwrap();
+        let ca2 = commit_layer(&ra, "a-feat", "a2", None)[0].oid.clone();
+        sync_push(&ra, "s3", Some(false)).unwrap();
+
+        let s3 = S3Store::from_transport(&RemoteTransport::parse(&url).unwrap(), None).unwrap();
+        let meta = s3.get_project_meta("demo").unwrap().unwrap();
+        assert_eq!(meta.refs.iter().find(|r| r.name == "refs/heads/a-feat").unwrap().target_oid, ca2);
+        assert_eq!(meta.refs.iter().find(|r| r.name == "refs/heads/b-feat").unwrap().target_oid, cb);
+        let _ = (fs::remove_dir_all(&a), fs::remove_dir_all(&b), fs::remove_dir_all(&s3_dir));
+    }
 }

@@ -751,7 +751,7 @@ impl Repo {
             conflict_hunks,
             auto_resolved_paths,
             union_merged,
-            dropped_commits: vec![],
+            ..Default::default()
         })
     }
 
@@ -814,7 +814,7 @@ impl Repo {
         })
     }
 
-    fn diff_and_check_main_transition(
+    pub(crate) fn diff_and_check_main_transition(
         &self,
         line: &LineRecord,
         old_oid: Option<&str>,
@@ -831,7 +831,7 @@ impl Repo {
         let root = Path::new(&line.path);
         if old_oid != new_oid {
             let pending = self.read_pending_workspace_json(&line.name)?.and(new_oid);
-            self.check_no_staged_git_index_edits(line, old_oid, true, pending)?;
+            self.check_no_staged_git_index_edits(line, old_oid, true, pending, None)?;
         }
         let mut diff = vec![];
         let mut idx_diff = BTreeMap::new();
@@ -912,27 +912,12 @@ impl Repo {
         Ok(diff)
     }
 
-    pub(crate) fn check_main_entries_transition_safe(
-        &self,
-        line: &LineRecord,
-        old_oid: Option<&str>,
-        new_oid: Option<&str>,
-    ) -> Result<()> {
-        self.diff_and_check_main_transition(line, old_oid, new_oid, None).map(|_| ())
-    }
-
-    pub(crate) fn check_main_entries_transition_safe_with_router(
-        &self,
-        line: &LineRecord,
-        old_oid: Option<&str>,
-        new_oid: Option<&str>,
-        router: Option<&LayerRouter>,
-    ) -> Result<()> {
-        self.diff_and_check_main_transition(line, old_oid, new_oid, router).map(|_| ())
-    }
-
     /// Apply a pre-validated list of `(rel, old, new)` Git leaf transitions: deletions first, then writes.
-    fn apply_git_diff(&self, line: &LineRecord, diff: &[(&str, Option<&GitTreeLeaf>, Option<&GitTreeLeaf>)]) -> Result<()> {
+    pub(crate) fn apply_git_diff(
+        &self,
+        line: &LineRecord,
+        diff: &[(&str, Option<&GitTreeLeaf>, Option<&GitTreeLeaf>)],
+    ) -> Result<()> {
         let root = Path::new(&line.path);
         for &(rel, ol, nl) in diff {
             let Some(of) = ol else {
@@ -966,13 +951,6 @@ impl Repo {
             self.write_flat_file(line, rel, &self.leaf_to_flat_file(nf)?)?;
         }
         Ok(())
-    }
-
-    pub(crate) fn sync_main_entries_fast(&self, line: &LineRecord, old_oid: Option<&str>, new_oid: Option<&str>) -> Result<()> {
-        fs::create_dir_all(&line.path)?;
-        let owned = self.diff_and_check_main_transition(line, old_oid, new_oid, None)?;
-        let refs: Vec<_> = owned.iter().map(|(r, o, n)| (r.as_str(), o.as_ref(), n.as_ref())).collect();
-        self.apply_git_diff(line, &refs)
     }
 
     pub(crate) fn apply_git_entries(
@@ -1118,13 +1096,6 @@ impl Repo {
         Ok((links, only.is_some()))
     }
 
-    /// Fast `status` for native lines using racy-safe SQLite `stat_cache` + Git tree OIDs.
-    pub(crate) fn status_fast_native(&self, line: &LineRecord) -> Result<(BTreeMap<String, Vec<FileStatus>>, Vec<String>)> {
-        let layers = self.effective_layers_for_line(Path::new(&line.path))?;
-        let scan = self.scan_layers(line, &layers)?;
-        Ok((scan.changes, scan.dirty))
-    }
-
     /// Compare all visible files, including private edits, without storing private data in Git.
     pub(crate) fn fork_files(&self, line: &LineRecord, isolated: &[String]) -> Result<BTreeMap<String, (u32, GitOid)>> {
         Ok(self.fork_files_with_seeds(line, isolated, false)?.0)
@@ -1175,17 +1146,6 @@ impl Repo {
 
     pub(crate) fn scan_layers(&self, line: &LineRecord, layers: &[LayerRecord]) -> Result<WorkspaceScan> {
         self.scan_workspace(line, layers, None, None, true, false)
-    }
-
-    /// `live_dirty`: every path a live LayrFS host has written. A file not on or below one is its head entry, unread.
-    pub(crate) fn scan_layers_against(
-        &self,
-        line: &LineRecord,
-        layers: &[LayerRecord],
-        base: Option<&CommitRecord>,
-        live_dirty: Option<&HashSet<String>>,
-    ) -> Result<WorkspaceScan> {
-        self.scan_workspace(line, layers, base, live_dirty, true, false)
     }
 
     pub(crate) fn scan_workspace(

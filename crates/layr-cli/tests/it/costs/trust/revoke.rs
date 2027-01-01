@@ -16,6 +16,6 @@ fn contract() {
                 .unwrap();
             assert_eq!(count, 0, "revoked peer row must be deleted from {}", db_path.display());
         }
-        assert_cost!(c, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns >= 1, SqlWriteTxns <= 6, DbOpens <= 14 });
+        assert_cost!(c, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns >= 1, SqlWriteTxns <= 3, DbOpens <= 8 });
     });
 }

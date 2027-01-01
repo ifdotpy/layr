@@ -9,7 +9,7 @@ pub use crate::negotiate::meta_etag;
 use crate::negotiate::{self, csv_param, if_none_match};
 use crate::pairing::{PairRequest, PeerPairState, handle_pair_request};
 use crate::peer::{
-    HEADER_PEER, HEADER_SIG, HEADER_TS, find_peer_in_home, has_cap, has_layer_cap_for_project, register_peer, sign_request,
+    HEADER_PEER, HEADER_SIG, HEADER_TS, find_peer_cached, has_cap, has_layer_cap_for_project, register_peer, sign_request,
     verify_request_sig,
 };
 use crate::policy::StorePolicyState;
@@ -39,7 +39,7 @@ use layr_core::git::validate_git_ref_name;
 use layr_core::{
     GlobalConfig, LayerRecord, LayerVisibility,
     LayerVisibility::*,
-    LocalPeerConfig, MAIN_LAYER, MirrorReconcile, PeerRecord, RefRecord, Repo,
+    LocalPeerConfig, MAIN_LAYER, MirrorReconcile, PeerRecord, ProjectDb, RefRecord, Repo,
     SyncRefOutcome::*,
     db::{ATTACHMENT_SELECT_COLS, insert_attachment_ignore_tx},
     layer::{strictly_widens_paths, validate_non_main_layer_name},
@@ -1422,6 +1422,7 @@ struct ServerState {
     policy: Arc<StorePolicyState>,
     pair_state: Option<Arc<PeerPairState>>,
     remote_run_handler: Option<RemoteRunHandler>,
+    peers_db: Mutex<Option<ProjectDb>>,
     metrics: ServerMetrics,
 }
 
@@ -1467,6 +1468,7 @@ impl PeerServer {
             policy: policy.clone(),
             pair_state,
             remote_run_handler,
+            peers_db: Mutex::new(None),
             metrics: ServerMetrics::default(),
         });
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -1566,8 +1568,7 @@ async fn handle_http_request(state: Arc<ServerState>, req: Request<Incoming>) ->
 }
 
 fn authenticate_request(
-    home: &Path,
-    project_opt: Option<&str>,
+    peer: Option<&PeerRecord>,
     method: &Method,
     path_and_query: &str,
     headers: &http::HeaderMap,
@@ -1577,15 +1578,12 @@ fn authenticate_request(
     let header_str = |name: &'static str| -> HttpResult<&str> {
         headers.get(name).and_then(|v| v.to_str().ok()).ok_or_else(|| unauthorized(format!("missing {name} header")))
     };
-    let (peer_id, ts, sig) = (header_str(HEADER_PEER)?, header_str(HEADER_TS)?, header_str(HEADER_SIG)?);
-    let peer = find_peer_in_home(home, project_opt, peer_id)
-        .map_err(internal_err)?
-        .ok_or_else(|| unauthorized(format!("unknown peer '{peer_id}'")))?;
-    verify_request_sig(&peer, method.as_str(), path_and_query, ts, body, sig).map_err(|e| unauthorized(e.to_string()))?;
-    if !has_cap(&peer, required_cap) {
+    let (peer, ts, sig) = (peer.ok_or_else(|| unauthorized("unknown peer"))?, header_str(HEADER_TS)?, header_str(HEADER_SIG)?);
+    verify_request_sig(peer, method.as_str(), path_and_query, ts, body, sig).map_err(|e| unauthorized(e.to_string()))?;
+    if !has_cap(peer, required_cap) {
         return Err(forbidden(format!("peer '{}' lacks required capability '{required_cap}'", peer.peer_id)));
     }
-    Ok(peer)
+    Ok(peer.clone())
 }
 
 fn parse_body_json<T: for<'de> Deserialize<'de>>(body: &[u8], label: &str) -> HttpResult<T> {
@@ -1617,16 +1615,23 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
 
     let is_public =
         (method == Method::GET && (path == "/v2/health" || path == "/metrics")) || (method == Method::POST && path == "/v2/pair");
-    if !is_public {
+    let pre_peer = if is_public {
+        None
+    } else {
         let peer_id = headers
             .get(HEADER_PEER)
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| unauthorized(format!("missing {HEADER_PEER} header")))?;
-        let project_opt = path.strip_prefix("/v2/projects/").and_then(|r| r.split('/').next()).filter(|s| !s.is_empty());
-        if find_peer_in_home(&state.home, project_opt, peer_id).map_err(internal_err)?.is_none() {
-            return Err(unauthorized(format!("unknown peer '{peer_id}'")));
-        }
-    }
+        let project_opt = path
+            .strip_prefix("/v2/projects/")
+            .and_then(|r| r.split('/').next())
+            .filter(|s| !s.is_empty() && Repo::validate_open_project_name(s).is_ok());
+        Some(
+            find_peer_cached(&state.home, project_opt, peer_id, Some(&state.peers_db))
+                .map_err(internal_err)?
+                .ok_or_else(|| unauthorized(format!("unknown peer '{peer_id}'")))?,
+        )
+    };
     let body_cap = if method == Method::GET && is_public {
         0
     } else if path == "/v2/pair" {
@@ -1678,9 +1683,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
         return Ok(ok_json(&resp));
     }
 
-    let auth = |project: Option<&str>, scope: &str| {
-        authenticate_request(&state.home, project, &method, &path_and_query, &headers, &body_bytes, scope)
-    };
+    let auth = |scope: &str| authenticate_request(pre_peer.as_ref(), &method, &path_and_query, &headers, &body_bytes, scope);
     let open_existing_repo = |project: &str| -> HttpResult<Repo> {
         if !project_db_path(&state.home, project).is_file() {
             return Err(not_found(format!("project '{project}' not found")));
@@ -1698,7 +1701,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
     };
 
     if let Some(sub) = path.strip_prefix("/v2/admin/") {
-        let peer = auth(None, if method == Method::GET { "read" } else { "write" })?;
+        let peer = auth(if method == Method::GET { "read" } else { "write" })?;
         let raw_body = maybe_decompress_body(&headers, &body_bytes, MAX_REQUEST_BODY_BYTES).map_err(bad_req)?;
         let body = crate::policy::handle_admin_endpoint(
             &method,
@@ -1717,7 +1720,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
 
     // 3. POST /v2/objects/has (JSON or v2.2 LID1 -> bitmask)
     if method == Method::POST && path == "/v2/objects/has" {
-        let _peer = auth(None, "read")?;
+        let _peer = auth("read")?;
         let (is_lid1, blobs, git) = parse_ids_request(&headers, &body_bytes, MAX_HAS_IDS).map_err(bad_req)?;
         let (pool, gc, _g) = (state.pool.clone(), state.gc.clone(), state.gc.read_owned().await);
         let (blobs, git, bh, gh) = spawn_http(move || {
@@ -1743,7 +1746,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
 
     // 3b. POST /v2/objects/batch-put (LBP1 Kinds 1/2/3, optional zstd)
     if method == Method::POST && path == "/v2/objects/batch-put" {
-        let _peer = auth(None, "write")?;
+        let _peer = auth("write")?;
         let wire_len = body_bytes.len() as u64;
         let decoded = maybe_decompress_body(&headers, &body_bytes, MAX_REQUEST_BODY_BYTES).map_err(bad_req)?.into_owned();
         let (pool, gc, _g) = (state.pool.clone(), state.gc.clone(), state.gc.read_owned().await);
@@ -1761,7 +1764,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
 
     // 3c. POST /v2/objects/batch-get (JSON -> Kind 1/2, or LID1 -> Kind 1/3 + zstd for Kind 3)
     if method == Method::POST && path == "/v2/objects/batch-get" {
-        let _peer = auth(None, "read")?;
+        let _peer = auth("read")?;
         let (is_lid1, req_b, req_g) = parse_ids_request(&headers, &body_bytes, MAX_BATCH_GET_IDS).map_err(bad_req)?;
         let pool = state.pool.clone();
         let (encoded, has_raw) = spawn_http(move || Ok(read_batch_get_frames(&pool, &req_b, &req_g, is_lid1))).await?;
@@ -1780,7 +1783,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
         let pool = &state.pool;
         match method {
             Method::GET => {
-                let _peer = auth(None, "read")?;
+                let _peer = auth("read")?;
                 let bytes = if is_blob {
                     let oid = parse_obj(id_hex).map_err(bad_req)?;
                     if !pool.has_blob(&oid) {
@@ -1797,7 +1800,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
                 return Ok(reply(StatusCode::OK, "application/octet-stream", bytes));
             }
             Method::PUT => {
-                let (_peer, _g) = (auth(None, "write")?, state.gc.read_owned().await);
+                let (_peer, _g) = (auth("write")?, state.gc.read_owned().await);
                 let (key, val) = if is_blob {
                     let oid = parse_obj(id_hex).map_err(bad_req)?;
                     validate_raw_blob_frame(&body_bytes).map_err(bad_req)?;
@@ -1834,7 +1837,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
             }
             match method {
                 Method::GET => {
-                    let _peer = auth(Some(project), "read")?;
+                    let _peer = auth("read")?;
                     let repo = open_existing_repo(project)?;
                     let miss = |msg: String| {
                         state.metrics.action_misses_total.fetch_add(1, Relaxed);
@@ -1872,7 +1875,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
                     return Ok(resp);
                 }
                 Method::PUT => {
-                    let peer = auth(Some(project), "write")?;
+                    let peer = auth("write")?;
                     let expected_oid = headers
                         .get(HEADER_OBJECT_ID)
                         .and_then(|v| v.to_str().ok())
@@ -1931,7 +1934,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
             let (project, action) = (parts[0], parts[1]);
             match (method.clone(), action) {
                 (Method::GET, "meta") => {
-                    let peer = auth(Some(project), "read")?;
+                    let peer = auth("read")?;
                     let repo = open_existing_repo(project)?;
                     let include_caches = query.get("include_caches").is_none_or(|v| v != "0" && v != "false");
                     let req_layers: BTreeSet<&str> = csv_param(&query, "layers").collect();
@@ -1971,7 +1974,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
                     return Ok(resp);
                 }
                 (Method::POST, "push") => {
-                    let peer = auth(Some(project), "write")?;
+                    let peer = auth("write")?;
                     let raw_body = maybe_decompress_body(&headers, &body_bytes, MAX_PUSH_BODY_BYTES).map_err(bad_req)?;
                     let push_req: ProjectPushRequest = parse_body_json(&raw_body, "ProjectPushRequest")?;
                     let _gc_guard = state.gc.read_owned().await;
@@ -2001,7 +2004,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
                     return Ok(ok_json(&resp));
                 }
                 (Method::POST, "run") => {
-                    let peer = auth(Some(project), "run")?;
+                    let peer = auth("run")?;
                     let Some(handler) = state.remote_run_handler.clone() else {
                         return Err(http_err(StatusCode::NOT_IMPLEMENTED, "remote run execution is not enabled on this peer"));
                     };

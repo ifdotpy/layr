@@ -369,11 +369,6 @@ pub fn lossy(b: &[u8]) -> std::borrow::Cow<'_, str> {
     String::from_utf8_lossy(b)
 }
 
-/// Lossily convert a path or OS string to an owned UTF-8 `String`.
-pub fn os_lossy(s: impl AsRef<std::ffi::OsStr>) -> String {
-    s.as_ref().to_string_lossy().into_owned()
-}
-
 /// Atomically write `bytes` to `path` via a short, destination-length-independent sibling temp
 /// file (`create_new` + random nonce + `rename`), retrying on rare `AlreadyExists` collisions.
 pub fn write_file_atomic(path: &Path, bytes: &[u8], tag: &str, mode: Option<u32>, sync: bool) -> Result<()> {

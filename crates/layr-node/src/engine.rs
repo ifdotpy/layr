@@ -12,6 +12,7 @@ use EntryKind::*;
 use Ordering::*;
 use anyhow::{Context, Result, anyhow, bail};
 use layr_net::PeerClient;
+use layr_objects::fsutil::{LocalTool, local_tool_cmd, lossy};
 use layr_objects::{EntryKind, ObjectId, ObjectPool, Tree, decode_and_verify_blob_frame};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -531,24 +532,19 @@ impl NodeImageEngine {
 }
 
 pub(crate) fn mount_fs(fstype: &str, src: &Path, target: &Path, options: &str) -> Result<()> {
-    let out = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Mount)
+    let out = local_tool_cmd(LocalTool::Mount)
         .args(["-t", fstype, "-o", options, "--"])
         .arg(src)
         .arg(target)
         .output()
         .with_context(|| format!("exec mount -t {fstype}"))?;
     if !out.status.success() {
-        bail!(
-            "mount -t {fstype} -o {options} {} {} failed: {}",
-            src.display(),
-            target.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        bail!("mount -t {fstype} -o {options} {} {} failed: {}", src.display(), target.display(), lossy(&out.stderr).trim());
     }
     Ok(())
 }
 
 pub(crate) fn umount_lazy(target: &Path) -> Result<()> {
-    let _ = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Umount).args(["-l", "--"]).arg(target).status();
+    let _ = local_tool_cmd(LocalTool::Umount).args(["-l", "--"]).arg(target).status();
     Ok(())
 }
