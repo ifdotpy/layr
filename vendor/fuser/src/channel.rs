@@ -10,69 +10,41 @@ use crate::passthrough::BackingId;
 
 /// A raw communication channel to the FUSE kernel driver
 #[derive(Debug, Clone)]
-pub(crate) struct Channel(Arc<DevFuse>);
+pub(crate) struct Channel(Arc<Readers>);
+
+/// The device as the event loops of a session share it, each through its [`Channel`]. It
+/// outlives them where others hold it, as a `BackgroundSession` does: once the last of them
+/// has gone, also by a panic, nothing reads its requests
+#[derive(Debug)]
+struct Readers(Arc<DevFuse>);
+
+impl Drop for Readers {
+    fn drop(&mut self) {
+        self.0.readers_gone();
+    }
+}
 
 impl AsFd for Channel {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        self.0.as_fd()
+        self.device_ref().as_fd()
     }
 }
 
 impl Channel {
-    /// The device of this channel (layr patch: io_uring).
-    pub(crate) fn dev(&self) -> Arc<DevFuse> {
-        self.0.clone()
-    }
-
     /// Create a new communication channel to the kernel driver by mounting the
     /// given path. The kernel driver will delegate filesystem operations of
     /// the given path to the channel.
     pub(crate) fn new(device: Arc<DevFuse>) -> Self {
-        Self(device)
+        Self(Arc::new(Readers(device)))
+    }
+
+    fn device_ref(&self) -> &Arc<DevFuse> {
+        &self.0.0
     }
 
     /// Receives data up to the capacity of the given buffer (can block).
-    pub(crate) fn receive(&self, buffer: &mut [u8]) -> nix::Result<usize> {
-        nix::unistd::read(&self.0, buffer)
-    }
-
-    /// layr patch: reads of a pausable reader do not block.
-    pub(crate) fn set_nonblocking(&self) -> io::Result<()> {
-        use std::os::fd::AsRawFd;
-        let fd = self.0.as_raw_fd();
-        // SAFETY: fcntl on our descriptor.
-        unsafe {
-            let fl = libc::fcntl(fd, libc::F_GETFL);
-            if fl < 0 || libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    }
-
-    /// layr patch: whether a request waits, within `ms`.
-    pub(crate) fn wait_readable(&self, ms: i32) -> nix::Result<bool> {
-        use std::os::fd::AsRawFd;
-        let mut p = libc::pollfd {
-            fd: self.0.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one valid pollfd.
-        let r = unsafe { libc::poll(&mut p, 1, ms) };
-        if r < 0 {
-            let e = Errno::last();
-            return if e == Errno::EINTR { Ok(false) } else { Err(e) };
-        }
-        if p.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
-            return Err(Errno::ENODEV);
-        }
-        Ok(r > 0)
-    }
-
-    /// layr patch: one read.
-    pub(crate) fn receive_once(&self, buffer: &mut [u8]) -> nix::Result<usize> {
-        nix::unistd::read(&self.0, buffer)
+    fn receive(&self, buffer: &mut [u8]) -> nix::Result<usize> {
+        nix::unistd::read(self.device_ref(), buffer)
     }
 
     /// Receives data up to the capacity of the given buffer (can block),
@@ -91,13 +63,18 @@ impl Channel {
         }
     }
 
+    /// Returns the FUSE device of this channel.
+    pub(crate) fn device(&self) -> Arc<DevFuse> {
+        self.device_ref().clone()
+    }
+
     /// Returns a sender object for this channel. The sender object can be
     /// used to send to the channel. Multiple sender objects can be used
     /// and they can safely be sent to other threads.
     pub(crate) fn sender(&self) -> ChannelSender {
         // Since write/writev syscalls are threadsafe, we can simply create
         // a sender by using the same file and use it in other threads.
-        ChannelSender(self.0.clone(), None)
+        ChannelSender(self.device_ref().clone(), None)
     }
 
     /// Clone the FUSE device fd using FUSE_DEV_IOC_CLONE ioctl.
@@ -113,7 +90,7 @@ impl Channel {
 
         let new_dev = DevFuse::open()?;
 
-        let mut source_fd = self.0.as_raw_fd() as u32;
+        let mut source_fd = self.device_ref().as_raw_fd() as u32;
         // SAFETY: fuse_dev_ioc_clone is a valid ioctl for /dev/fuse
         unsafe {
             crate::ll::ioctl::fuse_dev_ioc_clone(new_dev.as_raw_fd(), &mut source_fd)?;
@@ -129,6 +106,7 @@ impl Channel {
 pub(crate) struct ChannelSender(Arc<DevFuse>, Option<Arc<std::sync::Mutex<Vec<u8>>>>);
 
 impl ChannelSender {
+    #[cfg(target_os = "linux")]
     pub(crate) fn capture(dev: Arc<DevFuse>, buf: Arc<std::sync::Mutex<Vec<u8>>>) -> Self {
         ChannelSender(dev, Some(buf))
     }
@@ -141,7 +119,10 @@ impl ChannelSender {
             }
             return Ok(());
         }
+        #[cfg(not(target_os = "netbsd"))]
         let rc = nix::sys::uio::writev(&self.0, bufs)?;
+        #[cfg(target_os = "netbsd")]
+        let rc = retry_on_emsgsize(bufs, || nix::sys::uio::writev(&self.0, bufs))?;
         // writev is atomic, so do not need to check how many bytes are written.
         // libfuse does not do it either
         // https://github.com/libfuse/libfuse/blob/6278995cca991978abd25ebb2c20ebd3fc9e8a13/lib/fuse_lowlevel.c#L267
@@ -153,11 +134,42 @@ impl ChannelSender {
         BackingId::create(&self.0, fd)
     }
 
-    pub(crate) fn dev_fd(&self) -> &DevFuse {
-        &self.0
-    }
-
     pub(crate) unsafe fn wrap_backing(&self, id: u32) -> BackingId {
         unsafe { BackingId::wrap_raw(&self.0, id) }
+    }
+
+    /// Whether both send through the same device
+    #[cfg(test)]
+    pub(crate) fn same_device(&self, other: &ChannelSender) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// On NetBSD the device is a `SOCK_SEQPACKET` socket to perfused. A send there fails with
+/// `EMSGSIZE`, rather than blocking, while perfused has not read enough of the earlier replies
+/// for this one to fit, and `poll(2)` reports the socket writable all the same. Dropping the
+/// reply would hang its caller forever, so retry after a short sleep, as perfused does for its
+/// own writes.
+#[cfg(any(target_os = "netbsd", test))]
+fn retry_on_emsgsize(
+    bufs: &[io::IoSlice<'_>],
+    mut write: impl FnMut() -> nix::Result<usize>,
+) -> nix::Result<usize> {
+    let mut retries: u32 = 0;
+    loop {
+        match write() {
+            Err(Errno::EMSGSIZE) => {
+                retries += 1;
+                if retries == 1000 {
+                    log::warn!(
+                        "FUSE reply of {} bytes still does not fit in perfused's socket buffer \
+                         after {retries} tries; retrying",
+                        bufs.iter().map(|b| b.len()).sum::<usize>()
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            result => return result,
+        }
     }
 }

@@ -13,7 +13,7 @@ DERIVED_DIR="${DERIVED_DIR:-$PWD/build-signed}"
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
 echo "building liblayr_vfs_fskit.a (release)..."
-(cd "$REPO_DIR" && CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release -p layr-vfs-fskit)
+(cd "$REPO_DIR" && CARGO_TARGET_DIR="$TARGET_DIR" cargo rustc --release -p layr-vfs-fskit --crate-type staticlib)
 command -v xcodegen >/dev/null && xcodegen generate >/dev/null
 
 echo "building signed Layr.app (team $TEAM_ID)..."

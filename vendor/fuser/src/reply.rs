@@ -9,10 +9,8 @@
 use std::convert::AsRef;
 use std::ffi::OsStr;
 use std::io::IoSlice;
-use std::os::fd::BorrowedFd;
+use std::sync::Arc;
 use std::time::Duration;
-#[cfg(target_os = "macos")]
-use std::time::SystemTime;
 
 use log::error;
 use log::warn;
@@ -20,8 +18,11 @@ use log::warn;
 use crate::Errno;
 use crate::FileAttr;
 use crate::FileType;
+use crate::LockType;
 use crate::PollEvents;
+use crate::StatxAttr;
 use crate::channel::ChannelSender;
+use crate::interrupt::LoopRequests;
 use crate::ll::Generation;
 use crate::ll::INodeNo;
 use crate::ll::flags::fopen_flags::FopenFlags;
@@ -38,17 +39,22 @@ use crate::passthrough::BackingId;
 #[derive(Debug)]
 pub(crate) enum ReplySender {
     Channel(ChannelSender),
+    /// For a request whose interrupts the session tracks, which it stops once it is answered.
+    /// Carries the request's own sender (e.g. `ChannelSender::capture` for io_uring).
+    Tracked(Arc<LoopRequests>, ChannelSender),
     #[cfg(test)]
     Assert(AssertSender),
     #[cfg(test)]
     Sync(std::sync::mpsc::SyncSender<()>),
+    #[cfg(test)]
+    Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>),
 }
 
 impl ReplySender {
     /// Send data.
     pub(crate) fn send(&self, data: &[IoSlice<'_>]) -> std::io::Result<()> {
         match self {
-            ReplySender::Channel(sender) => sender.send(data),
+            ReplySender::Channel(sender) | ReplySender::Tracked(_, sender) => sender.send(data),
             #[cfg(test)]
             ReplySender::Assert(sender) => sender.send(data),
             #[cfg(test)]
@@ -56,28 +62,29 @@ impl ReplySender {
                 sender.send(()).unwrap();
                 Ok(())
             }
+            #[cfg(test)]
+            ReplySender::Capture(sent) => {
+                // As writev(2) does
+                if data.len() > ll::MAX_IOVECS {
+                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                let mut sent = sent.lock().unwrap();
+                for x in data {
+                    sent.extend_from_slice(x);
+                }
+                Ok(())
+            }
         }
     }
 
-    /// Open a backing file
-    pub(crate) fn open_backing(&self, fd: BorrowedFd<'_>) -> std::io::Result<BackingId> {
+    /// The device that the request was read from, with which backing files are registered
+    pub(crate) fn channel(&self) -> &ChannelSender {
         match self {
-            ReplySender::Channel(sender) => sender.open_backing(fd),
+            ReplySender::Channel(sender) | ReplySender::Tracked(_, sender) => sender,
             #[cfg(test)]
-            ReplySender::Assert(_) => unreachable!(),
-            #[cfg(test)]
-            ReplySender::Sync(_) => unreachable!(),
-        }
-    }
-
-    /// Wraps a raw backing file ID
-    pub(crate) unsafe fn wrap_backing(&self, id: u32) -> BackingId {
-        match self {
-            ReplySender::Channel(sender) => unsafe { sender.wrap_backing(id) },
-            #[cfg(test)]
-            ReplySender::Assert(_) => unreachable!(),
-            #[cfg(test)]
-            ReplySender::Sync(_) => unreachable!(),
+            ReplySender::Assert(_) | ReplySender::Sync(_) | ReplySender::Capture(_) => {
+                unreachable!()
+            }
         }
     }
 }
@@ -130,12 +137,21 @@ impl ReplyRaw {
     /// Reply to a request with the given error code and data. Must be called
     /// only once (the `ok` and `error` methods ensure this by consuming `self`)
     pub(crate) fn send_ll_mut(&mut self, response: &impl Response) {
-        assert!(self.sender.is_some());
-        let sender = self.sender.take().unwrap();
-        let res = response.with_iovec(self.unique, |iov| sender.send(iov));
-        if let Err(err) = res {
+        if let Err(err) = self.try_send_ll_mut(response) {
             error!("Failed to send FUSE reply: {err}");
         }
+    }
+    fn try_send_ll_mut(&mut self, response: &impl Response) -> std::io::Result<()> {
+        assert!(self.sender.is_some());
+        let sender = self.sender.take().unwrap();
+        if let ReplySender::Tracked(requests, _) = &sender {
+            // Before the kernel has the answer, and may give a new request the same unique
+            requests.answered(self.unique.0);
+        }
+        response.with_iovec(self.unique, |iov| sender.send(iov))
+    }
+    pub(crate) fn try_send_ll(mut self, response: &impl Response) -> std::io::Result<()> {
+        self.try_send_ll_mut(response)
     }
     pub(crate) fn send_ll(mut self, response: &impl Response) {
         self.send_ll_mut(response);
@@ -207,6 +223,24 @@ impl ReplyData {
     /// Reply to a request with the given data
     pub fn data(self, data: &[u8]) {
         self.reply.send_ll(&ll::ResponseSlice(data));
+    }
+
+    /// Reply to a request with data gathered from several buffers, in order.
+    ///
+    /// The buffers are written to the kernel as they are, without first being copied into
+    /// one. A single write takes at most `IOV_MAX` buffers (1024 on Linux, macOS and the BSDs),
+    /// one of which carries the reply header, so with more than that they are copied into one
+    /// buffer instead.
+    pub fn data_vectored(self, data: &[IoSlice<'_>]) {
+        if data.len() < ll::MAX_IOVECS {
+            self.reply.send_ll(&ll::ResponseIoSlices(data));
+        } else {
+            let mut joined = Vec::with_capacity(data.iter().map(|x| x.len()).sum());
+            for x in data {
+                joined.extend_from_slice(x);
+            }
+            self.reply.send_ll(&ll::ResponseSlice(&joined));
+        }
     }
 
     /// Reply to a request with the given error code
@@ -306,29 +340,26 @@ impl ReplyAttr {
 }
 
 ///
-/// XTimes Reply
+/// Statx Reply
 ///
-#[cfg(target_os = "macos")]
 #[derive(Debug)]
-pub struct ReplyXTimes {
+pub struct ReplyStatx {
     reply: ReplyRaw,
 }
 
-#[cfg(target_os = "macos")]
-impl Reply for ReplyXTimes {
-    fn new(unique: ll::RequestId, sender: ReplySender) -> ReplyXTimes {
-        ReplyXTimes {
+impl Reply for ReplyStatx {
+    fn new(unique: ll::RequestId, sender: ReplySender) -> ReplyStatx {
+        ReplyStatx {
             reply: Reply::new(unique, sender),
         }
     }
 }
 
-#[cfg(target_os = "macos")]
-impl ReplyXTimes {
-    /// Reply to a request with the given xtimes
-    pub fn xtimes(self, bkuptime: SystemTime, crtime: SystemTime) {
+impl ReplyStatx {
+    /// Reply to a request with the given attributes
+    pub fn statx(self, ttl: &Duration, attr: &StatxAttr) {
         self.reply
-            .send_ll(&ll::ResponseStruct::new_xtimes(bkuptime, crtime))
+            .send_ll(&ll::ResponseStruct::new_statx(ttl, attr));
     }
 
     /// Reply to a request with the given error code
@@ -360,16 +391,26 @@ impl ReplyOpen {
     /// Use [`opened_passthrough()`](Self::opened_passthrough) instead.
     pub fn opened(self, fh: ll::FileHandle, flags: FopenFlags) {
         assert!(!flags.contains(FopenFlags::FOPEN_PASSTHROUGH));
+        self.opened_raw(fh, flags, 0);
+    }
+
+    /// Reply with `flags` as they are, and with the id of a `BackingId`, which is 0 for none
+    pub(crate) fn opened_raw(self, fh: ll::FileHandle, flags: FopenFlags, backing_id: u32) {
         self.reply
-            .send_ll(&ll::ResponseStruct::new_open(fh, flags, 0));
+            .send_ll(&ll::ResponseStruct::new_open(fh, flags, backing_id));
+    }
+
+    /// The device that the request was read from, with which backing files are registered
+    pub(crate) fn channel(&self) -> &ChannelSender {
+        self.reply.sender.as_ref().unwrap().channel()
     }
 
     /// Registers a fd for passthrough, returning a `BackingId`.  Once you have the backing ID,
     /// you can pass it as the 3rd parameter of [`ReplyOpen::opened_passthrough()`]. This is done in
     /// two separate steps because you must reuse backing IDs for the same inode for all open file handles.
     pub fn open_backing(&self, fd: impl std::os::fd::AsFd) -> std::io::Result<BackingId> {
-        // TODO: assert passthrough capability is enabled.
-        self.reply.sender.as_ref().unwrap().open_backing(fd.as_fd())
+        // The kernel refuses it unless passthrough was negotiated
+        self.channel().open_backing(fd.as_fd())
     }
 
     /// Wraps a raw FUSE `backing_id` value, returning a `BackingId`. Once you have the backing ID,
@@ -385,8 +426,7 @@ impl ReplyOpen {
     /// The given ID must be open and belong to this FUSE session, and may not be closed while the
     /// returned `BackingId` instance is still live.
     pub unsafe fn wrap_backing(&self, id: u32) -> BackingId {
-        // TODO: assert passthrough capability is enabled.
-        unsafe { self.reply.sender.as_ref().unwrap().wrap_backing(id) }
+        unsafe { self.channel().wrap_backing(id) }
     }
 
     /// Reply to a request with an opened backing id. Call [`ReplyOpen::open_backing()`]
@@ -394,14 +434,14 @@ impl ReplyOpen {
     ///
     /// Note that you must reuse the given `BackingId` for all future [`ReplyOpen::opened_passthrough()`]
     /// invocations as long as the passed file handle stays open!
+    ///
+    /// The kernel reads and writes the backing file directly for most I/O on the handle, but it
+    /// can still send [`Filesystem::read()`](crate::Filesystem::read) requests for it, for
+    /// example to fill the page cache for `readahead(2)`. Keep enough to answer those, such as
+    /// the backing file itself, while the handle is open.
     pub fn opened_passthrough(self, fh: ll::FileHandle, flags: FopenFlags, backing_id: &BackingId) {
-        // TODO: assert passthrough capability is enabled.
         let flags = flags | FopenFlags::FOPEN_PASSTHROUGH;
-        self.reply.send_ll(&ll::ResponseStruct::new_open(
-            fh,
-            flags,
-            backing_id.backing_id,
-        ));
+        self.opened_raw(fh, flags, backing_id.backing_id);
     }
 
     /// Reply to a request with the given error code
@@ -430,6 +470,45 @@ impl ReplyWrite {
     /// Reply to a request with the number of bytes written
     pub fn written(self, size: u32) {
         self.reply.send_ll(&ll::ResponseStruct::new_write(size));
+    }
+
+    /// Reply to a request with the given error code
+    pub fn error(self, err: Errno) {
+        self.reply.error(err);
+    }
+}
+
+///
+/// Copy file range Reply
+///
+#[derive(Debug)]
+pub struct ReplyCopyFileRange {
+    reply: ReplyRaw,
+    /// Whether the request was `FUSE_COPY_FILE_RANGE_64`, whose reply counts in 64 bits
+    is_64_bit: bool,
+}
+
+impl ReplyCopyFileRange {
+    pub(crate) fn new(unique: ll::RequestId, sender: ReplySender, is_64_bit: bool) -> Self {
+        ReplyCopyFileRange {
+            reply: Reply::new(unique, sender),
+            is_64_bit,
+        }
+    }
+
+    /// Reply to a request with the number of bytes copied, which may be fewer than were asked
+    /// for, but not more
+    pub fn copied(self, bytes: u64) {
+        if self.is_64_bit {
+            let response = ll::ResponseStruct::new_copy_file_range(bytes);
+            self.reply.send_ll(&response);
+        } else {
+            // Such a request asks for less than 4 GiB, so a count that does not fit is more
+            // than was asked for, which the kernel answers with `EIO`. It is not to wrap
+            // around into a count that looks valid
+            let bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
+            self.reply.send_ll(&ll::ResponseStruct::new_write(bytes));
+        }
     }
 
     /// Reply to a request with the given error code
@@ -507,15 +586,61 @@ impl ReplyCreate {
         fh: ll::FileHandle,
         flags: FopenFlags,
     ) {
+        self.created_with_ttls(ttl, ttl, attr, generation, fh, flags);
+    }
+
+    /// Reply to a request with a newly created file entry and its newly open file handle.
+    ///
+    /// Use this function instead of `ReplyCreate::created` if the
+    /// entry TTL needs to be different from the attribute TTL.
+    ///
+    /// * `attr_ttl` - Time-to-live for the file attributes. Controls how long the
+    ///   kernel will cache inode metadata (e.g., size, permissions, timestamps)
+    ///   before issuing a new `GETATTR` request.
+    /// * `entry_ttl` - Time-to-live for the directory entry (name-to-inode mapping).
+    ///   Controls how long the kernel will cache the existence of this
+    ///   path without issuing a new `LOOKUP` request.
+    /// # Panics
+    /// When attempting to use kernel passthrough. Use `opened_passthrough()` instead.
+    pub fn created_with_ttls(
+        self,
+        attr_ttl: &Duration,
+        entry_ttl: &Duration,
+        attr: &FileAttr,
+        generation: Generation,
+        fh: ll::FileHandle,
+        flags: FopenFlags,
+    ) {
         assert!(!flags.contains(FopenFlags::FOPEN_PASSTHROUGH));
+        self.created_raw(attr_ttl, entry_ttl, attr, generation, fh, flags, 0);
+    }
+
+    /// Reply with `flags` as they are, and with the id of a `BackingId`, which is 0 for none
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn created_raw(
+        self,
+        attr_ttl: &Duration,
+        entry_ttl: &Duration,
+        attr: &FileAttr,
+        generation: Generation,
+        fh: ll::FileHandle,
+        flags: FopenFlags,
+        backing_id: u32,
+    ) {
         self.reply.send_ll(&ll::ResponseStruct::new_create(
-            ttl,
+            *attr_ttl,
+            *entry_ttl,
             &attr.into(),
             generation,
             fh,
             flags,
-            0,
+            backing_id,
         ));
+    }
+
+    /// The device that the request was read from, with which backing files are registered
+    pub(crate) fn channel(&self) -> &ChannelSender {
+        self.reply.sender.as_ref().unwrap().channel()
     }
 
     /// Reply to a request with the given error code
@@ -527,7 +652,7 @@ impl ReplyCreate {
     /// you can pass it as the 6th parameter of `ReplyCreate::created_passthrough()`.  This is done in
     /// two separate steps because you must reuse backing IDs for the same inode for all open file handles.
     pub fn open_backing(&self, fd: impl std::os::fd::AsFd) -> std::io::Result<BackingId> {
-        self.reply.sender.as_ref().unwrap().open_backing(fd.as_fd())
+        self.channel().open_backing(fd.as_fd())
     }
 
     /// Wraps a raw FUSE `backing_id` value, returning a `BackingId`. Once you have the backing ID,
@@ -543,8 +668,7 @@ impl ReplyCreate {
     /// The given ID must be open and belong to this FUSE session, and may not be closed while the
     /// returned `BackingId` instance is still live.
     pub unsafe fn wrap_backing(&self, id: u32) -> BackingId {
-        // TODO: assert passthrough capability is enabled.
-        unsafe { self.reply.sender.as_ref().unwrap().wrap_backing(id) }
+        unsafe { self.channel().wrap_backing(id) }
     }
 
     /// Reply to a request with an opened backing id. Call [`ReplyCreate::open_backing()`] to get one of
@@ -552,6 +676,9 @@ impl ReplyCreate {
     ///
     /// Note that you must reuse the given `BackingId` for all future [`ReplyOpen::opened_passthrough()`]
     /// invocations as long as the passed file handle stays open!
+    ///
+    /// As with [`ReplyOpen::opened_passthrough()`], the kernel can still send
+    /// [`Filesystem::read()`](crate::Filesystem::read) requests for the handle.
     pub fn created_passthrough(
         self,
         ttl: &Duration,
@@ -561,14 +688,8 @@ impl ReplyCreate {
         flags: FopenFlags,
         backing_id: &BackingId,
     ) {
-        self.reply.send_ll(&ll::ResponseStruct::new_create(
-            ttl,
-            &attr.into(),
-            generation,
-            fh,
-            flags | FopenFlags::FOPEN_PASSTHROUGH,
-            backing_id.backing_id,
-        ));
+        let flags = flags | FopenFlags::FOPEN_PASSTHROUGH;
+        self.created_raw(ttl, ttl, attr, generation, fh, flags, backing_id.backing_id);
     }
 }
 
@@ -589,11 +710,13 @@ impl Reply for ReplyLock {
 }
 
 impl ReplyLock {
-    /// Reply to a request with a file lock
-    pub fn locked(self, start: u64, end: u64, typ: i32, pid: u32) {
+    /// Reply to a request with a file lock: one that conflicts with the lock that
+    /// [`getlk`](crate::Filesystem::getlk) asked about, or one of [`LockType::Unlock`] if
+    /// nothing conflicts
+    pub fn locked(self, start: u64, end: u64, lock_type: LockType, pid: u32) {
         self.reply.send_ll(&ll::ResponseStruct::new_lock(&ll::Lock {
             range: (start, end),
-            typ,
+            typ: lock_type.to_raw(),
             pid,
         }));
     }
@@ -707,6 +830,17 @@ impl ReplyDirectory {
         }
     }
 
+    /// Bytes still available for entries in this reply.
+    ///
+    /// Before any entry is added this is the buffer size the kernel asked for, which lets
+    /// a filesystem size a batch of work up front rather than discovering the limit only
+    /// when [`add()`](Self::add) reports the buffer full. Each entry costs its name plus a
+    /// fixed header, padded for alignment, so this is a budget rather than an entry count;
+    /// `add()` remains the authority on whether a particular entry fits.
+    pub fn remaining_capacity(&self) -> usize {
+        self.data.remaining_capacity()
+    }
+
     /// Add an entry to the directory reply buffer. Returns true if the buffer is full.
     /// A transparent offset value can be provided for each entry. The kernel uses these
     /// value to request the next entries in further readdir calls
@@ -727,6 +861,14 @@ impl ReplyDirectory {
     pub fn ok(self) {
         let response: ll::ResponseData = self.data.into();
         self.reply.send_ll(&response);
+    }
+
+    /// Splits the reply into what answers the request and its list of entries.
+    ///
+    /// The async API fills in the list apart from the reply, so that the request can
+    /// still be answered with an error when the list is never handed back.
+    pub(crate) fn into_parts(self) -> (ReplyRaw, DirEntList) {
+        (self.reply, self.data)
     }
 
     /// Reply to a request with the given error code
@@ -757,34 +899,99 @@ impl ReplyDirectoryPlus {
         }
     }
 
-    /// Add an entry to the directory reply buffer. Returns true if the buffer is full.
+    /// Bytes still available for entries in this reply.
+    ///
+    /// Before any entry is added this is the buffer size the kernel asked for. It matters
+    /// more here than for plain readdir: each entry carries a full set of attributes, so a
+    /// filesystem that must fetch them can size that work to the budget instead of
+    /// preparing an entry only to find it does not fit. Each entry costs its name plus a
+    /// fixed header, padded for alignment, so this is a budget rather than an entry count;
+    /// [`add()`](Self::add) remains the authority on whether a particular entry fits.
+    pub fn remaining_capacity(&self) -> usize {
+        self.buf.remaining_capacity()
+    }
+
+    /// Add an entry to the directory reply buffer, with the attributes of the inode it leads
+    /// to, `attr.ino`. Returns true if the buffer is full.
     /// A transparent offset value can be provided for each entry. The kernel uses these
     /// value to request the next entries in further readdir calls
+    ///
+    /// The entry counts as a lookup of `attr.ino`, as if `lookup()` had answered with it,
+    /// unless it is named `.` or `..` or did not fit. An entry whose attributes are not at
+    /// hand can be added with [`add_without_attr()`](Self::add_without_attr) instead.
     pub fn add<T: AsRef<OsStr>>(
         &mut self,
-        ino: INodeNo,
         offset: u64,
         name: T,
         ttl: &Duration,
         attr: &FileAttr,
         generation: Generation,
     ) -> bool {
+        self.add_with_ttls(offset, name, ttl, ttl, attr, generation)
+    }
+
+    /// Add an entry to the directory reply buffer. Returns true if the buffer is full.
+    ///
+    /// Use this function instead of `ReplyDirectoryPlus::add` if the
+    /// entry TTL needs to be different from the attribute TTL.
+    ///
+    /// * `attr_ttl` - Time-to-live for the file attributes. Controls how long the
+    ///   kernel will cache inode metadata (e.g., size, permissions, timestamps)
+    ///   before issuing a new `GETATTR` request.
+    /// * `entry_ttl` - Time-to-live for the directory entry (name-to-inode mapping).
+    ///   Controls how long the kernel will cache the existence of this
+    ///   path without issuing a new `LOOKUP` request.
+    pub fn add_with_ttls<T: AsRef<OsStr>>(
+        &mut self,
+        offset: u64,
+        name: T,
+        attr_ttl: &Duration,
+        entry_ttl: &Duration,
+        attr: &FileAttr,
+        generation: Generation,
+    ) -> bool {
         let name = name.as_ref();
         self.buf.push(&DirEntryPlus::new(
-            ino,
             generation,
             DirEntOffset(offset),
             name,
-            *ttl,
+            *entry_ttl,
             attr.into(),
-            *ttl,
+            *attr_ttl,
         ))
+    }
+
+    /// Add an entry without the attributes of its inode, as [`ReplyDirectory::add`] would.
+    /// Returns true if the buffer is full.
+    ///
+    /// The kernel lists the entry but does not look it up: it caches nothing about the
+    /// inode, and the entry does not count as a lookup. A later `stat()` or `open()` of it
+    /// calls `lookup()`. `ino` is the inode number that programs listing the directory see,
+    /// and some of them, such as Go's `os.ReadDir`, skip an entry whose number is 0.
+    pub fn add_without_attr<T: AsRef<OsStr>>(
+        &mut self,
+        ino: INodeNo,
+        offset: u64,
+        kind: FileType,
+        name: T,
+    ) -> bool {
+        let name = name.as_ref();
+        self.buf
+            .push_without_attr(&DirEntry::new(ino, DirEntOffset(offset), kind, name))
     }
 
     /// Reply to a request with the filled directory buffer
     pub fn ok(self) {
         let response: ll::ResponseData = self.buf.into();
         self.reply.send_ll(&response);
+    }
+
+    /// Splits the reply into what answers the request and its list of entries.
+    ///
+    /// The async API fills in the list apart from the reply, so that the request can
+    /// still be answered with an error when the list is never handed back.
+    pub(crate) fn into_parts(self) -> (ReplyRaw, DirEntPlusList) {
+        (self.reply, self.buf)
     }
 
     /// Reply to a request with the given error code
@@ -845,426 +1052,16 @@ impl Reply for ReplyLseek {
 
 impl ReplyLseek {
     /// Reply to a request with seeked offset
-    pub fn offset(self, offset: i64) {
-        self.reply.send_ll(&ll::ResponseStruct::new_lseek(offset));
+    pub fn offset(self, offset: u64) {
+        // The kernel reads the offset as signed, and takes a negative one for an error
+        match i64::try_from(offset) {
+            Ok(offset) => self.reply.send_ll(&ll::ResponseStruct::new_lseek(offset)),
+            Err(_) => self.reply.error(Errno::EOVERFLOW),
+        }
     }
 
     /// Reply to a request with the given error code
     pub fn error(self, err: Errno) {
         self.reply.error(err);
-    }
-}
-
-#[cfg(test)]
-mod test {
-    use std::sync::mpsc::sync_channel;
-    use std::thread;
-    use std::time::Duration;
-    use std::time::UNIX_EPOCH;
-
-    use zerocopy::Immutable;
-    use zerocopy::IntoBytes;
-
-    use crate::FileAttr;
-    use crate::FileType;
-    use crate::reply::*;
-
-    #[derive(Debug, IntoBytes, Immutable)]
-    #[repr(C)]
-    struct Data {
-        a: u8,
-        b: u8,
-        c: u16,
-    }
-
-    #[test]
-    fn serialize_empty() {
-        assert!(().as_bytes().is_empty());
-    }
-
-    #[test]
-    fn serialize_slice() {
-        let data: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
-        assert_eq!(data.as_bytes(), [0x12, 0x34, 0x56, 0x78]);
-    }
-
-    #[test]
-    fn serialize_struct() {
-        let data = Data {
-            a: 0x12,
-            b: 0x34,
-            c: 0x5678,
-        };
-        assert_eq!(data.as_bytes(), [0x12, 0x34, 0x78, 0x56]);
-    }
-
-    #[test]
-    fn reply_raw() {
-        let data = Data {
-            a: 0x12,
-            b: 0x34,
-            c: 0x5678,
-        };
-        let sender = ReplySender::Assert(AssertSender {
-            expected: vec![
-                0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0x12, 0x34, 0x78, 0x56,
-            ],
-        });
-        let reply: ReplyRaw = Reply::new(ll::RequestId(0xdeadbeef), sender);
-        reply.send_ll(&ll::ResponseData::new_data(data.as_bytes()));
-    }
-
-    #[test]
-    fn reply_error() {
-        let sender = ReplySender::Assert(AssertSender {
-            expected: vec![
-                0x10, 0x00, 0x00, 0x00, 0xbe, 0xff, 0xff, 0xff, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00,
-            ],
-        });
-        let reply: ReplyRaw = Reply::new(ll::RequestId(0xdeadbeef), sender);
-        reply.error(Errno::from_i32(66));
-    }
-
-    #[test]
-    fn reply_empty() {
-        let sender = ReplySender::Assert(AssertSender {
-            expected: vec![
-                0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00,
-            ],
-        });
-        let reply: ReplyEmpty = Reply::new(ll::RequestId(0xdeadbeef), sender);
-        reply.ok();
-    }
-
-    #[test]
-    fn reply_data() {
-        let sender = ReplySender::Assert(AssertSender {
-            expected: vec![
-                0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0xde, 0xad, 0xbe, 0xef,
-            ],
-        });
-        let reply: ReplyData = Reply::new(ll::RequestId(0xdeadbeef), sender);
-        reply.data(&[0xde, 0xad, 0xbe, 0xef]);
-    }
-
-    #[test]
-    fn reply_entry() {
-        let mut expected = if cfg!(target_os = "macos") {
-            vec![
-                0x98, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xaa, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x65, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0x87,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00,
-                0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x78, 0x56, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0x78, 0x56,
-                0x00, 0x00, 0xa4, 0x81, 0x00, 0x00, 0x55, 0x00, 0x00, 0x00, 0x66, 0x00, 0x00, 0x00,
-                0x77, 0x00, 0x00, 0x00, 0x88, 0x00, 0x00, 0x00, 0x99, 0x00, 0x00, 0x00,
-            ]
-        } else {
-            vec![
-                0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xaa, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x65, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0x87,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00,
-                0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00,
-                0x78, 0x56, 0x00, 0x00, 0xa4, 0x81, 0x00, 0x00, 0x55, 0x00, 0x00, 0x00, 0x66, 0x00,
-                0x00, 0x00, 0x77, 0x00, 0x00, 0x00, 0x88, 0x00, 0x00, 0x00,
-            ]
-        };
-
-        expected.extend(vec![0xbb, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-        expected[0] = (expected.len()) as u8;
-
-        let sender = ReplySender::Assert(AssertSender { expected });
-        let reply: ReplyEntry = Reply::new(ll::RequestId(0xdeadbeef), sender);
-        let time = UNIX_EPOCH + Duration::new(0x1234, 0x5678);
-        let ttl = Duration::new(0x8765, 0x4321);
-        let attr = FileAttr {
-            ino: INodeNo(0x11),
-            size: 0x22,
-            blocks: 0x33,
-            atime: time,
-            mtime: time,
-            ctime: time,
-            crtime: time,
-            kind: FileType::RegularFile,
-            perm: 0o644,
-            nlink: 0x55,
-            uid: 0x66,
-            gid: 0x77,
-            rdev: 0x88,
-            flags: 0x99,
-            blksize: 0xbb,
-        };
-        reply.entry(&ttl, &attr, ll::Generation(0xaa));
-    }
-
-    #[test]
-    fn reply_attr() {
-        let mut expected = if cfg!(target_os = "macos") {
-            vec![
-                0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0x65, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0x78, 0x56,
-                0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0xa4, 0x81, 0x00, 0x00, 0x55, 0x00, 0x00, 0x00,
-                0x66, 0x00, 0x00, 0x00, 0x77, 0x00, 0x00, 0x00, 0x88, 0x00, 0x00, 0x00, 0x99, 0x00,
-                0x00, 0x00,
-            ]
-        } else {
-            vec![
-                0x70, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0x65, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00,
-                0x78, 0x56, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0xa4, 0x81, 0x00, 0x00, 0x55, 0x00,
-                0x00, 0x00, 0x66, 0x00, 0x00, 0x00, 0x77, 0x00, 0x00, 0x00, 0x88, 0x00, 0x00, 0x00,
-            ]
-        };
-
-        expected.extend_from_slice(&[0xbb, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-        expected[0] = expected.len() as u8;
-
-        let sender = ReplySender::Assert(AssertSender { expected });
-        let reply: ReplyAttr = Reply::new(ll::RequestId(0xdeadbeef), sender);
-        let time = UNIX_EPOCH + Duration::new(0x1234, 0x5678);
-        let ttl = Duration::new(0x8765, 0x4321);
-        let attr = FileAttr {
-            ino: INodeNo(0x11),
-            size: 0x22,
-            blocks: 0x33,
-            atime: time,
-            mtime: time,
-            ctime: time,
-            crtime: time,
-            kind: FileType::RegularFile,
-            perm: 0o644,
-            nlink: 0x55,
-            uid: 0x66,
-            gid: 0x77,
-            rdev: 0x88,
-            flags: 0x99,
-            blksize: 0xbb,
-        };
-        reply.attr(&ttl, &attr);
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn reply_xtimes() {
-        let sender = ReplySender::Assert(AssertSender {
-            expected: vec![
-                0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00,
-            ],
-        });
-        let reply: ReplyXTimes = Reply::new(ll::RequestId(0xdeadbeef), sender);
-        let time = UNIX_EPOCH + Duration::new(0x1234, 0x5678);
-        reply.xtimes(time, time);
-    }
-
-    #[test]
-    fn reply_open() {
-        let sender = ReplySender::Assert(AssertSender {
-            expected: vec![
-                0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0x22, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x33, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00,
-            ],
-        });
-        let reply: ReplyOpen = Reply::new(ll::RequestId(0xdeadbeef), sender);
-        reply.opened(ll::FileHandle(0x1122), FopenFlags::from_bits_retain(0x33));
-    }
-
-    #[test]
-    fn reply_write() {
-        let sender = ReplySender::Assert(AssertSender {
-            expected: vec![
-                0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0x22, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            ],
-        });
-        let reply: ReplyWrite = Reply::new(ll::RequestId(0xdeadbeef), sender);
-        reply.written(0x1122);
-    }
-
-    #[test]
-    fn reply_statfs() {
-        let sender = ReplySender::Assert(AssertSender {
-            expected: vec![
-                0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x44, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x55, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x66, 0x00, 0x00, 0x00, 0x77, 0x00, 0x00, 0x00, 0x88, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            ],
-        });
-        let reply: ReplyStatfs = Reply::new(ll::RequestId(0xdeadbeef), sender);
-        reply.statfs(0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88);
-    }
-
-    #[test]
-    fn reply_create() {
-        let mut expected = if cfg!(target_os = "macos") {
-            vec![
-                0xa8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xaa, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x65, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0x87,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00,
-                0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x78, 0x56, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0x78, 0x56,
-                0x00, 0x00, 0xa4, 0x81, 0x00, 0x00, 0x55, 0x00, 0x00, 0x00, 0x66, 0x00, 0x00, 0x00,
-                0x77, 0x00, 0x00, 0x00, 0x88, 0x00, 0x00, 0x00, 0x99, 0x00, 0x00, 0x00, 0xbb, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            ]
-        } else {
-            vec![
-                0x98, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xaa, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x65, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0x87,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00,
-                0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00,
-                0x78, 0x56, 0x00, 0x00, 0xa4, 0x81, 0x00, 0x00, 0x55, 0x00, 0x00, 0x00, 0x66, 0x00,
-                0x00, 0x00, 0x77, 0x00, 0x00, 0x00, 0x88, 0x00, 0x00, 0x00, 0xbb, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            ]
-        };
-
-        let insert_at = expected.len() - 16;
-        expected.splice(
-            insert_at..insert_at,
-            vec![0xdd, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-        );
-        expected[0] = (expected.len()) as u8;
-
-        let sender = ReplySender::Assert(AssertSender { expected });
-        let reply: ReplyCreate = Reply::new(ll::RequestId(0xdeadbeef), sender);
-        let time = UNIX_EPOCH + Duration::new(0x1234, 0x5678);
-        let ttl = Duration::new(0x8765, 0x4321);
-        let attr = FileAttr {
-            ino: INodeNo(0x11),
-            size: 0x22,
-            blocks: 0x33,
-            atime: time,
-            mtime: time,
-            ctime: time,
-            crtime: time,
-            kind: FileType::RegularFile,
-            perm: 0o644,
-            nlink: 0x55,
-            uid: 0x66,
-            gid: 0x77,
-            rdev: 0x88,
-            flags: 0x99,
-            blksize: 0xdd,
-        };
-        reply.created(
-            &ttl,
-            &attr,
-            ll::Generation(0xaa),
-            ll::FileHandle(0xbb),
-            FopenFlags::from_bits_retain(0x0c),
-        );
-    }
-
-    #[test]
-    fn reply_lock() {
-        let sender = ReplySender::Assert(AssertSender {
-            expected: vec![
-                0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x33, 0x00, 0x00, 0x00, 0x44, 0x00, 0x00, 0x00,
-            ],
-        });
-        let reply: ReplyLock = Reply::new(ll::RequestId(0xdeadbeef), sender);
-        reply.locked(0x11, 0x22, 0x33, 0x44);
-    }
-
-    #[test]
-    fn reply_bmap() {
-        let sender = ReplySender::Assert(AssertSender {
-            expected: vec![
-                0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            ],
-        });
-        let reply: ReplyBmap = Reply::new(ll::RequestId(0xdeadbeef), sender);
-        reply.bmap(0x1234);
-    }
-
-    #[test]
-    fn reply_directory() {
-        let sender = ReplySender::Assert(AssertSender {
-            expected: vec![
-                0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0xbb, 0xaa, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x68, 0x65,
-                0x6c, 0x6c, 0x6f, 0x00, 0x00, 0x00, 0xdd, 0xcc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x08, 0x00,
-                0x00, 0x00, 0x77, 0x6f, 0x72, 0x6c, 0x64, 0x2e, 0x72, 0x73,
-            ],
-        });
-        let mut reply = ReplyDirectory::new(ll::RequestId(0xdeadbeef), sender, 4096);
-        assert!(!reply.add(INodeNo(0xaabb), 1, FileType::Directory, "hello"));
-        assert!(!reply.add(INodeNo(0xccdd), 2, FileType::RegularFile, "world.rs"));
-        reply.ok();
-    }
-
-    #[test]
-    fn reply_xattr_size() {
-        let sender = ReplySender::Assert(AssertSender {
-            expected: vec![
-                0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF, 0xBE, 0xAD, 0xDE, 0x00, 0x00,
-                0x00, 0x00, 0x78, 0x56, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00,
-            ],
-        });
-        let reply = ReplyXattr::new(ll::RequestId(0xdeadbeef), sender);
-        reply.size(0x12345678);
-    }
-
-    #[test]
-    fn reply_xattr_data() {
-        let sender = ReplySender::Assert(AssertSender {
-            expected: vec![
-                0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF, 0xBE, 0xAD, 0xDE, 0x00, 0x00,
-                0x00, 0x00, 0x11, 0x22, 0x33, 0x44,
-            ],
-        });
-        let reply = ReplyXattr::new(ll::RequestId(0xdeadbeef), sender);
-        reply.data(&[0x11, 0x22, 0x33, 0x44]);
-    }
-
-    #[test]
-    fn async_reply() {
-        let (tx, rx) = sync_channel::<()>(1);
-        let reply: ReplyEmpty = Reply::new(ll::RequestId(0xdeadbeef), ReplySender::Sync(tx));
-        thread::spawn(move || {
-            reply.ok();
-        });
-        rx.recv().unwrap();
     }
 }

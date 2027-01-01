@@ -5,9 +5,8 @@
 //! interface is versioned and capabilities are exchanged during the initialization (mounting)
 //! of a filesystem.
 //!
-//! macfuse (macOS): <https://github.com/macfuse/library/blob/master/include/fuse_kernel.h>
-//! - supports ABI 7.8 in OSXFUSE 2.x
-//! - supports ABI 7.19 since OSXFUSE 3.0.0
+//! macFUSE (macOS): <https://github.com/macfuse/library/blob/master/include/fuse_kernel.h>
+//! - supports ABI 7.19
 //!
 //! libfuse (Linux/BSD): <https://github.com/libfuse/libfuse/blob/master/include/fuse_kernel.h>
 //! - supports ABI 7.8 since FUSE 2.6.0
@@ -23,13 +22,14 @@
 #![warn(missing_debug_implementations)]
 #![allow(missing_docs)]
 
-use num_enum::TryFromPrimitive;
 use zerocopy::FromBytes;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
+use zerocopy::TryFromBytes;
 
 use crate::ll::flags::fattr_flags::FattrFlags;
+use crate::ll::request::Version;
 
 pub(crate) const FUSE_KERNEL_VERSION: u32 = 7;
 
@@ -40,11 +40,19 @@ pub(crate) const FUSE_KERNEL_MINOR_VERSION: u32 = if cfg!(target_os = "macos") {
     // So let's declare protocol version 19 to be safe.
     19
 } else {
-    40
+    // 7.47 is what `FUSE_HAS_SYNCFS` needs. Everything else 7.41 through 7.47 added is a
+    // capability the kernel only acts on once negotiated, of which `FUSE_ALLOW_IDMAP` is
+    // accepted only where it can be honored and the rest that fuser does not implement are
+    // refused in `UNSUPPORTED_CAPABILITIES`; a notification the filesystem chooses to send; a
+    // request the kernel sends whatever is declared, `FUSE_COPY_FILE_RANGE_64`; or
+    // `backing_id_64` at the end of `fuse_open_out`, which the kernel reads only with
+    // `FUSE_PASSTHROUGH_V2` and otherwise accepts a reply without. So declaring this adds no
+    // obligation of its own
+    47
 };
 
 #[repr(C)]
-#[derive(Debug, IntoBytes, Clone, Copy, KnownLayout, Immutable)]
+#[derive(Debug, IntoBytes, Clone, Copy, KnownLayout, Immutable, FromBytes)]
 pub(crate) struct fuse_attr {
     pub(crate) ino: u64,
     pub(crate) size: u64,
@@ -77,7 +85,7 @@ pub(crate) struct fuse_attr {
 }
 
 #[repr(C)]
-#[derive(Debug, IntoBytes, KnownLayout, Immutable)]
+#[derive(Debug, IntoBytes, KnownLayout, Immutable, FromBytes)]
 pub(crate) struct fuse_kstatfs {
     pub(crate) blocks: u64,  // Total blocks (in units of frsize)
     pub(crate) bfree: u64,   // Free blocks
@@ -112,9 +120,10 @@ pub mod consts {
     pub const FUSE_MIN_READ_BUFFER: usize = 8192;
 }
 
+/// Made from the opcode the kernel sends, by `TryFromBytes`, which the dead code lint cannot see
 #[repr(u32)]
-#[derive(Debug, TryFromPrimitive)]
-#[allow(non_camel_case_types)]
+#[derive(Debug, TryFromBytes)]
+#[allow(non_camel_case_types, dead_code)]
 pub(crate) enum fuse_opcode {
     FUSE_LOOKUP = 1,
     FUSE_FORGET = 2, // no reply
@@ -161,31 +170,105 @@ pub(crate) enum fuse_opcode {
     FUSE_RENAME2 = 45,
     FUSE_LSEEK = 46,
     FUSE_COPY_FILE_RANGE = 47,
+    FUSE_SYNCFS = 50,
+    FUSE_TMPFILE = 51,
+    FUSE_STATX = 52,
+    FUSE_COPY_FILE_RANGE_64 = 53,
 
     #[cfg(target_os = "macos")]
     FUSE_SETVOLNAME = 61,
-    #[cfg(target_os = "macos")]
-    FUSE_GETXTIMES = 62,
-    #[cfg(target_os = "macos")]
-    FUSE_EXCHANGE = 63,
-
-    CUSE_INIT = 4096,
 }
 
 #[repr(u32)]
-#[derive(Debug, TryFromPrimitive)]
+#[derive(Debug)]
 #[allow(non_camel_case_types)]
 pub(crate) enum fuse_notify_code {
     FUSE_POLL = 1,
     FUSE_NOTIFY_INVAL_INODE = 2,
     FUSE_NOTIFY_INVAL_ENTRY = 3,
     FUSE_NOTIFY_STORE = 4,
+    // fuser never sends it
+    #[expect(dead_code)]
     FUSE_NOTIFY_RETRIEVE = 5,
     FUSE_NOTIFY_DELETE = 6,
+    FUSE_NOTIFY_RESEND = 7,
+    FUSE_NOTIFY_INC_EPOCH = 8,
+    FUSE_NOTIFY_PRUNE = 9,
+}
+
+/// ABI version that added `FUSE_NOTIFY_INC_EPOCH`. An older kernel has no case for the
+/// code and answers the write with `EINVAL`
+pub(crate) const FUSE_NOTIFY_INC_EPOCH_VERSION: Version = Version(7, 44);
+
+/// ABI version that added `FUSE_NOTIFY_PRUNE`, which an older kernel answers with `EINVAL`
+pub(crate) const FUSE_NOTIFY_PRUNE_VERSION: Version = Version(7, 45);
+
+/// ABI version that added `FUSE_STATX`. An older kernel never sends the opcode, and answers
+/// `statx(2)` out of what `FUSE_GETATTR` gives it, so nothing outside the tests has to ask -
+/// and only the Linux ones, since `statx(2)` is Linux's
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) const FUSE_STATX_VERSION: Version = Version(7, 39);
+
+/// A timestamp as `struct statx` carries one, which unlike `fuse_attr`'s pair of fields is a
+/// signed second count with its own padding
+#[repr(C)]
+#[derive(Debug, Default, IntoBytes, Clone, Copy, KnownLayout, Immutable)]
+pub(crate) struct fuse_sx_time {
+    pub(crate) tv_sec: i64,
+    pub(crate) tv_nsec: u32,
+    pub(crate) __reserved: i32,
+}
+
+/// The `struct statx` payload, laid out as the kernel's `fuse_statx`. Every field the caller
+/// did not ask for is still sent, and `mask` is what says which of them mean anything
+#[repr(C)]
+#[derive(Debug, Default, IntoBytes, Clone, Copy, KnownLayout, Immutable)]
+pub(crate) struct fuse_statx {
+    pub(crate) mask: u32,
+    pub(crate) blksize: u32,
+    pub(crate) attributes: u64,
+    pub(crate) nlink: u32,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) mode: u16,
+    pub(crate) __spare0: [u16; 1],
+    pub(crate) ino: u64,
+    pub(crate) size: u64,
+    pub(crate) blocks: u64,
+    pub(crate) attributes_mask: u64,
+    pub(crate) atime: fuse_sx_time,
+    pub(crate) btime: fuse_sx_time,
+    pub(crate) ctime: fuse_sx_time,
+    pub(crate) mtime: fuse_sx_time,
+    pub(crate) rdev_major: u32,
+    pub(crate) rdev_minor: u32,
+    pub(crate) dev_major: u32,
+    pub(crate) dev_minor: u32,
+    pub(crate) __spare2: [u64; 14],
+}
+
+#[repr(C)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+pub(crate) struct fuse_statx_in {
+    pub(crate) getattr_flags: u32,
+    pub(crate) reserved: u32,
+    pub(crate) fh: u64,
+    pub(crate) sx_flags: u32,
+    pub(crate) sx_mask: u32,
 }
 
 #[repr(C)]
 #[derive(Debug, IntoBytes, KnownLayout, Immutable)]
+pub(crate) struct fuse_statx_out {
+    pub(crate) attr_valid: u64,
+    pub(crate) attr_valid_nsec: u32,
+    pub(crate) flags: u32,
+    pub(crate) spare: [u64; 2],
+    pub(crate) stat: fuse_statx,
+}
+
+#[repr(C)]
+#[derive(Debug, IntoBytes, KnownLayout, Immutable, FromBytes)]
 pub(crate) struct fuse_entry_out {
     pub(crate) nodeid: u64,
     pub(crate) generation: u64,
@@ -203,7 +286,7 @@ pub(crate) struct fuse_forget_in {
 }
 
 #[repr(C)]
-#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+#[derive(Clone, Copy, Debug, FromBytes, KnownLayout, Immutable)]
 pub(crate) struct fuse_forget_one {
     pub nodeid: u64,
     pub nlookup: u64,
@@ -217,7 +300,7 @@ pub(crate) struct fuse_batch_forget_in {
 }
 
 #[repr(C)]
-#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable, IntoBytes)]
 pub(crate) struct fuse_getattr_in {
     pub(crate) getattr_flags: u32,
     pub(crate) dummy: u32,
@@ -225,7 +308,7 @@ pub(crate) struct fuse_getattr_in {
 }
 
 #[repr(C)]
-#[derive(Debug, IntoBytes, KnownLayout, Immutable)]
+#[derive(Debug, IntoBytes, KnownLayout, Immutable, FromBytes)]
 pub(crate) struct fuse_attr_out {
     pub(crate) attr_valid: u64,
     pub(crate) attr_valid_nsec: u32,
@@ -233,18 +316,8 @@ pub(crate) struct fuse_attr_out {
     pub(crate) attr: fuse_attr,
 }
 
-#[cfg(target_os = "macos")]
 #[repr(C)]
-#[derive(Debug, IntoBytes, KnownLayout, Immutable)]
-pub(crate) struct fuse_getxtimes_out {
-    pub(crate) bkuptime: u64,
-    pub(crate) crtime: u64,
-    pub(crate) bkuptimensec: u32,
-    pub(crate) crtimensec: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable, IntoBytes)]
 pub(crate) struct fuse_mknod_in {
     pub(crate) mode: u32,
     pub(crate) rdev: u32,
@@ -253,19 +326,26 @@ pub(crate) struct fuse_mknod_in {
 }
 
 #[repr(C)]
-#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable, IntoBytes)]
 pub(crate) struct fuse_mkdir_in {
     pub(crate) mode: u32,
     pub(crate) umask: u32,
 }
 
 #[repr(C)]
-#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable, IntoBytes)]
 pub(crate) struct fuse_rename_in {
     pub(crate) newdir: u64,
-    #[cfg(feature = "macfuse-4-compat")]
+}
+
+/// What macFUSE appends to `fuse_rename_in`: the `renamex_np(2)` flags. It only does so when
+/// it offers `FUSE_RENAME_SWAP`; the NFS backend, which does not offer it, sends the plain
+/// struct.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+pub(crate) struct fuse_rename_in_macos_ext {
     pub(crate) flags: u32,
-    #[cfg(feature = "macfuse-4-compat")]
     pub(crate) padding: u32,
 }
 
@@ -277,23 +357,14 @@ pub(crate) struct fuse_rename2_in {
     pub(crate) padding: u32,
 }
 
-#[cfg(target_os = "macos")]
 #[repr(C)]
-#[derive(Debug, FromBytes, KnownLayout, Immutable)]
-pub(crate) struct fuse_exchange_in {
-    pub(crate) olddir: u64,
-    pub(crate) newdir: u64,
-    pub(crate) options: u64,
-}
-
-#[repr(C)]
-#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable, IntoBytes)]
 pub(crate) struct fuse_link_in {
     pub(crate) oldnodeid: u64,
 }
 
 #[repr(C)]
-#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable, IntoBytes)]
 pub(crate) struct fuse_setattr_in {
     pub(crate) valid: u32,
     pub(crate) padding: u32,
@@ -317,12 +388,14 @@ pub(crate) struct fuse_setattr_in {
     pub(crate) uid: u32,
     pub(crate) gid: u32,
     pub(crate) unused5: u32,
+    // NOTE: these three are defined as u64 in macFUSE's fuse_kernel.h. They are treated as
+    // signed, as the times above are: each is a timespec's tv_sec, negative before 1970
     #[cfg(target_os = "macos")]
-    pub(crate) bkuptime: u64,
+    pub(crate) bkuptime: i64,
     #[cfg(target_os = "macos")]
-    pub(crate) chgtime: u64,
+    pub(crate) chgtime: i64,
     #[cfg(target_os = "macos")]
-    pub(crate) crtime: u64,
+    pub(crate) crtime: i64,
     #[cfg(target_os = "macos")]
     pub(crate) bkuptimensec: u32,
     #[cfg(target_os = "macos")]
@@ -344,23 +417,23 @@ impl fuse_setattr_in {
 }
 
 #[repr(C)]
-#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable, IntoBytes)]
 pub(crate) struct fuse_open_in {
     // NOTE: this field is defined as u32 in fuse_kernel.h in libfuse. However, it is then cast
     // to an i32 when invoking the filesystem's open method and this matches the open() syscall
     pub(crate) flags: i32,
-    pub(crate) unused: u32,
+    pub(crate) open_flags: u32,
 }
 
 #[repr(C)]
-#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable, IntoBytes)]
 pub(crate) struct fuse_create_in {
     // NOTE: this field is defined as u32 in fuse_kernel.h in libfuse. However, it is then cast
     // to an i32 when invoking the filesystem's create method and this matches the open() syscall
     pub(crate) flags: i32,
     pub(crate) mode: u32,
     pub(crate) umask: u32,
-    pub(crate) padding: u32,
+    pub(crate) open_flags: u32,
 }
 
 #[repr(C)]
@@ -368,7 +441,7 @@ pub(crate) struct fuse_create_in {
 pub(crate) struct fuse_create_out(pub(crate) fuse_entry_out, pub(crate) fuse_open_out);
 
 #[repr(C)]
-#[derive(Debug, IntoBytes, KnownLayout, Immutable)]
+#[derive(Debug, IntoBytes, KnownLayout, Immutable, FromBytes)]
 pub(crate) struct fuse_open_out {
     pub(crate) fh: u64,
     pub(crate) open_flags: u32,
@@ -376,7 +449,7 @@ pub(crate) struct fuse_open_out {
 }
 
 #[repr(C)]
-#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable, IntoBytes)]
 pub(crate) struct fuse_release_in {
     pub(crate) fh: u64,
     // NOTE: this field is defined as u32 in fuse_kernel.h in libfuse. However, it is then cast
@@ -387,7 +460,7 @@ pub(crate) struct fuse_release_in {
 }
 
 #[repr(C)]
-#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable, IntoBytes)]
 pub(crate) struct fuse_flush_in {
     pub(crate) fh: u64,
     pub(crate) unused: u32,
@@ -396,7 +469,7 @@ pub(crate) struct fuse_flush_in {
 }
 
 #[repr(C)]
-#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable, IntoBytes)]
 pub(crate) struct fuse_read_in {
     pub(crate) fh: u64,
     pub(crate) offset: u64,
@@ -410,7 +483,7 @@ pub(crate) struct fuse_read_in {
 }
 
 #[repr(C)]
-#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable, IntoBytes)]
 pub(crate) struct fuse_write_in {
     pub(crate) fh: u64,
     // NOTE: this field is defined as u64 in fuse_kernel.h in libfuse. However, it is then cast
@@ -426,20 +499,20 @@ pub(crate) struct fuse_write_in {
 }
 
 #[repr(C)]
-#[derive(Debug, IntoBytes, KnownLayout, Immutable)]
+#[derive(Debug, IntoBytes, KnownLayout, Immutable, FromBytes)]
 pub(crate) struct fuse_write_out {
     pub(crate) size: u32,
     pub(crate) padding: u32,
 }
 
 #[repr(C)]
-#[derive(Debug, IntoBytes, KnownLayout, Immutable)]
+#[derive(Debug, IntoBytes, KnownLayout, Immutable, FromBytes)]
 pub(crate) struct fuse_statfs_out {
     pub(crate) st: fuse_kstatfs,
 }
 
 #[repr(C)]
-#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable, IntoBytes)]
 pub(crate) struct fuse_fsync_in {
     pub(crate) fh: u64,
     pub(crate) fsync_flags: u32,
@@ -456,6 +529,21 @@ pub(crate) struct fuse_setxattr_in {
     #[cfg(target_os = "macos")]
     pub(crate) position: u32,
     #[cfg(target_os = "macos")]
+    pub(crate) padding: u32,
+}
+
+/// The one `setxattr_flags` bit: the sgid bit is to be cleared as `system.posix_acl_access` is
+/// set
+pub(crate) const FUSE_SETXATTR_ACL_KILL_SGID: u32 = 1 << 0;
+
+/// Tail of the extended `fuse_setxattr_in`, which the kernel appends to the layout above
+/// once `FUSE_SETXATTR_EXT` has been negotiated. Never sent on macOS, where bit 29 means
+/// `FUSE_CASE_INSENSITIVE` instead
+#[cfg(not(target_os = "macos"))]
+#[repr(C)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+pub(crate) struct fuse_setxattr_in_ext {
+    pub(crate) setxattr_flags: u32,
     pub(crate) padding: u32,
 }
 
@@ -478,7 +566,7 @@ pub(crate) struct fuse_getxattr_out {
 }
 
 #[repr(C)]
-#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable, IntoBytes)]
 pub(crate) struct fuse_lk_in {
     pub(crate) fh: u64,
     pub(crate) owner: u64,
@@ -488,13 +576,13 @@ pub(crate) struct fuse_lk_in {
 }
 
 #[repr(C)]
-#[derive(Debug, IntoBytes, KnownLayout, Immutable)]
+#[derive(Debug, IntoBytes, KnownLayout, Immutable, FromBytes)]
 pub(crate) struct fuse_lk_out {
     pub(crate) lk: fuse_file_lock,
 }
 
 #[repr(C)]
-#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable, IntoBytes)]
 pub(crate) struct fuse_access_in {
     // NOTE: this field is defined as u32 in fuse_kernel.h in libfuse. However, it is then cast
     // to an i32 when invoking the filesystem's access method
@@ -531,34 +619,13 @@ pub(crate) struct fuse_init_out {
     pub(crate) unused2: u16,
     pub(crate) flags2: u32,
     pub(crate) max_stack_depth: u32,
-    pub(crate) reserved: [u32; 6],
+    /// Seconds, read by the kernel only with `FUSE_REQUEST_TIMEOUT` (ABI 7.43)
+    pub(crate) request_timeout: u16,
+    pub(crate) unused: [u16; 11],
 }
 
 #[repr(C)]
-#[derive(Debug, FromBytes, KnownLayout, Immutable)]
-pub(crate) struct cuse_init_in {
-    pub(crate) major: u32,
-    pub(crate) minor: u32,
-    pub(crate) unused: u32,
-    pub(crate) flags: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, KnownLayout, Immutable)]
-pub(crate) struct cuse_init_out {
-    pub(crate) major: u32,
-    pub(crate) minor: u32,
-    pub(crate) unused: u32,
-    pub(crate) flags: u32,
-    pub(crate) max_read: u32,
-    pub(crate) max_write: u32,
-    pub(crate) dev_major: u32, // chardev major
-    pub(crate) dev_minor: u32, // chardev minor
-    pub(crate) spare: [u32; 10],
-}
-
-#[repr(C)]
-#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable, IntoBytes)]
 pub(crate) struct fuse_interrupt_in {
     pub(crate) unique: u64,
 }
@@ -638,7 +705,7 @@ pub(crate) struct fuse_fallocate_in {
 }
 
 #[repr(C)]
-#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+#[derive(Debug, Clone, FromBytes, KnownLayout, Immutable, IntoBytes)]
 pub(crate) struct fuse_in_header {
     pub(crate) len: u32,
     pub(crate) opcode: u32,
@@ -647,11 +714,47 @@ pub(crate) struct fuse_in_header {
     pub(crate) uid: u32,
     pub(crate) gid: u32,
     pub(crate) pid: u32,
+    /// How long the extensions at the end of the request are, in units of 8 bytes. Padding,
+    /// and so 0, before ABI 7.38 and on macOS
+    pub(crate) total_extlen: u16,
+    pub(crate) padding: u16,
+}
+
+/// Starts each extension the kernel appends to a request
+#[repr(C)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+pub(crate) struct fuse_ext_header {
+    /// Of the whole extension, this header included
+    pub(crate) size: u32,
+    pub(crate) type_: u32,
+}
+
+/// The extension with the caller's supplementary groups, `nr_groups` ids that follow it
+#[repr(C)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+pub(crate) struct fuse_supp_groups {
+    pub(crate) nr_groups: u32,
+}
+
+/// The `type_` of a [`fuse_supp_groups`] extension
+pub(crate) const FUSE_EXT_GROUPS: u32 = 32;
+
+/// The highest `type_` of an extension that holds security contexts. Its header is the
+/// kernel's `fuse_secctx_header`, which has the number of contexts in place of the type, so
+/// that this many [`fuse_secctx`] follow it
+pub(crate) const FUSE_MAX_NR_SECCTX: u32 = 31;
+
+/// One security context, followed by the NUL-terminated name of the xattr it is for, then by
+/// the `size` bytes of the context itself, and then by padding to a multiple of 8 bytes
+#[repr(C)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+pub(crate) struct fuse_secctx {
+    pub(crate) size: u32,
     pub(crate) padding: u32,
 }
 
 #[repr(C)]
-#[derive(Debug, IntoBytes, KnownLayout, Immutable)]
+#[derive(Debug, IntoBytes, KnownLayout, Immutable, FromBytes)]
 pub(crate) struct fuse_out_header {
     pub(crate) len: u32,
     pub(crate) error: i32,
@@ -659,7 +762,7 @@ pub(crate) struct fuse_out_header {
 }
 
 #[repr(C)]
-#[derive(Debug, IntoBytes, KnownLayout, Immutable)]
+#[derive(Debug, IntoBytes, KnownLayout, Immutable, FromBytes)]
 pub(crate) struct fuse_dirent {
     pub(crate) ino: u64,
     pub(crate) off: u64,
@@ -676,7 +779,7 @@ pub(crate) struct fuse_direntplus {
 }
 
 #[repr(C)]
-#[derive(Debug, IntoBytes, KnownLayout, Immutable)]
+#[derive(Debug, IntoBytes, KnownLayout, Immutable, FromBytes)]
 pub(crate) struct fuse_notify_inval_inode_out {
     pub(crate) ino: u64,
     pub(crate) off: i64,
@@ -684,15 +787,20 @@ pub(crate) struct fuse_notify_inval_inode_out {
 }
 
 #[repr(C)]
-#[derive(Debug, IntoBytes, KnownLayout, Immutable)]
+#[derive(Debug, IntoBytes, KnownLayout, Immutable, FromBytes)]
 pub(crate) struct fuse_notify_inval_entry_out {
     pub(crate) parent: u64,
     pub(crate) namelen: u32,
-    pub(crate) padding: u32,
+    pub(crate) flags: u32,
 }
 
+/// Expire the entry rather than invalidating it: the kernel marks it for revalidation
+/// on next use instead of forcibly detaching it, which would also detach any submounts
+/// beneath it. Requires `FUSE_HAS_EXPIRE_ONLY`
+pub(crate) const FUSE_EXPIRE_ONLY: u32 = 1 << 0;
+
 #[repr(C)]
-#[derive(Debug, IntoBytes, KnownLayout, Immutable)]
+#[derive(Debug, IntoBytes, KnownLayout, Immutable, FromBytes)]
 pub(crate) struct fuse_notify_delete_out {
     pub(crate) parent: u64,
     pub(crate) child: u64,
@@ -700,8 +808,17 @@ pub(crate) struct fuse_notify_delete_out {
     pub(crate) padding: u32,
 }
 
+/// Followed by `count` node ids
 #[repr(C)]
 #[derive(Debug, IntoBytes, KnownLayout, Immutable)]
+pub(crate) struct fuse_notify_prune_out {
+    pub(crate) count: u32,
+    pub(crate) padding: u32,
+    pub(crate) spare: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, IntoBytes, KnownLayout, Immutable, FromBytes)]
 pub(crate) struct fuse_notify_store_out {
     pub(crate) nodeid: u64,
     pub(crate) offset: u64,
@@ -749,6 +866,12 @@ pub(crate) struct fuse_lseek_out {
 
 #[repr(C)]
 #[derive(Debug, FromBytes, KnownLayout, Immutable)]
+pub(crate) struct fuse_syncfs_in {
+    pub(crate) padding: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable)]
 pub(crate) struct fuse_copy_file_range_in {
     pub(crate) fh_in: u64,
     // NOTE: this field is defined as u64 in fuse_kernel.h in libfuse. However, it is treated as signed
@@ -759,4 +882,12 @@ pub(crate) struct fuse_copy_file_range_in {
     pub(crate) off_out: i64,
     pub(crate) len: u64,
     pub(crate) flags: u64,
+}
+
+/// The reply to `FUSE_COPY_FILE_RANGE_64`. `FUSE_COPY_FILE_RANGE` is answered with a
+/// `fuse_write_out` instead, whose 32 bits cannot count a copy of 4 GiB
+#[repr(C)]
+#[derive(Debug, IntoBytes, KnownLayout, Immutable)]
+pub(crate) struct fuse_copy_file_range_out {
+    pub(crate) bytes_copied: u64,
 }

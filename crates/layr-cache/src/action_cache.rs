@@ -184,14 +184,6 @@ impl ActionExecOutcome {
     }
 }
 
-struct TempFileGuard(PathBuf);
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 /// Explicit execution context so `ActionCache` can run safely both in-process and inside
 /// a long-lived `layr` daemon serving multiple concurrent `layr-cc` clients from different cwds.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1097,8 +1089,10 @@ fn preprocess(
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let path = parent.join(format!(".layr-cc-dep.{}.{seq}.tmp", process::id()));
     File::create_new(&path).ok()?;
-    let tmp = TempFileGuard(path);
-    cmd.arg(mode).arg("-MF").arg(&tmp.0);
+    let tmp = std::mem::DropGuard::new(path, |p| {
+        let _ = fs::remove_file(p);
+    });
+    cmd.arg(mode).arg("-MF").arg(&*tmp);
     if parsed.dep_flags.iter().any(|f| f == "-MP") {
         cmd.arg("-MP");
     }
@@ -1111,7 +1105,7 @@ fn preprocess(
     if !out.status.success() {
         return None;
     }
-    let depfile = fs::read_to_string(&tmp.0).ok()?;
+    let depfile = fs::read_to_string(&*tmp).ok()?;
     if depfile.is_empty() {
         return None;
     }

@@ -22,6 +22,7 @@ use GitObjKind::*;
 use Ordering::*;
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::{Compression, Crc, Decompress, FlushDecompress, Status, write::ZlibEncoder};
+use std::mem::DropGuard;
 use std::{
     cell::RefCell,
     cmp,
@@ -980,19 +981,6 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Removes the temporary pack files unless the pack was committed or already present.
-struct TempFiles {
-    paths: Vec<PathBuf>,
-}
-
-impl Drop for TempFiles {
-    fn drop(&mut self) {
-        for p in &self.paths {
-            let _ = fs::remove_file(p);
-        }
-    }
-}
-
 /// Streams whole objects into a new pack in a temporary file. [`GitPackWriter::finish`] writes the
 /// index, makes both files durable and moves them into place, pack first and index last, so a
 /// reader never sees an index without its complete pack. Dropping the writer before `finish`
@@ -1005,7 +993,7 @@ pub struct GitPackWriter {
     entries: Vec<(GitOid, u32, u64)>,
     pos: u64,
     expected: u32,
-    temp: TempFiles,
+    temp: DropGuard<[PathBuf; 2], fn([PathBuf; 2])>,
 }
 
 /// What [`GitPackWriter::finish`] did.
@@ -1035,7 +1023,10 @@ impl GitPackWriter {
             .create_new(true)
             .open(&tmp_pack)
             .with_context(|| format!("create {}", tmp_pack.display()))?;
-        let temp = TempFiles { paths: vec![tmp_pack.clone(), tmp_pack.with_extension("idx")] };
+        let temp = DropGuard::new(
+            [tmp_pack.clone(), tmp_pack.with_extension("idx")],
+            (|paths: [PathBuf; 2]| paths.iter().for_each(|p| _ = fs::remove_file(p))) as fn([PathBuf; 2]),
+        );
         let mut w = Self {
             tmp_pack,
             algo,
@@ -1176,7 +1167,7 @@ impl GitPackWriter {
             }
             sync_dir(pack_dir)?;
         }
-        self.temp.paths.clear();
+        DropGuard::dismiss(self.temp);
         Ok(PackWrite::Written(pack))
     }
 }
@@ -1320,15 +1311,15 @@ impl SourceGitObjects {
             let mut dec = flate2::read::ZlibDecoder::new(BufReader::new(file));
             let mut first = Vec::with_capacity(64);
             (&mut dec).take(64).read_to_end(&mut first).with_context(|| format!("inflate {}", path.display()))?;
-            let nul = first.iter().position(|&b| b == 0).ok_or_else(bad)?;
-            let (kind, size) = std::str::from_utf8(&first[..nul])
+            let (hdr, rem) = first.split_once(|&b| b == 0).ok_or_else(bad)?;
+            let (kind, size) = std::str::from_utf8(hdr)
                 .ok()
                 .and_then(|h| h.split_once(' '))
                 .and_then(|(k, n)| Some((GitObjKind::from_str(k).ok()?, n.parse::<u64>().ok()?)))
                 .ok_or_else(bad)?;
             too_large(|| format!("loose object {}", path.display()), size, limit)?;
             let mut body = Vec::with_capacity((size as usize).min(MAX_PREALLOC));
-            body.extend_from_slice(&first[nul + 1..]);
+            body.extend_from_slice(rem);
             let rest = size.saturating_add(1).saturating_sub(body.len() as u64);
             dec.take(rest).read_to_end(&mut body).with_context(|| format!("inflate {}", path.display()))?;
             if body.len() as u64 != size || git_hash_with(self.algo, kind, &body) != *oid {

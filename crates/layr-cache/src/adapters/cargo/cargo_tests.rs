@@ -11,6 +11,13 @@ const DTRACE: &[u8] =
 const H1: &str = "0123456789abcdef";
 const H2: &str = "fedcba9876543210";
 
+struct Cleanup(PathBuf);
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 struct Project {
     repo: Repo,
     home: PathBuf,
@@ -338,12 +345,6 @@ fn real_restore_keeps_target_times_and_rebuilds_a_changed_source() {
 fn cargo_skip_dir_drops_profile_incremental_and_keeps_custom_profiles_and_tools() {
     use crate::adapters::{CacheAdapter, CargoAdapter};
 
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
     let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-skip-dir-{}", rand::random::<u64>())));
     let target = root.0.join("target");
     for d in [
@@ -515,12 +516,6 @@ fn verify_unbumpable_cargo_binary_dep_rerun_manifest_and_ninja_edges() {
 #[test]
 fn verify_unbumpable_collapses_many_units_into_compact_summary() {
     use super::{CacheAdapter, CargoAdapter, RelocateContext};
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
     let root = Cleanup(std::env::temp_dir().join(format!("layr-compact-warn-{}", rand::random::<u64>())));
     let ws = root.0.join("ws");
     let cache = root.0.join("cache");
@@ -567,12 +562,6 @@ fn verify_unbumpable_collapses_many_units_into_compact_summary() {
 #[test]
 fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
     use super::{CacheAdapter, CargoAdapter, RelocateContext};
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
     let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-scope-{}", rand::random::<u64>())));
     let (ws, cache, ext) = (root.0.join("ws"), root.0.join("target"), root.0.join("ext_git"));
     for d in ["crates/alpha/src", "crates/beta/src", "crates/common/src", "crates/pkg/src", "shared", "web/assets"] {
@@ -712,12 +701,6 @@ fn verify_unbumpable_scopes_precalculated_and_rerun_dot_to_package_dir() {
 #[test]
 fn cargo_watch_fail_closed_invariants() {
     use super::{CacheAdapter, CargoAdapter, RelocateContext};
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
     let bin_dep = |rels: &[&str]| -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&1u32.to_le_bytes());
@@ -863,12 +846,6 @@ fn cargo_watch_fail_closed_invariants() {
 #[test]
 fn real_cargo_per_unit_scoping_and_unrelated_symlink() {
     use super::{CacheAdapter, CargoAdapter, RelocateContext};
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
     let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-real-scope-{}", rand::random::<u64>())));
     let (ws, ext) = (root.0.join("ws"), root.0.join("ext_dep"));
     for d in ["crates/alpha/src", "crates/beta/src", "shared"] {
@@ -930,12 +907,6 @@ fn real_cargo_per_unit_scoping_and_unrelated_symlink() {
 #[test]
 fn real_cargo_nested_ws_symlinked_roots_links_and_skipped_dir() {
     use super::{CacheAdapter, CargoAdapter, RelocateContext};
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
     let run_cargo = |dir: &Path, target: &Path, args: &[&str]| {
         let st = std::process::Command::new("cargo")
             .args(args)
@@ -1072,12 +1043,6 @@ fn real_cargo_nested_ws_symlinked_roots_links_and_skipped_dir() {
 #[test]
 fn real_cargo_r28_abs_include_node_modules_alias_ancestor_watch_and_registry_warm() {
     use super::{CacheAdapter, CargoAdapter, RelocateContext};
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
     let set_old_mtime = |p: &Path| {
         layr_objects::fsutil::set_mtime(
             &fs::File::open(p).unwrap(),
@@ -1548,12 +1513,6 @@ fn bin_dep_parses_unix_windows_drive_and_unc_absolute_paths() {
 fn custom_incremental_profile_is_not_ignored_while_profile_incremental_is() {
     use super::{CargoDirState, CargoFileKind, collect_cargo_metadata_files};
 
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
     let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-inc-profile-{}", rand::random::<u64>())));
     let target = root.0.join("target");
     let files = [
@@ -1583,13 +1542,6 @@ fn custom_incremental_profile_is_not_ignored_while_profile_incremental_is() {
 #[test]
 fn cargo_input_floor_workspace_dep_and_precalculated_fail_closed_invariants() {
     use super::{CacheAdapter, CargoAdapter};
-
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     // 1. Valid [workspace] + existing Workspace-kind dep stays scoped; missing path fails global.
     let r1 = Cleanup(std::env::temp_dir().join(format!("layr-cargo-wsdep-{}", rand::random::<u64>())));
@@ -1656,12 +1608,6 @@ fn real_cargo_out_dir_symlink_to_workspace_file_captures_obligation_and_recompil
     use std::collections::BTreeMap;
     use std::time::{Duration, UNIX_EPOCH};
 
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
     let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-outdir-sym-{}", rand::random::<u64>())));
     let ws = root.0.join("ws");
     fs::create_dir_all(ws.join("src")).unwrap();
@@ -1751,12 +1697,6 @@ fn real_cargo_rerun_if_changed_scans_node_modules_symlink_escape_and_recompiles(
     use std::collections::BTreeMap;
     use std::time::{Duration, UNIX_EPOCH};
 
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
     let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-nm-escape-{}", rand::random::<u64>())));
     let ws = root.0.join("ws");
     for d in ["crates/app/src", "crates/app/frontend/node_modules/@app", "packages/ui"] {
@@ -1847,12 +1787,6 @@ fn hotness_tier_and_dir_state_handle_1100_layout_and_edge_crate_names() {
 
     // CargoDirState must classify a 1.100+/1.101+ crate whose name ends in `-<16 hex>`,
     // `*.trim-paths.json` sidecars, and a custom `[profile.fingerprint]` with target triple.
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
     let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-hashpkg-{}", rand::random::<u64>())));
     let target = root.0.join("target");
     let pkg = format!("foo-{H1}");
@@ -2129,12 +2063,6 @@ fn hardlinked_trim_paths_sidecars_relocate_without_race_and_preserve_sibling_pre
     use super::{CacheAdapter, CargoAdapter, RelocateContext};
     use std::time::{Duration, UNIX_EPOCH};
 
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
     let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-hl-trim-{}", rand::random::<u64>())));
     let old_ws = root.0.join("lines/main");
     let new_ws = root.0.join("lines/longer-fork");
@@ -2190,12 +2118,6 @@ fn hardlinked_trim_paths_sidecars_relocate_without_race_and_preserve_sibling_pre
 fn real_cargo_verify_unbumpable_and_input_floor_symmetry() {
     use super::{CacheAdapter, CargoAdapter, RelocateContext};
 
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
     let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-sym-{}", rand::random::<u64>())));
     let ws = root.0.join("ws");
     let ext = root.0.join("ext");
@@ -2278,12 +2200,6 @@ fn real_cargo_verify_unbumpable_and_input_floor_symmetry() {
 fn relocate_preserves_env_dep_values_and_invalidates_only_affected_units() {
     use super::{CacheAdapter, CargoAdapter, RelocateContext};
 
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
     let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-envdep-unit-{}", rand::random::<u64>())));
     let old_ws = root.0.join("runs/run-1");
     let new_ws = root.0.join("runs/run-2");
@@ -2575,12 +2491,6 @@ fn reads_manifest_dir_fixture() {
 fn relocate_env_dep_review_edge_cases() {
     use super::{CacheAdapter, CargoAdapter, RelocateContext};
 
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
     let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-envdep-edges-{}", rand::random::<u64>())));
     let old_ws = root.0.join("old_nospace");
     let new_ws = root.0.join("new with space");
@@ -2738,12 +2648,6 @@ fn relocate_env_dep_review_edge_cases() {
 #[test]
 fn nested_workspace_member_globs_preserve_per_unit_floor() {
     use super::{CacheAdapter, CargoAdapter};
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
     let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-nested-glob-{}", rand::random::<u64>())));
     let ws = root.0.join("ws");
     let target = ws.join("target");

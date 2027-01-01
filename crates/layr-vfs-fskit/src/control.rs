@@ -153,20 +153,6 @@ impl Drop for ControlServer {
     }
 }
 
-struct InFlightGuard(InFlight);
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        let (lock, cvar) = &*self.0;
-        if let Ok(mut g) = lock.lock() {
-            *g = g.saturating_sub(1);
-            if *g == 0 {
-                cvar.notify_all();
-            }
-        }
-    }
-}
-
 fn accept_loop(
     listener: ControlListener,
     wake_rx: &PipeReader,
@@ -229,7 +215,15 @@ fn spawn_conn<S: Read + Write + Send + 'static>(
 ) {
     let can_spawn = in_flight.0.lock().is_ok_and(|mut g| (*g < MAX_CONCURRENT_CONNS).then(|| *g += 1).is_some());
     if can_spawn {
-        let (st, guard) = (state.clone(), InFlightGuard(in_flight.clone()));
+        let st = state.clone();
+        let guard = std::mem::DropGuard::new(in_flight.clone(), |inf| {
+            if let Ok(mut g) = inf.0.lock() {
+                *g = g.saturating_sub(1);
+                if *g == 0 {
+                    inf.1.notify_all();
+                }
+            }
+        });
         let _ = thread::Builder::new().name("layrfs2-ctrl-req".into()).spawn(move || {
             let _guard = guard;
             let _ = catch_unwind(AssertUnwindSafe(|| handle_connection(stream, required_token.as_deref(), &st)));

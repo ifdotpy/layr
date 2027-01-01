@@ -3497,8 +3497,7 @@ impl Repo {
         };
         if head_oid.is_some() && eff_head.is_none() {
             bail!(
-                "cannot verify staged .git/index while .git/HEAD and {} are missing; restore .git/HEAD or remove .git/index before snapping",
-                INDEX_SYNCED_MARKER
+                "cannot verify staged .git/index while .git/HEAD and {INDEX_SYNCED_MARKER} are missing; restore .git/HEAD or remove .git/index before snapping"
             );
         }
         if !dg.join("HEAD").is_file() {

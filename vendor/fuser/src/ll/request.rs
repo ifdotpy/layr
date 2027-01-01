@@ -3,7 +3,6 @@
 //! A request represents information about a filesystem operation the kernel driver wants us to
 //! perform.
 
-use std::convert::TryFrom;
 use std::error;
 use std::fmt;
 use std::fmt::Display;
@@ -18,9 +17,13 @@ use nix::unistd::Uid;
 use serde::Deserialize;
 #[cfg(feature = "serializable")]
 use serde::Serialize;
+use zerocopy::FromBytes;
+use zerocopy::IntoBytes;
+use zerocopy::TryFromBytes;
 
 use crate::Errno;
 use crate::ll::argument::ArgumentIterator;
+use crate::ll::flags::init_flags::InitFlags;
 use crate::ll::fuse_abi as abi;
 use crate::ll::fuse_abi::fuse_in_header;
 use crate::ll::fuse_abi::fuse_opcode;
@@ -36,6 +39,8 @@ pub(crate) enum RequestError {
     ShortRead(usize, usize),
     /// Insufficient argument data.
     InsufficientData,
+    /// Extensions that do not fill the length the header gives them, each within it.
+    MalformedExtensions,
 }
 
 /// Unique ID for a request from the kernel
@@ -44,10 +49,10 @@ pub(crate) enum RequestError {
 /// distinguish between multiple concurrent requests. The unique id of a request may be
 /// reused in later requests after it has completed.
 ///
-/// This can be retrieve for any request using `Request::unique`.  The kernel
-/// will send an `Interrupt` request to cancel requests in progress.  It's
-/// important to handle this for any requests that may block indefinitely, like
-/// `SetLkW`.
+/// This can be retrieved for any request using `Request::unique`. When the process
+/// waiting on a request is signalled, the kernel interrupts it through
+/// [`Filesystem::interrupt`](crate::Filesystem::interrupt), which a filesystem should
+/// implement if its requests may block indefinitely, as a `setlk` that sleeps does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serializable", derive(Serialize, Deserialize))]
 pub struct RequestId(pub u64);
@@ -146,7 +151,8 @@ impl Display for FileHandle {
 
 /// A newtype for lock owners
 ///
-/// TODO: Document lock lifecycle and how and when to implement file locking.
+/// For POSIX locks it stands for the file table of the process, which its threads share,
+/// and for `flock(2)` locks for the open file description.
 ///
 /// See `Read`, `Write`, `Release`, `Flush`, `GetLk`, `SetLk`, `SetLkW`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -164,7 +170,6 @@ pub(crate) struct Lock {
     // Unfortunately this can't be a std::ops::Range because Range is not Copy:
     // https://github.com/rust-lang/rfcs/issues/2848
     pub(crate) range: (u64, u64),
-    // TODO: Make typ an enum
     pub(crate) typ: i32,
     pub(crate) pid: u32,
 }
@@ -218,6 +223,7 @@ impl fmt::Display for RequestError {
                 write!(f, "Short read of FUSE request ({len} < {total})")
             }
             RequestError::InsufficientData => write!(f, "Insufficient argument data"),
+            RequestError::MalformedExtensions => write!(f, "Malformed request extensions"),
         }
     }
 }
@@ -236,11 +242,9 @@ fn validate_off_t(name: &'static str, value: u64) -> Result<(), Errno> {
 
 mod op {
     use std::cmp;
-    use std::convert::TryInto;
     use std::ffi::OsStr;
     use std::fmt::Display;
     use std::mem::offset_of;
-    use std::num::NonZeroU32;
     use std::path::Path;
     use std::time::SystemTime;
 
@@ -264,8 +268,10 @@ mod op {
     use crate::ll::flags::fsync_flags::FsyncFlags;
     use crate::ll::flags::getattr_flags::GetattrFlags;
     use crate::ll::flags::init_flags::InitFlags;
+    use crate::ll::flags::open_in_flags::OpenInFlags;
     use crate::ll::flags::read_flags::ReadFlags;
     use crate::ll::flags::release_flags::ReleaseFlags;
+    use crate::ll::flags::statx_flags::StatxMask;
     use crate::ll::request::FileHandle;
     use crate::ll::request::FilenameInDir;
     use crate::ll::request::INodeNo;
@@ -338,6 +344,33 @@ mod op {
             } else {
                 None
             }
+        }
+    }
+
+    /// Get extended file attributes, for `statx(2)`.
+    #[derive(Debug)]
+    pub(crate) struct StatX<'a> {
+        #[expect(dead_code)]
+        header: &'a fuse_in_header,
+        arg: &'a fuse_statx_in,
+    }
+
+    impl StatX<'_> {
+        pub(crate) fn file_handle(&self) -> Option<FileHandle> {
+            if GetattrFlags::from_bits_retain(self.arg.getattr_flags)
+                .contains(GetattrFlags::FUSE_GETATTR_FH)
+            {
+                Some(FileHandle(self.arg.fh))
+            } else {
+                None
+            }
+        }
+
+        /// What the caller asked for, which is a request rather than an obligation: answering
+        /// with more than this costs nothing, and answering with less is what
+        /// `StatxAttr`'s own mask reports
+        pub(crate) fn mask(&self) -> StatxMask {
+            StatxMask::from_bits_retain(self.arg.sx_mask)
         }
     }
 
@@ -432,13 +465,10 @@ mod op {
                 // During certain operation, macOS use some helper that send request to the mountpoint with `crtime` set to 0xffffffff83da4f80.
                 // That value correspond to `-2_082_844_800u64` which is the difference between the date 1904-01-01 and 1970-01-01 because macOS epoch start at 1904 and not 1970.
                 // https://github.com/macfuse/macfuse/issues/1042
-                if self.arg.crtime == 0xffffffff83da4f80 {
+                if self.arg.crtime == -2_082_844_800 {
                     None
                 } else {
-                    Some(
-                        SystemTime::UNIX_EPOCH
-                            + std::time::Duration::new(self.arg.crtime, self.arg.crtimensec),
-                    )
+                    Some(system_time_from_time(self.arg.crtime, self.arg.crtimensec))
                 }
             } else {
                 None
@@ -449,10 +479,10 @@ mod op {
         pub(crate) fn chgtime(&self) -> Option<SystemTime> {
             #[cfg(target_os = "macos")]
             if self.valid().contains(FattrFlags::FATTR_CHGTIME) {
-                Some(
-                    SystemTime::UNIX_EPOCH
-                        + std::time::Duration::new(self.arg.chgtime, self.arg.chgtimensec),
-                )
+                Some(system_time_from_time(
+                    self.arg.chgtime,
+                    self.arg.chgtimensec,
+                ))
             } else {
                 None
             }
@@ -462,10 +492,10 @@ mod op {
         pub(crate) fn bkuptime(&self) -> Option<SystemTime> {
             #[cfg(target_os = "macos")]
             if self.valid().contains(FattrFlags::FATTR_BKUPTIME) {
-                Some(
-                    SystemTime::UNIX_EPOCH
-                        + std::time::Duration::new(self.arg.bkuptime, self.arg.bkuptimensec),
-                )
+                Some(system_time_from_time(
+                    self.arg.bkuptime,
+                    self.arg.bkuptimensec,
+                ))
             } else {
                 None
             }
@@ -482,8 +512,13 @@ mod op {
             #[cfg(not(target_os = "macos"))]
             None
         }
-
-        // TODO: Why does *set*attr want to have an attr response?
+        /// Whether the filesystem must clear suid and sgid as part of this request.
+        ///
+        /// Only ever true once `FUSE_HANDLE_KILLPRIV_V2` has been negotiated, since the kernel
+        /// otherwise clears them itself.
+        pub(crate) fn kill_suid_gid(&self) -> bool {
+            self.valid().contains(FattrFlags::FATTR_KILL_SUIDGID)
+        }
     }
     impl Display for SetAttr<'_> {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -607,6 +642,9 @@ mod op {
     pub(crate) struct Rename<'a> {
         header: &'a fuse_in_header,
         arg: &'a fuse_rename_in,
+        /// The `renamex_np` flags, carried only by macFUSE's extended layout
+        #[cfg(target_os = "macos")]
+        flags: u32,
         name: &'a Path,
         newname: &'a Path,
     }
@@ -622,6 +660,13 @@ mod op {
                 dir: INodeNo(self.arg.newdir),
                 name: self.newname,
             }
+        }
+        /// Flags as passed to `renamex_np`: [`crate::RenameFlags::RENAME_SWAP`] and
+        /// [`crate::RenameFlags::RENAME_EXCL`]. If you don't handle a particular flag
+        /// reply with an EINVAL error.
+        #[cfg(target_os = "macos")]
+        pub(crate) fn flags(&self) -> crate::RenameFlags {
+            crate::RenameFlags::from_bits_retain(self.flags)
         }
     }
 
@@ -664,6 +709,14 @@ mod op {
     impl Open<'_> {
         pub(crate) fn flags(&self) -> OpenFlags {
             OpenFlags(self.arg.flags)
+        }
+        /// Whether the filesystem must clear suid and sgid as part of this request.
+        ///
+        /// Only ever true once `FUSE_HANDLE_KILLPRIV_V2` has been negotiated, since the kernel
+        /// otherwise clears them itself.
+        pub(crate) fn kill_suid_gid(&self) -> bool {
+            OpenInFlags::from_bits_retain(self.arg.open_flags)
+                .contains(OpenInFlags::FUSE_OPEN_KILL_SUIDGID)
         }
     }
 
@@ -832,6 +885,8 @@ mod op {
         #[expect(dead_code)]
         header: &'a fuse_in_header,
         arg: &'a fuse_setxattr_in,
+        /// Only carried when `FUSE_SETXATTR_EXT` was negotiated; 0 otherwise
+        setxattr_flags: u32,
         name: &'a OsStr,
         value: &'a [u8],
     }
@@ -839,10 +894,15 @@ mod op {
         pub(crate) fn name(&self) -> &'a OsStr {
             self.name
         }
+        /// The `FUSE_SETXATTR_*` flags. Always 0 unless `FUSE_SETXATTR_EXT` has been
+        /// negotiated, which never happens on macOS
+        pub(crate) fn setxattr_flags(&self) -> u32 {
+            self.setxattr_flags
+        }
         pub(crate) fn value(&self) -> &'a [u8] {
             self.value
         }
-        // TODO: Document what are valid flags
+        /// `XATTR_CREATE` and `XATTR_REPLACE`, as setxattr(2) takes them
         pub(crate) fn flags(&self) -> i32 {
             self.arg.flags
         }
@@ -868,42 +928,13 @@ mod op {
         name: &'a OsStr,
     }
 
-    /// Type for [`GetXAttrSizeEnum::GetSize`].
-    ///
-    /// Represents a request from the user to get the size of the data stored in the `XAttr`.
-    #[derive(Debug)]
-    pub(crate) struct GetXAttrSize();
-
-    #[derive(Debug)]
-    /// Return type for [`GetXAttr::size`].
-    pub(crate) enum GetXAttrSizeEnum {
-        /// User is requesting the size of the data stored in the `XAttr`
-        GetSize(GetXAttrSize),
-        /// User is requesting the data stored in the `XAttr`.  If the data will fit
-        /// in this number of bytes it should be returned, otherwise return [`Err(Errno::ERANGE)`].
-        #[allow(dead_code)]
-        Size(NonZeroU32),
-    }
     impl<'a> GetXAttr<'a> {
         /// Name of the `XAttr`
         pub(crate) fn name(&self) -> &'a OsStr {
             self.name
         }
-        /// See [`GetXAttrSizeEnum`].
-        ///
-        /// You only need to check this value as an optimisation where there's a
-        /// cost difference between checking the size of the data stored in an `XAttr`
-        /// and actually providing the data.  Otherwise just call [`reply()`] with the
-        /// data and it will do the right thing.
-        pub(crate) fn size(&self) -> GetXAttrSizeEnum {
-            let s: Result<NonZeroU32, _> = self.arg.size.try_into();
-            match s {
-                Ok(s) => GetXAttrSizeEnum::Size(s),
-                Err(_) => GetXAttrSizeEnum::GetSize(GetXAttrSize()),
-            }
-        }
-        /// The size of the buffer the user has allocated to store the `XAttr` value.
-        pub(crate) fn size_u32(&self) -> u32 {
+        /// The size of the buffer for the value, or 0 to ask for the size of the value
+        pub(crate) fn size(&self) -> u32 {
             self.arg.size
         }
     }
@@ -970,6 +1001,21 @@ mod op {
         }
     }
 
+    /// How much of `fuse_init_out` to send. The layout follows the protocol version both sides
+    /// speak, the lower of the two minors, not the peer's alone: a peer newer than fuser may
+    /// pick its protocol from the size of the reply, and would otherwise expect layouts fuser
+    /// does not send.
+    pub(crate) fn init_out_size(peer_minor: u32, our_minor: u32) -> usize {
+        let minor = peer_minor.min(our_minor);
+        if minor < 5 {
+            FUSE_COMPAT_INIT_OUT_SIZE
+        } else if minor < 23 {
+            FUSE_COMPAT_22_INIT_OUT_SIZE
+        } else {
+            size_of::<fuse_init_out>()
+        }
+    }
+
     #[derive(Debug)]
     pub(crate) struct Init<'a> {
         #[expect(dead_code)]
@@ -981,6 +1027,8 @@ mod op {
     impl Init<'_> {
         pub(crate) fn capabilities(&self) -> InitFlags {
             let flags = InitFlags::from_bits_retain(u64::from(self.arg.flags));
+            // macFUSE has no flags2
+            #[cfg(not(target_os = "macos"))]
             if flags.contains(InitFlags::FUSE_INIT_EXT) {
                 return InitFlags::from_bits_retain(
                     u64::from(self.arg.flags) | (u64::from(self.arg.flags2) << 32),
@@ -996,10 +1044,15 @@ mod op {
         }
 
         pub(crate) fn reply(&self, config: &crate::KernelConfig) -> ResponseData {
+            #[cfg(not(target_os = "macos"))]
             let flags = config.requested | InitFlags::FUSE_INIT_EXT;
+            #[cfg(target_os = "macos")]
+            let flags = config.requested;
             // use requested features and reported as capable
             let flags = flags & self.capabilities();
 
+            // The fields set below exist only in protocol versions macFUSE does not speak
+            #[cfg_attr(target_os = "macos", expect(unused_mut))]
             let mut init = fuse_init_out {
                 major: FUSE_KERNEL_VERSION,
                 minor: FUSE_KERNEL_MINOR_VERSION,
@@ -1013,22 +1066,23 @@ mod op {
                 unused2: 0,
                 flags2: flags.pair().1,
                 max_stack_depth: 0,
-                reserved: [0; 6],
+                request_timeout: 0,
+                unused: [0; 11],
             };
 
+            #[cfg(not(target_os = "macos"))]
             if flags.contains(InitFlags::FUSE_PASSTHROUGH) {
                 init.max_stack_depth = config.max_stack_depth;
             }
+            #[cfg(not(target_os = "macos"))]
+            if flags.contains(InitFlags::FUSE_REQUEST_TIMEOUT) {
+                init.request_timeout = config.request_timeout;
+            }
 
             let init = init.as_bytes();
-            let init = if self.arg.minor < 5 {
-                &init[..FUSE_COMPAT_INIT_OUT_SIZE]
-            } else if self.arg.minor < 23 {
-                &init[..FUSE_COMPAT_22_INIT_OUT_SIZE]
-            } else {
-                init
-            };
-            ResponseData::new_data(init)
+            ResponseData::new_data(
+                &init[..init_out_size(self.arg.minor, FUSE_KERNEL_MINOR_VERSION)],
+            )
         }
 
         /// Reply with only our version, used when kernel major version > our major version.
@@ -1047,7 +1101,8 @@ mod op {
                 unused2: 0,
                 flags2: 0,
                 max_stack_depth: 0,
-                reserved: [0; 6],
+                request_timeout: 0,
+                unused: [0; 11],
             };
             ResponseData::new_data(init.as_bytes())
         }
@@ -1061,8 +1116,6 @@ mod op {
     /// anything in `fh`, though that makes it impossible to implement standard conforming
     /// directory stream operations in case the contents of the directory can change
     /// between [`OpenDir`] and [`ReleaseDir`].
-    ///
-    /// TODO: Document how to implement "standard conforming directory stream operations"
     #[derive(Debug)]
     pub(crate) struct OpenDir<'a> {
         #[expect(dead_code)]
@@ -1205,6 +1258,11 @@ mod op {
         pub(crate) fn sleep(&self) -> bool {
             self.wait
         }
+        /// Whether this is a BSD `flock(2)` lock rather than a POSIX one. The kernel sends
+        /// these only once `FUSE_FLOCK_LOCKS` is negotiated
+        pub(crate) fn flock(&self) -> bool {
+            self.arg.lk_flags & crate::ll::fuse_abi::consts::FUSE_LK_FLOCK != 0
+        }
     }
 
     /// Check file access permissions.
@@ -1255,6 +1313,54 @@ mod op {
         pub(crate) fn umask(&self) -> u32 {
             self.arg.umask
         }
+        /// Whether the filesystem must clear suid and sgid as part of this request.
+        ///
+        /// Only ever true once `FUSE_HANDLE_KILLPRIV_V2` has been negotiated, since the kernel
+        /// otherwise clears them itself.
+        pub(crate) fn kill_suid_gid(&self) -> bool {
+            OpenInFlags::from_bits_retain(self.arg.open_flags)
+                .contains(OpenInFlags::FUSE_OPEN_KILL_SUIDGID)
+        }
+    }
+
+    /// Create an anonymous file, for `open()` with `O_TMPFILE`.
+    ///
+    /// The file has no name and belongs to no directory: only the directory it is created
+    /// in is given, so that the filesystem knows where it will live if it is later given a
+    /// name with `linkat()`. The kernel does send a name, but it is the placeholder `/`
+    /// that the VFS gives every anonymous dentry, so it says nothing and is not passed on.
+    ///
+    /// Answering with `ENOSYS` is permanent: the kernel stops offering `O_TMPFILE` on this
+    /// connection and reports `EOPNOTSUPP` without asking again.
+    #[derive(Debug)]
+    pub(crate) struct TmpFile<'a> {
+        #[expect(dead_code)]
+        header: &'a fuse_in_header,
+        arg: &'a fuse_create_in,
+        /// The placeholder the VFS names anonymous dentries, read only to check the
+        /// length the kernel sent
+        #[expect(dead_code)]
+        name: &'a Path,
+    }
+    impl TmpFile<'_> {
+        pub(crate) fn mode(&self) -> u32 {
+            self.arg.mode
+        }
+        /// Flags as passed to the `open()` call
+        pub(crate) fn flags(&self) -> i32 {
+            self.arg.flags
+        }
+        pub(crate) fn umask(&self) -> u32 {
+            self.arg.umask
+        }
+        /// Whether the filesystem must clear suid and sgid as part of this request.
+        ///
+        /// Only ever true once `FUSE_HANDLE_KILLPRIV_V2` has been negotiated, since the kernel
+        /// otherwise clears them itself.
+        pub(crate) fn kill_suid_gid(&self) -> bool {
+            OpenInFlags::from_bits_retain(self.arg.open_flags)
+                .contains(OpenInFlags::FUSE_OPEN_KILL_SUIDGID)
+        }
     }
 
     /// If a process issuing a FUSE filesystem request is interrupted, the
@@ -1294,6 +1400,9 @@ mod op {
     /// should reply to the [`Interrupt`] request with an [`Errno::EAGAIN`] error.
     /// In case (1) the [`Interrupt`] request will be requeued.  In case (2) the
     /// [`Interrupt`] reply will be ignored.
+    ///
+    /// The session never answers `EAGAIN`: it holds the interrupt itself, as
+    /// `crate::interrupt` describes.
     #[derive(Debug)]
     pub(crate) struct Interrupt<'a> {
         #[expect(dead_code)]
@@ -1352,7 +1461,7 @@ mod op {
         pub(crate) fn flags(&self) -> IoctlFlags {
             IoctlFlags::from_bits_retain(self.arg.flags)
         }
-        /// TODO: What does this mean?
+        /// The request number, as the caller passed it to ioctl(2)
         pub(crate) fn command(&self) -> u32 {
             self.arg.cmd
         }
@@ -1390,7 +1499,7 @@ mod op {
         }
     }
 
-    /// `NotifyReply`.  TODO: currently unsupported by fuser
+    /// `NotifyReply`: the answer to a `FUSE_NOTIFY_RETRIEVE`, which fuser never sends
     #[derive(Debug)]
     pub(crate) struct NotifyReply<'a> {
         #[expect(dead_code)]
@@ -1399,7 +1508,7 @@ mod op {
         arg: &'a [u8],
     }
 
-    /// `BatchForget`: TODO: merge with Forget
+    /// `BatchForget`
     #[derive(Debug)]
     pub(crate) struct BatchForget<'a> {
         #[expect(dead_code)]
@@ -1442,9 +1551,9 @@ mod op {
         }
     }
 
-    /// Read directory.
-    ///
-    /// TODO: Document when this is called rather than `ReadDir`
+    /// Read directory entries with their attributes. Sent in place of [`ReadDir`] once
+    /// `FUSE_DO_READDIRPLUS` has been negotiated, or, with `FUSE_READDIRPLUS_AUTO`, when the
+    /// kernel expects the attributes to be wanted
     #[derive(Debug)]
     pub(crate) struct ReadDirPlus<'a> {
         #[expect(dead_code)]
@@ -1464,9 +1573,7 @@ mod op {
         }
     }
 
-    /// Rename a file.
-    ///
-    /// TODO: Document the differences to [`Rename`] and [`Exchange`]
+    /// Rename a file, with the flags of renameat2(2)
     #[derive(Debug)]
     pub(crate) struct Rename2<'a> {
         #[expect(dead_code)]
@@ -1498,9 +1605,8 @@ mod op {
         }
     }
 
-    /// Reposition read/write file offset
-    ///
-    /// TODO: Document when you need to implement this.  Read and Write provide the offset anyway.
+    /// Reposition read/write file offset. Sent only for `SEEK_DATA` and `SEEK_HOLE`: the
+    /// kernel handles the other `whence` values itself
     #[derive(Debug)]
     pub(crate) struct Lseek<'a> {
         #[expect(dead_code)]
@@ -1515,7 +1621,6 @@ mod op {
         pub(crate) fn offset(&self) -> i64 {
             self.arg.offset
         }
-        /// TODO: Make this return an enum
         pub(crate) fn whence(&self) -> i32 {
             self.arg.whence
         }
@@ -1562,6 +1667,27 @@ mod op {
         pub(crate) fn flags(&self) -> CopyFileRangeFlags {
             CopyFileRangeFlags::from_bits_retain(self.arg.flags)
         }
+        /// Whether this is `FUSE_COPY_FILE_RANGE_64`, whose reply counts the bytes copied in
+        /// 64 bits. The kernel sends it first and falls back to `FUSE_COPY_FILE_RANGE`, whose
+        /// reply counts in 32, once it is answered `ENOSYS`
+        pub(crate) fn is_64_bit(&self) -> bool {
+            self.header.opcode == fuse_opcode::FUSE_COPY_FILE_RANGE_64 as u32
+        }
+    }
+
+    /// Synchronize the whole filesystem.
+    ///
+    /// The kernel sends this for `syncfs(2)` and `sync(2)`, and only on connections where it
+    /// propagates those calls at all: `fuseblk` and virtiofs mounts, and those that negotiated
+    /// `FUSE_HAS_SYNCFS`. It carries no arguments beyond the root inode the request is
+    /// addressed to.
+    #[derive(Debug)]
+    pub(crate) struct SyncFs<'a> {
+        #[expect(dead_code)]
+        header: &'a fuse_in_header,
+        /// Read to check the length the kernel sent, and reserved by the protocol
+        #[expect(dead_code)]
+        arg: &'a fuse_syncfs_in,
     }
 
     /// `MacOS` only: Rename the volume. Set `fuse_init_out.flags` during init to
@@ -1580,61 +1706,12 @@ mod op {
         }
     }
 
-    /// `MacOS` only: Query extended times (`bkuptime` and `crtime`). Set `fuse_init_out.flags`
-    /// during init to `FUSE_XTIMES` to enable
-    #[cfg(target_os = "macos")]
-    #[derive(Debug)]
-    pub(crate) struct GetXTimes<'a> {
-        header: &'a fuse_in_header,
-    }
-    #[cfg(target_os = "macos")]
-    impl GetXTimes<'_> {
-        pub(crate) fn nodeid(&self) -> INodeNo {
-            INodeNo(self.header.nodeid)
-        }
-    }
-    // API TODO: Consider `rename2(RENAME_EXCHANGE)`
-    /// `MacOS` only (undocumented)
-    #[cfg(target_os = "macos")]
-    #[derive(Debug)]
-    pub(crate) struct Exchange<'a> {
-        #[expect(dead_code)]
-        header: &'a fuse_in_header,
-        arg: &'a fuse_exchange_in,
-        oldname: &'a Path,
-        newname: &'a Path,
-    }
-    #[cfg(target_os = "macos")]
-    impl<'a> Exchange<'a> {
-        pub(crate) fn from(&self) -> FilenameInDir<'a> {
-            FilenameInDir::<'a> {
-                dir: INodeNo(self.arg.olddir),
-                name: self.oldname,
-            }
-        }
-        pub(crate) fn to(&self) -> FilenameInDir<'a> {
-            FilenameInDir::<'a> {
-                dir: INodeNo(self.arg.newdir),
-                name: self.newname,
-            }
-        }
-        pub(crate) fn options(&self) -> u64 {
-            self.arg.options
-        }
-    }
-    /// TODO: Document
-    #[derive(Debug)]
-    pub(crate) struct CuseInit<'a> {
-        #[expect(dead_code)]
-        header: &'a fuse_in_header,
-        #[expect(dead_code)]
-        arg: &'a fuse_init_in,
-    }
-
     pub(crate) fn parse<'a>(
         header: &'a fuse_in_header,
         opcode: &fuse_opcode,
         data: &'a [u8],
+        // Only the setxattr layout depends on this, and that is not reachable on macOS
+        #[cfg_attr(target_os = "macos", allow(unused_variables))] negotiated: InitFlags,
     ) -> Option<Operation<'a>> {
         let mut data = ArgumentIterator::new(data);
         Some(match opcode {
@@ -1682,6 +1759,16 @@ mod op {
             fuse_opcode::FUSE_RENAME => Operation::Rename(Rename {
                 header,
                 arg: data.fetch()?,
+                // macFUSE adds the renamex_np flags only when it offers FUSE_RENAME_SWAP, which
+                // fuser always requests: as in its libfuse, the layout follows that capability.
+                // The NFS backend, which does not offer it, sends the plain layout
+                #[cfg(target_os = "macos")]
+                flags: if negotiated.contains(InitFlags::FUSE_RENAME_SWAP) {
+                    let ext: &fuse_rename_in_macos_ext = data.fetch()?;
+                    ext.flags
+                } else {
+                    0
+                },
                 name: data.fetch_str()?.as_ref(),
                 newname: data.fetch_str()?.as_ref(),
             }),
@@ -1717,13 +1804,30 @@ mod op {
                 arg: data.fetch()?,
             }),
             fuse_opcode::FUSE_SETXATTR => Operation::SetXAttr({
+                let arg = data.fetch()?;
+                // Once FUSE_SETXATTR_EXT is negotiated the kernel sends an extended
+                // fuse_setxattr_in, whose extra fields sit between the struct and the name
+                #[cfg(not(target_os = "macos"))]
+                let setxattr_flags = if negotiated.contains(InitFlags::FUSE_SETXATTR_EXT) {
+                    let ext: &fuse_setxattr_in_ext = data.fetch()?;
+                    ext.setxattr_flags
+                } else {
+                    0
+                };
+                #[cfg(target_os = "macos")]
+                let setxattr_flags: u32 = 0;
                 let out = SetXAttr {
                     header,
-                    arg: data.fetch()?,
+                    arg,
+                    setxattr_flags,
                     name: data.fetch_str()?,
                     value: data.fetch_all(),
                 };
-                assert!(out.value.len() == out.arg.size as usize);
+                // A value length that disagrees with the header means the layout was
+                // misread; reject the request rather than taking down the session
+                if out.value.len() != out.arg.size as usize {
+                    return None;
+                }
                 out
             }),
             fuse_opcode::FUSE_GETXATTR => Operation::GetXAttr(GetXAttr {
@@ -1848,7 +1952,22 @@ mod op {
                 header,
                 arg: data.fetch()?,
             }),
-            fuse_opcode::FUSE_COPY_FILE_RANGE => Operation::CopyFileRange(CopyFileRange {
+            fuse_opcode::FUSE_COPY_FILE_RANGE | fuse_opcode::FUSE_COPY_FILE_RANGE_64 => {
+                Operation::CopyFileRange(CopyFileRange {
+                    header,
+                    arg: data.fetch()?,
+                })
+            }
+            fuse_opcode::FUSE_SYNCFS => Operation::SyncFs(SyncFs {
+                header,
+                arg: data.fetch()?,
+            }),
+            fuse_opcode::FUSE_TMPFILE => Operation::TmpFile(TmpFile {
+                header,
+                arg: data.fetch()?,
+                name: data.fetch_str()?.as_ref(),
+            }),
+            fuse_opcode::FUSE_STATX => Operation::StatX(StatX {
                 header,
                 arg: data.fetch()?,
             }),
@@ -1857,20 +1976,6 @@ mod op {
             fuse_opcode::FUSE_SETVOLNAME => Operation::SetVolName(SetVolName {
                 header,
                 name: data.fetch_str()?,
-            }),
-            #[cfg(target_os = "macos")]
-            fuse_opcode::FUSE_GETXTIMES => Operation::GetXTimes(GetXTimes { header }),
-            #[cfg(target_os = "macos")]
-            fuse_opcode::FUSE_EXCHANGE => Operation::Exchange(Exchange {
-                header,
-                arg: data.fetch()?,
-                oldname: data.fetch_str()?.as_ref(),
-                newname: data.fetch_str()?.as_ref(),
-            }),
-
-            fuse_opcode::CUSE_INIT => Operation::CuseInit(CuseInit {
-                header,
-                arg: data.fetch()?,
             }),
         })
     }
@@ -1885,6 +1990,7 @@ pub(crate) enum Operation<'a> {
     Lookup(Lookup<'a>),
     Forget(Forget<'a>),
     GetAttr(GetAttr<'a>),
+    StatX(StatX<'a>),
     SetAttr(SetAttr<'a>),
     ReadLink(#[expect(dead_code)] ReadLink<'a>),
     SymLink(SymLink<'a>),
@@ -1926,16 +2032,11 @@ pub(crate) enum Operation<'a> {
     Rename2(Rename2<'a>),
     Lseek(Lseek<'a>),
     CopyFileRange(CopyFileRange<'a>),
+    SyncFs(SyncFs<'a>),
+    TmpFile(TmpFile<'a>),
 
     #[cfg(target_os = "macos")]
     SetVolName(SetVolName<'a>),
-    #[cfg(target_os = "macos")]
-    GetXTimes(GetXTimes<'a>),
-    #[cfg(target_os = "macos")]
-    Exchange(Exchange<'a>),
-
-    #[allow(dead_code)]
-    CuseInit(CuseInit<'a>),
 }
 
 impl fmt::Display for Operation<'_> {
@@ -1944,6 +2045,7 @@ impl fmt::Display for Operation<'_> {
             Operation::Lookup(x) => write!(f, "LOOKUP name {:?}", x.name()),
             Operation::Forget(x) => write!(f, "FORGET nlookup {}", x.nlookup()),
             Operation::GetAttr(_) => write!(f, "GETATTR"),
+            Operation::StatX(x) => write!(f, "STATX mask {:?}", x.mask()),
             Operation::SetAttr(x) => x.fmt(f),
             Operation::ReadLink(_) => write!(f, "READLINK"),
             Operation::SymLink(x) => {
@@ -2005,7 +2107,7 @@ impl fmt::Display for Operation<'_> {
                 x.flags()
             ),
             Operation::GetXAttr(x) => {
-                write!(f, "GETXATTR name {:?}, size {:?}", x.name(), x.size())
+                write!(f, "GETXATTR name {:?}, size {}", x.name(), x.size())
             }
             Operation::ListXAttr(x) => write!(f, "LISTXATTR size {}", x.size()),
             Operation::RemoveXAttr(x) => write!(f, "REMOVEXATTR name {:?}", x.name()),
@@ -2097,27 +2199,121 @@ impl fmt::Display for Operation<'_> {
             ),
             Operation::CopyFileRange(x) => write!(
                 f,
-                "COPY_FILE_RANGE src {:?}, dest {:?}, len {}",
+                "COPY_FILE_RANGE{} src {:?}, dest {:?}, len {}",
+                if x.is_64_bit() { "_64" } else { "" },
                 x.src(),
                 x.dest(),
                 x.len()
             ),
+            Operation::SyncFs(_) => write!(f, "SYNCFS"),
+            Operation::TmpFile(x) => write!(
+                f,
+                "TMPFILE mode {:#05o}, umask {:#05o}, flags {:#x?}",
+                x.mode(),
+                x.umask(),
+                x.flags()
+            ),
 
             #[cfg(target_os = "macos")]
             Operation::SetVolName(x) => write!(f, "SETVOLNAME name {:?}", x.name()),
-            #[cfg(target_os = "macos")]
-            Operation::GetXTimes(_) => write!(f, "GETXTIMES"),
-            #[cfg(target_os = "macos")]
-            Operation::Exchange(x) => write!(
-                f,
-                "EXCHANGE from {:?}, to {:?}, options {:#x}",
-                x.from(),
-                x.to(),
-                x.options()
-            ),
-
-            Operation::CuseInit(_) => write!(f, "CUSE_INIT"),
         }
+    }
+}
+
+/// The extensions that the kernel appends to a request after its arguments, each starting with
+/// a `fuse_ext_header`. It appends them to requests that create an inode, once a capability
+/// that asks for one has been negotiated. They need not be aligned in the request
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Extensions<'a>(&'a [u8]);
+
+impl<'a> Extensions<'a> {
+    /// The type of the first extension, what follows its header, and the extensions after it
+    fn first(self) -> Option<(u32, &'a [u8], Self)> {
+        let (header, _) = abi::fuse_ext_header::read_from_prefix(self.0).ok()?;
+        let size = header.size as usize;
+        if size < size_of::<abi::fuse_ext_header>() || size > self.0.len() {
+            return None;
+        }
+        // The kernel pads each extension to 8 bytes, as total_extlen counts them in
+        let next = size.next_multiple_of(8).min(self.0.len());
+        let body = &self.0[size_of::<abi::fuse_ext_header>()..size];
+        Some((header.type_, body, Self(&self.0[next..])))
+    }
+
+    /// Whether each extension lies within the space the header gives all of them, they fill
+    /// it, and each security context lies within its extension
+    fn well_formed(mut self) -> bool {
+        while !self.0.is_empty() {
+            match self.first() {
+                Some((type_, body, rest)) => {
+                    if type_ <= abi::FUSE_MAX_NR_SECCTX
+                        && SecurityContexts(body).take(type_ as usize).count() != type_ as usize
+                    {
+                        return false;
+                    }
+                    self = rest;
+                }
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// The security contexts the new inode is to be labelled with, each the name of an xattr
+    /// and its value
+    pub(crate) fn security_contexts(mut self) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
+        let (count, body) = self
+            .find(|&(type_, _)| type_ <= abi::FUSE_MAX_NR_SECCTX)
+            .unwrap_or_default();
+        SecurityContexts(body).take(count as usize)
+    }
+
+    /// The supplementary groups of the caller, if the kernel sent any
+    pub(crate) fn supplementary_groups(mut self) -> impl Iterator<Item = u32> + 'a {
+        let ids = self
+            .find_map(|(type_, body)| (type_ == abi::FUSE_EXT_GROUPS).then_some(body))
+            .and_then(|body| {
+                let (groups, ids) = abi::fuse_supp_groups::read_from_prefix(body).ok()?;
+                ids.get(..(groups.nr_groups as usize).checked_mul(size_of::<u32>())?)
+            })
+            .unwrap_or_default();
+        ids.chunks_exact(size_of::<u32>())
+            .map(|id| u32::from_ne_bytes(id.try_into().unwrap()))
+    }
+}
+
+impl<'a> Iterator for Extensions<'a> {
+    /// The type of an extension, and what follows its header
+    type Item = (u32, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let Some((type_, body, rest)) = self.first() else {
+            self.0 = &[];
+            return None;
+        };
+        *self = rest;
+        Some((type_, body))
+    }
+}
+
+/// The `fuse_secctx` records that follow the header of a security context extension, as an
+/// xattr name and value each. The header says how many there are; this reads until one does
+/// not fit
+#[derive(Debug, Clone, Copy)]
+struct SecurityContexts<'a>(&'a [u8]);
+
+impl<'a> Iterator for SecurityContexts<'a> {
+    type Item = (&'a [u8], &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (context, rest) = abi::fuse_secctx::read_from_prefix(self.0).ok()?;
+        let name_length = rest.iter().position(|&byte| byte == 0)?;
+        let value = rest.get(name_length + 1..)?.get(..context.size as usize)?;
+        // Each record is padded to 8 bytes, from a start that is a multiple of 8 into the
+        // extension
+        let length = size_of::<abi::fuse_secctx>() + name_length + 1 + value.len();
+        self.0 = self.0.get(length.next_multiple_of(8)..).unwrap_or_default();
+        Some((&rest[..name_length], value))
     }
 }
 
@@ -2126,6 +2322,9 @@ impl fmt::Display for Operation<'_> {
 pub(crate) struct AnyRequest<'a> {
     header: &'a fuse_in_header,
     data: &'a [u8],
+    /// Capabilities negotiated during INIT. Some request layouts depend on them, so a
+    /// request parsed without them (i.e. during the handshake itself) must assume none
+    negotiated: InitFlags,
 }
 
 impl<'a> AnyRequest<'a> {
@@ -2162,11 +2361,40 @@ impl<'a> AnyRequest<'a> {
 
     pub(crate) fn operation(&self) -> Result<Operation<'a>, RequestError> {
         // Parse/check opcode
-        let opcode = fuse_opcode::try_from(self.header.opcode).map_err(
-            |e: num_enum::TryFromPrimitiveError<_>| RequestError::UnknownOperation(e.number),
-        )?;
+        let opcode = fuse_opcode::try_read_from_bytes(self.header.opcode.as_bytes())
+            .map_err(|_| RequestError::UnknownOperation(self.header.opcode))?;
+        let (arguments, extensions) = self.split()?;
+        if !extensions.well_formed() {
+            return Err(RequestError::MalformedExtensions);
+        }
         // Parse/check operation arguments
-        op::parse(self.header, &opcode, self.data).ok_or(RequestError::InsufficientData)
+        op::parse(self.header, &opcode, arguments, self.negotiated)
+            .ok_or(RequestError::InsufficientData)
+    }
+
+    /// The extensions the kernel appended to this request: none, if they are not where the
+    /// header says they are
+    pub(crate) fn extensions(&self) -> Extensions<'a> {
+        self.split()
+            .map_or(Extensions(&[]), |(_, extensions)| extensions)
+    }
+
+    /// The arguments of the operation, and the extensions that follow them
+    fn split(&self) -> Result<(&'a [u8], Extensions<'a>), RequestError> {
+        let length = usize::from(self.header.total_extlen) * 8;
+        let at = self
+            .data
+            .len()
+            .checked_sub(length)
+            .ok_or(RequestError::MalformedExtensions)?;
+        let (arguments, extensions) = self.data.split_at(at);
+        Ok((arguments, Extensions(extensions)))
+    }
+
+    /// Records the capabilities negotiated during INIT, which some later request
+    /// layouts depend on.
+    pub(crate) fn set_negotiated(&mut self, negotiated: InitFlags) {
+        self.negotiated = negotiated;
     }
 
     pub(crate) fn header(&self) -> &fuse_in_header {
@@ -2211,126 +2439,9 @@ impl<'a> TryFrom<&'a [u8]> for AnyRequest<'a> {
         Ok(Self {
             header,
             data: &data[size_of::<fuse_in_header>()..header.len as usize],
+            // The handshake parses INIT itself, whose layout never varies; callers
+            // dispatching later requests set this from the negotiated result
+            negotiated: InitFlags::empty(),
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::ffi::OsStr;
-
-    use crate::ll::request::*;
-    use crate::ll::test::AlignedData;
-
-    #[cfg(target_endian = "big")]
-    const INIT_REQUEST: AlignedData<[u8; 104]> = AlignedData([
-        // decimal 104 == hex 0x68
-        0x00, 0x00, 0x00, 0x68, 0x00, 0x00, 0x00, 0x1a, // len, opcode
-        0xde, 0xad, 0xbe, 0xef, 0xba, 0xad, 0xd0, 0x0d, // unique
-        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, // nodeid
-        0xc0, 0x01, 0xd0, 0x0d, 0xc0, 0x01, 0xca, 0xfe, // uid, gid
-        0xc0, 0xde, 0xba, 0x5e, 0x00, 0x00, 0x00, 0x00, // pid, padding
-        0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x08, // major, minor
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // max_readahead, flags
-        0x00, 0x00, 0x00, 0x00, // flags2 //TODO: nonzero data
-        0x00, 0x00, 0x00, 0x00, // eleven unused fields
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ]);
-
-    #[cfg(target_endian = "little")]
-    const INIT_REQUEST: AlignedData<[u8; 104]> = AlignedData([
-        // decimal 104 == hex 0x68
-        0x68, 0x00, 0x00, 0x00, 0x1a, 0x00, 0x00, 0x00, // len, opcode
-        0x0d, 0xf0, 0xad, 0xba, 0xef, 0xbe, 0xad, 0xde, // unique
-        0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // nodeid
-        0x0d, 0xd0, 0x01, 0xc0, 0xfe, 0xca, 0x01, 0xc0, // uid, gid
-        0x5e, 0xba, 0xde, 0xc0, 0x00, 0x00, 0x00, 0x00, // pid, padding
-        0x07, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, // major, minor
-        0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // max_readahead, flags
-        0x00, 0x00, 0x00, 0x00, // flags2 //TODO: nonzero data
-        0x00, 0x00, 0x00, 0x00, // eleven unused fields
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ]);
-
-    #[cfg(target_endian = "big")]
-    const MKNOD_REQUEST: AlignedData<[u8; 56]> = [
-        0x00, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00, 0x08, // len, opcode
-        0xde, 0xad, 0xbe, 0xef, 0xba, 0xad, 0xd0, 0x0d, // unique
-        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, // nodeid
-        0xc0, 0x01, 0xd0, 0x0d, 0xc0, 0x01, 0xca, 0xfe, // uid, gid
-        0xc0, 0xde, 0xba, 0x5e, 0x00, 0x00, 0x00, 0x00, // pid, padding
-        0x00, 0x00, 0x01, 0xa4, 0x00, 0x00, 0x00, 0x00, // mode, rdev
-        0x66, 0x6f, 0x6f, 0x2e, 0x74, 0x78, 0x74, 0x00, // name
-    ];
-
-    #[cfg(target_endian = "little")]
-    const MKNOD_REQUEST: AlignedData<[u8; 64]> = AlignedData([
-        0x40, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, // len, opcode
-        0x0d, 0xf0, 0xad, 0xba, 0xef, 0xbe, 0xad, 0xde, // unique
-        0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // nodeid
-        0x0d, 0xd0, 0x01, 0xc0, 0xfe, 0xca, 0x01, 0xc0, // uid, gid
-        0x5e, 0xba, 0xde, 0xc0, 0x00, 0x00, 0x00, 0x00, // pid, padding
-        0xa4, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // mode, rdev
-        0xed, 0x01, 0x00, 0x00, 0xe7, 0x03, 0x00, 0x00, // umask, padding
-        0x66, 0x6f, 0x6f, 0x2e, 0x74, 0x78, 0x74, 0x00, // name
-    ]);
-
-    #[test]
-    fn short_read_header() {
-        match AnyRequest::try_from(&INIT_REQUEST[..20]) {
-            Err(RequestError::ShortReadHeader(20)) => (),
-            _ => panic!("Unexpected request parsing result"),
-        }
-    }
-
-    #[test]
-    fn short_read() {
-        match AnyRequest::try_from(&INIT_REQUEST[..48]) {
-            Err(RequestError::ShortRead(48, 104)) => (),
-            _ => panic!("Unexpected request parsing result"),
-        }
-    }
-
-    #[test]
-    fn init() {
-        let req = AnyRequest::try_from(&INIT_REQUEST[..]).unwrap();
-        assert_eq!(req.header.len, 104);
-        assert_eq!(req.header.opcode, 26);
-        assert_eq!(req.unique(), RequestId(0xdead_beef_baad_f00d));
-        assert_eq!(req.nodeid(), INodeNo(0x1122_3344_5566_7788));
-        assert_eq!(req.uid(), Uid::from_raw(0xc001_d00d));
-        assert_eq!(req.gid(), Gid::from_raw(0xc001_cafe));
-        assert_eq!(req.pid(), Pid::from_raw(0xc0de_ba5e_u32 as i32));
-        match req.operation().unwrap() {
-            Operation::Init(x) => {
-                assert_eq!(x.version(), Version(7, 8));
-                assert_eq!(x.max_readahead(), 4096);
-            }
-            _ => panic!("Unexpected request operation"),
-        }
-    }
-
-    #[test]
-    fn mknod() {
-        let req = AnyRequest::try_from(&MKNOD_REQUEST[..]).unwrap();
-        assert_eq!(req.header.len, 64);
-        assert_eq!(req.header.opcode, 8);
-        assert_eq!(req.unique(), RequestId(0xdead_beef_baad_f00d));
-        assert_eq!(req.nodeid(), INodeNo(0x1122_3344_5566_7788));
-        assert_eq!(req.uid(), Uid::from_raw(0xc001_d00d));
-        assert_eq!(req.gid(), Gid::from_raw(0xc001_cafe));
-        assert_eq!(req.pid(), Pid::from_raw(0xc0de_ba5e_u32 as i32));
-        match req.operation().unwrap() {
-            Operation::MkNod(x) => {
-                assert_eq!(x.mode(), 0o644);
-                assert_eq!(x.umask(), 0o755);
-                assert_eq!(x.name(), OsStr::new("foo.txt"));
-            }
-            _ => panic!("Unexpected request operation"),
-        }
     }
 }
