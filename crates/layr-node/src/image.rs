@@ -22,11 +22,12 @@ use layr_objects::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, to_vec};
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::{
     collections::BTreeMap,
     env, fs,
     io::Write,
-    os::unix::fs::symlink,
     path::{Path, PathBuf},
     process,
     time::{Duration, Instant},
@@ -152,7 +153,13 @@ fn copy_dir_merge(src: &Path, dst: &Path) -> Result<()> {
         if ft.is_symlink() {
             let target = fs::read_link(&sp)?;
             let _ = fs::remove_file(&dp);
+            #[cfg(unix)]
             symlink(&target, &dp)?;
+            #[cfg(not(unix))]
+            {
+                let _ = target;
+                anyhow::bail!("symlinks unsupported on this OS");
+            }
         } else if ft.is_dir() {
             fs::create_dir_all(&dp)?;
             copy_dir_merge(&sp, &dp)?;

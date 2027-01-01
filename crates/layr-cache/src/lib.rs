@@ -22,7 +22,7 @@ pub use action_cache::seed::{
 };
 pub use action_cache::{
     ActionCache, ActionCacheRemote, ActionCacheStats, ActionExecCtx, ActionExecOutcome, ActionLookupOutcome, CODEGEN_ENV_VARS,
-    EXPLAIN_ENV, PreparedCompileMiss, RemoteActionErrors, RemoteActionGet, env_flag, explain_passthrough,
+    EXPLAIN_ENV, PreparedCompileMiss, RemoteActionErrors, RemoteActionGet, emit_show_includes, env_flag, explain_passthrough,
 };
 pub use adapters::node::InstallChecks;
 pub use adapters::{
@@ -39,385 +39,389 @@ pub use store::{
     sync_workspace_source_mtimes_from_git, verify_unbumpable_dir, work_slot_eligible,
 };
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod lifecycle_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use layr_core::{CacheDecl, CommitOptions, Repo};
-    use rusqlite::params;
-    use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::time::{Duration, UNIX_EPOCH};
-
     #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
+    mod unix {
+        use super::super::*;
+        use layr_core::{CacheDecl, CommitOptions, Repo};
+        use rusqlite::params;
+        use std::fs;
+        use std::path::{Path, PathBuf};
+        use std::time::{Duration, UNIX_EPOCH};
 
-    struct TempDir(std::path::PathBuf);
-    impl std::ops::Deref for TempDir {
-        type Target = std::path::Path;
-        fn deref(&self) -> &Self::Target {
-            &self.0
-        }
-    }
-    impl AsRef<std::path::Path> for TempDir {
-        fn as_ref(&self) -> &std::path::Path {
-            &self.0
-        }
-    }
-    impl AsRef<std::ffi::OsStr> for TempDir {
-        fn as_ref(&self) -> &std::ffi::OsStr {
-            self.0.as_os_str()
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn tmp_dir(name: &str) -> TempDir {
-        let p = std::env::temp_dir().join(format!("layr2-cache-{}-{}-{}", name, std::process::id(), rand::random::<u32>()));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).unwrap();
-        TempDir(p)
-    }
-
-    fn write_file_all(path: &Path, data: &[u8]) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(path, data).unwrap();
-    }
-
-    #[test]
-    fn save_cache_and_inherit_warm_from_ancestor_commit() {
-        let home = tmp_dir("inherit-warm");
-        let repo = Repo::init(&home, "demo").unwrap();
-        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
-
-        // Commit 1 (ancestor with warm cache)
-        write_file_all(&main_dir.join("src/lib.rs"), b"pub fn v() -> u32 { 1 }\n");
-        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap();
-        let c1_oid = c1[0].oid.clone();
-
-        // Populate a build cache dir and save it at c1
-        let target_dir = main_dir.join("target");
-        write_file_all(&target_dir.join("debug/libdemo.rlib"), b"FAKE-RLIB-V1");
-        let platform = PlatformKey::current("rustc-1.84-test");
-        let saved = CacheManager::save_seed(&repo, &c1_oid, "target", &target_dir, "cargo", &platform).unwrap();
-        assert_eq!(saved.commit_oid, c1_oid);
-        assert_eq!(saved.cache_name, "target");
-        assert!(saved.bytes >= 12);
-
-        // Commit 2 and Commit 3 on top of c1 WITHOUT saving new caches
-        write_file_all(&main_dir.join("src/lib.rs"), b"pub fn v() -> u32 { 2 }\n");
-        let c2 = repo.commit("main", CommitOptions { message: "c2".into(), ..Default::default() }).unwrap();
-        write_file_all(&main_dir.join("src/lib.rs"), b"pub fn v() -> u32 { 3 }\n");
-        let c3 = repo.commit("main", CommitOptions { message: "c3".into(), ..Default::default() }).unwrap();
-        let c3_oid = c3[0].oid.clone();
-
-        // Exact lookup at c1 hits c1
-        let exact = CacheManager::find_warm_cache(&repo, &c1_oid, "target", &platform).unwrap().expect("exact warm cache");
-        assert_eq!(exact.commit_oid, c1_oid);
-        assert_eq!(exact.tree_id, saved.tree_id);
-
-        // Ancestor lookup at c3 inherits warm cache from c1 (skipping c2)
-        let inherited =
-            CacheManager::find_warm_cache(&repo, &c3_oid, "target", &platform).unwrap().expect("inherited warm cache from c1");
-        assert_eq!(inherited.commit_oid, c1_oid);
-        assert_eq!(inherited.tree_id, saved.tree_id);
-
-        // Saving a closer cache at c2 makes c3 inherit c2 instead of c1
-        write_file_all(&target_dir.join("debug/libdemo.rlib"), b"FAKE-RLIB-V2");
-        let saved_c2 = CacheManager::save_seed(&repo, &c2[0].oid, "target", &target_dir, "cargo", &platform).unwrap();
-        let nearest = CacheManager::find_warm_cache(&repo, &c3_oid, "target", &platform).unwrap().expect("nearest warm cache");
-        assert_eq!(nearest.commit_oid, c2[0].oid);
-        assert_eq!(nearest.tree_id, saved_c2.tree_id);
-
-        // Different platform/toolchain must NOT match
-        let other_platform = PlatformKey::exact("linux", "x86_64", "rustc-9.99");
-        assert!(CacheManager::find_warm_cache(&repo, &c3_oid, "target", &other_platform).unwrap().is_none());
-    }
-
-    #[test]
-    fn materialize_reflink_managed_symlink_and_cargo_relocation_and_cold_fallback() {
-        let home = tmp_dir("materialize-cargo");
-        let repo = Repo::init(&home, "rustapp").unwrap();
-        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
-        let main_prefix = main_dir.to_string_lossy().to_string();
-
-        write_file_all(&main_dir.join("src/lib.rs"), b"pub fn hello() {}\n");
-        let c1 = repo.commit("main", CommitOptions { message: "init".into(), ..Default::default() }).unwrap();
-        let c1_oid = c1[0].oid.clone();
-
-        // Build a realistic Cargo target/ fixture with embedded absolute paths in `.d` and `.fingerprint/*.json`
-        let target_dir = main_dir.join("target");
-        let dep_content = format!(
-            "{main_prefix}/target/debug/deps/libapp-0123456789abcdef.rlib: {main_prefix}/src/lib.rs {main_prefix}/Cargo.toml\n"
-        );
-        let fp_json = serde_json::json!({
-            "rustc": 123456,
-            "features": "[]",
-            "local": [{
-                "CheckDepInfo": {
-                    "dep_info": format!("{main_prefix}/target/debug/deps/libapp-0123456789abcdef.d"),
-                    "source": format!("{main_prefix}/src/lib.rs")
-                }
-            }],
-            "rustflags": []
-        });
-        write_file_all(&target_dir.join("debug/deps/libapp-0123456789abcdef.d"), dep_content.as_bytes());
-        write_file_all(&target_dir.join("debug/deps/libapp-0123456789abcdef.rlib"), b"RLIB-BYTES");
-        write_file_all(
-            &target_dir.join("debug/.fingerprint/app-0123456789abcdef/lib-app.json"),
-            serde_json::to_vec_pretty(&fp_json).unwrap().as_slice(),
-        );
-
-        let platform = PlatformKey::for_adapter("cargo");
-        let saved = CacheManager::save_seed(&repo, &c1_oid, "target", &target_dir, "cargo", &platform).unwrap();
-
-        // Create a second commit + new agent line
-        write_file_all(&main_dir.join("src/lib.rs"), b"pub fn hello() { let _ = 1; }\n");
-        let c2 = repo.commit("main", CommitOptions { message: "edit".into(), ..Default::default() }).unwrap();
-        let agent_line = repo.line_new("agent-1", Some(&c2[0].oid), None).unwrap();
-        let agent_root = PathBuf::from(&agent_line.path);
-        let agent_prefix = agent_root.to_string_lossy().to_string();
-
-        let decl = CacheDecl { path: "target".to_string(), adapter: "cargo".to_string(), history: None, limit_gb: None };
-
-        // Materialize into agent-1 (inherits warm cache from c1, reflinks from _unpacked, relocates paths)
-        let rep = CacheManager::materialize_into_line(&repo, "agent-1", &decl, &c2[0].oid).unwrap();
-        assert!(rep.warm_hit);
-        assert!(!rep.exact_hit);
-        assert!(!rep.cold_fallback);
-        assert_eq!(rep.inherited_from.as_deref(), Some(c1_oid.as_str()));
-        assert!(rep.diagnostic.is_none());
-        assert_eq!(rep.native_dir, repo.project_dir.join("caches/agent-1/target"));
-        assert_eq!(rep.symlink_path, agent_root.join("target"));
-
-        // Verify hot unpacked copy exists and managed symlink points to native host cache dir
-        assert!(repo.project_dir.join("caches/_unpacked").join(saved.tree_id.to_hex()).is_dir());
-        assert!(fs::symlink_metadata(&rep.symlink_path).unwrap().file_type().is_symlink());
-        assert_eq!(fs::read_link(&rep.symlink_path).unwrap(), rep.native_dir);
-
-        // Verify `.d` and `.fingerprint/*.json` were relocated to agent-1's path!
-        let reloc_dep = fs::read_to_string(agent_root.join("target/debug/deps/libapp-0123456789abcdef.d")).unwrap();
-        assert!(reloc_dep.contains(&agent_prefix));
-        assert!(!reloc_dep.contains(&main_prefix));
-
-        let reloc_fp =
-            fs::read_to_string(agent_root.join("target/debug/.fingerprint/app-0123456789abcdef/lib-app.json")).unwrap();
-        assert!(reloc_fp.contains(&agent_prefix));
-        assert!(!reloc_fp.contains(&main_prefix));
-        let rel_report = rep.relocate_report.unwrap();
-        assert_eq!(rel_report.rewritten_files, 2);
-
-        // Now test graceful cold fallback when fingerprint JSON is corrupted!
-        let corrupt_target = main_dir.join("target_corrupt");
-        write_file_all(&corrupt_target.join("debug/.fingerprint/app-deadbeefdeadbeef/lib-app.json"), b"{ NOT VALID JSON !!!");
-        write_file_all(&corrupt_target.join("debug/deps/libapp-deadbeefdeadbeef.rlib"), b"SHOULD-BE-WIPED");
-        CacheManager::save_seed(&repo, &c2[0].oid, "target", &corrupt_target, "cargo", &platform).unwrap();
-
-        let agent2 = repo.line_new("agent-2", Some(&c2[0].oid), None).unwrap();
-        let rep2 = CacheManager::materialize_into_line(&repo, "agent-2", &decl, &c2[0].oid).unwrap();
-        assert!(!rep2.warm_hit);
-        assert!(rep2.cold_fallback);
-        assert!(rep2.diagnostic.as_deref().unwrap().contains("degraded cleanly"));
-        // agent-2 got a physical copy of main's `target`; a failed restore keeps it.
-        assert!(rep2.preserved);
-        let agent2_target = PathBuf::from(&agent2.path).join("target");
-        assert!(fs::symlink_metadata(&agent2_target).unwrap().is_dir());
-        assert!(agent2_target.join("debug/deps/libapp-0123456789abcdef.rlib").is_file());
-
-        // Test clean_line_caches removes native dir and managed symlink
-        let clean = CacheManager::clean_line_caches(&repo, "agent-1").unwrap();
-        assert_eq!(clean.removed_dirs, 1);
-        assert_eq!(clean.removed_symlinks, 1);
-        assert!(!rep.native_dir.exists());
-        assert!(fs::symlink_metadata(&rep.symlink_path).is_err());
-    }
-
-    #[test]
-    fn node_and_ninja_adapters_verify_hygiene_and_detect_violations() {
-        let root = tmp_dir("node-ninja");
-        let old_ws = root.join("ws-old");
-        let new_ws = root.join("ws-new");
-        fs::create_dir_all(&old_ws).unwrap();
-        fs::create_dir_all(&new_ws).unwrap();
-
-        // --- NodeAdapter ---
-        write_file_all(&new_ws.join("package-lock.json"), b"{\"lockfileVersion\":3}");
-        let lock_hash = NodeAdapter("npm").compute_lockfile_hash(&new_ws).unwrap();
-        let nm_dir = root.join("node_modules");
-        write_file_all(&nm_dir.join("pkg/cli.js"), b"console.log('ok');\n");
-        fs::create_dir_all(nm_dir.join(".bin")).unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink("../pkg/cli.js", nm_dir.join(".bin/pkg")).unwrap();
-        CacheOriginMeta {
-            origin_root: Some(old_ws.to_string_lossy().to_string()),
-            adapter: "npm".to_string(),
-            baseline_mtime: 1_700_000_000,
-            lockfile_hash: Some(lock_hash),
-            ..Default::default()
+        use std::os::unix::fs::PermissionsExt;
+
+        struct TempDir(std::path::PathBuf);
+        impl std::ops::Deref for TempDir {
+            type Target = std::path::Path;
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
         }
-        .save(&nm_dir)
-        .unwrap();
-
-        let node_ctx = RelocateContext {
-            old_root: Some(old_ws.clone()),
-            new_root: new_ws.clone(),
-            cache_dir: nm_dir.clone(),
-            cache_rel_path: "node_modules".to_string(),
-            baseline_mtime: 1_700_000_000,
-            origin: CacheOriginMeta::load(&nm_dir).unwrap(),
-        };
-        let node_rep = NodeAdapter("npm").relocate(&node_ctx).unwrap();
-        assert_eq!(node_rep.checked_files, 1);
-
-        // Changing lockfile must trigger stale error
-        write_file_all(&new_ws.join("package-lock.json"), b"{\"lockfileVersion\":3,\"v\":2}");
-        assert!(NodeAdapter("npm").relocate(&node_ctx).is_err());
-
-        // Restore lockfile, break symlink -> must error
-        write_file_all(&new_ws.join("package-lock.json"), b"{\"lockfileVersion\":3}");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink("../pkg/does-not-exist.js", nm_dir.join(".bin/broken")).unwrap();
-        assert!(NodeAdapter("npm").relocate(&node_ctx).is_err());
-
-        // --- NinjaAdapter ---
-        let out_dir = root.join("out");
-        write_file_all(
-            &out_dir.join("build.ninja"),
-            b"rule cc\n  command = clang -c $in -o $out\nbuild obj/a.o: cc ../src/a.c\n",
-        );
-        // Construct a valid binary `.ninja_deps` v4 with a relative path record
-        let mut ninja_deps = Vec::new();
-        ninja_deps.extend_from_slice(b"# ninjadeps\n");
-        ninja_deps.extend_from_slice(&4u32.to_le_bytes());
-        let path_rec = b"../src/a.c\0\0"; // 12 bytes (multiple of 4)
-        let rec_size = (path_rec.len() + 4) as u32;
-        ninja_deps.extend_from_slice(&rec_size.to_le_bytes());
-        ninja_deps.extend_from_slice(path_rec);
-        ninja_deps.extend_from_slice(&(!0u32).to_le_bytes()); // checksum
-        write_file_all(&out_dir.join(".ninja_deps"), &ninja_deps);
-
-        let ninja_ctx = RelocateContext {
-            old_root: Some(old_ws.clone()),
-            new_root: new_ws.clone(),
-            cache_dir: out_dir.clone(),
-            cache_rel_path: "out".to_string(),
-            baseline_mtime: 1_700_001_234,
-            origin: None,
-        };
-        let ninja_rep = NinjaAdapter.relocate(&ninja_ctx).unwrap();
-        assert_eq!(ninja_rep.checked_files, 2);
-        assert_eq!(ninja_rep.baseline_mtime, Some(1_700_001_234));
-
-        // Inject a foreign absolute path into `.ninja_deps` -> must fail!
-        let foreign_path = format!("{}/src/a.c", old_ws.display());
-        let mut padded = foreign_path.into_bytes();
-        while padded.len() % 4 != 0 {
-            padded.push(0);
+        impl AsRef<std::path::Path> for TempDir {
+            fn as_ref(&self) -> &std::path::Path {
+                &self.0
+            }
         }
-        let rec_size2 = (padded.len() + 4) as u32;
-        ninja_deps.extend_from_slice(&rec_size2.to_le_bytes());
-        ninja_deps.extend_from_slice(&padded);
-        ninja_deps.extend_from_slice(&(!1u32).to_le_bytes());
-        write_file_all(&out_dir.join(".ninja_deps"), &ninja_deps);
-        assert!(NinjaAdapter.relocate(&ninja_ctx).is_err());
-    }
+        impl AsRef<std::ffi::OsStr> for TempDir {
+            fn as_ref(&self) -> &std::ffi::OsStr {
+                self.0.as_os_str()
+            }
+        }
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
 
-    #[test]
-    fn evict_lru_enforces_history_and_byte_limit() {
-        let home = tmp_dir("evict-lru");
-        let repo = Repo::init(&home, "evict").unwrap();
-        let src = home.join("build_out");
-        let platform = PlatformKey::current("rustc-evict-test");
+        fn tmp_dir(name: &str) -> TempDir {
+            let p = std::env::temp_dir().join(format!("layr2-cache-{}-{}-{}", name, std::process::id(), rand::random::<u32>()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            TempDir(p)
+        }
 
-        // Save 4 cache entries of 1000 bytes each with distinct commits and timestamps
-        let mut oids = Vec::new();
-        for i in 0..4u32 {
-            let payload = vec![b'A' + (i as u8); 1000];
-            write_file_all(&src.join("artifact.bin"), &payload);
-            let commit_oid = format!("{:040x}", i + 1);
-            let rec = CacheManager::save_seed(&repo, &commit_oid, "target", &src, "none", &platform).unwrap();
-            // Set strictly increasing timestamps so LRU order is deterministic
-            let ts = 1_700_000_000 + (i as i64) * 100;
+        fn write_file_all(path: &Path, data: &[u8]) {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, data).unwrap();
+        }
+
+        #[test]
+        fn save_cache_and_inherit_warm_from_ancestor_commit() {
+            let home = tmp_dir("inherit-warm");
+            let repo = Repo::init(&home, "demo").unwrap();
+            let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+
+            // Commit 1 (ancestor with warm cache)
+            write_file_all(&main_dir.join("src/lib.rs"), b"pub fn v() -> u32 { 1 }\n");
+            let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap();
+            let c1_oid = c1[0].oid.clone();
+
+            // Populate a build cache dir and save it at c1
+            let target_dir = main_dir.join("target");
+            write_file_all(&target_dir.join("debug/libdemo.rlib"), b"FAKE-RLIB-V1");
+            let platform = PlatformKey::current("rustc-1.84-test");
+            let saved = CacheManager::save_seed(&repo, &c1_oid, "target", &target_dir, "cargo", &platform).unwrap();
+            assert_eq!(saved.commit_oid, c1_oid);
+            assert_eq!(saved.cache_name, "target");
+            assert!(saved.bytes >= 12);
+
+            // Commit 2 and Commit 3 on top of c1 WITHOUT saving new caches
+            write_file_all(&main_dir.join("src/lib.rs"), b"pub fn v() -> u32 { 2 }\n");
+            let c2 = repo.commit("main", CommitOptions { message: "c2".into(), ..Default::default() }).unwrap();
+            write_file_all(&main_dir.join("src/lib.rs"), b"pub fn v() -> u32 { 3 }\n");
+            let c3 = repo.commit("main", CommitOptions { message: "c3".into(), ..Default::default() }).unwrap();
+            let c3_oid = c3[0].oid.clone();
+
+            // Exact lookup at c1 hits c1
+            let exact = CacheManager::find_warm_cache(&repo, &c1_oid, "target", &platform).unwrap().expect("exact warm cache");
+            assert_eq!(exact.commit_oid, c1_oid);
+            assert_eq!(exact.tree_id, saved.tree_id);
+
+            // Ancestor lookup at c3 inherits warm cache from c1 (skipping c2)
+            let inherited = CacheManager::find_warm_cache(&repo, &c3_oid, "target", &platform)
+                .unwrap()
+                .expect("inherited warm cache from c1");
+            assert_eq!(inherited.commit_oid, c1_oid);
+            assert_eq!(inherited.tree_id, saved.tree_id);
+
+            // Saving a closer cache at c2 makes c3 inherit c2 instead of c1
+            write_file_all(&target_dir.join("debug/libdemo.rlib"), b"FAKE-RLIB-V2");
+            let saved_c2 = CacheManager::save_seed(&repo, &c2[0].oid, "target", &target_dir, "cargo", &platform).unwrap();
+            let nearest =
+                CacheManager::find_warm_cache(&repo, &c3_oid, "target", &platform).unwrap().expect("nearest warm cache");
+            assert_eq!(nearest.commit_oid, c2[0].oid);
+            assert_eq!(nearest.tree_id, saved_c2.tree_id);
+
+            // Different platform/toolchain must NOT match
+            let other_platform = PlatformKey::exact("linux", "x86_64", "rustc-9.99");
+            assert!(CacheManager::find_warm_cache(&repo, &c3_oid, "target", &other_platform).unwrap().is_none());
+        }
+
+        #[test]
+        fn materialize_reflink_managed_symlink_and_cargo_relocation_and_cold_fallback() {
+            let home = tmp_dir("materialize-cargo");
+            let repo = Repo::init(&home, "rustapp").unwrap();
+            let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+            let main_prefix = main_dir.to_string_lossy().to_string();
+
+            write_file_all(&main_dir.join("src/lib.rs"), b"pub fn hello() {}\n");
+            let c1 = repo.commit("main", CommitOptions { message: "init".into(), ..Default::default() }).unwrap();
+            let c1_oid = c1[0].oid.clone();
+
+            // Build a realistic Cargo target/ fixture with embedded absolute paths in `.d` and `.fingerprint/*.json`
+            let target_dir = main_dir.join("target");
+            let dep_content = format!(
+                "{main_prefix}/target/debug/deps/libapp-0123456789abcdef.rlib: {main_prefix}/src/lib.rs {main_prefix}/Cargo.toml\n"
+            );
+            let fp_json = serde_json::json!({
+                "rustc": 123456,
+                "features": "[]",
+                "local": [{
+                    "CheckDepInfo": {
+                        "dep_info": format!("{main_prefix}/target/debug/deps/libapp-0123456789abcdef.d"),
+                        "source": format!("{main_prefix}/src/lib.rs")
+                    }
+                }],
+                "rustflags": []
+            });
+            write_file_all(&target_dir.join("debug/deps/libapp-0123456789abcdef.d"), dep_content.as_bytes());
+            write_file_all(&target_dir.join("debug/deps/libapp-0123456789abcdef.rlib"), b"RLIB-BYTES");
+            write_file_all(
+                &target_dir.join("debug/.fingerprint/app-0123456789abcdef/lib-app.json"),
+                serde_json::to_vec_pretty(&fp_json).unwrap().as_slice(),
+            );
+
+            let platform = PlatformKey::for_adapter("cargo");
+            let saved = CacheManager::save_seed(&repo, &c1_oid, "target", &target_dir, "cargo", &platform).unwrap();
+
+            // Create a second commit + new agent line
+            write_file_all(&main_dir.join("src/lib.rs"), b"pub fn hello() { let _ = 1; }\n");
+            let c2 = repo.commit("main", CommitOptions { message: "edit".into(), ..Default::default() }).unwrap();
+            let agent_line = repo.line_new("agent-1", Some(&c2[0].oid), None).unwrap();
+            let agent_root = PathBuf::from(&agent_line.path);
+            let agent_prefix = agent_root.to_string_lossy().to_string();
+
+            let decl = CacheDecl { path: "target".to_string(), adapter: "cargo".to_string(), history: None, limit_gb: None };
+
+            // Materialize into agent-1 (inherits warm cache from c1, reflinks from _unpacked, relocates paths)
+            let rep = CacheManager::materialize_into_line(&repo, "agent-1", &decl, &c2[0].oid).unwrap();
+            assert!(rep.warm_hit);
+            assert!(!rep.exact_hit);
+            assert!(!rep.cold_fallback);
+            assert_eq!(rep.inherited_from.as_deref(), Some(c1_oid.as_str()));
+            assert!(rep.diagnostic.is_none());
+            assert_eq!(rep.native_dir, repo.project_dir.join("caches/agent-1/target"));
+            assert_eq!(rep.symlink_path, agent_root.join("target"));
+
+            // Verify hot unpacked copy exists and managed symlink points to native host cache dir
+            assert!(repo.project_dir.join("caches/_unpacked").join(saved.tree_id.to_hex()).is_dir());
+            assert!(fs::symlink_metadata(&rep.symlink_path).unwrap().file_type().is_symlink());
+            assert_eq!(fs::read_link(&rep.symlink_path).unwrap(), rep.native_dir);
+
+            // Verify `.d` and `.fingerprint/*.json` were relocated to agent-1's path!
+            let reloc_dep = fs::read_to_string(agent_root.join("target/debug/deps/libapp-0123456789abcdef.d")).unwrap();
+            assert!(reloc_dep.contains(&agent_prefix));
+            assert!(!reloc_dep.contains(&main_prefix));
+
+            let reloc_fp =
+                fs::read_to_string(agent_root.join("target/debug/.fingerprint/app-0123456789abcdef/lib-app.json")).unwrap();
+            assert!(reloc_fp.contains(&agent_prefix));
+            assert!(!reloc_fp.contains(&main_prefix));
+            let rel_report = rep.relocate_report.unwrap();
+            assert_eq!(rel_report.rewritten_files, 2);
+
+            // Now test graceful cold fallback when fingerprint JSON is corrupted!
+            let corrupt_target = main_dir.join("target_corrupt");
+            write_file_all(&corrupt_target.join("debug/.fingerprint/app-deadbeefdeadbeef/lib-app.json"), b"{ NOT VALID JSON !!!");
+            write_file_all(&corrupt_target.join("debug/deps/libapp-deadbeefdeadbeef.rlib"), b"SHOULD-BE-WIPED");
+            CacheManager::save_seed(&repo, &c2[0].oid, "target", &corrupt_target, "cargo", &platform).unwrap();
+
+            let agent2 = repo.line_new("agent-2", Some(&c2[0].oid), None).unwrap();
+            let rep2 = CacheManager::materialize_into_line(&repo, "agent-2", &decl, &c2[0].oid).unwrap();
+            assert!(!rep2.warm_hit);
+            assert!(rep2.cold_fallback);
+            assert!(rep2.diagnostic.as_deref().unwrap().contains("degraded cleanly"));
+            // agent-2 got a physical copy of main's `target`; a failed restore keeps it.
+            assert!(rep2.preserved);
+            let agent2_target = PathBuf::from(&agent2.path).join("target");
+            assert!(fs::symlink_metadata(&agent2_target).unwrap().is_dir());
+            assert!(agent2_target.join("debug/deps/libapp-0123456789abcdef.rlib").is_file());
+
+            // Test clean_line_caches removes native dir and managed symlink
+            let clean = CacheManager::clean_line_caches(&repo, "agent-1").unwrap();
+            assert_eq!(clean.removed_dirs, 1);
+            assert_eq!(clean.removed_symlinks, 1);
+            assert!(!rep.native_dir.exists());
+            assert!(fs::symlink_metadata(&rep.symlink_path).is_err());
+        }
+
+        #[test]
+        fn node_and_ninja_adapters_verify_hygiene_and_detect_violations() {
+            let root = tmp_dir("node-ninja");
+            let old_ws = root.join("ws-old");
+            let new_ws = root.join("ws-new");
+            fs::create_dir_all(&old_ws).unwrap();
+            fs::create_dir_all(&new_ws).unwrap();
+
+            // --- NodeAdapter ---
+            write_file_all(&new_ws.join("package-lock.json"), b"{\"lockfileVersion\":3}");
+            let lock_hash = NodeAdapter("npm").compute_lockfile_hash(&new_ws).unwrap();
+            let nm_dir = root.join("node_modules");
+            write_file_all(&nm_dir.join("pkg/cli.js"), b"console.log('ok');\n");
+            fs::create_dir_all(nm_dir.join(".bin")).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("../pkg/cli.js", nm_dir.join(".bin/pkg")).unwrap();
+            CacheOriginMeta {
+                origin_root: Some(old_ws.to_string_lossy().to_string()),
+                adapter: "npm".to_string(),
+                baseline_mtime: 1_700_000_000,
+                lockfile_hash: Some(lock_hash),
+                ..Default::default()
+            }
+            .save(&nm_dir)
+            .unwrap();
+
+            let node_ctx = RelocateContext {
+                old_root: Some(old_ws.clone()),
+                new_root: new_ws.clone(),
+                cache_dir: nm_dir.clone(),
+                cache_rel_path: "node_modules".to_string(),
+                baseline_mtime: 1_700_000_000,
+                origin: CacheOriginMeta::load(&nm_dir).unwrap(),
+            };
+            let node_rep = NodeAdapter("npm").relocate(&node_ctx).unwrap();
+            assert_eq!(node_rep.checked_files, 1);
+
+            // Changing lockfile must trigger stale error
+            write_file_all(&new_ws.join("package-lock.json"), b"{\"lockfileVersion\":3,\"v\":2}");
+            assert!(NodeAdapter("npm").relocate(&node_ctx).is_err());
+
+            // Restore lockfile, break symlink -> must error
+            write_file_all(&new_ws.join("package-lock.json"), b"{\"lockfileVersion\":3}");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("../pkg/does-not-exist.js", nm_dir.join(".bin/broken")).unwrap();
+            assert!(NodeAdapter("npm").relocate(&node_ctx).is_err());
+
+            // --- NinjaAdapter ---
+            let out_dir = root.join("out");
+            write_file_all(
+                &out_dir.join("build.ninja"),
+                b"rule cc\n  command = clang -c $in -o $out\nbuild obj/a.o: cc ../src/a.c\n",
+            );
+            // Construct a valid binary `.ninja_deps` v4 with a relative path record
+            let mut ninja_deps = Vec::new();
+            ninja_deps.extend_from_slice(b"# ninjadeps\n");
+            ninja_deps.extend_from_slice(&4u32.to_le_bytes());
+            let path_rec = b"../src/a.c\0\0"; // 12 bytes (multiple of 4)
+            let rec_size = (path_rec.len() + 4) as u32;
+            ninja_deps.extend_from_slice(&rec_size.to_le_bytes());
+            ninja_deps.extend_from_slice(path_rec);
+            ninja_deps.extend_from_slice(&(!0u32).to_le_bytes()); // checksum
+            write_file_all(&out_dir.join(".ninja_deps"), &ninja_deps);
+
+            let ninja_ctx = RelocateContext {
+                old_root: Some(old_ws.clone()),
+                new_root: new_ws.clone(),
+                cache_dir: out_dir.clone(),
+                cache_rel_path: "out".to_string(),
+                baseline_mtime: 1_700_001_234,
+                origin: None,
+            };
+            let ninja_rep = NinjaAdapter.relocate(&ninja_ctx).unwrap();
+            assert_eq!(ninja_rep.checked_files, 2);
+            assert_eq!(ninja_rep.baseline_mtime, Some(1_700_001_234));
+
+            // Inject a foreign absolute path into `.ninja_deps` -> must fail!
+            let foreign_path = format!("{}/src/a.c", old_ws.display());
+            let mut padded = foreign_path.into_bytes();
+            while padded.len() % 4 != 0 {
+                padded.push(0);
+            }
+            let rec_size2 = (padded.len() + 4) as u32;
+            ninja_deps.extend_from_slice(&rec_size2.to_le_bytes());
+            ninja_deps.extend_from_slice(&padded);
+            ninja_deps.extend_from_slice(&(!1u32).to_le_bytes());
+            write_file_all(&out_dir.join(".ninja_deps"), &ninja_deps);
+            assert!(NinjaAdapter.relocate(&ninja_ctx).is_err());
+        }
+
+        #[test]
+        fn evict_lru_enforces_history_and_byte_limit() {
+            let home = tmp_dir("evict-lru");
+            let repo = Repo::init(&home, "evict").unwrap();
+            let src = home.join("build_out");
+            let platform = PlatformKey::current("rustc-evict-test");
+
+            // Save 4 cache entries of 1000 bytes each with distinct commits and timestamps
+            let mut oids = Vec::new();
+            for i in 0..4u32 {
+                let payload = vec![b'A' + (i as u8); 1000];
+                write_file_all(&src.join("artifact.bin"), &payload);
+                let commit_oid = format!("{:040x}", i + 1);
+                let rec = CacheManager::save_seed(&repo, &commit_oid, "target", &src, "none", &platform).unwrap();
+                // Set strictly increasing timestamps so LRU order is deterministic
+                let ts = 1_700_000_000 + (i as i64) * 100;
+                repo.db
+                    .write(|tx| {
+                        tx.execute(
+                            "UPDATE cache_entries SET created_at = ?1, last_used_at = ?1 WHERE commit_oid = ?2",
+                            params![ts, commit_oid],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+                oids.push((commit_oid, rec.tree_id));
+            }
+
+            // Also add an old action_cache entry of 600 bytes
+            let act_oid = repo.pool.put_blob(&vec![b'X'; 600]).unwrap();
             repo.db
                 .write(|tx| {
                     tx.execute(
-                        "UPDATE cache_entries SET created_at = ?1, last_used_at = ?1 WHERE commit_oid = ?2",
-                        params![ts, commit_oid],
+                        "INSERT INTO action_cache(key, object_id, bytes, created_at, last_used_at)
+                     VALUES('cc:old', ?1, 600, 1699999000, 1699999000)",
+                        params![act_oid.to_hex()],
                     )?;
                     Ok(())
                 })
                 .unwrap();
-            oids.push((commit_oid, rec.tree_id));
+
+            // Step 1: Enforce history = 2 (with generous byte limit) -> evicts oldest 2 of 4 cache entries
+            let r1 = CacheManager::evict_lru(&repo, 2, 100_000).unwrap();
+            assert_eq!(r1.evicted_cache_entries, 2);
+            assert_eq!(r1.evicted_action_entries, 0);
+            assert_eq!(r1.freed_bytes, 2000);
+            assert!(CacheManager::find_warm_cache(&repo, &oids[0].0, "target", &platform).unwrap().is_none());
+            assert!(CacheManager::find_warm_cache(&repo, &oids[1].0, "target", &platform).unwrap().is_none());
+            assert!(CacheManager::find_warm_cache(&repo, &oids[2].0, "target", &platform).unwrap().is_some());
+            assert!(CacheManager::find_warm_cache(&repo, &oids[3].0, "target", &platform).unwrap().is_some());
+
+            // Step 2: Enforce byte limit = 1200 -> evicts old action_cache (600B) and oldest surviving cache (1000B)
+            // Re-pin oids[2] older than oids[3] after the find_warm_cache touch above
+            repo.db
+                .write(|tx| {
+                    tx.execute("UPDATE cache_entries SET last_used_at = 1700000200 WHERE commit_oid = ?1", params![oids[2].0])?;
+                    tx.execute("UPDATE cache_entries SET last_used_at = 1700000300 WHERE commit_oid = ?1", params![oids[3].0])?;
+                    Ok(())
+                })
+                .unwrap();
+
+            let r2 = CacheManager::evict_lru(&repo, 10, 1200).unwrap();
+            assert_eq!(r2.evicted_action_entries, 1);
+            assert_eq!(r2.evicted_cache_entries, 1);
+            assert!(r2.remaining_bytes <= 1200);
+
+            let st = CacheManager::stats(&repo).unwrap();
+            assert_eq!(st.cache_entry_count, 1);
+            assert_eq!(st.action_cache_count, 0);
+            assert_eq!(st.entries[0].commit_oid, oids[3].0);
         }
 
-        // Also add an old action_cache entry of 600 bytes
-        let act_oid = repo.pool.put_blob(&vec![b'X'; 600]).unwrap();
-        repo.db
-            .write(|tx| {
-                tx.execute(
-                    "INSERT INTO action_cache(key, object_id, bytes, created_at, last_used_at)
-                     VALUES('cc:old', ?1, 600, 1699999000, 1699999000)",
-                    params![act_oid.to_hex()],
-                )?;
-                Ok(())
-            })
-            .unwrap();
+        #[test]
+        fn action_cache_layr_cc_round_trip_hit_without_rerunning_compiler() {
+            let home = tmp_dir("action-cache");
+            let repo = Repo::init(&home, "ccproj").unwrap();
+            let work = home.join("work");
+            fs::create_dir_all(&work).unwrap();
 
-        // Step 1: Enforce history = 2 (with generous byte limit) -> evicts oldest 2 of 4 cache entries
-        let r1 = CacheManager::evict_lru(&repo, 2, 100_000).unwrap();
-        assert_eq!(r1.evicted_cache_entries, 2);
-        assert_eq!(r1.evicted_action_entries, 0);
-        assert_eq!(r1.freed_bytes, 2000);
-        assert!(CacheManager::find_warm_cache(&repo, &oids[0].0, "target", &platform).unwrap().is_none());
-        assert!(CacheManager::find_warm_cache(&repo, &oids[1].0, "target", &platform).unwrap().is_none());
-        assert!(CacheManager::find_warm_cache(&repo, &oids[2].0, "target", &platform).unwrap().is_some());
-        assert!(CacheManager::find_warm_cache(&repo, &oids[3].0, "target", &platform).unwrap().is_some());
+            // Build a portable wrapper script named `cc` that counts `-c` invocations and delegates to real `cc`
+            // (or falls back to deterministic object emission if no system `cc` exists).
+            let counter_file = work.join("compile_count.txt");
+            let wrapper_cc = work.join("cc");
+            let has_real_cc =
+                std::process::Command::new("/usr/bin/cc").arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
 
-        // Step 2: Enforce byte limit = 1200 -> evicts old action_cache (600B) and oldest surviving cache (1000B)
-        // Re-pin oids[2] older than oids[3] after the find_warm_cache touch above
-        repo.db
-            .write(|tx| {
-                tx.execute("UPDATE cache_entries SET last_used_at = 1700000200 WHERE commit_oid = ?1", params![oids[2].0])?;
-                tx.execute("UPDATE cache_entries SET last_used_at = 1700000300 WHERE commit_oid = ?1", params![oids[3].0])?;
-                Ok(())
-            })
-            .unwrap();
-
-        let r2 = CacheManager::evict_lru(&repo, 10, 1200).unwrap();
-        assert_eq!(r2.evicted_action_entries, 1);
-        assert_eq!(r2.evicted_cache_entries, 1);
-        assert!(r2.remaining_bytes <= 1200);
-
-        let st = CacheManager::stats(&repo).unwrap();
-        assert_eq!(st.cache_entry_count, 1);
-        assert_eq!(st.action_cache_count, 0);
-        assert_eq!(st.entries[0].commit_oid, oids[3].0);
-    }
-
-    #[test]
-    fn action_cache_layr_cc_round_trip_hit_without_rerunning_compiler() {
-        let home = tmp_dir("action-cache");
-        let repo = Repo::init(&home, "ccproj").unwrap();
-        let work = home.join("work");
-        fs::create_dir_all(&work).unwrap();
-
-        // Build a portable wrapper script named `cc` that counts `-c` invocations and delegates to real `cc`
-        // (or falls back to deterministic object emission if no system `cc` exists).
-        let counter_file = work.join("compile_count.txt");
-        let wrapper_cc = work.join("cc");
-        let has_real_cc =
-            std::process::Command::new("/usr/bin/cc").arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
-
-        let script = if has_real_cc {
-            format!(
-                r#"#!/bin/sh
+            let script = if has_real_cc {
+                format!(
+                    r#"#!/bin/sh
 set -e
 is_compile=0
 for arg in "$@"; do
@@ -430,11 +434,11 @@ if [ "$is_compile" = "1" ]; then
 fi
 exec /usr/bin/cc "$@"
 "#,
-                counter_file.display()
-            )
-        } else {
-            format!(
-                r#"#!/bin/sh
+                    counter_file.display()
+                )
+            } else {
+                format!(
+                    r#"#!/bin/sh
 set -e
 if [ "$1" = "--version" ]; then
   echo "portable-mock-cc 1.0"
@@ -458,100 +462,101 @@ echo 1 >> "{}"
 printf "MOCKOBJ:" > "$out"
 cat "$src" >> "$out"
 "#,
-                counter_file.display()
-            )
-        };
+                    counter_file.display()
+                )
+            };
 
-        write_file_all(&wrapper_cc, script.as_bytes());
-        #[cfg(unix)]
-        fs::set_permissions(&wrapper_cc, fs::Permissions::from_mode(0o755)).unwrap();
+            write_file_all(&wrapper_cc, script.as_bytes());
+            #[cfg(unix)]
+            fs::set_permissions(&wrapper_cc, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let src_h = work.join("val.h");
-        let src_c = work.join("foo.c");
-        let out_o = work.join("foo.o");
-        let out_d = work.join("foo.d");
-        write_file_all(&src_h, b"#define MAGIC_VAL 42\n");
-        write_file_all(&src_c, b"#include \"val.h\"\nint answer(void) { return MAGIC_VAL; }\n");
+            let src_h = work.join("val.h");
+            let src_c = work.join("foo.c");
+            let out_o = work.join("foo.o");
+            let out_d = work.join("foo.d");
+            write_file_all(&src_h, b"#define MAGIC_VAL 42\n");
+            write_file_all(&src_c, b"#include \"val.h\"\nint answer(void) { return MAGIC_VAL; }\n");
 
-        let mut args = vec![
-            wrapper_cc.to_string_lossy().to_string(),
-            "-O2".to_string(),
-            "-c".to_string(),
-            src_c.to_string_lossy().to_string(),
-            "-o".to_string(),
-            out_o.to_string_lossy().to_string(),
-        ];
-        if has_real_cc {
-            args.push("-MMD".to_string());
-            args.push("-MF".to_string());
-            args.push(out_d.to_string_lossy().to_string());
+            let mut args = vec![
+                wrapper_cc.to_string_lossy().to_string(),
+                "-O2".to_string(),
+                "-c".to_string(),
+                src_c.to_string_lossy().to_string(),
+                "-o".to_string(),
+                out_o.to_string_lossy().to_string(),
+            ];
+            if has_real_cc {
+                args.push("-MMD".to_string());
+                args.push("-MF".to_string());
+                args.push(out_d.to_string_lossy().to_string());
+            }
+
+            // 1st invocation -> cache MISS, invokes real compiler once
+            let rc1 = ActionCache::exec_compiler(&repo.pool, &repo.db, &args);
+            assert_eq!(rc1, 0);
+            assert!(out_o.is_file());
+            let first_obj_bytes = fs::read(&out_o).unwrap();
+            assert!(!first_obj_bytes.is_empty());
+            if has_real_cc {
+                assert!(out_d.is_file());
+            }
+            let count1 = fs::read_to_string(&counter_file).unwrap().lines().count();
+            assert_eq!(count1, 1);
+
+            // Delete output files and invoke a 2nd time -> cache HIT, MUST NOT re-run compiler!
+            fs::remove_file(&out_o).unwrap();
+            let _ = fs::remove_file(&out_d);
+            let rc2 = ActionCache::exec_compiler(&repo.pool, &repo.db, &args);
+            assert_eq!(rc2, 0);
+            assert!(out_o.is_file());
+            assert_eq!(fs::read(&out_o).unwrap(), first_obj_bytes);
+            if has_real_cc {
+                assert!(out_d.is_file());
+            }
+            let count2 = fs::read_to_string(&counter_file).unwrap().lines().count();
+            assert_eq!(count2, 1, "cache hit must not re-run the compiler");
+
+            // Verify stats & zero_stats
+            let st = ActionCache::stats(&repo.db).unwrap();
+            assert_eq!(st.misses, 1);
+            assert_eq!(st.hits, 1);
+            assert_eq!(st.stored_entries, 1);
+
+            // Edit included header -> MUST invalidate cache (2nd compile)
+            if has_real_cc {
+                write_file_all(&src_h, b"#define MAGIC_VAL 99\n");
+                let rc3 = ActionCache::exec_compiler(&repo.pool, &repo.db, &args);
+                assert_eq!(rc3, 0);
+                let count3 = fs::read_to_string(&counter_file).unwrap().lines().count();
+                assert_eq!(count3, 2, "header change must invalidate action cache");
+            }
+
+            // Rust / non-C commands MUST pass through transparently without caching
+            let pt = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &["rustc".to_string(), "--version".to_string()])
+                .unwrap();
+            assert!(matches!(pt, ActionExecOutcome::Passthrough { exit_code: 0 }));
+
+            ActionCache::zero_stats(&repo.db).unwrap();
+            let st_zero = ActionCache::stats(&repo.db).unwrap();
+            assert_eq!(st_zero.hits, 0);
+            assert_eq!(st_zero.misses, 0);
+            assert_eq!(st_zero.passthroughs, 0);
+            assert!(st_zero.stored_entries >= 1);
         }
 
-        // 1st invocation -> cache MISS, invokes real compiler once
-        let rc1 = ActionCache::exec_compiler(&repo.pool, &repo.db, &args);
-        assert_eq!(rc1, 0);
-        assert!(out_o.is_file());
-        let first_obj_bytes = fs::read(&out_o).unwrap();
-        assert!(!first_obj_bytes.is_empty());
-        if has_real_cc {
-            assert!(out_d.is_file());
-        }
-        let count1 = fs::read_to_string(&counter_file).unwrap().lines().count();
-        assert_eq!(count1, 1);
+        #[test]
+        fn action_cache_budget_evicts_old_actions_without_touching_build_caches() {
+            let Some(cc) =
+                ["/usr/bin/cc", "/usr/bin/clang", "/usr/bin/gcc"].into_iter().find(|p| std::path::Path::new(p).is_file())
+            else {
+                return;
+            };
+            let home = tmp_dir("ac-budget");
+            let repo = Repo::init(&home, "proj").unwrap();
+            let ws = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
 
-        // Delete output files and invoke a 2nd time -> cache HIT, MUST NOT re-run compiler!
-        fs::remove_file(&out_o).unwrap();
-        let _ = fs::remove_file(&out_d);
-        let rc2 = ActionCache::exec_compiler(&repo.pool, &repo.db, &args);
-        assert_eq!(rc2, 0);
-        assert!(out_o.is_file());
-        assert_eq!(fs::read(&out_o).unwrap(), first_obj_bytes);
-        if has_real_cc {
-            assert!(out_d.is_file());
-        }
-        let count2 = fs::read_to_string(&counter_file).unwrap().lines().count();
-        assert_eq!(count2, 1, "cache hit must not re-run the compiler");
-
-        // Verify stats & zero_stats
-        let st = ActionCache::stats(&repo.db).unwrap();
-        assert_eq!(st.misses, 1);
-        assert_eq!(st.hits, 1);
-        assert_eq!(st.stored_entries, 1);
-
-        // Edit included header -> MUST invalidate cache (2nd compile)
-        if has_real_cc {
-            write_file_all(&src_h, b"#define MAGIC_VAL 99\n");
-            let rc3 = ActionCache::exec_compiler(&repo.pool, &repo.db, &args);
-            assert_eq!(rc3, 0);
-            let count3 = fs::read_to_string(&counter_file).unwrap().lines().count();
-            assert_eq!(count3, 2, "header change must invalidate action cache");
-        }
-
-        // Rust / non-C commands MUST pass through transparently without caching
-        let pt =
-            ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &["rustc".to_string(), "--version".to_string()]).unwrap();
-        assert!(matches!(pt, ActionExecOutcome::Passthrough { exit_code: 0 }));
-
-        ActionCache::zero_stats(&repo.db).unwrap();
-        let st_zero = ActionCache::stats(&repo.db).unwrap();
-        assert_eq!(st_zero.hits, 0);
-        assert_eq!(st_zero.misses, 0);
-        assert_eq!(st_zero.passthroughs, 0);
-        assert!(st_zero.stored_entries >= 1);
-    }
-
-    #[test]
-    fn action_cache_budget_evicts_old_actions_without_touching_build_caches() {
-        let Some(cc) = ["/usr/bin/cc", "/usr/bin/clang", "/usr/bin/gcc"].into_iter().find(|p| std::path::Path::new(p).is_file())
-        else {
-            return;
-        };
-        let home = tmp_dir("ac-budget");
-        let repo = Repo::init(&home, "proj").unwrap();
-        let ws = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
-
-        // Seed a build cache entry in `cache_entries` that must NEVER be evicted by action_cache cap.
-        repo.db.write(|tx| {
+            // Seed a build cache entry in `cache_entries` that must NEVER be evicted by action_cache cap.
+            repo.db.write(|tx| {
             tx.execute(
                 "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at, format)
                  VALUES('deadbeef', 'cargo', 'linux', 'x86_64', 'rustc-1', '0000000000000000000000000000000000000000000000000000000000000000', 100, 999999, 1, 1, 'tree')",
@@ -565,862 +570,871 @@ cat "$src" >> "$out"
             )?;
             Ok(())
         }).unwrap();
-        fs::write(repo.project_dir.join("layr.toml"), "[action_cache]\nmax_mb = 1\n").unwrap();
+            fs::write(repo.project_dir.join("layr.toml"), "[action_cache]\nmax_mb = 1\n").unwrap();
 
-        let src = ws.join("tiny.c");
-        fs::write(&src, b"int tiny(void) { return 1; }\n").unwrap();
-        let out = ws.join("tiny.o");
-        let args = vec![cc.into(), "-c".into(), src.to_string_lossy().into(), "-o".into(), out.to_string_lossy().into()];
-        let res = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args).unwrap();
-        assert!(matches!(res, ActionExecOutcome::Miss { exit_code: 0, .. }));
+            let src = ws.join("tiny.c");
+            fs::write(&src, b"int tiny(void) { return 1; }\n").unwrap();
+            let out = ws.join("tiny.o");
+            let args = vec![cc.into(), "-c".into(), src.to_string_lossy().into(), "-o".into(), out.to_string_lossy().into()];
+            let res = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args).unwrap();
+            assert!(matches!(res, ActionExecOutcome::Miss { exit_code: 0, .. }));
 
-        // Old 2 MiB action entry must be evicted; new tiny entry + build cache must survive.
-        let old_exists: i64 = repo
-            .db
-            .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM action_cache WHERE key = 'cc:old-huge-entry'", [], |r| r.get(0))?))
-            .unwrap();
-        assert_eq!(old_exists, 0, "old oversized action_cache entry should have been evicted on store");
-        let st = CacheManager::stats(&repo).unwrap();
-        assert_eq!(st.cache_entry_count, 1, "build cache entry must never be evicted by action_cache budget");
-        let cc_st = ActionCache::stats(&repo.db).unwrap();
-        assert_eq!(cc_st.stored_entries, 1, "newly stored action entry must be preserved");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn check_tools_use_only_declared_versions_in_the_effective_environment() {
-        let check_tools =
-            |tools: &[String], env: &_| adapters::check_tools(tools, env, |bin| Some(std::process::Command::new(bin)));
-        let dir = tmp_dir("check-tools");
-        let make = |name: &str, body: &str| {
-            let bin = dir.join(name);
-            fs::write(&bin, format!("#!/bin/sh\n[ \"$1\" = --version ] || exit 1\n{body}\n")).unwrap();
-            fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
-        };
-        make("node", "echo \"$VERSION\"");
-        make("pnpm", "echo 10");
-        make("rustc", "echo called > \"$PATH/called\"");
-        make("rogue", "echo called > \"$PATH/called\"");
-        let tools = ["node".into(), "pnpm".into()];
-        let mut env = std::collections::BTreeMap::from([
-            ("PATH".into(), dir.to_string_lossy().to_string()),
-            ("VERSION".into(), "v22".into()),
-        ]);
-        assert_eq!(check_tools(&[], &env), Some(vec![]));
-        let before = check_tools(&tools, &env).unwrap();
-        assert!(before[0].ends_with(":v22") && before[1].ends_with(":10"));
-        env.insert("VERSION".into(), "v24".into());
-        let next = check_tools(&tools, &env).unwrap();
-        assert_ne!(before[0], next[0]);
-        assert_eq!(before[1], next[1]);
-        make("pnpm", "echo 11");
-        assert_ne!(check_tools(&tools, &env).unwrap()[1], next[1]);
-        assert_eq!(check_tools(&["rogue".into()], &env), None);
-        assert!(!dir.join("called").exists());
-        make("pnpm", "echo 11; exit 1");
-        assert_eq!(check_tools(&tools, &env), None);
-        make("pnpm", "echo ' '");
-        assert_eq!(check_tools(&tools, &env), None);
-        env.insert("PATH".into(), dir.join("absent").to_string_lossy().to_string());
-        assert_eq!(check_tools(&["node".into()], &env), None);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn platform_key_probes_host_toolchains() {
-        let p_cargo = PlatformKey::current("cargo");
-        assert_eq!(p_cargo.os, std::env::consts::OS);
-        assert_eq!(p_cargo.arch, std::env::consts::ARCH);
-        assert!(p_cargo.toolchain.contains("rustc"), "expected rustc version probe, got {}", p_cargo.toolchain);
-
-        let p_explicit = PlatformKey::current("custom-tc-1");
-        assert_eq!(p_explicit.toolchain, "custom-tc-1");
-    }
-
-    #[test]
-    fn cache_ingest_leaves_out_root_metadata() -> anyhow::Result<()> {
-        let home = tmp_dir("cache-mtime");
-        let repo = Repo::init(&home, "demo")?;
-        let root = home.join("cache");
-        fs::create_dir_all(root.join("sub"))?;
-        let expected = 1_600_000_000;
-        for (path, delta) in [("sub/output", 0), (CACHE_META_FILE, 30), ("sub/.layr-cache-meta.json", 10)] {
-            fs::File::create(root.join(path))?.set_modified(UNIX_EPOCH + Duration::from_secs(expected + delta))?;
+            // Old 2 MiB action entry must be evicted; new tiny entry + build cache must survive.
+            let old_exists: i64 = repo
+                .db
+                .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM action_cache WHERE key = 'cc:old-huge-entry'", [], |r| r.get(0))?))
+                .unwrap();
+            assert_eq!(old_exists, 0, "old oversized action_cache entry should have been evicted on store");
+            let st = CacheManager::stats(&repo).unwrap();
+            assert_eq!(st.cache_entry_count, 1, "build cache entry must never be evicted by action_cache budget");
+            let cc_st = ActionCache::stats(&repo.db).unwrap();
+            assert_eq!(cc_st.stored_entries, 1, "newly stored action entry must be preserved");
         }
-        fs::File::open(root.join("sub"))?.set_modified(UNIX_EPOCH + Duration::from_secs(expected - 1))?;
-        let (tree, bytes, newest) = repo.pool.ingest_cache(&root, false, &|p, _| {
-            p.parent() == Some(root.as_path()) && p.file_name().is_some_and(|n| n == CACHE_META_FILE)
-        })?;
-        // Only the root sidecar is metadata. A nested file of that name is an output.
-        assert_eq!(newest, Some(expected as i64 + 10));
-        fs::remove_file(root.join(CACHE_META_FILE))?;
-        assert_eq!((tree, bytes), repo.pool.ingest_dir_as_cache_tree(&root)?);
-        fs::remove_dir_all(&home)?;
-        Ok(())
-    }
 
-    #[test]
-    fn graph_platform_follows_checkout_compilers() -> anyhow::Result<()> {
-        let root = tmp_dir("pinned");
-        let clang = root.join("third_party/llvm-build/Release+Asserts/cr_build_revision");
-        let rust = root.join("third_party/rust-toolchain/VERSION");
-        let key = || PlatformKey::for_workspace("gn", &root);
-        write_file_all(&clang, b"clang-rev-a");
-        let a = key();
-        assert!(a.known());
-        write_file_all(&rust, b"rust-rev-1");
-        let b = key();
-        assert_ne!(a, b);
-        write_file_all(&clang, b"clang-rev-b");
-        assert_ne!(key(), b);
-        write_file_all(&clang, b"clang-rev-a");
-        assert_eq!(key(), b);
-        write_file_all(&rust, b"");
-        assert!(!key().known());
-        fs::remove_dir_all(&root)?;
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn platform_key_tracks_tool_replacement() -> anyhow::Result<()> {
-        // Keep the fake PATH local to this test process.
-        if std::env::var_os("LAYR_TEST_TOOL_PATH").is_none() {
-            let bin = tmp_dir("fake-node");
-            let status = std::process::Command::new(std::env::current_exe()?)
-                .args(["--exact", "tests::platform_key_tracks_tool_replacement"])
-                .env("LAYR_TEST_TOOL_PATH", &bin)
-                .env("PATH", &bin)
-                .status()?;
-            fs::remove_dir_all(bin)?;
-            assert!(status.success());
-            return Ok(());
+        #[cfg(unix)]
+        #[test]
+        fn check_tools_use_only_declared_versions_in_the_effective_environment() {
+            let check_tools =
+                |tools: &[String], env: &_| adapters::check_tools(tools, env, |bin| Some(std::process::Command::new(bin)));
+            let dir = tmp_dir("check-tools");
+            let make = |name: &str, body: &str| {
+                let bin = dir.join(name);
+                fs::write(&bin, format!("#!/bin/sh\n[ \"$1\" = --version ] || exit 1\n{body}\n")).unwrap();
+                fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            make("node", "echo \"$VERSION\"");
+            make("pnpm", "echo 10");
+            make("rustc", "echo called > \"$PATH/called\"");
+            make("rogue", "echo called > \"$PATH/called\"");
+            let tools = ["node".into(), "pnpm".into()];
+            let mut env = std::collections::BTreeMap::from([
+                ("PATH".into(), dir.to_string_lossy().to_string()),
+                ("VERSION".into(), "v22".into()),
+            ]);
+            assert_eq!(check_tools(&[], &env), Some(vec![]));
+            let before = check_tools(&tools, &env).unwrap();
+            assert!(before[0].ends_with(":v22") && before[1].ends_with(":10"));
+            env.insert("VERSION".into(), "v24".into());
+            let next = check_tools(&tools, &env).unwrap();
+            assert_ne!(before[0], next[0]);
+            assert_eq!(before[1], next[1]);
+            make("pnpm", "echo 11");
+            assert_ne!(check_tools(&tools, &env).unwrap()[1], next[1]);
+            assert_eq!(check_tools(&["rogue".into()], &env), None);
+            assert!(!dir.join("called").exists());
+            make("pnpm", "echo 11; exit 1");
+            assert_eq!(check_tools(&tools, &env), None);
+            make("pnpm", "echo ' '");
+            assert_eq!(check_tools(&tools, &env), None);
+            env.insert("PATH".into(), dir.join("absent").to_string_lossy().to_string());
+            assert_eq!(check_tools(&["node".into()], &env), None);
+            fs::remove_dir_all(dir).unwrap();
         }
-        let node = PathBuf::from(std::env::var_os("LAYR_TEST_TOOL_PATH").unwrap()).join("node");
-        for version in ["v22", "v24"] {
-            fs::write(&node, format!("#!/bin/sh\necho {version}\n"))?;
-            fs::set_permissions(&node, fs::Permissions::from_mode(0o755))?;
-            assert_eq!(PlatformKey::for_adapter("node").toolchain, version);
-            assert_eq!(
-                PlatformKey::for_adapter("node").versioned_toolchain(),
-                format!("v{}/{version}", adapters::ORIGIN_VERSION)
-            );
+
+        #[test]
+        fn platform_key_probes_host_toolchains() {
+            let p_cargo = PlatformKey::current("cargo");
+            assert_eq!(p_cargo.os, std::env::consts::OS);
+            assert_eq!(p_cargo.arch, std::env::consts::ARCH);
+            assert!(p_cargo.toolchain.contains("rustc"), "expected rustc version probe, got {}", p_cargo.toolchain);
+
+            let p_explicit = PlatformKey::current("custom-tc-1");
+            assert_eq!(p_explicit.toolchain, "custom-tc-1");
         }
-        fs::remove_file(node)?;
-        assert!(!PlatformKey::for_adapter("node").known());
-        Ok(())
-    }
 
-    #[test]
-    fn warm_cargo_cache_never_false_fresh_on_broken_syntax_and_stays_fresh_on_unchanged() -> anyhow::Result<()> {
-        use std::process::Command;
+        #[test]
+        fn cache_ingest_leaves_out_root_metadata() -> anyhow::Result<()> {
+            let home = tmp_dir("cache-mtime");
+            let repo = Repo::init(&home, "demo")?;
+            let root = home.join("cache");
+            fs::create_dir_all(root.join("sub"))?;
+            let expected = 1_600_000_000;
+            for (path, delta) in [("sub/output", 0), (CACHE_META_FILE, 30), ("sub/.layr-cache-meta.json", 10)] {
+                fs::File::create(root.join(path))?.set_modified(UNIX_EPOCH + Duration::from_secs(expected + delta))?;
+            }
+            fs::File::open(root.join("sub"))?.set_modified(UNIX_EPOCH + Duration::from_secs(expected - 1))?;
+            let (tree, bytes, newest) = repo.pool.ingest_cache(&root, false, &|p, _| {
+                p.parent() == Some(root.as_path()) && p.file_name().is_some_and(|n| n == CACHE_META_FILE)
+            })?;
+            // Only the root sidecar is metadata. A nested file of that name is an output.
+            assert_eq!(newest, Some(expected as i64 + 10));
+            fs::remove_file(root.join(CACHE_META_FILE))?;
+            assert_eq!((tree, bytes), repo.pool.ingest_dir_as_cache_tree(&root)?);
+            fs::remove_dir_all(&home)?;
+            Ok(())
+        }
 
-        let home = tmp_dir("cargo-soundness");
-        let repo = Repo::init(&home, "demo")?;
-        let main = PathBuf::from(repo.get_line("main")?.unwrap().path);
-        write_file_all(
-            &main.join("Cargo.toml"),
-            br#"[package]
+        #[test]
+        fn graph_platform_follows_checkout_compilers() -> anyhow::Result<()> {
+            let root = tmp_dir("pinned");
+            let clang = root.join("third_party/llvm-build/Release+Asserts/cr_build_revision");
+            let rust = root.join("third_party/rust-toolchain/VERSION");
+            let key = || PlatformKey::for_workspace("gn", &root);
+            write_file_all(&clang, b"clang-rev-a");
+            let a = key();
+            assert!(a.known());
+            write_file_all(&rust, b"rust-rev-1");
+            let b = key();
+            assert_ne!(a, b);
+            write_file_all(&clang, b"clang-rev-b");
+            assert_ne!(key(), b);
+            write_file_all(&clang, b"clang-rev-a");
+            assert_eq!(key(), b);
+            write_file_all(&rust, b"");
+            assert!(!key().known());
+            fs::remove_dir_all(&root)?;
+            Ok(())
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn platform_key_tracks_tool_replacement() -> anyhow::Result<()> {
+            // Keep the fake PATH local to this test process.
+            if std::env::var_os("LAYR_TEST_TOOL_PATH").is_none() {
+                let bin = tmp_dir("fake-node");
+                let status = std::process::Command::new(std::env::current_exe()?)
+                    .args(["--exact", "tests::platform_key_tracks_tool_replacement"])
+                    .env("LAYR_TEST_TOOL_PATH", &bin)
+                    .env("PATH", &bin)
+                    .status()?;
+                fs::remove_dir_all(bin)?;
+                assert!(status.success());
+                return Ok(());
+            }
+            let node = PathBuf::from(std::env::var_os("LAYR_TEST_TOOL_PATH").unwrap()).join("node");
+            for version in ["v22", "v24"] {
+                fs::write(&node, format!("#!/bin/sh\necho {version}\n"))?;
+                fs::set_permissions(&node, fs::Permissions::from_mode(0o755))?;
+                assert_eq!(PlatformKey::for_adapter("node").toolchain, version);
+                assert_eq!(
+                    PlatformKey::for_adapter("node").versioned_toolchain(),
+                    format!("v{}/{version}", adapters::ORIGIN_VERSION)
+                );
+            }
+            fs::remove_file(node)?;
+            assert!(!PlatformKey::for_adapter("node").known());
+            Ok(())
+        }
+
+        #[test]
+        fn warm_cargo_cache_never_false_fresh_on_broken_syntax_and_stays_fresh_on_unchanged() -> anyhow::Result<()> {
+            use std::process::Command;
+
+            let home = tmp_dir("cargo-soundness");
+            let repo = Repo::init(&home, "demo")?;
+            let main = PathBuf::from(repo.get_line("main")?.unwrap().path);
+            write_file_all(
+                &main.join("Cargo.toml"),
+                br#"[package]
 name = "demo"
 version = "0.1.0"
 edition = "2021"
 [dependencies]
 helper = { path = "helper" }
 "#,
-        );
-        write_file_all(
-            &main.join("helper/Cargo.toml"),
-            br#"[package]
+            );
+            write_file_all(
+                &main.join("helper/Cargo.toml"),
+                br#"[package]
 name = "helper"
 version = "0.1.0"
 edition = "2021"
 [lib]
 proc-macro = true
 "#,
-        );
-        write_file_all(
-            &main.join("helper/src/lib.rs"),
-            br#"
+            );
+            write_file_all(
+                &main.join("helper/src/lib.rs"),
+                br#"
 extern crate proc_macro;
 #[proc_macro]
 pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
 "#,
-        );
-        write_file_all(&main.join("build.rs"), br#"fn main() { println!("cargo:rustc-env=MARKER=ok"); }"#);
-        write_file_all(&main.join("src/main.rs"), br#"fn main() { println!("{}:{}", env!("MARKER"), helper::id!(demo::f())); }"#);
-        write_file_all(&main.join("src/lib.rs"), b"pub fn f() -> u32 { 42 }\n");
-        write_file_all(&main.join("layr.toml"), b"[caches.target]\npath='target'\nadapter='cargo'\n");
-        let commit = |message: &str| {
-            repo.commit("main", CommitOptions { message: message.into(), ..Default::default() })
-                .map(|entries| entries[0].oid.clone())
-        };
-        let build = |dir: &Path| {
-            Command::new("cargo")
-                .args(["build", "--offline", "--message-format=json-render-diagnostics"])
-                .env("CARGO_TARGET_DIR", dir.join("target"))
-                .env("CARGO_INCREMENTAL", "1")
-                .current_dir(dir)
-                .output()
-        };
-        let units = |out: &std::process::Output| {
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .filter(|line| {
-                    let v: serde_json::Value = serde_json::from_str(line).unwrap();
-                    v["reason"] == "compiler-artifact" && v["fresh"] == false
-                })
-                .count()
-        };
-        let output = |dir: &Path| Command::new(dir.join("target/debug/demo")).output();
-        let c1 = commit("valid")?;
-        let cold = units(&build(&main)?);
-        let expected = output(&main)?;
-        assert!(expected.status.success() && expected.stdout == b"ok:42\n");
-        let plat = PlatformKey::for_adapter("cargo");
-        CacheManager::save_seed(&repo, &c1, "target", &main.join("target"), "cargo", &plat)?;
-        let decl = adapters::workspace_cache(None);
-        let restore = |name, rev| CacheManager::materialize_into_line_with_platform(&repo, name, "target", &decl, rev, &plat);
+            );
+            write_file_all(&main.join("build.rs"), br#"fn main() { println!("cargo:rustc-env=MARKER=ok"); }"#);
+            write_file_all(
+                &main.join("src/main.rs"),
+                br#"fn main() { println!("{}:{}", env!("MARKER"), helper::id!(demo::f())); }"#,
+            );
+            write_file_all(&main.join("src/lib.rs"), b"pub fn f() -> u32 { 42 }\n");
+            write_file_all(&main.join("layr.toml"), b"[caches.target]\npath='target'\nadapter='cargo'\n");
+            let commit = |message: &str| {
+                repo.commit("main", CommitOptions { message: message.into(), ..Default::default() })
+                    .map(|entries| entries[0].oid.clone())
+            };
+            let build = |dir: &Path| {
+                Command::new("cargo")
+                    .args(["build", "--offline", "--message-format=json-render-diagnostics"])
+                    .env("CARGO_TARGET_DIR", dir.join("target"))
+                    .env("CARGO_INCREMENTAL", "1")
+                    .current_dir(dir)
+                    .output()
+            };
+            let units = |out: &std::process::Output| {
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter(|line| {
+                        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+                        v["reason"] == "compiler-artifact" && v["fresh"] == false
+                    })
+                    .count()
+            };
+            let output = |dir: &Path| Command::new(dir.join("target/debug/demo")).output();
+            let c1 = commit("valid")?;
+            let cold = units(&build(&main)?);
+            let expected = output(&main)?;
+            assert!(expected.status.success() && expected.stdout == b"ok:42\n");
+            let plat = PlatformKey::for_adapter("cargo");
+            CacheManager::save_seed(&repo, &c1, "target", &main.join("target"), "cargo", &plat)?;
+            let decl = adapters::workspace_cache(None);
+            let restore = |name, rev| CacheManager::materialize_into_line_with_platform(&repo, name, "target", &decl, rev, &plat);
 
-        let exact = PathBuf::from(repo.line_new("fresh", Some(&c1), None)?.path);
-        assert!(restore("fresh", &c1)?.exact_hit);
-        let warm = units(&build(&exact)?);
-        assert!(warm < cold, "warm {warm}, cold {cold}");
-        assert_eq!(output(&exact)?, expected);
+            let exact = PathBuf::from(repo.line_new("fresh", Some(&c1), None)?.path);
+            assert!(restore("fresh", &c1)?.exact_hit);
+            let warm = units(&build(&exact)?);
+            assert!(warm < cold, "warm {warm}, cold {cold}");
+            assert_eq!(output(&exact)?, expected);
 
-        // A same-size dirty edit must recompile, even if its mtime predates the cache.
-        let src = exact.join("src/lib.rs");
-        fs::write(&src, b"pub fn f() -> u32 { ?? }\n")?;
-        fs::File::open(src)?.set_modified(UNIX_EPOCH + Duration::from_secs(10))?;
-        restore("fresh", &c1)?;
-        assert!(!build(&exact)?.status.success());
+            // A same-size dirty edit must recompile, even if its mtime predates the cache.
+            let src = exact.join("src/lib.rs");
+            fs::write(&src, b"pub fn f() -> u32 { ?? }\n")?;
+            fs::File::open(src)?.set_modified(UNIX_EPOCH + Duration::from_secs(10))?;
+            restore("fresh", &c1)?;
+            assert!(!build(&exact)?.status.success());
 
-        fs::write(main.join("src/lib.rs"), b"pub fn f() -> u32 { BROKEN_SYNTAX }\n")?;
-        let c2 = commit("broken")?;
-        let broken = PathBuf::from(repo.line_new("broken", Some(&c2), None)?.path);
-        let hit = restore("broken", &c2)?;
-        assert!(hit.warm_hit && !hit.exact_hit);
-        let control = PathBuf::from(repo.line_new("cold", Some(&c2), None)?.path);
-        let (cold, warm) = (build(&control)?, build(&broken)?);
-        assert_eq!(cold.status, warm.status);
-        for out in [cold, warm] {
-            assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("BROKEN_SYNTAX"));
-        }
-        fs::remove_dir_all(&home)?;
-        Ok(())
-    }
-
-    #[test]
-    fn action_cache_issue_461_soundness_regressions() {
-        use std::process::Command;
-        let cc_path = Path::new("/usr/bin/cc");
-        if !cc_path.is_file() {
-            return;
-        }
-        let cc = cc_path.to_string_lossy().to_string();
-        let home = tmp_dir("action-cache-461");
-        let repo = Repo::init(&home, "cc461").unwrap();
-        let work = home.join("work");
-        fs::create_dir_all(work.join("first")).unwrap();
-        fs::create_dir_all(work.join("second")).unwrap();
-        fs::create_dir_all(work.join("left")).unwrap();
-        fs::create_dir_all(work.join("right")).unwrap();
-        fs::create_dir_all(work.join("one")).unwrap();
-        fs::create_dir_all(work.join("two")).unwrap();
-        fs::create_dir_all(work.join("a")).unwrap();
-        fs::create_dir_all(work.join("b")).unwrap();
-
-        let link_and_run = |obj: &Path, bin: &Path| -> i32 {
-            let status = Command::new(&cc).arg(obj).arg("-o").arg(bin).status().expect("link test obj");
-            assert!(status.success(), "link failed for {}", obj.display());
-            Command::new(bin).status().expect("run test bin").code().unwrap_or(-1)
-        };
-
-        // Case 3a: newly preferred header earlier in -I search order MUST invalidate cache
-        // AND update the emitted depfile.
-        let main_c = work.join("main.c");
-        write_file_all(&main_c, b"#include <number.h>\nint main(void) { return NUMBER; }\n");
-        let second_h = work.join("second/number.h");
-        write_file_all(&second_h, b"#define NUMBER 11\n");
-
-        let obj_o = work.join("obj.o");
-        let obj_d = work.join("obj.d");
-        let app_bin = work.join("app");
-        let build_args = vec![
-            cc.clone(),
-            format!("-I{}", work.join("first").display()),
-            format!("-I{}", work.join("second").display()),
-            "-MMD".to_string(),
-            "-MF".to_string(),
-            obj_d.to_string_lossy().to_string(),
-            "-c".to_string(),
-            main_c.to_string_lossy().to_string(),
-            "-o".to_string(),
-            obj_o.to_string_lossy().to_string(),
-        ];
-
-        let r1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &build_args).unwrap();
-        assert!(matches!(r1, ActionExecOutcome::Miss { exit_code: 0, .. }));
-        assert_eq!(link_and_run(&obj_o, &app_bin), 11);
-        assert!(fs::read_to_string(&obj_d).unwrap().contains("second/number.h"));
-
-        // Introduce first/number.h earlier in include search order -> MUST NOT reuse 11!
-        let first_h = work.join("first/number.h");
-        write_file_all(&first_h, b"#define NUMBER 22\n");
-        let r2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &build_args).unwrap();
-        assert!(matches!(r2, ActionExecOutcome::Miss { exit_code: 0, .. }));
-        assert_eq!(link_and_run(&obj_o, &app_bin), 22);
-        let d2 = fs::read_to_string(&obj_d).unwrap();
-        assert!(
-            d2.contains("first/number.h") && !d2.contains("second/number.h"),
-            "expected first/number.h in depfile, got:\n{d2}"
-        );
-
-        // Case 5 (C/C++): same-size header edit with restored mtime MUST still invalidate cache.
-        let orig_mtime = fs::metadata(&first_h).unwrap().modified().unwrap();
-        write_file_all(&first_h, b"#define NUMBER 33\n");
-        let times = fs::FileTimes::new().set_modified(orig_mtime);
-        fs::OpenOptions::new().write(true).open(&first_h).unwrap().set_times(times).unwrap();
-        let r3 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &build_args).unwrap();
-        assert!(matches!(r3, ActionExecOutcome::Miss { exit_code: 0, .. }));
-        assert_eq!(link_and_run(&obj_o, &app_bin), 33);
-
-        // Case 6 (C/C++): different output dirs hit cached .o while emitting exact fresh depfile
-        // with uncorrupted target name (`b/libsample.o`, NOT `a/libsample.o` or `b/libsbmple.o`).
-        let a_o = work.join("a/libsample.o");
-        let a_d = work.join("a/sample.d");
-        let b_o = work.join("b/libsample.o");
-        let b_d = work.join("b/sample.d");
-        let args_a = vec![
-            cc.clone(),
-            format!("-I{}", work.join("first").display()),
-            "-MMD".to_string(),
-            "-MF".to_string(),
-            a_d.to_string_lossy().to_string(),
-            "-c".to_string(),
-            main_c.to_string_lossy().to_string(),
-            "-o".to_string(),
-            a_o.to_string_lossy().to_string(),
-        ];
-        let args_b = vec![
-            cc.clone(),
-            format!("-I{}", work.join("first").display()),
-            "-MMD".to_string(),
-            "-MF".to_string(),
-            b_d.to_string_lossy().to_string(),
-            "-c".to_string(),
-            main_c.to_string_lossy().to_string(),
-            "-o".to_string(),
-            b_o.to_string_lossy().to_string(),
-        ];
-        let ra = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_a).unwrap();
-        assert!(matches!(ra, ActionExecOutcome::Miss { exit_code: 0, .. }));
-        let rb = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_b).unwrap();
-        assert!(matches!(rb, ActionExecOutcome::Hit { .. }), "expected .o hit across output dirs, got {rb:?}");
-        let bd = fs::read_to_string(&b_d).unwrap();
-        assert!(bd.contains(&format!("{}:", b_o.display())), "depfile target must match b/libsample.o, got:\n{bd}");
-        assert!(!bd.contains(&a_o.display().to_string()), "depfile leaked producer path a/libsample.o:\n{bd}");
-
-        // Case 3b: identical header bytes reached via -Ileft vs -Iright produce exact depfile path.
-        write_file_all(&work.join("left/number.h"), b"#define NUMBER 44\n");
-        write_file_all(&work.join("right/number.h"), b"#define NUMBER 44\n");
-        let left_d = work.join("left.d");
-        let right_d = work.join("right.d");
-        let left_o = work.join("left.o");
-        let right_o = work.join("right.o");
-        let rc_left = ActionCache::exec_compiler(
-            &repo.pool,
-            &repo.db,
-            &[
-                cc.clone(),
-                format!("-I{}", work.join("left").display()),
-                "-MMD".to_string(),
-                "-MF".to_string(),
-                left_d.to_string_lossy().to_string(),
-                "-c".to_string(),
-                main_c.to_string_lossy().to_string(),
-                "-o".to_string(),
-                left_o.to_string_lossy().to_string(),
-            ],
-        );
-        assert_eq!(rc_left, 0);
-        let rc_right = ActionCache::exec_compiler(
-            &repo.pool,
-            &repo.db,
-            &[
-                cc.clone(),
-                format!("-I{}", work.join("right").display()),
-                "-MMD".to_string(),
-                "-MF".to_string(),
-                right_d.to_string_lossy().to_string(),
-                "-c".to_string(),
-                main_c.to_string_lossy().to_string(),
-                "-o".to_string(),
-                right_o.to_string_lossy().to_string(),
-            ],
-        );
-        assert_eq!(rc_right, 0);
-        assert!(fs::read_to_string(&left_d).unwrap().contains("left/number.h"));
-        assert!(fs::read_to_string(&right_d).unwrap().contains("right/number.h"));
-
-        // Case 4 (C/C++): `__FILE__` without `#include` MUST NOT collide across source paths.
-        let one_c = work.join("one/sample.c");
-        let two_c = work.join("two/sample.c");
-        let file_src = b"const char *where_am_i(void) { return __FILE__; }\n";
-        write_file_all(&one_c, file_src);
-        write_file_all(&two_c, file_src);
-        let driver_c = work.join("driver.c");
-        write_file_all(
-            &driver_c,
-            b"#include <stdio.h>\nextern const char *where_am_i(void);\nint main(void) { puts(where_am_i()); return 0; }\n",
-        );
-        let sample_o = work.join("sample.o");
-        let r_one = ActionCache::exec_compiler_detailed(
-            &repo.pool,
-            &repo.db,
-            &[
-                cc.clone(),
-                "-c".to_string(),
-                one_c.to_string_lossy().to_string(),
-                "-o".to_string(),
-                sample_o.to_string_lossy().to_string(),
-            ],
-        )
-        .unwrap();
-        assert!(matches!(r_one, ActionExecOutcome::Miss { exit_code: 0, .. }));
-        let r_two = ActionCache::exec_compiler_detailed(
-            &repo.pool,
-            &repo.db,
-            &[
-                cc.clone(),
-                "-c".to_string(),
-                two_c.to_string_lossy().to_string(),
-                "-o".to_string(),
-                sample_o.to_string_lossy().to_string(),
-            ],
-        )
-        .unwrap();
-        assert!(
-            matches!(r_two, ActionExecOutcome::Miss { exit_code: 0, .. }),
-            "different source path with __FILE__ must miss cache, got {r_two:?}"
-        );
-        let show_bin = work.join("show_file");
-        let st_link = Command::new(&cc).arg(&driver_c).arg(&sample_o).arg("-o").arg(&show_bin).status().unwrap();
-        assert!(st_link.success());
-        let out_where = Command::new(&show_bin).output().unwrap();
-        let printed = String::from_utf8_lossy(&out_where.stdout);
-        assert!(printed.trim().ends_with("two/sample.c"), "expected two/sample.c from __FILE__, got: {printed:?}");
-
-        // Wall-clock macro (`__TIME__`) MUST pass through transparently without caching.
-        let time_c = work.join("time.c");
-        let time_o = work.join("time.o");
-        write_file_all(&time_c, b"const char *built(void) { return __TIME__; }\n");
-        let r_time = ActionCache::exec_compiler_detailed(
-            &repo.pool,
-            &repo.db,
-            &[
-                cc.clone(),
-                "-c".to_string(),
-                time_c.to_string_lossy().to_string(),
-                "-o".to_string(),
-                time_o.to_string_lossy().to_string(),
-            ],
-        )
-        .unwrap();
-        assert!(matches!(r_time, ActionExecOutcome::Passthrough { exit_code: 0 }));
-    }
-
-    #[test]
-    fn direct_unpack_materializes_and_relocates_without_creating_unpacked_copy() {
-        let home = tmp_dir("direct-unpack");
-        let repo = Repo::init(&home, "rustapp").unwrap();
-        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
-        let main_prefix = main_dir.to_string_lossy().to_string();
-
-        write_file_all(&main_dir.join("src/lib.rs"), b"pub fn direct() -> u32 { 42 }\n");
-        let c1 = repo.commit("main", CommitOptions { message: "init".into(), ..Default::default() }).unwrap()[0].oid.clone();
-
-        let target_dir = main_dir.join("target");
-        write_file_all(
-            &target_dir.join("debug/deps/libdirect.d"),
-            format!("{main_prefix}/target/debug/deps/libdirect.rlib: {main_prefix}/src/lib.rs\n").as_bytes(),
-        );
-        write_file_all(&target_dir.join("debug/deps/libdirect.rlib"), b"DIRECT-RLIB");
-
-        let platform = PlatformKey::for_adapter("cargo");
-        let saved = CacheManager::save_seed(&repo, &c1, "target", &target_dir, "cargo", &platform).unwrap();
-
-        let ci_line = repo.line_new("ci-line", Some(&c1), None).unwrap();
-        let ci_prefix = PathBuf::from(&ci_line.path).to_string_lossy().to_string();
-        let decl = CacheDecl { path: "target".to_string(), adapter: "cargo".to_string(), history: None, limit_gb: None };
-
-        let rep =
-            CacheManager::materialize_into_line_with_options(&repo, "ci-line", "target", &decl, &c1, &platform, true).unwrap();
-        assert!(rep.warm_hit);
-        assert!(rep.exact_hit);
-        assert!(!rep.cold_fallback);
-        assert!(
-            !repo.project_dir.join("caches/_unpacked").join(saved.tree_id.to_hex()).exists(),
-            "direct_unpack must not create caches/_unpacked/<tree_id>"
-        );
-        let dep = fs::read_to_string(PathBuf::from(&ci_line.path).join("target/debug/deps/libdirect.d")).unwrap();
-        assert!(dep.contains(&ci_prefix));
-        assert!(!dep.contains(&main_prefix));
-        assert_eq!(fs::read(PathBuf::from(&ci_line.path).join("target/debug/deps/libdirect.rlib")).unwrap(), b"DIRECT-RLIB");
-    }
-
-    #[test]
-    fn cargo_relocate_fixes_build_output_and_cmake() {
-        let dir = tmp_dir("cargo-relocate-cmake");
-        let target = dir.join("target");
-        let old_root = "/old/ci/warm/lines/main";
-        let new_root = dir.join("ws");
-        fs::create_dir_all(&new_root).unwrap();
-        let now = std::time::SystemTime::now();
-        fs::create_dir_all(&target).unwrap();
-        CacheOriginMeta { origin_root: Some(old_root.to_string()), adapter: "cargo".to_string(), ..Default::default() }
-            .save(&target)
-            .unwrap();
-        write_file_all(&target.join("debug/.fingerprint/highs-sys-2222222222222222/run-build-script.json"), b"{}");
-        let build_live_b = target.join("debug/build/highs-sys-2222222222222222");
-        write_file_all(
-            &build_live_b.join("output"),
-            format!("cargo:rustc-link-search=native={old_root}/target/debug/build/highs-sys-2222222222222222/out/lib\n")
-                .as_bytes(),
-        );
-        write_file_all(
-            &build_live_b.join("root-output"),
-            format!("{old_root}/target/debug/build/highs-sys-2222222222222222/out\n").as_bytes(),
-        );
-        write_file_all(
-            &build_live_b.join("out/build/CMakeCache.txt"),
-            format!("CMAKE_CACHEFILE_DIR:INTERNAL={old_root}/target/debug/build/highs-sys-2222222222222222/out/build\n")
-                .as_bytes(),
-        );
-
-        // An earlier-built `deps/*.rmeta` artifact + `build/*/invoked.timestamp` (5 minutes before
-        // `baseline`): relocation keeps every time and puts sources at or before the oldest one.
-        let rmeta_file = target.join("debug/deps/libhighs_sys-2222222222222222.rmeta");
-        let build_invoked = build_live_b.join("invoked.timestamp");
-        write_file_all(&rmeta_file, b"rmeta-bytes");
-        write_file_all(&build_invoked, b"");
-        let earlier = now - Duration::from_secs(360);
-        fs::OpenOptions::new().write(true).open(&rmeta_file).unwrap().set_modified(earlier).unwrap();
-        fs::OpenOptions::new().write(true).open(&build_invoked).unwrap().set_modified(earlier).unwrap();
-
-        // Now verify CargoAdapter::relocate rewrites classic build/*/output & root-output,
-        // drops stale CMakeCache.txt, and moves no time.
-        let out_before = fs::metadata(build_live_b.join("output")).unwrap().modified().unwrap();
-        let baseline_secs = layr_core::now_unix() - 60;
-        let rrep = CargoAdapter
-            .relocate(&RelocateContext {
-                old_root: Some(PathBuf::from(old_root)),
-                new_root: new_root.clone(),
-                cache_dir: target.clone(),
-                cache_rel_path: "target".to_string(),
-                baseline_mtime: baseline_secs,
-                origin: None,
-            })
-            .unwrap();
-        assert!(rrep.rewritten_files >= 3);
-        let new_prefix = new_root.to_string_lossy().to_string();
-        let out_txt = fs::read_to_string(build_live_b.join("output")).unwrap();
-        let root_out_txt = fs::read_to_string(build_live_b.join("root-output")).unwrap();
-        assert!(out_txt.contains(&new_prefix) && !out_txt.contains(old_root));
-        assert!(root_out_txt.contains(&new_prefix) && !root_out_txt.contains(old_root));
-        assert!(
-            !build_live_b.join("out/build/CMakeCache.txt").exists(),
-            "stale CMakeCache.txt pointing at old_root must be removed on relocation"
-        );
-        let baseline = std::time::UNIX_EPOCH + Duration::from_secs(rrep.baseline_mtime.unwrap() as u64);
-        let time = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
-        assert_eq!(time(&rmeta_file), earlier, "deps/*.rmeta keeps its time");
-        assert_eq!(time(&build_invoked), earlier, "build/*/invoked.timestamp keeps its time");
-        assert_eq!(time(&build_live_b.join("output")), out_before, "a rewritten build/*/output keeps its time");
-        assert!(baseline <= earlier, "sources go at or before the oldest output");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn framework_direct_hits_revalidate_clang_search_order() {
-        use std::os::unix::fs::symlink;
-        if !std::process::Command::new("clang").arg("--version").output().is_ok_and(|o| o.status.success()) {
-            return;
-        }
-        let home = tmp_dir("framework");
-        let repo = Repo::init(&home, "app").unwrap();
-        let log = home.join("clang.log");
-        let wrapper = home.join("clang");
-        fs::write(&wrapper, format!("#!/bin/sh\necho \"$*\" >> \"{}\"\nexec clang \"$@\"\n", log.display())).unwrap();
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-        let src = home.join("query.c");
-        let obj = home.join("query.o");
-        let dep = home.join("query.d");
-        write_file_all(&src, b"#define HEADER <Foo/Code.h>\n#include HEADER\nint query(void) { return CODE; }\n");
-        let args = |flags: &[&str], mode: &str| {
-            let mut args = vec![wrapper.display().to_string(), "--target=arm64-apple-macos11".into()];
-            for flag in flags {
-                if flag.starts_with('-') {
-                    args.push(flag.to_string());
-                } else {
-                    args.push(home.join(flag).display().to_string());
-                }
+            fs::write(main.join("src/lib.rs"), b"pub fn f() -> u32 { BROKEN_SYNTAX }\n")?;
+            let c2 = commit("broken")?;
+            let broken = PathBuf::from(repo.line_new("broken", Some(&c2), None)?.path);
+            let hit = restore("broken", &c2)?;
+            assert!(hit.warm_hit && !hit.exact_hit);
+            let control = PathBuf::from(repo.line_new("cold", Some(&c2), None)?.path);
+            let (cold, warm) = (build(&control)?, build(&broken)?);
+            assert_eq!(cold.status, warm.status);
+            for out in [cold, warm] {
+                assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("BROKEN_SYNTAX"));
             }
-            args.extend([
-                mode.into(),
-                "-MF".into(),
-                dep.display().to_string(),
-                "-c".into(),
-                src.display().to_string(),
-                "-o".into(),
-                obj.display().to_string(),
-            ]);
-            args
-        };
-        let build = |argv: &[String], direct: bool| {
-            let count = || ActionCache::stats(&repo.db).unwrap().direct_hits;
-            let before = count();
-            fs::write(&log, "").unwrap();
-            let _ = fs::remove_file(&obj);
-            let _ = fs::remove_file(&dep);
-            let result = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, argv).unwrap();
-            assert_eq!(result.exit_code(), 0, "{argv:?}");
-            let calls = fs::read_to_string(&log).unwrap();
-            assert_eq!(count() - before, u64::from(direct), "{argv:?} {calls}");
-            assert_eq!(calls.split_whitespace().any(|a| a == "-E" || a == "-c"), !direct, "{calls}");
-            (fs::read(&obj).unwrap(), fs::read_to_string(&dep).unwrap())
-        };
-        let check = |argv: &[String], expected: &str| {
-            let result = build(argv, false);
-            assert!(result.1.contains(expected), "{:?}", result.1);
-            assert_eq!(build(argv, true), result);
-            result.0
-        };
-
-        let header = "Foo.framework/Headers/Code.h";
-        for (i, flag) in ["-F", "-iframework", "-F", "-iframework"].iter().enumerate() {
-            let first = format!("first{i}");
-            let last = format!("last{i}");
-            let joined = |name: &str| format!("{flag}{}", home.join(name).display());
-            let argv =
-                if i < 2 { args(&[flag, &first, flag, &last], "-MD") } else { args(&[&joined(&first), &joined(&last)], "-MD") };
-            write_file_all(&home.join(&last).join(header), b"#define CODE 1\n");
-            let old = check(&argv, &format!("{last}/{header}"));
-            // Even *empty* bundles bind the framework and block lower search roots.
-            fs::create_dir_all(home.join(&first).join("Foo.framework")).unwrap();
-            let ctx = ActionExecCtx::from_current_process();
-            let result = ActionCache::lookup_in_ctx(&repo.pool, &repo.db, &argv, &ctx, None).unwrap();
-            assert!(matches!(result, ActionLookupOutcome::Passthrough { .. }));
-            write_file_all(&home.join(&first).join(header), b"#define CODE 2\n");
-            assert_ne!(old, check(&argv, &format!("{first}/{header}")));
+            fs::remove_dir_all(&home)?;
+            Ok(())
         }
 
-        let sdk = home.join("sdk/System/Library/Frameworks/Foo.framework");
-        write_file_all(&sdk.join("PrivateHeaders/Code.h"), b"#define CODE 3\n");
-        let argv = args(&["-isysroot", "sdk", "-I", "inc", "-F", "overlay"], "-MD");
-        check(&argv, "PrivateHeaders/Code.h");
-        write_file_all(&sdk.join("Headers/Code.h"), b"#define CODE 4\n");
-        check(&argv, "Frameworks/Foo.framework/Headers/Code.h");
-        let implicit = args(&["-isysroot", "sdk", "-I", "inc"], "-MD");
-        check(&implicit, "Frameworks/Foo.framework/Headers/Code.h");
-        write_file_all(&home.join("overlay").join(header), b"#define CODE 5\n");
-        check(&argv, "overlay/Foo.framework");
-        write_file_all(&home.join("inc/Foo/Code.h"), b"#define CODE 6\n");
-        check(&argv, "inc/Foo/Code.h");
-        check(&implicit, "inc/Foo/Code.h");
-        let argv = args(&["-F", "earlier", "-I", "inc"], "-MD");
-        check(&argv, "inc/Foo/Code.h");
-        write_file_all(&home.join("earlier").join(header), b"#define CODE 7\n");
-        check(&argv, "earlier/Foo.framework");
+        #[test]
+        fn action_cache_issue_461_soundness_regressions() {
+            use std::process::Command;
+            let cc_path = Path::new("/usr/bin/cc");
+            if !cc_path.is_file() {
+                return;
+            }
+            let cc = cc_path.to_string_lossy().to_string();
+            let home = tmp_dir("action-cache-461");
+            let repo = Repo::init(&home, "cc461").unwrap();
+            let work = home.join("work");
+            fs::create_dir_all(work.join("first")).unwrap();
+            fs::create_dir_all(work.join("second")).unwrap();
+            fs::create_dir_all(work.join("left")).unwrap();
+            fs::create_dir_all(work.join("right")).unwrap();
+            fs::create_dir_all(work.join("one")).unwrap();
+            fs::create_dir_all(work.join("two")).unwrap();
+            fs::create_dir_all(work.join("a")).unwrap();
+            fs::create_dir_all(work.join("b")).unwrap();
 
-        let bundle = home.join("versions/Foo.framework");
-        write_file_all(&bundle.join("Versions/A/Headers/Code.h"), b"#define CODE 8\n");
-        write_file_all(&bundle.join("Versions/B/Headers/Code.h"), b"#define CODE 9\n");
-        let link = bundle.join("Versions/Current");
-        symlink("A", &link).unwrap();
-        symlink("Versions/Current/Headers", bundle.join("Headers")).unwrap();
-        let argv = args(&["-F", "versions"], "-MMD");
-        let old = check(&argv, header);
-        fs::remove_file(&link).unwrap();
-        symlink("B", &link).unwrap();
-        assert_ne!(old, check(&argv, header));
-        fs::write(bundle.join(".system_framework"), []).unwrap();
-        assert!(!build(&argv, false).1.contains("Code.h"));
+            let link_and_run = |obj: &Path, bin: &Path| -> i32 {
+                let status = Command::new(&cc).arg(obj).arg("-o").arg(bin).status().expect("link test obj");
+                assert!(status.success(), "link failed for {}", obj.display());
+                Command::new(bin).status().expect("run test bin").code().unwrap_or(-1)
+            };
 
-        // A system header omitted from -MMD is still a cache input.
-        let argv = args(&["-iframework", "overlay"], "-MMD");
-        let old = check(&argv, "query.c");
-        write_file_all(&home.join("overlay").join(header), b"#define CODE 10\n");
-        assert_ne!(old, check(&argv, "query.c"));
-        assert!(!build(&argv, true).1.contains("Code.h"));
+            // Case 3a: newly preferred header earlier in -I search order MUST invalidate cache
+            // AND update the emitted depfile.
+            let main_c = work.join("main.c");
+            write_file_all(&main_c, b"#include <number.h>\nint main(void) { return NUMBER; }\n");
+            let second_h = work.join("second/number.h");
+            write_file_all(&second_h, b"#define NUMBER 11\n");
 
-        let alias = home.join("alias");
-        fs::create_dir(home.join("empty")).unwrap();
-        symlink("empty", &alias).unwrap();
-        let dup = args(&["-F", "empty", "-F", "alias", "-F", "overlay"], "-MD");
-        check(&dup, "overlay/Foo.framework");
-        let mixed = args(&["-F", "alias", "-F", "overlay", "-iframework", "empty"], "-MD");
-        let previous = build(&mixed, false);
-        fs::remove_file(&alias).unwrap();
-        symlink("earlier", &alias).unwrap();
-        check(&dup, "alias/Foo.framework");
-        assert_ne!(previous.0, build(&mixed, false).0);
+            let obj_o = work.join("obj.o");
+            let obj_d = work.join("obj.d");
+            let app_bin = work.join("app");
+            let build_args = vec![
+                cc.clone(),
+                format!("-I{}", work.join("first").display()),
+                format!("-I{}", work.join("second").display()),
+                "-MMD".to_string(),
+                "-MF".to_string(),
+                obj_d.to_string_lossy().to_string(),
+                "-c".to_string(),
+                main_c.to_string_lossy().to_string(),
+                "-o".to_string(),
+                obj_o.to_string_lossy().to_string(),
+            ];
 
-        // A quoted include searches its includer's directory before -I.
-        write_file_all(&home.join("local").join(header), b"#include \"sibling.h\"\n");
-        write_file_all(&home.join("inc/sibling.h"), b"#define CODE 11\n");
-        let nested = args(&["-F", "local", "-I", "inc"], "-MD");
-        check(&nested, "inc/sibling.h");
-        write_file_all(&home.join("local/Foo.framework/Headers/sibling.h"), b"#define CODE 12\n");
-        check(&nested, "Headers/sibling.h");
+            let r1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &build_args).unwrap();
+            assert!(matches!(r1, ActionExecOutcome::Miss { exit_code: 0, .. }));
+            assert_eq!(link_and_run(&obj_o, &app_bin), 11);
+            assert!(fs::read_to_string(&obj_d).unwrap().contains("second/number.h"));
 
-        // Clang's presumed filename after #line is not the physical includer.
-        let renamed = home.join("renamed/Foo.framework/Headers");
-        let argv = args(&["-F", "renamed", "-I", "inc"], "-MD");
-        write_file_all(&renamed.join("Code.h"), format!("#line 18 \"{}\"\n#include \"sibling.h\"\n", src.display()).as_bytes());
-        let before = build(&argv, false);
-        assert!(before.1.contains("inc/sibling.h"));
-        write_file_all(&renamed.join("sibling.h"), b"#define CODE 13\n");
-        let after = build(&argv, false);
-        assert!(after.1.contains("Headers/sibling.h"));
-        assert_ne!(before.0, after.0);
+            // Introduce first/number.h earlier in include search order -> MUST NOT reuse 11!
+            let first_h = work.join("first/number.h");
+            write_file_all(&first_h, b"#define NUMBER 22\n");
+            let r2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &build_args).unwrap();
+            assert!(matches!(r2, ActionExecOutcome::Miss { exit_code: 0, .. }));
+            assert_eq!(link_and_run(&obj_o, &app_bin), 22);
+            let d2 = fs::read_to_string(&obj_d).unwrap();
+            assert!(
+                d2.contains("first/number.h") && !d2.contains("second/number.h"),
+                "expected first/number.h in depfile, got:\n{d2}"
+            );
 
-        // #import skips an already seen inode, even under a different name.
-        let mut objc = args(&["-F", "imports"], "-MD");
-        let source = src.with_extension("m");
-        let source_index = objc.iter().position(|a| a == "-c").unwrap() + 1;
-        objc[source_index] = source.display().to_string();
-        write_file_all(&source, b"#import <Foo/A.h>\n#import <Foo/B.h>\nint query(void) { return CODE; }\n");
-        let imports = home.join("imports/Foo.framework/Headers");
-        let body = b"#ifdef CODE\n#undef CODE\n#define CODE 2\n#else\n#define CODE 1\n#endif\n";
-        write_file_all(&imports.join("A.h"), body);
-        write_file_all(&imports.join("B.h"), body);
-        let before = check(&objc, "Foo.framework/Headers/A.h");
-        fs::remove_file(imports.join("B.h")).unwrap();
-        fs::hard_link(imports.join("A.h"), imports.join("B.h")).unwrap();
-        assert_ne!(before, build(&objc, false).0);
+            // Case 5 (C/C++): same-size header edit with restored mtime MUST still invalidate cache.
+            let orig_mtime = fs::metadata(&first_h).unwrap().modified().unwrap();
+            write_file_all(&first_h, b"#define NUMBER 33\n");
+            let times = fs::FileTimes::new().set_modified(orig_mtime);
+            fs::OpenOptions::new().write(true).open(&first_h).unwrap().set_times(times).unwrap();
+            let r3 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &build_args).unwrap();
+            assert!(matches!(r3, ActionExecOutcome::Miss { exit_code: 0, .. }));
+            assert_eq!(link_and_run(&obj_o, &app_bin), 33);
 
-        // Token pasting can hide __has_include from a literal scan.
-        write_file_all(&src, b"#define PROBE(a,b) a ## b\n#if PROBE(__has_,include)(<Foo/Opt.h>)\n#include <Foo/Opt.h>\n#else\n#define CODE 1\n#endif\nint query(void) { return CODE; }\n");
-        let before = build(&argv, false);
-        write_file_all(&renamed.join("Opt.h"), b"#define CODE 14\n");
-        assert_ne!(before.0, build(&argv, false).0);
+            // Case 6 (C/C++): different output dirs hit cached .o while emitting exact fresh depfile
+            // with uncorrupted target name (`b/libsample.o`, NOT `a/libsample.o` or `b/libsbmple.o`).
+            let a_o = work.join("a/libsample.o");
+            let a_d = work.join("a/sample.d");
+            let b_o = work.join("b/libsample.o");
+            let b_d = work.join("b/sample.d");
+            let args_a = vec![
+                cc.clone(),
+                format!("-I{}", work.join("first").display()),
+                "-MMD".to_string(),
+                "-MF".to_string(),
+                a_d.to_string_lossy().to_string(),
+                "-c".to_string(),
+                main_c.to_string_lossy().to_string(),
+                "-o".to_string(),
+                a_o.to_string_lossy().to_string(),
+            ];
+            let args_b = vec![
+                cc.clone(),
+                format!("-I{}", work.join("first").display()),
+                "-MMD".to_string(),
+                "-MF".to_string(),
+                b_d.to_string_lossy().to_string(),
+                "-c".to_string(),
+                main_c.to_string_lossy().to_string(),
+                "-o".to_string(),
+                b_o.to_string_lossy().to_string(),
+            ];
+            let ra = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_a).unwrap();
+            assert!(matches!(ra, ActionExecOutcome::Miss { exit_code: 0, .. }));
+            let rb = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_b).unwrap();
+            assert!(matches!(rb, ActionExecOutcome::Hit { .. }), "expected .o hit across output dirs, got {rb:?}");
+            let bd = fs::read_to_string(&b_d).unwrap();
+            assert!(bd.contains(&format!("{}:", b_o.display())), "depfile target must match b/libsample.o, got:\n{bd}");
+            assert!(!bd.contains(&a_o.display().to_string()), "depfile leaked producer path a/libsample.o:\n{bd}");
 
-        write_file_all(&src, b"#if __has_include(<Foo/Maybe.h>)\n#include <Foo/Maybe.h>\n#endif\n#include <Foo/Code.h>\n");
-        build(&argv, false);
-        build(&argv, false);
-        fs::remove_dir_all(home).unwrap();
-    }
+            // Case 3b: identical header bytes reached via -Ileft vs -Iright produce exact depfile path.
+            write_file_all(&work.join("left/number.h"), b"#define NUMBER 44\n");
+            write_file_all(&work.join("right/number.h"), b"#define NUMBER 44\n");
+            let left_d = work.join("left.d");
+            let right_d = work.join("right.d");
+            let left_o = work.join("left.o");
+            let right_o = work.join("right.o");
+            let rc_left = ActionCache::exec_compiler(
+                &repo.pool,
+                &repo.db,
+                &[
+                    cc.clone(),
+                    format!("-I{}", work.join("left").display()),
+                    "-MMD".to_string(),
+                    "-MF".to_string(),
+                    left_d.to_string_lossy().to_string(),
+                    "-c".to_string(),
+                    main_c.to_string_lossy().to_string(),
+                    "-o".to_string(),
+                    left_o.to_string_lossy().to_string(),
+                ],
+            );
+            assert_eq!(rc_left, 0);
+            let rc_right = ActionCache::exec_compiler(
+                &repo.pool,
+                &repo.db,
+                &[
+                    cc.clone(),
+                    format!("-I{}", work.join("right").display()),
+                    "-MMD".to_string(),
+                    "-MF".to_string(),
+                    right_d.to_string_lossy().to_string(),
+                    "-c".to_string(),
+                    main_c.to_string_lossy().to_string(),
+                    "-o".to_string(),
+                    right_o.to_string_lossy().to_string(),
+                ],
+            );
+            assert_eq!(rc_right, 0);
+            assert!(fs::read_to_string(&left_d).unwrap().contains("left/number.h"));
+            assert!(fs::read_to_string(&right_d).unwrap().contains("right/number.h"));
 
-    #[cfg(unix)]
-    #[test]
-    fn direct_mode_skips_preprocessor_on_repeat_hit_and_invalidates_on_header_edit() {
-        let Some(real_cc) = ["clang", "cc", "gcc"]
-            .into_iter()
-            .find(|c| std::process::Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false))
-        else {
-            return;
-        };
-        let home = tmp_dir("direct-mode-home");
-        let work = tmp_dir("direct-mode-work");
-        let repo = Repo::init(&home, "dm").unwrap();
+            // Case 4 (C/C++): `__FILE__` without `#include` MUST NOT collide across source paths.
+            let one_c = work.join("one/sample.c");
+            let two_c = work.join("two/sample.c");
+            let file_src = b"const char *where_am_i(void) { return __FILE__; }\n";
+            write_file_all(&one_c, file_src);
+            write_file_all(&two_c, file_src);
+            let driver_c = work.join("driver.c");
+            write_file_all(
+                &driver_c,
+                b"#include <stdio.h>\nextern const char *where_am_i(void);\nint main(void) { puts(where_am_i()); return 0; }\n",
+            );
+            let sample_o = work.join("sample.o");
+            let r_one = ActionCache::exec_compiler_detailed(
+                &repo.pool,
+                &repo.db,
+                &[
+                    cc.clone(),
+                    "-c".to_string(),
+                    one_c.to_string_lossy().to_string(),
+                    "-o".to_string(),
+                    sample_o.to_string_lossy().to_string(),
+                ],
+            )
+            .unwrap();
+            assert!(matches!(r_one, ActionExecOutcome::Miss { exit_code: 0, .. }));
+            let r_two = ActionCache::exec_compiler_detailed(
+                &repo.pool,
+                &repo.db,
+                &[
+                    cc.clone(),
+                    "-c".to_string(),
+                    two_c.to_string_lossy().to_string(),
+                    "-o".to_string(),
+                    sample_o.to_string_lossy().to_string(),
+                ],
+            )
+            .unwrap();
+            assert!(
+                matches!(r_two, ActionExecOutcome::Miss { exit_code: 0, .. }),
+                "different source path with __FILE__ must miss cache, got {r_two:?}"
+            );
+            let show_bin = work.join("show_file");
+            let st_link = Command::new(&cc).arg(&driver_c).arg(&sample_o).arg("-o").arg(&show_bin).status().unwrap();
+            assert!(st_link.success());
+            let out_where = Command::new(&show_bin).output().unwrap();
+            let printed = String::from_utf8_lossy(&out_where.stdout);
+            assert!(printed.trim().ends_with("two/sample.c"), "expected two/sample.c from __FILE__, got: {printed:?}");
 
-        let log_file = work.join("cc.log");
-        let wrapper = work.join("clang");
-        let script = format!("#!/bin/sh\necho \"$*\" >> \"{}\"\nexec {} \"$@\"\n", log_file.display(), real_cc);
-        fs::write(&wrapper, script).unwrap();
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+            // Wall-clock macro (`__TIME__`) MUST pass through transparently without caching.
+            let time_c = work.join("time.c");
+            let time_o = work.join("time.o");
+            write_file_all(&time_c, b"const char *built(void) { return __TIME__; }\n");
+            let r_time = ActionCache::exec_compiler_detailed(
+                &repo.pool,
+                &repo.db,
+                &[
+                    cc.clone(),
+                    "-c".to_string(),
+                    time_c.to_string_lossy().to_string(),
+                    "-o".to_string(),
+                    time_o.to_string_lossy().to_string(),
+                ],
+            )
+            .unwrap();
+            assert!(matches!(r_time, ActionExecOutcome::Passthrough { exit_code: 0 }));
+        }
 
-        let inc_dir = work.join("inc");
-        let hdr = inc_dir.join("val.h");
-        write_file_all(&hdr, b"#define VAL 41\n");
-        let src = work.join("main.c");
-        write_file_all(&src, b"#include \"val.h\"\nint get_val(void) { return VAL; }\n");
-        let out = work.join("main.o");
-        let dep = work.join("main.d");
+        #[test]
+        fn direct_unpack_materializes_and_relocates_without_creating_unpacked_copy() {
+            let home = tmp_dir("direct-unpack");
+            let repo = Repo::init(&home, "rustapp").unwrap();
+            let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+            let main_prefix = main_dir.to_string_lossy().to_string();
 
-        let args = vec![
-            wrapper.to_string_lossy().to_string(),
-            "-I".into(),
-            inc_dir.to_string_lossy().to_string(),
-            "-MD".into(),
-            "-MF".into(),
-            dep.to_string_lossy().to_string(),
-            "-c".into(),
-            src.to_string_lossy().to_string(),
-            "-o".into(),
-            out.to_string_lossy().to_string(),
-        ];
+            write_file_all(&main_dir.join("src/lib.rs"), b"pub fn direct() -> u32 { 42 }\n");
+            let c1 = repo.commit("main", CommitOptions { message: "init".into(), ..Default::default() }).unwrap()[0].oid.clone();
 
-        // 1st compile: Miss -> runs -E + -c and stores DirectManifest
-        let r1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args).unwrap();
-        assert!(matches!(r1, ActionExecOutcome::Miss { exit_code: 0, .. }));
-        assert!(out.is_file());
-        assert!(dep.is_file());
-        let obj1 = fs::read(&out).unwrap();
+            let target_dir = main_dir.join("target");
+            write_file_all(
+                &target_dir.join("debug/deps/libdirect.d"),
+                format!("{main_prefix}/target/debug/deps/libdirect.rlib: {main_prefix}/src/lib.rs\n").as_bytes(),
+            );
+            write_file_all(&target_dir.join("debug/deps/libdirect.rlib"), b"DIRECT-RLIB");
 
-        // Reset spy log and remove outputs to prove Direct Mode restores .o + .d WITHOUT invoking -E or -c!
-        let _ = fs::remove_file(&log_file);
-        let _ = fs::remove_file(&out);
-        let _ = fs::remove_file(&dep);
+            let platform = PlatformKey::for_adapter("cargo");
+            let saved = CacheManager::save_seed(&repo, &c1, "target", &target_dir, "cargo", &platform).unwrap();
 
-        let r2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args).unwrap();
-        assert!(matches!(r2, ActionExecOutcome::Hit { .. }));
-        assert_eq!(fs::read(&out).unwrap(), obj1);
-        let dep_txt = fs::read_to_string(&dep).unwrap();
-        assert!(dep_txt.contains("val.h"), "direct hit must emit fresh depfile: {dep_txt}");
-        let spy_log = fs::read_to_string(&log_file).unwrap_or_default();
-        assert!(
-            !spy_log.split_whitespace().any(|t| t == "-E"),
-            "direct mode must skip preprocessor -E on repeat hit; spy log:\n{spy_log}"
-        );
-        assert!(
-            !spy_log.split_whitespace().any(|t| t == "-c"),
-            "direct mode must skip compiler -c on repeat hit; spy log:\n{spy_log}"
-        );
-        let st = ActionCache::stats(&repo.db).unwrap();
-        assert_eq!(st.direct_hits, 1);
-        assert_eq!(st.hits, 1);
+            let ci_line = repo.line_new("ci-line", Some(&c1), None).unwrap();
+            let ci_prefix = PathBuf::from(&ci_line.path).to_string_lossy().to_string();
+            let decl = CacheDecl { path: "target".to_string(), adapter: "cargo".to_string(), history: None, limit_gb: None };
 
-        // Edit header -> Direct Mode MUST detect changed header BLAKE3 and recompile!
-        write_file_all(&hdr, b"#define VAL 99\n");
-        let _ = fs::remove_file(&log_file);
-        let r3 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args).unwrap();
-        assert!(matches!(r3, ActionExecOutcome::Miss { exit_code: 0, .. }));
-        let spy_log3 = fs::read_to_string(&log_file).unwrap_or_default();
-        assert!(spy_log3.split_whitespace().any(|t| t == "-E"), "header edit must fall back to -E; spy log:\n{spy_log3}");
+            let rep = CacheManager::materialize_into_line_with_options(&repo, "ci-line", "target", &decl, &c1, &platform, true)
+                .unwrap();
+            assert!(rep.warm_hit);
+            assert!(rep.exact_hit);
+            assert!(!rep.cold_fallback);
+            assert!(
+                !repo.project_dir.join("caches/_unpacked").join(saved.tree_id.to_hex()).exists(),
+                "direct_unpack must not create caches/_unpacked/<tree_id>"
+            );
+            let dep = fs::read_to_string(PathBuf::from(&ci_line.path).join("target/debug/deps/libdirect.d")).unwrap();
+            assert!(dep.contains(&ci_prefix));
+            assert!(!dep.contains(&main_prefix));
+            assert_eq!(fs::read(PathBuf::from(&ci_line.path).join("target/debug/deps/libdirect.rlib")).unwrap(), b"DIRECT-RLIB");
+        }
 
-        // Repeat after edit -> Direct Mode hits again without -E!
-        let _ = fs::remove_file(&log_file);
-        let r4 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args).unwrap();
-        assert!(matches!(r4, ActionExecOutcome::Hit { .. }));
-        let spy_log4 = fs::read_to_string(&log_file).unwrap_or_default();
-        assert!(
-            !spy_log4.split_whitespace().any(|t| t == "-E"),
-            "repeat hit after edit must use direct mode; spy log:\n{spy_log4}"
-        );
-        let st2 = ActionCache::stats(&repo.db).unwrap();
-        assert_eq!(st2.direct_hits, 2);
-    }
+        #[test]
+        fn cargo_relocate_fixes_build_output_and_cmake() {
+            let dir = tmp_dir("cargo-relocate-cmake");
+            let target = dir.join("target");
+            let old_root = "/old/ci/warm/lines/main";
+            let new_root = dir.join("ws");
+            fs::create_dir_all(&new_root).unwrap();
+            let now = std::time::SystemTime::now();
+            fs::create_dir_all(&target).unwrap();
+            CacheOriginMeta { origin_root: Some(old_root.to_string()), adapter: "cargo".to_string(), ..Default::default() }
+                .save(&target)
+                .unwrap();
+            write_file_all(&target.join("debug/.fingerprint/highs-sys-2222222222222222/run-build-script.json"), b"{}");
+            let build_live_b = target.join("debug/build/highs-sys-2222222222222222");
+            write_file_all(
+                &build_live_b.join("output"),
+                format!("cargo:rustc-link-search=native={old_root}/target/debug/build/highs-sys-2222222222222222/out/lib\n")
+                    .as_bytes(),
+            );
+            write_file_all(
+                &build_live_b.join("root-output"),
+                format!("{old_root}/target/debug/build/highs-sys-2222222222222222/out\n").as_bytes(),
+            );
+            write_file_all(
+                &build_live_b.join("out/build/CMakeCache.txt"),
+                format!("CMAKE_CACHEFILE_DIR:INTERNAL={old_root}/target/debug/build/highs-sys-2222222222222222/out/build\n")
+                    .as_bytes(),
+            );
 
-    #[cfg(unix)]
-    #[test]
-    fn action_cache_pgo_profile_use_caches_normalizes_path_and_invalidates() {
-        use std::os::unix::fs::PermissionsExt;
+            // An earlier-built `deps/*.rmeta` artifact + `build/*/invoked.timestamp` (5 minutes before
+            // `baseline`): relocation keeps every time and puts sources at or before the oldest one.
+            let rmeta_file = target.join("debug/deps/libhighs_sys-2222222222222222.rmeta");
+            let build_invoked = build_live_b.join("invoked.timestamp");
+            write_file_all(&rmeta_file, b"rmeta-bytes");
+            write_file_all(&build_invoked, b"");
+            let earlier = now - Duration::from_secs(360);
+            fs::OpenOptions::new().write(true).open(&rmeta_file).unwrap().set_modified(earlier).unwrap();
+            fs::OpenOptions::new().write(true).open(&build_invoked).unwrap().set_modified(earlier).unwrap();
 
-        let home = tmp_dir("pgo-action-cache");
-        let work = tmp_dir("pgo-action-work");
-        let repo = Repo::init(&home, "pgoproj").unwrap();
+            // Now verify CargoAdapter::relocate rewrites classic build/*/output & root-output,
+            // drops stale CMakeCache.txt, and moves no time.
+            let out_before = fs::metadata(build_live_b.join("output")).unwrap().modified().unwrap();
+            let baseline_secs = layr_core::now_unix() - 60;
+            let rrep = CargoAdapter
+                .relocate(&RelocateContext {
+                    old_root: Some(PathBuf::from(old_root)),
+                    new_root: new_root.clone(),
+                    cache_dir: target.clone(),
+                    cache_rel_path: "target".to_string(),
+                    baseline_mtime: baseline_secs,
+                    origin: None,
+                })
+                .unwrap();
+            assert!(rrep.rewritten_files >= 3);
+            let new_prefix = new_root.to_string_lossy().to_string();
+            let out_txt = fs::read_to_string(build_live_b.join("output")).unwrap();
+            let root_out_txt = fs::read_to_string(build_live_b.join("root-output")).unwrap();
+            assert!(out_txt.contains(&new_prefix) && !out_txt.contains(old_root));
+            assert!(root_out_txt.contains(&new_prefix) && !root_out_txt.contains(old_root));
+            assert!(
+                !build_live_b.join("out/build/CMakeCache.txt").exists(),
+                "stale CMakeCache.txt pointing at old_root must be removed on relocation"
+            );
+            let baseline = std::time::UNIX_EPOCH + Duration::from_secs(rrep.baseline_mtime.unwrap() as u64);
+            let time = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
+            assert_eq!(time(&rmeta_file), earlier, "deps/*.rmeta keeps its time");
+            assert_eq!(time(&build_invoked), earlier, "build/*/invoked.timestamp keeps its time");
+            assert_eq!(time(&build_live_b.join("output")), out_before, "a rewritten build/*/output keeps its time");
+            assert!(baseline <= earlier, "sources go at or before the oldest output");
+        }
 
-        let bin_dir = work.join("bin");
-        fs::create_dir_all(&bin_dir).unwrap();
-        let fake_clang = bin_dir.join("clang");
-        let spy_log = work.join("spy.log");
+        #[cfg(unix)]
+        #[test]
+        fn framework_direct_hits_revalidate_clang_search_order() {
+            use std::os::unix::fs::symlink;
+            if !std::process::Command::new("clang").arg("--version").output().is_ok_and(|o| o.status.success()) {
+                return;
+            }
+            let home = tmp_dir("framework");
+            let repo = Repo::init(&home, "app").unwrap();
+            let log = home.join("clang.log");
+            let wrapper = home.join("clang");
+            fs::write(&wrapper, format!("#!/bin/sh\necho \"$*\" >> \"{}\"\nexec clang \"$@\"\n", log.display())).unwrap();
+            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+            let src = home.join("query.c");
+            let obj = home.join("query.o");
+            let dep = home.join("query.d");
+            write_file_all(&src, b"#define HEADER <Foo/Code.h>\n#include HEADER\nint query(void) { return CODE; }\n");
+            let args = |flags: &[&str], mode: &str| {
+                let mut args = vec![wrapper.display().to_string(), "--target=arm64-apple-macos11".into()];
+                for flag in flags {
+                    if flag.starts_with('-') {
+                        args.push(flag.to_string());
+                    } else {
+                        args.push(home.join(flag).display().to_string());
+                    }
+                }
+                args.extend([
+                    mode.into(),
+                    "-MF".into(),
+                    dep.display().to_string(),
+                    "-c".into(),
+                    src.display().to_string(),
+                    "-o".into(),
+                    obj.display().to_string(),
+                ]);
+                args
+            };
+            let build = |argv: &[String], direct: bool| {
+                let count = || ActionCache::stats(&repo.db).unwrap().direct_hits;
+                let before = count();
+                fs::write(&log, "").unwrap();
+                let _ = fs::remove_file(&obj);
+                let _ = fs::remove_file(&dep);
+                let result = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, argv).unwrap();
+                assert_eq!(result.exit_code(), 0, "{argv:?}");
+                let calls = fs::read_to_string(&log).unwrap();
+                assert_eq!(count() - before, u64::from(direct), "{argv:?} {calls}");
+                assert_eq!(calls.split_whitespace().any(|a| a == "-E" || a == "-c"), !direct, "{calls}");
+                (fs::read(&obj).unwrap(), fs::read_to_string(&dep).unwrap())
+            };
+            let check = |argv: &[String], expected: &str| {
+                let result = build(argv, false);
+                assert!(result.1.contains(expected), "{:?}", result.1);
+                assert_eq!(build(argv, true), result);
+                result.0
+            };
 
-        // Fake clang that checks `-E` never sees `-fprofile-*`, writes `.d` on `-E`,
-        // and embeds the profile file's content into `.o` on `-c`.
-        let script = format!(
-            "#!/bin/sh\n\
+            let header = "Foo.framework/Headers/Code.h";
+            for (i, flag) in ["-F", "-iframework", "-F", "-iframework"].iter().enumerate() {
+                let first = format!("first{i}");
+                let last = format!("last{i}");
+                let joined = |name: &str| format!("{flag}{}", home.join(name).display());
+                let argv = if i < 2 {
+                    args(&[flag, &first, flag, &last], "-MD")
+                } else {
+                    args(&[&joined(&first), &joined(&last)], "-MD")
+                };
+                write_file_all(&home.join(&last).join(header), b"#define CODE 1\n");
+                let old = check(&argv, &format!("{last}/{header}"));
+                // Even *empty* bundles bind the framework and block lower search roots.
+                fs::create_dir_all(home.join(&first).join("Foo.framework")).unwrap();
+                let ctx = ActionExecCtx::from_current_process();
+                let result = ActionCache::lookup_in_ctx(&repo.pool, &repo.db, &argv, &ctx, None).unwrap();
+                assert!(matches!(result, ActionLookupOutcome::Passthrough { .. }));
+                write_file_all(&home.join(&first).join(header), b"#define CODE 2\n");
+                assert_ne!(old, check(&argv, &format!("{first}/{header}")));
+            }
+
+            let sdk = home.join("sdk/System/Library/Frameworks/Foo.framework");
+            write_file_all(&sdk.join("PrivateHeaders/Code.h"), b"#define CODE 3\n");
+            let argv = args(&["-isysroot", "sdk", "-I", "inc", "-F", "overlay"], "-MD");
+            check(&argv, "PrivateHeaders/Code.h");
+            write_file_all(&sdk.join("Headers/Code.h"), b"#define CODE 4\n");
+            check(&argv, "Frameworks/Foo.framework/Headers/Code.h");
+            let implicit = args(&["-isysroot", "sdk", "-I", "inc"], "-MD");
+            check(&implicit, "Frameworks/Foo.framework/Headers/Code.h");
+            write_file_all(&home.join("overlay").join(header), b"#define CODE 5\n");
+            check(&argv, "overlay/Foo.framework");
+            write_file_all(&home.join("inc/Foo/Code.h"), b"#define CODE 6\n");
+            check(&argv, "inc/Foo/Code.h");
+            check(&implicit, "inc/Foo/Code.h");
+            let argv = args(&["-F", "earlier", "-I", "inc"], "-MD");
+            check(&argv, "inc/Foo/Code.h");
+            write_file_all(&home.join("earlier").join(header), b"#define CODE 7\n");
+            check(&argv, "earlier/Foo.framework");
+
+            let bundle = home.join("versions/Foo.framework");
+            write_file_all(&bundle.join("Versions/A/Headers/Code.h"), b"#define CODE 8\n");
+            write_file_all(&bundle.join("Versions/B/Headers/Code.h"), b"#define CODE 9\n");
+            let link = bundle.join("Versions/Current");
+            symlink("A", &link).unwrap();
+            symlink("Versions/Current/Headers", bundle.join("Headers")).unwrap();
+            let argv = args(&["-F", "versions"], "-MMD");
+            let old = check(&argv, header);
+            fs::remove_file(&link).unwrap();
+            symlink("B", &link).unwrap();
+            assert_ne!(old, check(&argv, header));
+            fs::write(bundle.join(".system_framework"), []).unwrap();
+            assert!(!build(&argv, false).1.contains("Code.h"));
+
+            // A system header omitted from -MMD is still a cache input.
+            let argv = args(&["-iframework", "overlay"], "-MMD");
+            let old = check(&argv, "query.c");
+            write_file_all(&home.join("overlay").join(header), b"#define CODE 10\n");
+            assert_ne!(old, check(&argv, "query.c"));
+            assert!(!build(&argv, true).1.contains("Code.h"));
+
+            let alias = home.join("alias");
+            fs::create_dir(home.join("empty")).unwrap();
+            symlink("empty", &alias).unwrap();
+            let dup = args(&["-F", "empty", "-F", "alias", "-F", "overlay"], "-MD");
+            check(&dup, "overlay/Foo.framework");
+            let mixed = args(&["-F", "alias", "-F", "overlay", "-iframework", "empty"], "-MD");
+            let previous = build(&mixed, false);
+            fs::remove_file(&alias).unwrap();
+            symlink("earlier", &alias).unwrap();
+            check(&dup, "alias/Foo.framework");
+            assert_ne!(previous.0, build(&mixed, false).0);
+
+            // A quoted include searches its includer's directory before -I.
+            write_file_all(&home.join("local").join(header), b"#include \"sibling.h\"\n");
+            write_file_all(&home.join("inc/sibling.h"), b"#define CODE 11\n");
+            let nested = args(&["-F", "local", "-I", "inc"], "-MD");
+            check(&nested, "inc/sibling.h");
+            write_file_all(&home.join("local/Foo.framework/Headers/sibling.h"), b"#define CODE 12\n");
+            check(&nested, "Headers/sibling.h");
+
+            // Clang's presumed filename after #line is not the physical includer.
+            let renamed = home.join("renamed/Foo.framework/Headers");
+            let argv = args(&["-F", "renamed", "-I", "inc"], "-MD");
+            write_file_all(
+                &renamed.join("Code.h"),
+                format!("#line 18 \"{}\"\n#include \"sibling.h\"\n", src.display()).as_bytes(),
+            );
+            let before = build(&argv, false);
+            assert!(before.1.contains("inc/sibling.h"));
+            write_file_all(&renamed.join("sibling.h"), b"#define CODE 13\n");
+            let after = build(&argv, false);
+            assert!(after.1.contains("Headers/sibling.h"));
+            assert_ne!(before.0, after.0);
+
+            // #import skips an already seen inode, even under a different name.
+            let mut objc = args(&["-F", "imports"], "-MD");
+            let source = src.with_extension("m");
+            let source_index = objc.iter().position(|a| a == "-c").unwrap() + 1;
+            objc[source_index] = source.display().to_string();
+            write_file_all(&source, b"#import <Foo/A.h>\n#import <Foo/B.h>\nint query(void) { return CODE; }\n");
+            let imports = home.join("imports/Foo.framework/Headers");
+            let body = b"#ifdef CODE\n#undef CODE\n#define CODE 2\n#else\n#define CODE 1\n#endif\n";
+            write_file_all(&imports.join("A.h"), body);
+            write_file_all(&imports.join("B.h"), body);
+            let before = check(&objc, "Foo.framework/Headers/A.h");
+            fs::remove_file(imports.join("B.h")).unwrap();
+            fs::hard_link(imports.join("A.h"), imports.join("B.h")).unwrap();
+            assert_ne!(before, build(&objc, false).0);
+
+            // Token pasting can hide __has_include from a literal scan.
+            write_file_all(&src, b"#define PROBE(a,b) a ## b\n#if PROBE(__has_,include)(<Foo/Opt.h>)\n#include <Foo/Opt.h>\n#else\n#define CODE 1\n#endif\nint query(void) { return CODE; }\n");
+            let before = build(&argv, false);
+            write_file_all(&renamed.join("Opt.h"), b"#define CODE 14\n");
+            assert_ne!(before.0, build(&argv, false).0);
+
+            write_file_all(&src, b"#if __has_include(<Foo/Maybe.h>)\n#include <Foo/Maybe.h>\n#endif\n#include <Foo/Code.h>\n");
+            build(&argv, false);
+            build(&argv, false);
+            fs::remove_dir_all(home).unwrap();
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn direct_mode_skips_preprocessor_on_repeat_hit_and_invalidates_on_header_edit() {
+            let Some(real_cc) = ["clang", "cc", "gcc"]
+                .into_iter()
+                .find(|c| std::process::Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false))
+            else {
+                return;
+            };
+            let home = tmp_dir("direct-mode-home");
+            let work = tmp_dir("direct-mode-work");
+            let repo = Repo::init(&home, "dm").unwrap();
+
+            let log_file = work.join("cc.log");
+            let wrapper = work.join("clang");
+            let script = format!("#!/bin/sh\necho \"$*\" >> \"{}\"\nexec {} \"$@\"\n", log_file.display(), real_cc);
+            fs::write(&wrapper, script).unwrap();
+            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let inc_dir = work.join("inc");
+            let hdr = inc_dir.join("val.h");
+            write_file_all(&hdr, b"#define VAL 41\n");
+            let src = work.join("main.c");
+            write_file_all(&src, b"#include \"val.h\"\nint get_val(void) { return VAL; }\n");
+            let out = work.join("main.o");
+            let dep = work.join("main.d");
+
+            let args = vec![
+                wrapper.to_string_lossy().to_string(),
+                "-I".into(),
+                inc_dir.to_string_lossy().to_string(),
+                "-MD".into(),
+                "-MF".into(),
+                dep.to_string_lossy().to_string(),
+                "-c".into(),
+                src.to_string_lossy().to_string(),
+                "-o".into(),
+                out.to_string_lossy().to_string(),
+            ];
+
+            // 1st compile: Miss -> runs -E + -c and stores DirectManifest
+            let r1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args).unwrap();
+            assert!(matches!(r1, ActionExecOutcome::Miss { exit_code: 0, .. }));
+            assert!(out.is_file());
+            assert!(dep.is_file());
+            let obj1 = fs::read(&out).unwrap();
+
+            // Reset spy log and remove outputs to prove Direct Mode restores .o + .d WITHOUT invoking -E or -c!
+            let _ = fs::remove_file(&log_file);
+            let _ = fs::remove_file(&out);
+            let _ = fs::remove_file(&dep);
+
+            let r2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args).unwrap();
+            assert!(matches!(r2, ActionExecOutcome::Hit { .. }));
+            assert_eq!(fs::read(&out).unwrap(), obj1);
+            let dep_txt = fs::read_to_string(&dep).unwrap();
+            assert!(dep_txt.contains("val.h"), "direct hit must emit fresh depfile: {dep_txt}");
+            let spy_log = fs::read_to_string(&log_file).unwrap_or_default();
+            assert!(
+                !spy_log.split_whitespace().any(|t| t == "-E"),
+                "direct mode must skip preprocessor -E on repeat hit; spy log:\n{spy_log}"
+            );
+            assert!(
+                !spy_log.split_whitespace().any(|t| t == "-c"),
+                "direct mode must skip compiler -c on repeat hit; spy log:\n{spy_log}"
+            );
+            let st = ActionCache::stats(&repo.db).unwrap();
+            assert_eq!(st.direct_hits, 1);
+            assert_eq!(st.hits, 1);
+
+            // Edit header -> Direct Mode MUST detect changed header BLAKE3 and recompile!
+            write_file_all(&hdr, b"#define VAL 99\n");
+            let _ = fs::remove_file(&log_file);
+            let r3 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args).unwrap();
+            assert!(matches!(r3, ActionExecOutcome::Miss { exit_code: 0, .. }));
+            let spy_log3 = fs::read_to_string(&log_file).unwrap_or_default();
+            assert!(spy_log3.split_whitespace().any(|t| t == "-E"), "header edit must fall back to -E; spy log:\n{spy_log3}");
+
+            // Repeat after edit -> Direct Mode hits again without -E!
+            let _ = fs::remove_file(&log_file);
+            let r4 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args).unwrap();
+            assert!(matches!(r4, ActionExecOutcome::Hit { .. }));
+            let spy_log4 = fs::read_to_string(&log_file).unwrap_or_default();
+            assert!(
+                !spy_log4.split_whitespace().any(|t| t == "-E"),
+                "repeat hit after edit must use direct mode; spy log:\n{spy_log4}"
+            );
+            let st2 = ActionCache::stats(&repo.db).unwrap();
+            assert_eq!(st2.direct_hits, 2);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn action_cache_pgo_profile_use_caches_normalizes_path_and_invalidates() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let home = tmp_dir("pgo-action-cache");
+            let work = tmp_dir("pgo-action-work");
+            let repo = Repo::init(&home, "pgoproj").unwrap();
+
+            let bin_dir = work.join("bin");
+            fs::create_dir_all(&bin_dir).unwrap();
+            let fake_clang = bin_dir.join("clang");
+            let spy_log = work.join("spy.log");
+
+            // Fake clang that checks `-E` never sees `-fprofile-*`, writes `.d` on `-E`,
+            // and embeds the profile file's content into `.o` on `-c`.
+            let script = format!(
+                "#!/bin/sh\n\
              echo \"$*\" >> \"{}\"\n\
              mode=\"\"\n\
              out=\"\"\n\
@@ -1460,860 +1474,868 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
                exit 0\n\
              fi\n\
              exit 0\n",
-            spy_log.display()
-        );
-        fs::write(&fake_clang, script).unwrap();
-        let mut perms = fs::metadata(&fake_clang).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&fake_clang, perms).unwrap();
+                spy_log.display()
+            );
+            fs::write(&fake_clang, script).unwrap();
+            let mut perms = fs::metadata(&fake_clang).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_clang, perms).unwrap();
 
-        let src = work.join("unit.cc");
-        write_file_all(&src, b"int f() { return 42; }\n");
-        let prof_a = work.join("pgo-a/chrome.profdata");
-        let prof_b = work.join("pgo-b/nested/other.profdata");
-        write_file_all(&prof_a, b"PROFDATA-V1");
-        write_file_all(&prof_b, b"PROFDATA-V1");
-        let out = work.join("unit.o");
-        let dep = work.join("unit.d");
+            let src = work.join("unit.cc");
+            write_file_all(&src, b"int f() { return 42; }\n");
+            let prof_a = work.join("pgo-a/chrome.profdata");
+            let prof_b = work.join("pgo-b/nested/other.profdata");
+            write_file_all(&prof_a, b"PROFDATA-V1");
+            write_file_all(&prof_b, b"PROFDATA-V1");
+            let out = work.join("unit.o");
+            let dep = work.join("unit.d");
 
-        let make_args = |flag: String| -> Vec<String> {
-            vec![
-                fake_clang.to_string_lossy().to_string(),
-                flag,
-                "-MMD".into(),
-                "-MF".into(),
-                dep.to_string_lossy().to_string(),
-                "-c".into(),
-                src.to_string_lossy().to_string(),
-                "-o".into(),
-                out.to_string_lossy().to_string(),
-            ]
-        };
+            let make_args = |flag: String| -> Vec<String> {
+                vec![
+                    fake_clang.to_string_lossy().to_string(),
+                    flag,
+                    "-MMD".into(),
+                    "-MF".into(),
+                    dep.to_string_lossy().to_string(),
+                    "-c".into(),
+                    src.to_string_lossy().to_string(),
+                    "-o".into(),
+                    out.to_string_lossy().to_string(),
+                ]
+            };
 
-        // 1. First compile with -fprofile-use=<prof_a>: Miss -> caches .o + DirectManifest
-        let args_a = make_args(format!("-fprofile-use={}", prof_a.display()));
-        let r1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_a).unwrap();
-        assert!(matches!(r1, ActionExecOutcome::Miss { exit_code: 0, .. }), "got {r1:?}");
-        let obj_v1 = fs::read(&out).unwrap();
-        assert!(String::from_utf8_lossy(&obj_v1).contains("PROFDATA-V1"));
+            // 1. First compile with -fprofile-use=<prof_a>: Miss -> caches .o + DirectManifest
+            let args_a = make_args(format!("-fprofile-use={}", prof_a.display()));
+            let r1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_a).unwrap();
+            assert!(matches!(r1, ActionExecOutcome::Miss { exit_code: 0, .. }), "got {r1:?}");
+            let obj_v1 = fs::read(&out).unwrap();
+            assert!(String::from_utf8_lossy(&obj_v1).contains("PROFDATA-V1"));
 
-        // 2. Repeat with same -fprofile-use=<prof_a>: Direct Mode Hit (zero -E / -c)
-        let _ = fs::remove_file(&spy_log);
-        let _ = fs::remove_file(&out);
-        let r2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_a).unwrap();
-        assert!(matches!(r2, ActionExecOutcome::Hit { .. }), "got {r2:?}");
-        assert_eq!(fs::read(&out).unwrap(), obj_v1);
-        assert_eq!(ActionCache::stats(&repo.db).unwrap().direct_hits, 1);
+            // 2. Repeat with same -fprofile-use=<prof_a>: Direct Mode Hit (zero -E / -c)
+            let _ = fs::remove_file(&spy_log);
+            let _ = fs::remove_file(&out);
+            let r2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_a).unwrap();
+            assert!(matches!(r2, ActionExecOutcome::Hit { .. }), "got {r2:?}");
+            assert_eq!(fs::read(&out).unwrap(), obj_v1);
+            assert_eq!(ActionCache::stats(&repo.db).unwrap().direct_hits, 1);
 
-        // 3. Different path `prof_b` with IDENTICAL content -> normalized by BLAKE3 -> Hit!
-        let _ = fs::remove_file(&out);
-        let args_b = make_args(format!("-fprofile-use={}", prof_b.display()));
-        let r3 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_b).unwrap();
-        assert!(matches!(r3, ActionExecOutcome::Hit { .. }), "identical profdata at another path must hit cache, got {r3:?}");
-        assert_eq!(fs::read(&out).unwrap(), obj_v1);
+            // 3. Different path `prof_b` with IDENTICAL content -> normalized by BLAKE3 -> Hit!
+            let _ = fs::remove_file(&out);
+            let args_b = make_args(format!("-fprofile-use={}", prof_b.display()));
+            let r3 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_b).unwrap();
+            assert!(matches!(r3, ActionExecOutcome::Hit { .. }), "identical profdata at another path must hit cache, got {r3:?}");
+            assert_eq!(fs::read(&out).unwrap(), obj_v1);
 
-        // 3b. With `-grecord-command-line`, identical profdata at a DIFFERENT path must NOT share
-        //     a cache key because Clang embeds the raw flag spelling into `DICompileUnit.flags`.
-        let mut rec_a = make_args(format!("-fprofile-use={}", prof_a.display()));
-        rec_a.insert(1, "-grecord-command-line".into());
-        let mut rec_b = make_args(format!("-fprofile-use={}", prof_b.display()));
-        rec_b.insert(1, "-grecord-command-line".into());
-        let rr1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &rec_a).unwrap();
-        assert!(matches!(rr1, ActionExecOutcome::Miss { exit_code: 0, .. }));
-        let rr2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &rec_a).unwrap();
-        assert!(matches!(rr2, ActionExecOutcome::Hit { .. }));
-        let rr3 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &rec_b).unwrap();
-        assert!(
-            matches!(rr3, ActionExecOutcome::Miss { exit_code: 0, .. }),
-            "-grecord-command-line with different profile path must miss, got {rr3:?}"
-        );
+            // 3b. With `-grecord-command-line`, identical profdata at a DIFFERENT path must NOT share
+            //     a cache key because Clang embeds the raw flag spelling into `DICompileUnit.flags`.
+            let mut rec_a = make_args(format!("-fprofile-use={}", prof_a.display()));
+            rec_a.insert(1, "-grecord-command-line".into());
+            let mut rec_b = make_args(format!("-fprofile-use={}", prof_b.display()));
+            rec_b.insert(1, "-grecord-command-line".into());
+            let rr1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &rec_a).unwrap();
+            assert!(matches!(rr1, ActionExecOutcome::Miss { exit_code: 0, .. }));
+            let rr2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &rec_a).unwrap();
+            assert!(matches!(rr2, ActionExecOutcome::Hit { .. }));
+            let rr3 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &rec_b).unwrap();
+            assert!(
+                matches!(rr3, ActionExecOutcome::Miss { exit_code: 0, .. }),
+                "-grecord-command-line with different profile path must miss, got {rr3:?}"
+            );
 
-        // `-frecord-gcc-switches` (even paired with `-gno-record-command-line`) must also
-        // preserve profile path spelling.
-        let mut frec_a = make_args(format!("-fprofile-use={}", prof_a.display()));
-        frec_a.insert(1, "-frecord-gcc-switches".into());
-        frec_a.insert(2, "-gno-record-command-line".into());
-        let mut frec_b = make_args(format!("-fprofile-use={}", prof_b.display()));
-        frec_b.insert(1, "-frecord-gcc-switches".into());
-        frec_b.insert(2, "-gno-record-command-line".into());
-        let fr1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &frec_a).unwrap();
-        assert!(matches!(fr1, ActionExecOutcome::Miss { exit_code: 0, .. }));
-        let fr2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &frec_b).unwrap();
-        assert!(
-            matches!(fr2, ActionExecOutcome::Miss { exit_code: 0, .. }),
-            "-frecord-gcc-switches with different profile path must miss, got {fr2:?}"
-        );
+            // `-frecord-gcc-switches` (even paired with `-gno-record-command-line`) must also
+            // preserve profile path spelling.
+            let mut frec_a = make_args(format!("-fprofile-use={}", prof_a.display()));
+            frec_a.insert(1, "-frecord-gcc-switches".into());
+            frec_a.insert(2, "-gno-record-command-line".into());
+            let mut frec_b = make_args(format!("-fprofile-use={}", prof_b.display()));
+            frec_b.insert(1, "-frecord-gcc-switches".into());
+            frec_b.insert(2, "-gno-record-command-line".into());
+            let fr1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &frec_a).unwrap();
+            assert!(matches!(fr1, ActionExecOutcome::Miss { exit_code: 0, .. }));
+            let fr2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &frec_b).unwrap();
+            assert!(
+                matches!(fr2, ActionExecOutcome::Miss { exit_code: 0, .. }),
+                "-frecord-gcc-switches with different profile path must miss, got {fr2:?}"
+            );
 
-        // 4. Edit `prof_a` content (even inside 1s racy window) -> MUST Miss & recompile!
-        write_file_all(&prof_a, b"PROFDATA-V2");
-        let r4 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_a).unwrap();
-        assert!(matches!(r4, ActionExecOutcome::Miss { exit_code: 0, .. }), "edited profdata must invalidate cache, got {r4:?}");
-        let obj_v2 = fs::read(&out).unwrap();
-        assert!(String::from_utf8_lossy(&obj_v2).contains("PROFDATA-V2"));
-        assert_ne!(obj_v1, obj_v2);
+            // 4. Edit `prof_a` content (even inside 1s racy window) -> MUST Miss & recompile!
+            write_file_all(&prof_a, b"PROFDATA-V2");
+            let r4 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_a).unwrap();
+            assert!(
+                matches!(r4, ActionExecOutcome::Miss { exit_code: 0, .. }),
+                "edited profdata must invalidate cache, got {r4:?}"
+            );
+            let obj_v2 = fs::read(&out).unwrap();
+            assert!(String::from_utf8_lossy(&obj_v2).contains("PROFDATA-V2"));
+            assert_ne!(obj_v1, obj_v2);
 
-        // 4b. Aged profile memo (`profile_digests.json`) + preserved-mtime equal-length in-place
-        //     overwrite: wait past the 1s racy window so the disk memo is populated, then overwrite
-        //     in-place with same byte length and restore the old mtime; ctime change MUST invalidate!
-        let prof_aged = work.join("pgo-aged/aged.profdata");
-        write_file_all(&prof_aged, b"AGED-PROF-1");
-        let old_mtime = fs::metadata(&prof_aged).unwrap().modified().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(2100));
-        let args_aged = make_args(format!("-fprofile-use={}", prof_aged.display()));
-        let ra1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_aged).unwrap();
-        assert!(matches!(ra1, ActionExecOutcome::Miss { exit_code: 0, .. }));
-        assert!(
-            repo.db.path().with_file_name("profile_digests.json").is_file(),
-            "aged profdata must populate profile_digests.json memo"
-        );
-        let ra2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_aged).unwrap();
-        assert!(matches!(ra2, ActionExecOutcome::Hit { .. }));
-        // Equal-length in-place overwrite preserving dev/ino/size/mtime (kernel updates ctime).
-        {
-            use std::io::Write;
-            let mut f = fs::OpenOptions::new().write(true).open(&prof_aged).unwrap();
-            f.write_all(b"AGED-PROF-9").unwrap();
-            f.sync_all().unwrap();
-            f.set_modified(old_mtime).unwrap();
+            // 4b. Aged profile memo (`profile_digests.json`) + preserved-mtime equal-length in-place
+            //     overwrite: wait past the 1s racy window so the disk memo is populated, then overwrite
+            //     in-place with same byte length and restore the old mtime; ctime change MUST invalidate!
+            let prof_aged = work.join("pgo-aged/aged.profdata");
+            write_file_all(&prof_aged, b"AGED-PROF-1");
+            let old_mtime = fs::metadata(&prof_aged).unwrap().modified().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2100));
+            let args_aged = make_args(format!("-fprofile-use={}", prof_aged.display()));
+            let ra1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_aged).unwrap();
+            assert!(matches!(ra1, ActionExecOutcome::Miss { exit_code: 0, .. }));
+            assert!(
+                repo.db.path().with_file_name("profile_digests.json").is_file(),
+                "aged profdata must populate profile_digests.json memo"
+            );
+            let ra2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_aged).unwrap();
+            assert!(matches!(ra2, ActionExecOutcome::Hit { .. }));
+            // Equal-length in-place overwrite preserving dev/ino/size/mtime (kernel updates ctime).
+            {
+                use std::io::Write;
+                let mut f = fs::OpenOptions::new().write(true).open(&prof_aged).unwrap();
+                f.write_all(b"AGED-PROF-9").unwrap();
+                f.sync_all().unwrap();
+                f.set_modified(old_mtime).unwrap();
+            }
+            let ra3 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_aged).unwrap();
+            assert!(
+                matches!(ra3, ActionExecOutcome::Miss { exit_code: 0, .. }),
+                "equal-length in-place profdata edit with restored mtime must invalidate via ctime, got {ra3:?}"
+            );
+            assert!(String::from_utf8_lossy(&fs::read(&out).unwrap()).contains("AGED-PROF-9"));
+
+            // 5. `-fprofile-instr-use=` and `-fprofile-sample-use=` are also cacheable
+            let args_instr = make_args(format!("-fprofile-instr-use={}", prof_a.display()));
+            let ri1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_instr).unwrap();
+            assert!(matches!(ri1, ActionExecOutcome::Miss { exit_code: 0, .. }));
+            let ri2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_instr).unwrap();
+            assert!(matches!(ri2, ActionExecOutcome::Hit { .. }));
+
+            let args_sample = make_args(format!("-fprofile-sample-use={}", prof_a.display()));
+            let rs1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_sample).unwrap();
+            assert!(matches!(rs1, ActionExecOutcome::Miss { exit_code: 0, .. }));
+            let rs2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_sample).unwrap();
+            assert!(matches!(rs2, ActionExecOutcome::Hit { .. }));
+
+            // 6. Non-cacheable profile flags MUST stay Passthrough:
+            //    - directory (GCC .gcda dir)
+            //    - missing file
+            //    - bare `-fprofile-use`
+            //    - `-fprofile-generate`, `-fprofile-instr-generate`, `-fprofile-arcs`
+            let gcda_dir = work.join("gcda-dir");
+            fs::create_dir_all(&gcda_dir).unwrap();
+            for pt_flag in [
+                format!("-fprofile-use={}", gcda_dir.display()),
+                format!("-fprofile-use={}", work.join("missing.profdata").display()),
+                "-fprofile-use".to_string(),
+                "-fprofile-generate".to_string(),
+                "-fprofile-instr-generate".to_string(),
+                "-fprofile-arcs".to_string(),
+            ] {
+                let pt_args = make_args(pt_flag.clone());
+                let r_pt = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &pt_args).unwrap();
+                assert!(matches!(r_pt, ActionExecOutcome::Passthrough { .. }), "flag '{pt_flag}' must passthrough, got {r_pt:?}");
+            }
         }
-        let ra3 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_aged).unwrap();
-        assert!(
-            matches!(ra3, ActionExecOutcome::Miss { exit_code: 0, .. }),
-            "equal-length in-place profdata edit with restored mtime must invalidate via ctime, got {ra3:?}"
-        );
-        assert!(String::from_utf8_lossy(&fs::read(&out).unwrap()).contains("AGED-PROF-9"));
 
-        // 5. `-fprofile-instr-use=` and `-fprofile-sample-use=` are also cacheable
-        let args_instr = make_args(format!("-fprofile-instr-use={}", prof_a.display()));
-        let ri1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_instr).unwrap();
-        assert!(matches!(ri1, ActionExecOutcome::Miss { exit_code: 0, .. }));
-        let ri2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_instr).unwrap();
-        assert!(matches!(ri2, ActionExecOutcome::Hit { .. }));
+        #[test]
+        fn eviction_after_save_is_opt_in_and_skips_trees_in_use() {
+            let home = tmp_dir("evict-after-save");
+            let repo = Repo::init(&home, "evict").unwrap();
+            let src = home.join("build_out");
+            let platform = PlatformKey::current("rustc-evict-test");
+            let now = layr_core::now_unix();
+            let mut recs = Vec::new();
+            // Entry 0 and 1 are old, entry 2 was used 5 minutes ago, entry 3 is the save.
+            for (i, used) in [now - 7200, now - 3600, now - 300, now].into_iter().enumerate() {
+                write_file_all(&src.join("artifact.bin"), &vec![b'A' + i as u8; 1000]);
+                let commit = format!("{:040x}", i + 1);
+                let rec = CacheManager::save_seed(&repo, &commit, "target", &src, "none", &platform).unwrap();
+                repo.db
+                    .write(|tx| {
+                        tx.execute(
+                            "UPDATE cache_entries SET created_at = ?1, last_used_at = ?1 WHERE commit_oid = ?2",
+                            params![used, commit],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+                recs.push(rec);
+            }
+            // Another cache name is never touched.
+            CacheManager::save_seed(&repo, &format!("{:040x}", 9), "other", &src, "none", &platform).unwrap();
+            let saved = &recs[3];
+            let count = |name: &str| {
+                repo.db
+                    .read(|c| {
+                        Ok(c.query_row("SELECT COUNT(*) FROM cache_entries WHERE cache_name = ?1", params![name], |r| {
+                            r.get::<_, i64>(0)
+                        })?)
+                    })
+                    .unwrap()
+            };
 
-        let args_sample = make_args(format!("-fprofile-sample-use={}", prof_a.display()));
-        let rs1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_sample).unwrap();
-        assert!(matches!(rs1, ActionExecOutcome::Miss { exit_code: 0, .. }));
-        let rs2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_sample).unwrap();
-        assert!(matches!(rs2, ActionExecOutcome::Hit { .. }));
+            // Unset limits: nothing happens.
+            let none = CacheManager::evict_after_save(&repo, saved, None, None).unwrap();
+            assert!(none.evicted.is_empty());
+            assert_eq!(count("target"), 4);
 
-        // 6. Non-cacheable profile flags MUST stay Passthrough:
-        //    - directory (GCC .gcda dir)
-        //    - missing file
-        //    - bare `-fprofile-use`
-        //    - `-fprofile-generate`, `-fprofile-instr-generate`, `-fprofile-arcs`
-        let gcda_dir = work.join("gcda-dir");
-        fs::create_dir_all(&gcda_dir).unwrap();
-        for pt_flag in [
-            format!("-fprofile-use={}", gcda_dir.display()),
-            format!("-fprofile-use={}", work.join("missing.profdata").display()),
-            "-fprofile-use".to_string(),
-            "-fprofile-generate".to_string(),
-            "-fprofile-instr-generate".to_string(),
-            "-fprofile-arcs".to_string(),
-        ] {
-            let pt_args = make_args(pt_flag.clone());
-            let r_pt = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &pt_args).unwrap();
-            assert!(matches!(r_pt, ActionExecOutcome::Passthrough { .. }), "flag '{pt_flag}' must passthrough, got {r_pt:?}");
-        }
-    }
+            // Entry 1's tree is unpacked and a restore holds it.
+            let tree1 = recs[1].tree_id.to_hex();
+            ensure_unpacked_tree(&repo, &recs[1].tree_id).unwrap();
+            let lease = lock_unpacked_shared(&repo, &tree1).unwrap();
 
-    #[test]
-    fn eviction_after_save_is_opt_in_and_skips_trees_in_use() {
-        let home = tmp_dir("evict-after-save");
-        let repo = Repo::init(&home, "evict").unwrap();
-        let src = home.join("build_out");
-        let platform = PlatformKey::current("rustc-evict-test");
-        let now = layr_core::now_unix();
-        let mut recs = Vec::new();
-        // Entry 0 and 1 are old, entry 2 was used 5 minutes ago, entry 3 is the save.
-        for (i, used) in [now - 7200, now - 3600, now - 300, now].into_iter().enumerate() {
-            write_file_all(&src.join("artifact.bin"), &vec![b'A' + i as u8; 1000]);
-            let commit = format!("{:040x}", i + 1);
-            let rec = CacheManager::save_seed(&repo, &commit, "target", &src, "none", &platform).unwrap();
+            // history = 1 keeps the save and the entry used 5 minutes ago.
+            let ev = CacheManager::evict_after_save(&repo, saved, Some(1), None).unwrap();
+            let mut gone: Vec<_> = ev.evicted.iter().map(|e| (e.commit_oid.clone(), e.reason)).collect();
+            gone.sort();
+            assert_eq!(gone, [(format!("{:040x}", 1), "history"), (format!("{:040x}", 2), "history")]);
+            assert_eq!(ev.in_use_skipped, [format!("_unpacked/{tree1}")]);
+            assert!(repo.project_dir.join("caches/_unpacked").join(&tree1).is_dir());
+            assert_eq!(count("target"), 2);
+            assert_eq!(count("other"), 1);
+
+            // `cache gc` also skips a tree in use, and removes it once the restore ends.
+            let gc = CacheManager::evict_lru(&repo, 10, u64::MAX).unwrap();
+            assert_eq!(gc.in_use_skipped, [format!("_unpacked/{tree1}")]);
+            drop(lease);
+            // A process that another test thread spawns at this moment holds a copy of the
+            // lock until its exec. That only delays the removal, so retry briefly.
+            let mut gc = CacheManager::evict_lru(&repo, 10, u64::MAX).unwrap();
+            for _ in 0..200 {
+                if gc.in_use_skipped.is_empty() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                gc = CacheManager::evict_lru(&repo, 10, u64::MAX).unwrap();
+            }
+            assert!(gc.in_use_skipped.is_empty());
+            assert!(!repo.project_dir.join("caches/_unpacked").join(&tree1).exists());
+
+            // limit_gb = 0 still keeps the save and the recently used entry.
+            let ev = CacheManager::evict_after_save(&repo, saved, None, Some(0)).unwrap();
+            assert!(ev.evicted.is_empty(), "{ev:?}");
             repo.db
                 .write(|tx| {
                     tx.execute(
-                        "UPDATE cache_entries SET created_at = ?1, last_used_at = ?1 WHERE commit_oid = ?2",
-                        params![used, commit],
+                        "UPDATE cache_entries SET last_used_at = ?1 WHERE commit_oid = ?2",
+                        params![now - 3600, recs[2].commit_oid],
                     )?;
                     Ok(())
                 })
                 .unwrap();
-            recs.push(rec);
+            let ev = CacheManager::evict_after_save(&repo, saved, None, Some(0)).unwrap();
+            assert_eq!(ev.evicted.len(), 1);
+            assert_eq!(ev.evicted[0].reason, "limit_gb");
+            assert_eq!(ev.freed_bytes, recs[2].bytes);
+            assert_eq!(count("target"), 1);
         }
-        // Another cache name is never touched.
-        CacheManager::save_seed(&repo, &format!("{:040x}", 9), "other", &src, "none", &platform).unwrap();
-        let saved = &recs[3];
-        let count = |name: &str| {
-            repo.db
-                .read(|c| {
-                    Ok(c.query_row("SELECT COUNT(*) FROM cache_entries WHERE cache_name = ?1", params![name], |r| {
-                        r.get::<_, i64>(0)
-                    })?)
-                })
+
+        /// An empty graph seeds without history only from a directory with no record. A restore that
+        /// degraded, or a run whose watch failed, leaves the history unknown but keeps the revision.
+        #[test]
+        fn an_empty_graph_seeds_only_without_a_record() {
+            let home = tmp_dir("empty-seed");
+            let repo = Repo::init(&home, "demo").unwrap();
+            let (root, rel) = (home.join("ws"), Path::new("out"));
+            fs::create_dir_all(root.join(rel)).unwrap();
+            let platform = PlatformKey::current("gn-empty-test");
+            let head = format!("{:040x}", 1);
+            let stage = |origin: Option<&CacheOriginMeta>| {
+                CacheManager::stage_cache(
+                    &repo,
+                    &head,
+                    "graph",
+                    &root.join(rel),
+                    "gn",
+                    &platform,
+                    Some(&root),
+                    Some(rel),
+                    origin,
+                    None,
+                    &mut Default::default(),
+                )
                 .unwrap()
-        };
-
-        // Unset limits: nothing happens.
-        let none = CacheManager::evict_after_save(&repo, saved, None, None).unwrap();
-        assert!(none.evicted.is_empty());
-        assert_eq!(count("target"), 4);
-
-        // Entry 1's tree is unpacked and a restore holds it.
-        let tree1 = recs[1].tree_id.to_hex();
-        ensure_unpacked_tree(&repo, &recs[1].tree_id).unwrap();
-        let lease = lock_unpacked_shared(&repo, &tree1).unwrap();
-
-        // history = 1 keeps the save and the entry used 5 minutes ago.
-        let ev = CacheManager::evict_after_save(&repo, saved, Some(1), None).unwrap();
-        let mut gone: Vec<_> = ev.evicted.iter().map(|e| (e.commit_oid.clone(), e.reason)).collect();
-        gone.sort();
-        assert_eq!(gone, [(format!("{:040x}", 1), "history"), (format!("{:040x}", 2), "history")]);
-        assert_eq!(ev.in_use_skipped, [format!("_unpacked/{tree1}")]);
-        assert!(repo.project_dir.join("caches/_unpacked").join(&tree1).is_dir());
-        assert_eq!(count("target"), 2);
-        assert_eq!(count("other"), 1);
-
-        // `cache gc` also skips a tree in use, and removes it once the restore ends.
-        let gc = CacheManager::evict_lru(&repo, 10, u64::MAX).unwrap();
-        assert_eq!(gc.in_use_skipped, [format!("_unpacked/{tree1}")]);
-        drop(lease);
-        // A process that another test thread spawns at this moment holds a copy of the
-        // lock until its exec. That only delays the removal, so retry briefly.
-        let mut gc = CacheManager::evict_lru(&repo, 10, u64::MAX).unwrap();
-        for _ in 0..200 {
-            if gc.in_use_skipped.is_empty() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            gc = CacheManager::evict_lru(&repo, 10, u64::MAX).unwrap();
+            };
+            let skip = |origin| match stage(Some(&origin)) {
+                SaveOutcome::Skipped(s) => (s.reason, s.origin_commit),
+                out => panic!("{out:?}"),
+            };
+            assert!(matches!(stage(None), SaveOutcome::Published(_)));
+            assert_eq!(skip(CacheOriginMeta::selected("gn", Some(&platform), rel)), (SkipReason::Unknown, None));
+            let built = CacheOriginMeta::verified(&head, "gn", &platform, rel);
+            assert_eq!(skip(CacheOriginMeta { obligations: None, ..built.clone() }), (SkipReason::Unknown, Some(head.clone())));
+            assert!(matches!(stage(Some(&built)), SaveOutcome::Published(_)));
         }
-        assert!(gc.in_use_skipped.is_empty());
-        assert!(!repo.project_dir.join("caches/_unpacked").join(&tree1).exists());
 
-        // limit_gb = 0 still keeps the save and the recently used entry.
-        let ev = CacheManager::evict_after_save(&repo, saved, None, Some(0)).unwrap();
-        assert!(ev.evicted.is_empty(), "{ev:?}");
-        repo.db
-            .write(|tx| {
-                tx.execute(
-                    "UPDATE cache_entries SET last_used_at = ?1 WHERE commit_oid = ?2",
-                    params![now - 3600, recs[2].commit_oid],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        let ev = CacheManager::evict_after_save(&repo, saved, None, Some(0)).unwrap();
-        assert_eq!(ev.evicted.len(), 1);
-        assert_eq!(ev.evicted[0].reason, "limit_gb");
-        assert_eq!(ev.freed_bytes, recs[2].bytes);
-        assert_eq!(count("target"), 1);
-    }
-
-    /// An empty graph seeds without history only from a directory with no record. A restore that
-    /// degraded, or a run whose watch failed, leaves the history unknown but keeps the revision.
-    #[test]
-    fn an_empty_graph_seeds_only_without_a_record() {
-        let home = tmp_dir("empty-seed");
-        let repo = Repo::init(&home, "demo").unwrap();
-        let (root, rel) = (home.join("ws"), Path::new("out"));
-        fs::create_dir_all(root.join(rel)).unwrap();
-        let platform = PlatformKey::current("gn-empty-test");
-        let head = format!("{:040x}", 1);
-        let stage = |origin: Option<&CacheOriginMeta>| {
-            CacheManager::stage_cache(
+        /// Eviction chooses and deletes its victims in one write transaction. A save that replaces a
+        /// victim, or a restore that touches one, while the eviction waits for the writer lock is seen.
+        #[test]
+        fn eviction_keeps_a_row_replaced_or_touched_while_it_waits() {
+            let home = tmp_dir("evict-race");
+            let repo = Repo::init(&home, "evict").unwrap();
+            let src = home.join("build_out");
+            let platform = PlatformKey::current("rustc-evict-test");
+            let (old, new) = (format!("{:040x}", 1), format!("{:040x}", 2));
+            write_file_all(&src.join("artifact.bin"), b"old");
+            CacheManager::save_seed(&repo, &old, "target", &src, "none", &platform).unwrap();
+            let unused = layr_core::now_unix() - 7200;
+            repo.db
+                .write(|tx| {
+                    tx.execute(
+                        "UPDATE cache_entries SET created_at = ?1, last_used_at = ?1 WHERE commit_oid = ?2",
+                        params![unused, old],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            write_file_all(&src.join("artifact.bin"), b"new");
+            let saved = CacheManager::save_seed(&repo, &new, "target", &src, "none", &platform).unwrap();
+            write_file_all(&src.join("artifact.bin"), b"replacement");
+            let SaveOutcome::Published(replacement) = CacheManager::stage_cache(
                 &repo,
-                &head,
-                "graph",
-                &root.join(rel),
-                "gn",
+                &old,
+                "target",
+                &src,
+                "none",
                 &platform,
-                Some(&root),
-                Some(rel),
-                origin,
+                None,
+                None,
+                None,
                 None,
                 &mut Default::default(),
             )
-            .unwrap()
-        };
-        let skip = |origin| match stage(Some(&origin)) {
-            SaveOutcome::Skipped(s) => (s.reason, s.origin_commit),
-            out => panic!("{out:?}"),
-        };
-        assert!(matches!(stage(None), SaveOutcome::Published(_)));
-        assert_eq!(skip(CacheOriginMeta::selected("gn", Some(&platform), rel)), (SkipReason::Unknown, None));
-        let built = CacheOriginMeta::verified(&head, "gn", &platform, rel);
-        assert_eq!(skip(CacheOriginMeta { obligations: None, ..built.clone() }), (SkipReason::Unknown, Some(head.clone())));
-        assert!(matches!(stage(Some(&built)), SaveOutcome::Published(_)));
-    }
-
-    /// Eviction chooses and deletes its victims in one write transaction. A save that replaces a
-    /// victim, or a restore that touches one, while the eviction waits for the writer lock is seen.
-    #[test]
-    fn eviction_keeps_a_row_replaced_or_touched_while_it_waits() {
-        let home = tmp_dir("evict-race");
-        let repo = Repo::init(&home, "evict").unwrap();
-        let src = home.join("build_out");
-        let platform = PlatformKey::current("rustc-evict-test");
-        let (old, new) = (format!("{:040x}", 1), format!("{:040x}", 2));
-        write_file_all(&src.join("artifact.bin"), b"old");
-        CacheManager::save_seed(&repo, &old, "target", &src, "none", &platform).unwrap();
-        let unused = layr_core::now_unix() - 7200;
-        repo.db
-            .write(|tx| {
-                tx.execute(
-                    "UPDATE cache_entries SET created_at = ?1, last_used_at = ?1 WHERE commit_oid = ?2",
-                    params![unused, old],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        write_file_all(&src.join("artifact.bin"), b"new");
-        let saved = CacheManager::save_seed(&repo, &new, "target", &src, "none", &platform).unwrap();
-        write_file_all(&src.join("artifact.bin"), b"replacement");
-        let SaveOutcome::Published(replacement) = CacheManager::stage_cache(
-            &repo,
-            &old,
-            "target",
-            &src,
-            "none",
-            &platform,
-            None,
-            None,
-            None,
-            None,
-            &mut Default::default(),
-        )
-        .unwrap() else {
-            panic!()
-        };
-
-        // Hold the writer lock: eviction reads its victims, then waits to delete them.
-        let mut conn = repo.db.connect().unwrap();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
-        let evicted = std::thread::scope(|s| {
-            let eviction = s.spawn(|| CacheManager::evict_after_save(&repo, &saved, Some(1), None));
-            std::thread::sleep(Duration::from_millis(500));
-            let now = layr_core::now_unix();
-            replacement.warm_root().record_tx(&tx, &old, now, now).unwrap();
-            tx.commit().unwrap();
-            eviction.join().unwrap().unwrap()
-        });
-        let tree = |commit: &str| {
-            repo.db
-                .read(|c| {
-                    Ok(c.query_row("SELECT tree_id FROM cache_entries WHERE commit_oid = ?1", params![commit], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .ok())
-                })
-                .unwrap()
-        };
-        assert_eq!(tree(&old), Some(replacement.tree_id.to_hex()), "evicted: {:?}", evicted.evicted);
-
-        // `cache gc` keeps one entry: the one a restore touched while it waited, not the newer save.
-        repo.db
-            .write(|tx| {
-                tx.execute("UPDATE cache_entries SET last_used_at = ?1", params![unused])?;
-                tx.execute("UPDATE cache_entries SET last_used_at = ?1 WHERE commit_oid = ?2", params![unused + 10, new])?;
-                Ok(())
-            })
-            .unwrap();
-        let mut conn = repo.db.connect().unwrap();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
-        let gc = std::thread::scope(|s| {
-            let eviction = s.spawn(|| CacheManager::evict_lru(&repo, 1, u64::MAX));
-            std::thread::sleep(Duration::from_millis(500));
-            tx.execute("UPDATE cache_entries SET last_used_at = ?1 WHERE commit_oid = ?2", params![layr_core::now_unix(), old])
-                .unwrap();
-            tx.commit().unwrap();
-            eviction.join().unwrap().unwrap()
-        });
-        assert_eq!(gc.evicted_cache_entries, 1);
-        assert_eq!((tree(&old), tree(&new)), (Some(replacement.tree_id.to_hex()), None));
-    }
-
-    #[test]
-    fn line_delete_and_gc_clean_orphaned_cache_dirs() {
-        let home = tmp_dir("orphan-cache-gc");
-        let repo = Repo::init(&home, "gcproj").unwrap();
-
-        // Create an ephemeral line with a materialized cache dir, then delete the line.
-        repo.line_new("ephemeral", None, None).unwrap();
-        let eph_cache = repo.project_dir.join("caches/ephemeral/target");
-        write_file_all(&eph_cache.join("artifact.bin"), b"1234567890");
-        assert!(repo.project_dir.join("caches/ephemeral").is_dir());
-
-        repo.line_delete("ephemeral", false).unwrap();
-        assert!(!repo.project_dir.join("caches/ephemeral").exists(), "line_delete must remove caches/<line> immediately");
-
-        // Keep one active line + create orphaned dirs: stale closed line, crashed run, active run,
-        // live _unpacked tree, and stale _unpacked/.tmp-* staging dir.
-        repo.line_new("keep-me", None, None).unwrap();
-        write_file_all(&repo.project_dir.join("caches/keep-me/target/live.o"), b"live");
-        write_file_all(&repo.project_dir.join("caches/stale-closed/target/old.o"), b"old-closed-bytes");
-        write_file_all(&repo.project_dir.join("caches/run-crashed/target/crash.o"), b"crashed-run-bytes");
-        fs::create_dir_all(repo.project_dir.join("runs/run-active")).unwrap();
-        write_file_all(&repo.project_dir.join("caches/run-active/target/active.o"), b"active-run-bytes");
-        write_file_all(&repo.project_dir.join("caches/_unpacked/deadbeef/file.o"), b"unpacked-live");
-        write_file_all(&repo.project_dir.join("caches/_unpacked/.tmp-abandoned/file.o"), b"tmp-abandoned");
-
-        // With a large grace window, freshly created orphans are preserved.
-        let rep_grace = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::from_secs(3600)).unwrap();
-        assert_eq!(rep_grace.removed_dirs, 0);
-        assert!(repo.project_dir.join("caches/stale-closed").is_dir());
-        assert!(repo.project_dir.join("caches/run-crashed").is_dir());
-
-        // With Duration::ZERO, orphaned dirs are swept while active ones AND _unpacked/.tmp-*
-        // staging dirs survive (staging dirs have no shared GC lease).
-        let rep = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
-        assert_eq!(rep.removed_dirs, 1);
-        assert!(rep.freed_bytes > 0);
-        assert!(!repo.project_dir.join("caches/stale-closed").exists());
-        // Run state is removed only by the run-state sweep, which also checks the run lock.
-        assert!(repo.project_dir.join("caches/run-crashed").is_dir());
-        let runs = repo.sweep_orphan_run_state(std::time::Duration::ZERO, false).unwrap();
-        assert_eq!(runs.removed.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), ["caches/run-crashed"]);
-        assert!(!repo.project_dir.join("caches/run-crashed").exists());
-        assert!(repo.project_dir.join("caches/_unpacked/.tmp-abandoned/file.o").is_file());
-        assert!(repo.project_dir.join("caches/keep-me/target/live.o").is_file());
-        assert!(repo.project_dir.join("caches/run-active/target/active.o").is_file());
-        assert!(repo.project_dir.join("caches/_unpacked/deadbeef/file.o").is_file());
-
-        // Old releases could leave shared links in deeply nested directories.
-        // Both `line_delete` (for unmarked legacy caches) and GC must protect such links.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            repo.line_new("parent-src", None, None).unwrap();
-            let child = repo.line_fork("parent-src", "child-fork").unwrap();
-            let parent_cache = repo.project_dir.join("caches/parent-src/target");
-            write_file_all(&parent_cache.join("shared.o"), b"shared-artifact");
-            let deep_dir = Path::new(&child.path).join("target/a/b/c/d/e");
-            fs::create_dir_all(&deep_dir).unwrap();
-            symlink(&parent_cache, deep_dir.join("nested-cache")).unwrap();
-
-            repo.line_delete("parent-src", true).unwrap();
-            assert!(
-                parent_cache.join("shared.o").is_file(),
-                "closing parent-src must NOT delete unmarked legacy caches/parent-src while child-fork symlinks into it"
-            );
-            let rep_ref = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
-            assert_eq!(rep_ref.removed_dirs, 0);
-            assert!(parent_cache.join("shared.o").is_file());
-
-            // Once child-fork is also closed, GC cleans up the now-unreferenced caches/parent-src.
-            repo.line_delete("child-fork", true).unwrap();
-            let rep_after = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
-            assert_eq!(rep_after.removed_dirs, 1);
-            assert!(!repo.project_dir.join("caches/parent-src").exists());
-
-            // Discovery failure must fail closed: if `lines/` cannot be read, GC returns Err and
-            // does not delete any cache directory.
-            use std::os::unix::fs::PermissionsExt;
-            let unref_cache = repo.project_dir.join("caches/should-survive-on-err/a.o");
-            write_file_all(&unref_cache, b"keep-on-discovery-error");
-            let lines_dir = repo.project_dir.join("lines");
-            let orig_mode = fs::metadata(&lines_dir).unwrap().permissions().mode();
-            fs::set_permissions(&lines_dir, fs::Permissions::from_mode(0o000)).unwrap();
-            let gc_err = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO);
-            fs::set_permissions(&lines_dir, fs::Permissions::from_mode(orig_mode)).unwrap();
-            assert!(gc_err.is_err(), "unreadable lines/ must fail closed, got {gc_err:?}");
-            assert!(unref_cache.is_file());
-            let rep_recover = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
-            assert_eq!(rep_recover.removed_dirs, 1);
-        }
-
-        // Symlinked `caches` root containment: must NEVER delete directories outside project_dir.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            let home_esc = tmp_dir("orphan-cache-escape");
-            let outside = tmp_dir("orphan-cache-outside");
-            let repo_esc = Repo::init(&home_esc, "escproj").unwrap();
-            write_file_all(&outside.join("victim/precious.txt"), b"do-not-delete");
-            write_file_all(&outside.join("ephemeral/precious.txt"), b"do-not-delete");
-            fs::remove_dir_all(repo_esc.project_dir.join("caches")).unwrap();
-            symlink(&outside, repo_esc.project_dir.join("caches")).unwrap();
-
-            repo_esc.line_new("ephemeral", None, None).unwrap();
-            repo_esc.line_delete("ephemeral", false).unwrap();
-            let rep_esc = CacheManager::clean_orphaned_cache_dirs(&repo_esc, std::time::Duration::ZERO).unwrap();
-            assert_eq!(rep_esc.removed_dirs, 0);
-            assert!(outside.join("victim/precious.txt").is_file());
-            assert!(outside.join("ephemeral/precious.txt").is_file());
-        }
-
-        // Concurrent `layr fork` holds the line's workspace lock while staging its cache before
-        // persisting the line in SQLite; zero-grace `clean_orphaned_cache_dirs` must skip it.
-        {
-            let inflight = repo.project_dir.join("caches/in-flight/target/dep.rlib");
-            write_file_all(&inflight, b"staging-warm-cache");
-            let lock = repo.lock_line_workspace("in-flight").unwrap();
-            let rep_busy = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
-            assert_eq!(rep_busy.removed_dirs, 0, "locked in-flight line cache must not be swept");
-            assert!(inflight.is_file(), "in-flight cache file must remain intact while locked");
-            drop(lock);
-            let rep_free = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
-            assert_eq!(rep_free.removed_dirs, 1, "unlocked orphan dir must be swept once lock is released");
-            assert!(!inflight.exists());
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn fork_isolates_nested_managed_links_and_preserves_ordinary_links() {
-        use std::os::unix::fs::symlink;
-        let base = tmp_dir("fork-links");
-        let home = base.join("alias");
-        symlink(&base, &home).unwrap();
-        let repo = Repo::init(&home, "app").unwrap();
-        let parent = PathBuf::from(repo.line_new("parent", None, None).unwrap().path);
-        let caches = repo.project_dir.join("caches");
-        let deps = caches.join("parent/node_modules");
-        let build = caches.join("other/build");
-        write_file_all(&parent.join("packages/pkg/code"), b"work");
-        write_file_all(&deps.join("lib/code"), b"dep");
-        write_file_all(&build.join("object"), b"build");
-        symlink(&deps, parent.join("node_modules")).unwrap();
-        symlink(&build, deps.join("cross")).unwrap();
-        symlink(&deps, build.join("cycle")).unwrap();
-        symlink("../packages/pkg", deps.join("pkg")).unwrap();
-        symlink(parent.join("packages/pkg"), deps.join("abs")).unwrap();
-        symlink(parent.canonicalize().unwrap().join("packages/pkg"), deps.join("physical")).unwrap();
-        symlink(deps.join("lib"), deps.join("self")).unwrap();
-        symlink("../../caches/other/build", parent.join("target")).unwrap();
-        symlink("target", parent.join("alias")).unwrap();
-        symlink(&home, parent.join("external")).unwrap();
-        symlink(caches.join("gone/out"), parent.join("gone")).unwrap();
-
-        let a = PathBuf::from(repo.line_fork("parent", "a").unwrap().path);
-        let b = PathBuf::from(repo.line_fork("parent", "b").unwrap().path);
-        assert!(a.join("gone").symlink_metadata().unwrap().is_dir());
-        assert_eq!(fs::read_link(a.join("alias")).unwrap(), Path::new("target"));
-        assert_eq!(fs::read_link(a.join("external")).unwrap(), home);
-        for (rel, original) in [
-            ("alias/object", "build"),
-            ("node_modules/abs/code", "work"),
-            ("node_modules/self/code", "dep"),
-            ("node_modules/cross/cycle/lib/code", "dep"),
-        ] {
-            assert_eq!(fs::read_to_string(b.join(rel)).unwrap(), original);
-            fs::write(a.join(rel), "child").unwrap();
-            assert_eq!(fs::read_to_string(b.join(rel)).unwrap(), original);
-        }
-        assert_eq!(fs::read_to_string(a.join("node_modules/pkg/code")).unwrap(), "child");
-        assert_eq!(fs::read_to_string(a.join("node_modules/physical/code")).unwrap(), "child");
-        assert_eq!(fs::read_to_string(parent.join("packages/pkg/code")).unwrap(), "work");
-        assert_eq!(fs::read_to_string(deps.join("lib/code")).unwrap(), "dep");
-        repo.line_delete("parent", true).unwrap();
-        assert_eq!(fs::read_to_string(b.join("node_modules/lib/code")).unwrap(), "dep");
-        fs::remove_dir_all(base).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn fork_rejects_cache_escapes_without_leaving_a_partial_line() {
-        use std::os::unix::fs::symlink;
-        let home = tmp_dir("fork-escape");
-        let repo = Repo::init(&home, "app").unwrap();
-        let src = PathBuf::from(repo.line_new("src", None, None).unwrap().path);
-        let caches = repo.project_dir.join("caches");
-        fs::create_dir_all(caches.join("src")).unwrap();
-        symlink(&home, caches.join("src/escape")).unwrap();
-        for path in ["src/escape", "src/escape/missing", "_unpacked", ""] {
-            symlink(caches.join(path), src.join("out")).unwrap();
-            assert!(repo.line_fork("src", "bad").is_err());
-            assert!(!repo.project_dir.join("lines/bad").exists());
-            fs::remove_file(src.join("out")).unwrap();
-        }
-        fs::remove_dir_all(home).unwrap();
-    }
-
-    fn decl(path: &str, adapter: &str) -> CacheDecl {
-        CacheDecl { path: path.to_string(), adapter: adapter.to_string(), history: None, limit_gb: None }
-    }
-
-    fn no_tmp_leftovers(dir: &Path) -> bool {
-        fs::read_dir(dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".tmp-"))
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn restore_miss_keeps_isolated_builds_and_replaces_shared_symlink() {
-        let home = tmp_dir("restore-miss");
-        let repo = Repo::init(&home, "app").unwrap();
-        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
-        write_file_all(&main_dir.join("src/lib.rs"), b"pub fn f() {}\n");
-        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
-        let d = decl("target", "cargo");
-
-        // A physical build dir copied into a line survives a miss untouched.
-        let phys = PathBuf::from(repo.line_new("phys", Some(&c1), None).unwrap().path);
-        write_file_all(&phys.join("target/debug/app"), b"BIN");
-        let rep = CacheManager::materialize_into_line(&repo, "phys", &d, &c1).unwrap();
-        assert!(!rep.warm_hit && !rep.cold_fallback && rep.preserved);
-        assert!(!fs::symlink_metadata(phys.join("target")).unwrap().file_type().is_symlink());
-        assert_eq!(fs::read(phys.join("target/debug/app")).unwrap(), b"BIN");
-
-        // A symlink shared with another line's cache is replaced by this line's own directory.
-        let shared = home.join("shared-target");
-        write_file_all(&shared.join("marker"), b"PARENT");
-        let child = PathBuf::from(repo.line_new("child", Some(&c1), None).unwrap().path);
-        std::os::unix::fs::symlink(&shared, child.join("target")).unwrap();
-        let rep = CacheManager::materialize_into_line(&repo, "child", &d, &c1).unwrap();
-        assert!(!rep.preserved);
-        assert_eq!(fs::read_link(child.join("target")).unwrap(), rep.native_dir);
-        assert_ne!(rep.native_dir, shared);
-        assert_eq!(fs::read(shared.join("marker")).unwrap(), b"PARENT");
-
-        // The line's own non-empty cache is kept on a later miss.
-        write_file_all(&rep.native_dir.join("debug/own"), b"OWN");
-        let rep = CacheManager::materialize_into_line(&repo, "child", &d, &c1).unwrap();
-        assert!(rep.preserved);
-        assert_eq!(fs::read(rep.native_dir.join("debug/own")).unwrap(), b"OWN");
-    }
-
-    #[test]
-    fn restore_failure_keeps_existing_cache_and_cleans_staging() {
-        let home = tmp_dir("restore-fail");
-        let repo = Repo::init(&home, "app").unwrap();
-        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
-        write_file_all(&main_dir.join("src/lib.rs"), b"pub fn f() {}\n");
-        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
-        let d = decl("target", "cargo");
-        repo.line_new("agent", Some(&c1), None).unwrap();
-        let first = CacheManager::materialize_into_line(&repo, "agent", &d, &c1).unwrap();
-        write_file_all(&first.native_dir.join("debug/own"), b"OWN");
-
-        let corrupt = home.join("corrupt");
-        write_file_all(&corrupt.join("debug/.fingerprint/app-deadbeefdeadbeef/lib-app.json"), b"{ NOT JSON");
-        CacheManager::save_seed(&repo, &c1, "target", &corrupt, "cargo", &PlatformKey::for_adapter("cargo")).unwrap();
-        let rep = CacheManager::materialize_into_line(&repo, "agent", &d, &c1).unwrap();
-        assert!(!rep.warm_hit && rep.cold_fallback && rep.preserved);
-        assert!(rep.diagnostic.as_deref().unwrap().contains("degraded cleanly"));
-        assert_eq!(fs::read(rep.native_dir.join("debug/own")).unwrap(), b"OWN");
-        assert!(no_tmp_leftovers(rep.native_dir.parent().unwrap()));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn pnpm_relative_workspace_link_points_at_destination_package() {
-        let home = tmp_dir("pnpm-link");
-        let real_home = home.join("real");
-        let link_home = home.join("via-link");
-        fs::create_dir_all(&real_home).unwrap();
-        std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
-        let repo = Repo::init(&link_home, "web").unwrap();
-        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
-        write_file_all(&main_dir.join("pnpm-lock.yaml"), b"lockfileVersion: '9.0'\n");
-        write_file_all(&main_dir.join("packages/demo/index.js"), b"module.exports = 1;\n");
-        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
-        let nm = main_dir.join("node_modules");
-        write_file_all(&nm.join(".pnpm/lodash@4/node_modules/lodash/index.js"), b"x");
-        write_file_all(&nm.join(".modules.yaml"), b"{}");
-        std::os::unix::fs::symlink("../packages/demo", nm.join("demo")).unwrap();
-        std::os::unix::fs::symlink(".pnpm/lodash@4/node_modules/lodash", nm.join("lodash")).unwrap();
-        CacheManager::save_seed(&repo, &c1, "node_modules", &nm, "pnpm", &PlatformKey::for_adapter("pnpm")).unwrap();
-
-        let d = decl("node_modules", "pnpm");
-        let child = PathBuf::from(repo.line_new("child", Some(&c1), None).unwrap().path);
-        let rep = CacheManager::materialize_into_line(&repo, "child", &d, &c1).unwrap();
-        if PlatformKey::for_adapter("pnpm").known() {
-            assert!(rep.warm_hit, "{:?}", rep.diagnostic);
-            assert_eq!(fs::read_link(rep.native_dir.join("demo")).unwrap(), child.join("packages/demo"));
-            assert_eq!(
-                fs::read_link(rep.native_dir.join("lodash")).unwrap(),
-                PathBuf::from(".pnpm/lodash@4/node_modules/lodash")
-            );
-            assert_eq!(
-                fs::canonicalize(child.join("node_modules/demo")).unwrap(),
-                fs::canonicalize(child.join("packages/demo")).unwrap()
-            );
-
-            // Without the package in the destination, the miss is explicit and nothing is linked.
-            let bare = PathBuf::from(repo.line_new("bare", Some(&c1), None).unwrap().path);
-            fs::remove_dir_all(bare.join("packages")).unwrap();
-            let rep = CacheManager::materialize_into_line(&repo, "bare", &d, &c1).unwrap();
-            assert!(!rep.warm_hit && rep.cold_fallback);
-            assert!(rep.diagnostic.as_deref().unwrap().contains("broken relative link"));
-        } else {
-            // Host lacks node itself: store stays cold (`toolchain_unavailable`), while
-            // NodeAdapter::relocate itself still relocates symlinks.
-            let diag = rep.diagnostic.as_deref().unwrap_or("");
-            assert!(
-                !rep.warm_hit && !rep.cold_fallback && diag.contains("toolchain_unavailable"),
-                "expected toolchain_unavailable without node, got: {rep:?}"
-            );
-            let direct = home.join("direct-nm");
-            layr_objects::reflink_dir_no_replace(&nm, &direct).unwrap();
-            let ctx = RelocateContext {
-                old_root: Some(main_dir.clone()),
-                new_root: child.clone(),
-                cache_dir: direct.clone(),
-                cache_rel_path: "node_modules".into(),
-                baseline_mtime: 1_700_000_000,
-                origin: CacheOriginMeta::load(&direct).unwrap(),
+            .unwrap() else {
+                panic!()
             };
-            NodeAdapter("pnpm").relocate(&ctx).unwrap();
-            assert_eq!(fs::read_link(direct.join("demo")).unwrap(), child.join("packages/demo"));
-            assert_eq!(fs::read_link(direct.join("lodash")).unwrap(), PathBuf::from(".pnpm/lodash@4/node_modules/lodash"));
-            let bare = PathBuf::from(repo.line_new("bare", Some(&c1), None).unwrap().path);
-            fs::remove_dir_all(bare.join("packages")).unwrap();
-            let direct_bare = home.join("direct-nm-bare");
-            layr_objects::reflink_dir_no_replace(&nm, &direct_bare).unwrap();
-            let err = NodeAdapter("pnpm")
-                .relocate(&RelocateContext {
+
+            // Hold the writer lock: eviction reads its victims, then waits to delete them.
+            let mut conn = repo.db.connect().unwrap();
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+            let evicted = std::thread::scope(|s| {
+                let eviction = s.spawn(|| CacheManager::evict_after_save(&repo, &saved, Some(1), None));
+                std::thread::sleep(Duration::from_millis(500));
+                let now = layr_core::now_unix();
+                replacement.warm_root().record_tx(&tx, &old, now, now).unwrap();
+                tx.commit().unwrap();
+                eviction.join().unwrap().unwrap()
+            });
+            let tree = |commit: &str| {
+                repo.db
+                    .read(|c| {
+                        Ok(c.query_row("SELECT tree_id FROM cache_entries WHERE commit_oid = ?1", params![commit], |r| {
+                            r.get::<_, String>(0)
+                        })
+                        .ok())
+                    })
+                    .unwrap()
+            };
+            assert_eq!(tree(&old), Some(replacement.tree_id.to_hex()), "evicted: {:?}", evicted.evicted);
+
+            // `cache gc` keeps one entry: the one a restore touched while it waited, not the newer save.
+            repo.db
+                .write(|tx| {
+                    tx.execute("UPDATE cache_entries SET last_used_at = ?1", params![unused])?;
+                    tx.execute("UPDATE cache_entries SET last_used_at = ?1 WHERE commit_oid = ?2", params![unused + 10, new])?;
+                    Ok(())
+                })
+                .unwrap();
+            let mut conn = repo.db.connect().unwrap();
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+            let gc = std::thread::scope(|s| {
+                let eviction = s.spawn(|| CacheManager::evict_lru(&repo, 1, u64::MAX));
+                std::thread::sleep(Duration::from_millis(500));
+                tx.execute(
+                    "UPDATE cache_entries SET last_used_at = ?1 WHERE commit_oid = ?2",
+                    params![layr_core::now_unix(), old],
+                )
+                .unwrap();
+                tx.commit().unwrap();
+                eviction.join().unwrap().unwrap()
+            });
+            assert_eq!(gc.evicted_cache_entries, 1);
+            assert_eq!((tree(&old), tree(&new)), (Some(replacement.tree_id.to_hex()), None));
+        }
+
+        #[test]
+        fn line_delete_and_gc_clean_orphaned_cache_dirs() {
+            let home = tmp_dir("orphan-cache-gc");
+            let repo = Repo::init(&home, "gcproj").unwrap();
+
+            // Create an ephemeral line with a materialized cache dir, then delete the line.
+            repo.line_new("ephemeral", None, None).unwrap();
+            let eph_cache = repo.project_dir.join("caches/ephemeral/target");
+            write_file_all(&eph_cache.join("artifact.bin"), b"1234567890");
+            assert!(repo.project_dir.join("caches/ephemeral").is_dir());
+
+            repo.line_delete("ephemeral", false).unwrap();
+            assert!(!repo.project_dir.join("caches/ephemeral").exists(), "line_delete must remove caches/<line> immediately");
+
+            // Keep one active line + create orphaned dirs: stale closed line, crashed run, active run,
+            // live _unpacked tree, and stale _unpacked/.tmp-* staging dir.
+            repo.line_new("keep-me", None, None).unwrap();
+            write_file_all(&repo.project_dir.join("caches/keep-me/target/live.o"), b"live");
+            write_file_all(&repo.project_dir.join("caches/stale-closed/target/old.o"), b"old-closed-bytes");
+            write_file_all(&repo.project_dir.join("caches/run-crashed/target/crash.o"), b"crashed-run-bytes");
+            fs::create_dir_all(repo.project_dir.join("runs/run-active")).unwrap();
+            write_file_all(&repo.project_dir.join("caches/run-active/target/active.o"), b"active-run-bytes");
+            write_file_all(&repo.project_dir.join("caches/_unpacked/deadbeef/file.o"), b"unpacked-live");
+            write_file_all(&repo.project_dir.join("caches/_unpacked/.tmp-abandoned/file.o"), b"tmp-abandoned");
+
+            // With a large grace window, freshly created orphans are preserved.
+            let rep_grace = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::from_secs(3600)).unwrap();
+            assert_eq!(rep_grace.removed_dirs, 0);
+            assert!(repo.project_dir.join("caches/stale-closed").is_dir());
+            assert!(repo.project_dir.join("caches/run-crashed").is_dir());
+
+            // With Duration::ZERO, orphaned dirs are swept while active ones AND _unpacked/.tmp-*
+            // staging dirs survive (staging dirs have no shared GC lease).
+            let rep = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
+            assert_eq!(rep.removed_dirs, 1);
+            assert!(rep.freed_bytes > 0);
+            assert!(!repo.project_dir.join("caches/stale-closed").exists());
+            // Run state is removed only by the run-state sweep, which also checks the run lock.
+            assert!(repo.project_dir.join("caches/run-crashed").is_dir());
+            let runs = repo.sweep_orphan_run_state(std::time::Duration::ZERO, false).unwrap();
+            assert_eq!(runs.removed.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), ["caches/run-crashed"]);
+            assert!(!repo.project_dir.join("caches/run-crashed").exists());
+            assert!(repo.project_dir.join("caches/_unpacked/.tmp-abandoned/file.o").is_file());
+            assert!(repo.project_dir.join("caches/keep-me/target/live.o").is_file());
+            assert!(repo.project_dir.join("caches/run-active/target/active.o").is_file());
+            assert!(repo.project_dir.join("caches/_unpacked/deadbeef/file.o").is_file());
+
+            // Old releases could leave shared links in deeply nested directories.
+            // Both `line_delete` (for unmarked legacy caches) and GC must protect such links.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+                repo.line_new("parent-src", None, None).unwrap();
+                let child = repo.line_fork("parent-src", "child-fork").unwrap();
+                let parent_cache = repo.project_dir.join("caches/parent-src/target");
+                write_file_all(&parent_cache.join("shared.o"), b"shared-artifact");
+                let deep_dir = Path::new(&child.path).join("target/a/b/c/d/e");
+                fs::create_dir_all(&deep_dir).unwrap();
+                symlink(&parent_cache, deep_dir.join("nested-cache")).unwrap();
+
+                repo.line_delete("parent-src", true).unwrap();
+                assert!(
+                    parent_cache.join("shared.o").is_file(),
+                    "closing parent-src must NOT delete unmarked legacy caches/parent-src while child-fork symlinks into it"
+                );
+                let rep_ref = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
+                assert_eq!(rep_ref.removed_dirs, 0);
+                assert!(parent_cache.join("shared.o").is_file());
+
+                // Once child-fork is also closed, GC cleans up the now-unreferenced caches/parent-src.
+                repo.line_delete("child-fork", true).unwrap();
+                let rep_after = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
+                assert_eq!(rep_after.removed_dirs, 1);
+                assert!(!repo.project_dir.join("caches/parent-src").exists());
+
+                // Discovery failure must fail closed: if `lines/` cannot be read, GC returns Err and
+                // does not delete any cache directory.
+                use std::os::unix::fs::PermissionsExt;
+                let unref_cache = repo.project_dir.join("caches/should-survive-on-err/a.o");
+                write_file_all(&unref_cache, b"keep-on-discovery-error");
+                let lines_dir = repo.project_dir.join("lines");
+                let orig_mode = fs::metadata(&lines_dir).unwrap().permissions().mode();
+                fs::set_permissions(&lines_dir, fs::Permissions::from_mode(0o000)).unwrap();
+                let gc_err = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO);
+                fs::set_permissions(&lines_dir, fs::Permissions::from_mode(orig_mode)).unwrap();
+                assert!(gc_err.is_err(), "unreadable lines/ must fail closed, got {gc_err:?}");
+                assert!(unref_cache.is_file());
+                let rep_recover = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
+                assert_eq!(rep_recover.removed_dirs, 1);
+            }
+
+            // Symlinked `caches` root containment: must NEVER delete directories outside project_dir.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+                let home_esc = tmp_dir("orphan-cache-escape");
+                let outside = tmp_dir("orphan-cache-outside");
+                let repo_esc = Repo::init(&home_esc, "escproj").unwrap();
+                write_file_all(&outside.join("victim/precious.txt"), b"do-not-delete");
+                write_file_all(&outside.join("ephemeral/precious.txt"), b"do-not-delete");
+                fs::remove_dir_all(repo_esc.project_dir.join("caches")).unwrap();
+                symlink(&outside, repo_esc.project_dir.join("caches")).unwrap();
+
+                repo_esc.line_new("ephemeral", None, None).unwrap();
+                repo_esc.line_delete("ephemeral", false).unwrap();
+                let rep_esc = CacheManager::clean_orphaned_cache_dirs(&repo_esc, std::time::Duration::ZERO).unwrap();
+                assert_eq!(rep_esc.removed_dirs, 0);
+                assert!(outside.join("victim/precious.txt").is_file());
+                assert!(outside.join("ephemeral/precious.txt").is_file());
+            }
+
+            // Concurrent `layr fork` holds the line's workspace lock while staging its cache before
+            // persisting the line in SQLite; zero-grace `clean_orphaned_cache_dirs` must skip it.
+            {
+                let inflight = repo.project_dir.join("caches/in-flight/target/dep.rlib");
+                write_file_all(&inflight, b"staging-warm-cache");
+                let lock = repo.lock_line_workspace("in-flight").unwrap();
+                let rep_busy = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
+                assert_eq!(rep_busy.removed_dirs, 0, "locked in-flight line cache must not be swept");
+                assert!(inflight.is_file(), "in-flight cache file must remain intact while locked");
+                drop(lock);
+                let rep_free = CacheManager::clean_orphaned_cache_dirs(&repo, std::time::Duration::ZERO).unwrap();
+                assert_eq!(rep_free.removed_dirs, 1, "unlocked orphan dir must be swept once lock is released");
+                assert!(!inflight.exists());
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn fork_isolates_nested_managed_links_and_preserves_ordinary_links() {
+            use std::os::unix::fs::symlink;
+            let base = tmp_dir("fork-links");
+            let home = base.join("alias");
+            symlink(&base, &home).unwrap();
+            let repo = Repo::init(&home, "app").unwrap();
+            let parent = PathBuf::from(repo.line_new("parent", None, None).unwrap().path);
+            let caches = repo.project_dir.join("caches");
+            let deps = caches.join("parent/node_modules");
+            let build = caches.join("other/build");
+            write_file_all(&parent.join("packages/pkg/code"), b"work");
+            write_file_all(&deps.join("lib/code"), b"dep");
+            write_file_all(&build.join("object"), b"build");
+            symlink(&deps, parent.join("node_modules")).unwrap();
+            symlink(&build, deps.join("cross")).unwrap();
+            symlink(&deps, build.join("cycle")).unwrap();
+            symlink("../packages/pkg", deps.join("pkg")).unwrap();
+            symlink(parent.join("packages/pkg"), deps.join("abs")).unwrap();
+            symlink(parent.canonicalize().unwrap().join("packages/pkg"), deps.join("physical")).unwrap();
+            symlink(deps.join("lib"), deps.join("self")).unwrap();
+            symlink("../../caches/other/build", parent.join("target")).unwrap();
+            symlink("target", parent.join("alias")).unwrap();
+            symlink(&home, parent.join("external")).unwrap();
+            symlink(caches.join("gone/out"), parent.join("gone")).unwrap();
+
+            let a = PathBuf::from(repo.line_fork("parent", "a").unwrap().path);
+            let b = PathBuf::from(repo.line_fork("parent", "b").unwrap().path);
+            assert!(a.join("gone").symlink_metadata().unwrap().is_dir());
+            assert_eq!(fs::read_link(a.join("alias")).unwrap(), Path::new("target"));
+            assert_eq!(fs::read_link(a.join("external")).unwrap(), home);
+            for (rel, original) in [
+                ("alias/object", "build"),
+                ("node_modules/abs/code", "work"),
+                ("node_modules/self/code", "dep"),
+                ("node_modules/cross/cycle/lib/code", "dep"),
+            ] {
+                assert_eq!(fs::read_to_string(b.join(rel)).unwrap(), original);
+                fs::write(a.join(rel), "child").unwrap();
+                assert_eq!(fs::read_to_string(b.join(rel)).unwrap(), original);
+            }
+            assert_eq!(fs::read_to_string(a.join("node_modules/pkg/code")).unwrap(), "child");
+            assert_eq!(fs::read_to_string(a.join("node_modules/physical/code")).unwrap(), "child");
+            assert_eq!(fs::read_to_string(parent.join("packages/pkg/code")).unwrap(), "work");
+            assert_eq!(fs::read_to_string(deps.join("lib/code")).unwrap(), "dep");
+            repo.line_delete("parent", true).unwrap();
+            assert_eq!(fs::read_to_string(b.join("node_modules/lib/code")).unwrap(), "dep");
+            fs::remove_dir_all(base).unwrap();
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn fork_rejects_cache_escapes_without_leaving_a_partial_line() {
+            use std::os::unix::fs::symlink;
+            let home = tmp_dir("fork-escape");
+            let repo = Repo::init(&home, "app").unwrap();
+            let src = PathBuf::from(repo.line_new("src", None, None).unwrap().path);
+            let caches = repo.project_dir.join("caches");
+            fs::create_dir_all(caches.join("src")).unwrap();
+            symlink(&home, caches.join("src/escape")).unwrap();
+            for path in ["src/escape", "src/escape/missing", "_unpacked", ""] {
+                symlink(caches.join(path), src.join("out")).unwrap();
+                assert!(repo.line_fork("src", "bad").is_err());
+                assert!(!repo.project_dir.join("lines/bad").exists());
+                fs::remove_file(src.join("out")).unwrap();
+            }
+            fs::remove_dir_all(home).unwrap();
+        }
+
+        fn decl(path: &str, adapter: &str) -> CacheDecl {
+            CacheDecl { path: path.to_string(), adapter: adapter.to_string(), history: None, limit_gb: None }
+        }
+
+        fn no_tmp_leftovers(dir: &Path) -> bool {
+            fs::read_dir(dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".tmp-"))
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn restore_miss_keeps_isolated_builds_and_replaces_shared_symlink() {
+            let home = tmp_dir("restore-miss");
+            let repo = Repo::init(&home, "app").unwrap();
+            let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+            write_file_all(&main_dir.join("src/lib.rs"), b"pub fn f() {}\n");
+            let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
+            let d = decl("target", "cargo");
+
+            // A physical build dir copied into a line survives a miss untouched.
+            let phys = PathBuf::from(repo.line_new("phys", Some(&c1), None).unwrap().path);
+            write_file_all(&phys.join("target/debug/app"), b"BIN");
+            let rep = CacheManager::materialize_into_line(&repo, "phys", &d, &c1).unwrap();
+            assert!(!rep.warm_hit && !rep.cold_fallback && rep.preserved);
+            assert!(!fs::symlink_metadata(phys.join("target")).unwrap().file_type().is_symlink());
+            assert_eq!(fs::read(phys.join("target/debug/app")).unwrap(), b"BIN");
+
+            // A symlink shared with another line's cache is replaced by this line's own directory.
+            let shared = home.join("shared-target");
+            write_file_all(&shared.join("marker"), b"PARENT");
+            let child = PathBuf::from(repo.line_new("child", Some(&c1), None).unwrap().path);
+            std::os::unix::fs::symlink(&shared, child.join("target")).unwrap();
+            let rep = CacheManager::materialize_into_line(&repo, "child", &d, &c1).unwrap();
+            assert!(!rep.preserved);
+            assert_eq!(fs::read_link(child.join("target")).unwrap(), rep.native_dir);
+            assert_ne!(rep.native_dir, shared);
+            assert_eq!(fs::read(shared.join("marker")).unwrap(), b"PARENT");
+
+            // The line's own non-empty cache is kept on a later miss.
+            write_file_all(&rep.native_dir.join("debug/own"), b"OWN");
+            let rep = CacheManager::materialize_into_line(&repo, "child", &d, &c1).unwrap();
+            assert!(rep.preserved);
+            assert_eq!(fs::read(rep.native_dir.join("debug/own")).unwrap(), b"OWN");
+        }
+
+        #[test]
+        fn restore_failure_keeps_existing_cache_and_cleans_staging() {
+            let home = tmp_dir("restore-fail");
+            let repo = Repo::init(&home, "app").unwrap();
+            let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+            write_file_all(&main_dir.join("src/lib.rs"), b"pub fn f() {}\n");
+            let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
+            let d = decl("target", "cargo");
+            repo.line_new("agent", Some(&c1), None).unwrap();
+            let first = CacheManager::materialize_into_line(&repo, "agent", &d, &c1).unwrap();
+            write_file_all(&first.native_dir.join("debug/own"), b"OWN");
+
+            let corrupt = home.join("corrupt");
+            write_file_all(&corrupt.join("debug/.fingerprint/app-deadbeefdeadbeef/lib-app.json"), b"{ NOT JSON");
+            CacheManager::save_seed(&repo, &c1, "target", &corrupt, "cargo", &PlatformKey::for_adapter("cargo")).unwrap();
+            let rep = CacheManager::materialize_into_line(&repo, "agent", &d, &c1).unwrap();
+            assert!(!rep.warm_hit && rep.cold_fallback && rep.preserved);
+            assert!(rep.diagnostic.as_deref().unwrap().contains("degraded cleanly"));
+            assert_eq!(fs::read(rep.native_dir.join("debug/own")).unwrap(), b"OWN");
+            assert!(no_tmp_leftovers(rep.native_dir.parent().unwrap()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn pnpm_relative_workspace_link_points_at_destination_package() {
+            let home = tmp_dir("pnpm-link");
+            let real_home = home.join("real");
+            let link_home = home.join("via-link");
+            fs::create_dir_all(&real_home).unwrap();
+            std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
+            let repo = Repo::init(&link_home, "web").unwrap();
+            let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+            write_file_all(&main_dir.join("pnpm-lock.yaml"), b"lockfileVersion: '9.0'\n");
+            write_file_all(&main_dir.join("packages/demo/index.js"), b"module.exports = 1;\n");
+            let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
+            let nm = main_dir.join("node_modules");
+            write_file_all(&nm.join(".pnpm/lodash@4/node_modules/lodash/index.js"), b"x");
+            write_file_all(&nm.join(".modules.yaml"), b"{}");
+            std::os::unix::fs::symlink("../packages/demo", nm.join("demo")).unwrap();
+            std::os::unix::fs::symlink(".pnpm/lodash@4/node_modules/lodash", nm.join("lodash")).unwrap();
+            CacheManager::save_seed(&repo, &c1, "node_modules", &nm, "pnpm", &PlatformKey::for_adapter("pnpm")).unwrap();
+
+            let d = decl("node_modules", "pnpm");
+            let child = PathBuf::from(repo.line_new("child", Some(&c1), None).unwrap().path);
+            let rep = CacheManager::materialize_into_line(&repo, "child", &d, &c1).unwrap();
+            if PlatformKey::for_adapter("pnpm").known() {
+                assert!(rep.warm_hit, "{:?}", rep.diagnostic);
+                assert_eq!(fs::read_link(rep.native_dir.join("demo")).unwrap(), child.join("packages/demo"));
+                assert_eq!(
+                    fs::read_link(rep.native_dir.join("lodash")).unwrap(),
+                    PathBuf::from(".pnpm/lodash@4/node_modules/lodash")
+                );
+                assert_eq!(
+                    fs::canonicalize(child.join("node_modules/demo")).unwrap(),
+                    fs::canonicalize(child.join("packages/demo")).unwrap()
+                );
+
+                // Without the package in the destination, the miss is explicit and nothing is linked.
+                let bare = PathBuf::from(repo.line_new("bare", Some(&c1), None).unwrap().path);
+                fs::remove_dir_all(bare.join("packages")).unwrap();
+                let rep = CacheManager::materialize_into_line(&repo, "bare", &d, &c1).unwrap();
+                assert!(!rep.warm_hit && rep.cold_fallback);
+                assert!(rep.diagnostic.as_deref().unwrap().contains("broken relative link"));
+            } else {
+                // Host lacks node itself: store stays cold (`toolchain_unavailable`), while
+                // NodeAdapter::relocate itself still relocates symlinks.
+                let diag = rep.diagnostic.as_deref().unwrap_or("");
+                assert!(
+                    !rep.warm_hit && !rep.cold_fallback && diag.contains("toolchain_unavailable"),
+                    "expected toolchain_unavailable without node, got: {rep:?}"
+                );
+                let direct = home.join("direct-nm");
+                layr_objects::reflink_dir_no_replace(&nm, &direct).unwrap();
+                let ctx = RelocateContext {
                     old_root: Some(main_dir.clone()),
-                    new_root: bare,
-                    origin: CacheOriginMeta::load(&direct_bare).unwrap(),
-                    cache_dir: direct_bare,
+                    new_root: child.clone(),
+                    cache_dir: direct.clone(),
                     cache_rel_path: "node_modules".into(),
                     baseline_mtime: 1_700_000_000,
-                })
-                .unwrap_err();
-            assert!(err.to_string().contains("broken relative link"), "{err:#}");
+                    origin: CacheOriginMeta::load(&direct).unwrap(),
+                };
+                NodeAdapter("pnpm").relocate(&ctx).unwrap();
+                assert_eq!(fs::read_link(direct.join("demo")).unwrap(), child.join("packages/demo"));
+                assert_eq!(fs::read_link(direct.join("lodash")).unwrap(), PathBuf::from(".pnpm/lodash@4/node_modules/lodash"));
+                let bare = PathBuf::from(repo.line_new("bare", Some(&c1), None).unwrap().path);
+                fs::remove_dir_all(bare.join("packages")).unwrap();
+                let direct_bare = home.join("direct-nm-bare");
+                layr_objects::reflink_dir_no_replace(&nm, &direct_bare).unwrap();
+                let err = NodeAdapter("pnpm")
+                    .relocate(&RelocateContext {
+                        old_root: Some(main_dir.clone()),
+                        new_root: bare,
+                        origin: CacheOriginMeta::load(&direct_bare).unwrap(),
+                        cache_dir: direct_bare,
+                        cache_rel_path: "node_modules".into(),
+                        baseline_mtime: 1_700_000_000,
+                    })
+                    .unwrap_err();
+                assert!(err.to_string().contains("broken relative link"), "{err:#}");
+            }
         }
-    }
 
-    #[cfg(unix)]
-    #[test]
-    fn fork_checks_live_ninja_copies_against_the_source_root() {
-        let home = tmp_dir("fork-ninja");
-        let repo = Repo::init(&home, "app").unwrap();
-        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
-        write_file_all(&main_dir.join("layr.toml"), b"[caches.out]\npath = \"out\"\nadapter = \"ninja\"\n");
-        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
-        let src = repo.line_new("parent", Some(&c1), None).unwrap();
-        let parent = PathBuf::from(&src.path);
-        let native = cache_native_dir(&repo.project_dir, "parent", "out", "out");
-        std::os::unix::fs::symlink(&native, parent.join("out")).unwrap();
-        let none = None::<fn(&mut store::RestoreBatch) -> anyhow::Result<MaterializeReport>>;
-        // An unmarked nonempty live Ninja copy has unknown history and is refused before attachment.
-        write_file_all(&native.join("build.ninja"), b"rule w\n  command = echo CHILD > $out\nbuild stamp: w\n");
-        let unmarked_child = PathBuf::from(repo.line_fork("parent", "child-unmarked").unwrap().path);
-        let unmarked_rep = CacheManager::adopt_or_restore(
-            &repo,
-            "child-unmarked",
-            "out",
-            &decl("out", "ninja"),
-            Some((&unmarked_child.join("out"), &parent)),
-            &unmarked_child,
-            &mut store::RestoreBatch::default(),
-            none,
-        )
-        .unwrap()
-        .unwrap();
-        assert!(!unmarked_rep.preserved, "{unmarked_rep:?}");
-        assert!(unmarked_rep.diagnostic.as_deref().is_some_and(|d| d.contains("unverified")), "{unmarked_rep:?}");
-        let donor_meta = CacheOriginMeta {
-            version: adapters::ORIGIN_VERSION,
-            adapter: "ninja".into(),
-            source_commit: Some(c1.clone()),
-            obligations: Some(std::collections::BTreeMap::new()),
-            graph_path: Some("out".into()),
-            ..Default::default()
-        };
-        donor_meta.save(&native).unwrap();
-        for (i, target) in [format!("{}/out/stamp", parent.display()), "stamp".to_string()].iter().enumerate() {
-            let graph = format!("rule w\n  command = echo CHILD > $out\nbuild {target}: w\n");
-            write_file_all(&native.join("build.ninja"), graph.as_bytes());
-            donor_meta.save(&native).unwrap();
-            let child = PathBuf::from(repo.line_fork("parent", &format!("child{i}")).unwrap().path);
-            let rep = CacheManager::adopt_or_restore(
+        #[cfg(unix)]
+        #[test]
+        fn fork_checks_live_ninja_copies_against_the_source_root() {
+            let home = tmp_dir("fork-ninja");
+            let repo = Repo::init(&home, "app").unwrap();
+            let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+            write_file_all(&main_dir.join("layr.toml"), b"[caches.out]\npath = \"out\"\nadapter = \"ninja\"\n");
+            let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
+            let src = repo.line_new("parent", Some(&c1), None).unwrap();
+            let parent = PathBuf::from(&src.path);
+            let native = cache_native_dir(&repo.project_dir, "parent", "out", "out");
+            std::os::unix::fs::symlink(&native, parent.join("out")).unwrap();
+            let none = None::<fn(&mut store::RestoreBatch) -> anyhow::Result<MaterializeReport>>;
+            // An unmarked nonempty live Ninja copy has unknown history and is refused before attachment.
+            write_file_all(&native.join("build.ninja"), b"rule w\n  command = echo CHILD > $out\nbuild stamp: w\n");
+            let unmarked_child = PathBuf::from(repo.line_fork("parent", "child-unmarked").unwrap().path);
+            let unmarked_rep = CacheManager::adopt_or_restore(
                 &repo,
-                &format!("child{i}"),
+                "child-unmarked",
                 "out",
                 &decl("out", "ninja"),
-                Some((&child.join("out"), &parent)),
-                &child,
+                Some((&unmarked_child.join("out"), &parent)),
+                &unmarked_child,
                 &mut store::RestoreBatch::default(),
                 none,
             )
             .unwrap()
             .unwrap();
-            let mount = home.join(format!("mnt{i}"));
-            let mut warm = store::prepare_fuse_caches(&repo, &format!("fuse{i}"), &mount, Some(&c1), 0, &[], Some(&src)).unwrap();
-            assert!(!warm.managed_links.contains_key("out"));
-            warm.finish_mount(&repo, &format!("fuse{i}"), &mount, Some(&c1), None).unwrap();
-            let ninja_admitted =
-                crate::adapters::registry::check_runtime_gate("ninja", "relocate", &child, Some(Path::new("out"))).is_ok();
-            for rep in [&rep, &warm.reports[0]] {
-                if ninja_admitted {
-                    assert_eq!(rep.preserved, i == 1, "{:?}", rep.diagnostic);
-                    assert_eq!(fs::read_to_string(rep.symlink_path.join("build.ninja")).is_ok_and(|g| g == graph), i == 1);
-                    let expected = if i == 0 { "foreign absolute path" } else { "unverified_toolchain" };
-                    assert!(rep.diagnostic.as_deref().is_some_and(|d| d.contains(expected)), "{rep:?}");
-                } else {
-                    assert!(!rep.preserved, "{rep:?}");
-                    assert!(rep.diagnostic.as_deref().is_some_and(|d| d.contains("unsupported_version")), "{rep:?}");
+            assert!(!unmarked_rep.preserved, "{unmarked_rep:?}");
+            assert!(unmarked_rep.diagnostic.as_deref().is_some_and(|d| d.contains("unverified")), "{unmarked_rep:?}");
+            let donor_meta = CacheOriginMeta {
+                version: adapters::ORIGIN_VERSION,
+                adapter: "ninja".into(),
+                source_commit: Some(c1.clone()),
+                obligations: Some(std::collections::BTreeMap::new()),
+                graph_path: Some("out".into()),
+                ..Default::default()
+            };
+            donor_meta.save(&native).unwrap();
+            for (i, target) in [format!("{}/out/stamp", parent.display()), "stamp".to_string()].iter().enumerate() {
+                let graph = format!("rule w\n  command = echo CHILD > $out\nbuild {target}: w\n");
+                write_file_all(&native.join("build.ninja"), graph.as_bytes());
+                donor_meta.save(&native).unwrap();
+                let child = PathBuf::from(repo.line_fork("parent", &format!("child{i}")).unwrap().path);
+                let rep = CacheManager::adopt_or_restore(
+                    &repo,
+                    &format!("child{i}"),
+                    "out",
+                    &decl("out", "ninja"),
+                    Some((&child.join("out"), &parent)),
+                    &child,
+                    &mut store::RestoreBatch::default(),
+                    none,
+                )
+                .unwrap()
+                .unwrap();
+                let mount = home.join(format!("mnt{i}"));
+                let mut warm =
+                    store::prepare_fuse_caches(&repo, &format!("fuse{i}"), &mount, Some(&c1), 0, &[], Some(&src)).unwrap();
+                assert!(!warm.managed_links.contains_key("out"));
+                warm.finish_mount(&repo, &format!("fuse{i}"), &mount, Some(&c1), None).unwrap();
+                let ninja_admitted =
+                    crate::adapters::registry::check_runtime_gate("ninja", "relocate", &child, Some(Path::new("out"))).is_ok();
+                for rep in [&rep, &warm.reports[0]] {
+                    if ninja_admitted {
+                        assert_eq!(rep.preserved, i == 1, "{:?}", rep.diagnostic);
+                        assert_eq!(fs::read_to_string(rep.symlink_path.join("build.ninja")).is_ok_and(|g| g == graph), i == 1);
+                        let expected = if i == 0 { "foreign absolute path" } else { "unverified_toolchain" };
+                        assert!(rep.diagnostic.as_deref().is_some_and(|d| d.contains(expected)), "{rep:?}");
+                    } else {
+                        assert!(!rep.preserved, "{rep:?}");
+                        assert!(rep.diagnostic.as_deref().is_some_and(|d| d.contains("unsupported_version")), "{rep:?}");
+                    }
                 }
-            }
-            if !ninja_admitted {
-                let check_dir = home.join(format!("direct-ninja-{i}"));
-                layr_objects::reflink_dir_no_replace(&native, &check_dir).unwrap();
-                let res = NinjaAdapter.relocate(&RelocateContext {
-                    old_root: Some(parent.clone()),
-                    new_root: child.clone(),
-                    cache_dir: check_dir,
-                    cache_rel_path: "out".into(),
-                    baseline_mtime: 1_700_000_000,
-                    origin: None,
-                });
-                if i == 0 {
-                    assert!(res.unwrap_err().to_string().contains("foreign absolute path"));
-                } else {
-                    res.unwrap();
+                if !ninja_admitted {
+                    let check_dir = home.join(format!("direct-ninja-{i}"));
+                    layr_objects::reflink_dir_no_replace(&native, &check_dir).unwrap();
+                    let res = NinjaAdapter.relocate(&RelocateContext {
+                        old_root: Some(parent.clone()),
+                        new_root: child.clone(),
+                        cache_dir: check_dir,
+                        cache_rel_path: "out".into(),
+                        baseline_mtime: 1_700_000_000,
+                        origin: None,
+                    });
+                    if i == 0 {
+                        assert!(res.unwrap_err().to_string().contains("foreign absolute path"));
+                    } else {
+                        res.unwrap();
+                    }
                 }
             }
         }
-    }
 
-    #[test]
-    fn fuse_prepare_uses_shared_restore_engine() {
-        let home = tmp_dir("fuse-prepare");
-        let repo = Repo::init(&home, "app").unwrap();
-        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
-        write_file_all(&main_dir.join("layr.toml"), b"[caches.build]\npath = \"out\"\nadapter = \"none\"\n");
-        let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
-        let out = home.join("out-src");
-        write_file_all(&out.join("bin/app"), b"APP");
-        CacheManager::save_seed(&repo, &c1, "build", &out, "none", &PlatformKey::for_adapter("none")).unwrap();
+        #[test]
+        fn fuse_prepare_uses_shared_restore_engine() {
+            let home = tmp_dir("fuse-prepare");
+            let repo = Repo::init(&home, "app").unwrap();
+            let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+            write_file_all(&main_dir.join("layr.toml"), b"[caches.build]\npath = \"out\"\nadapter = \"none\"\n");
+            let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
+            let out = home.join("out-src");
+            write_file_all(&out.join("bin/app"), b"APP");
+            CacheManager::save_seed(&repo, &c1, "build", &out, "none", &PlatformKey::for_adapter("none")).unwrap();
 
-        let mount = home.join("mnt");
-        let warm = prepare_fuse_caches(&repo, "run-1", &mount, Some(&c1), 0, &[], None).unwrap();
-        let rep = &warm.reports[0];
-        assert!(rep.warm_hit && rep.exact_hit, "{:?}", rep.diagnostic);
-        assert_eq!(warm.managed_links["out"], rep.native_dir.to_string_lossy());
-        assert_eq!(fs::read(rep.native_dir.join("bin/app")).unwrap(), b"APP");
-        assert!(fs::symlink_metadata(mount.join("out")).is_err(), "FUSE prepare must not link into the mount");
-    }
+            let mount = home.join("mnt");
+            let warm = prepare_fuse_caches(&repo, "run-1", &mount, Some(&c1), 0, &[], None).unwrap();
+            let rep = &warm.reports[0];
+            assert!(rep.warm_hit && rep.exact_hit, "{:?}", rep.diagnostic);
+            assert_eq!(warm.managed_links["out"], rep.native_dir.to_string_lossy());
+            assert_eq!(fs::read(rep.native_dir.join("bin/app")).unwrap(), b"APP");
+            assert!(fs::symlink_metadata(mount.join("out")).is_err(), "FUSE prepare must not link into the mount");
+        }
 
-    #[cfg(unix)]
-    #[test]
-    fn declared_dir_accepts_node_overlay_mount_only_for_external_workspace() {
-        let home = tmp_dir("node-overlay-declared");
-        let repo = Repo::init(&home, "app").unwrap();
-        let ws = home.join("ext-ws");
-        let pod_dir = home.join("mounts/pod-1");
-        let merged = pod_dir.join("merged");
-        fs::create_dir_all(&ws).unwrap();
-        fs::create_dir_all(&merged).unwrap();
-        fs::create_dir_all(pod_dir.join("upper")).unwrap();
-        fs::create_dir_all(pod_dir.join("work")).unwrap();
-        std::os::unix::fs::symlink(&merged, ws.join("target")).unwrap();
+        #[cfg(unix)]
+        #[test]
+        fn declared_dir_accepts_node_overlay_mount_only_for_external_workspace() {
+            let home = tmp_dir("node-overlay-declared");
+            let repo = Repo::init(&home, "app").unwrap();
+            let ws = home.join("ext-ws");
+            let pod_dir = home.join("mounts/pod-1");
+            let merged = pod_dir.join("merged");
+            fs::create_dir_all(&ws).unwrap();
+            fs::create_dir_all(&merged).unwrap();
+            fs::create_dir_all(pod_dir.join("upper")).unwrap();
+            fs::create_dir_all(pod_dir.join("work")).unwrap();
+            std::os::unix::fs::symlink(&merged, ws.join("target")).unwrap();
 
-        let decl = layr_core::CacheDecl { path: "target".into(), adapter: "cargo".into(), history: None, limit_gb: None };
-        // External workspace (`scope = None`) resolves the node-daemon overlay mount cleanly.
-        assert_eq!(CacheManager::declared_dir(&repo, &ws, None, "target", &decl).unwrap(), merged);
-        // Managed Layr line (`scope = Some`) still rejects non-backing symlinks.
-        assert!(CacheManager::declared_dir(&repo, &ws, Some("main"), "target", &decl).is_err());
+            let decl = layr_core::CacheDecl { path: "target".into(), adapter: "cargo".into(), history: None, limit_gb: None };
+            // External workspace (`scope = None`) resolves the node-daemon overlay mount cleanly.
+            assert_eq!(CacheManager::declared_dir(&repo, &ws, None, "target", &decl).unwrap(), merged);
+            // Managed Layr line (`scope = Some`) still rejects non-backing symlinks.
+            assert!(CacheManager::declared_dir(&repo, &ws, Some("main"), "target", &decl).is_err());
 
-        // Arbitrary symlinks without sibling upper/work remain rejected even for external workspaces.
-        let evil = home.join("evil");
-        fs::create_dir_all(&evil).unwrap();
-        fs::remove_file(ws.join("target")).unwrap();
-        std::os::unix::fs::symlink(&evil, ws.join("target")).unwrap();
-        assert!(CacheManager::declared_dir(&repo, &ws, None, "target", &decl).is_err());
+            // Arbitrary symlinks without sibling upper/work remain rejected even for external workspaces.
+            let evil = home.join("evil");
+            fs::create_dir_all(&evil).unwrap();
+            fs::remove_file(ws.join("target")).unwrap();
+            std::os::unix::fs::symlink(&evil, ws.join("target")).unwrap();
+            assert!(CacheManager::declared_dir(&repo, &ws, None, "target", &decl).is_err());
+        }
     }
 }

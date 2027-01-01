@@ -48,7 +48,10 @@ impl VfsError {
             Self::ReadOnly => EROFS,
             Self::CrossDevice => EXDEV,
             Self::Busy => EBUSY,
+            #[cfg(unix)]
             Self::Stale => ESTALE,
+            #[cfg(not(unix))]
+            Self::Stale => 70,
             Self::Io(_) | Self::Other(_) => EIO,
         }
     }

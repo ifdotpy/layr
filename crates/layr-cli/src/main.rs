@@ -971,7 +971,8 @@ fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
     let mut args = env::args_os();
     let argv0 = args.next()?;
     let bin_name = Path::new(&argv0).file_name().and_then(|s| s.to_str()).unwrap_or("");
-    if bin_name != "layr-cc" && bin_name != "layr2-cc" {
+    let stem = bin_name.to_ascii_lowercase();
+    if !matches!(stem.strip_suffix(".exe").unwrap_or(&stem), "layr-cc" | "layr2-cc") {
         return None;
     }
     let raw_args: Vec<_> = args.collect();

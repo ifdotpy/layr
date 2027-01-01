@@ -6,14 +6,20 @@
 //! request handle.
 
 use crate::block_store::BlockBackend;
-use anyhow::{Context, Result, bail};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::{Result, bail};
 #[cfg(target_os = "linux")]
 use std::thread::{self, JoinHandle};
+#[cfg(unix)]
 use std::{
     io::{Read, Write},
     os::unix::net::UnixStream,
+    sync::Mutex,
+};
+use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 pub const NBD_REQUEST_MAGIC: u32 = 0x2560_9513;
@@ -31,6 +37,7 @@ pub const NBD_FLAG_SEND_FLUSH: u64 = 1 << 2;
 
 /// Serve the Linux kernel NBD wire protocol over `stream` against `backend` until `NBD_CMD_DISC`
 /// or EOF. Works on both Linux and macOS (unit tests).
+#[cfg(unix)]
 pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> Result<()> {
     let mut reader = stream.try_clone()?;
     let writer = Arc::new(Mutex::new(stream));
@@ -90,10 +97,12 @@ pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> R
     Ok(())
 }
 
+#[cfg(unix)]
 fn nbd_errno(res: Result<()>) -> u32 {
     if res.is_ok() { 0 } else { libc::EIO as u32 }
 }
 
+#[cfg(unix)]
 fn reply_header(handle: u64, error: u32) -> [u8; 16] {
     let mut reply = [0u8; 16];
     reply[0..4].copy_from_slice(&NBD_REPLY_MAGIC.to_be_bytes());

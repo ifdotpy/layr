@@ -3131,7 +3131,7 @@ fn strip_warning_overrides_removes_both_suppression_mapping_forms() {
     .into_iter()
     .map(String::from)
     .collect();
-    let kept: Vec<&str> = strip_warning_overrides(&args).collect();
+    let kept: Vec<&str> = strip_warning_overrides(&args, false).collect();
     assert_eq!(kept, vec!["-O2", "-Wall", "-DFOO=1"]);
 
     let co = Checkout::new("r4-parse-msvc");
@@ -5036,7 +5036,7 @@ fn thinlto_backend_parsing_fail_closed_and_toctou() {
 fn run_in_cwd(pool: &ObjectPool, db: &ProjectDb, cwd: &Path, args: &[String]) -> ActionExecOutcome {
     let ctx = ActionExecCtx { cwd: cwd.to_path_buf(), ..ActionExecCtx::from_current_process() };
     match ActionCache::lookup_in_ctx(pool, db, args, &ctx, None).unwrap() {
-        ActionLookupOutcome::Hit { key, object_id } => ActionExecOutcome::Hit { key, object_id },
+        ActionLookupOutcome::Hit { key, object_id, .. } => ActionExecOutcome::Hit { key, object_id },
         ActionLookupOutcome::Passthrough { reason } => {
             explain_passthrough(&reason);
             let exit_code = Command::new(&args[0]).current_dir(cwd).args(&args[1..]).status().unwrap().code().unwrap_or(1);

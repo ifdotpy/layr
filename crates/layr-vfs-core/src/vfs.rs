@@ -27,12 +27,13 @@ use layr_objects::{
     EntryKind::{self, Symlink as EntrySym},
     ObjectPool, TreeEntry,
 };
+#[cfg(unix)]
+use std::io;
 use std::mem::take;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fmt,
     fs::{self, File, OpenOptions, remove_file},
-    io,
     io::Write,
     mem,
     path::{Path, PathBuf},

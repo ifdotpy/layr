@@ -82,10 +82,15 @@ pub(crate) fn resolve_block_backend_with(requested: BlockBackendMode, has_ublk: 
 /// (`ENOSYS`, `EPERM`, `EACCES`, `ENOENT`, `ENODEV`) and the daemon should fall back to NBD.
 pub fn is_ublk_fallback_error(err: &anyhow::Error) -> bool {
     use io::ErrorKind::*;
-    use libc::*;
     err.chain().filter_map(|cause| cause.downcast_ref::<io::Error>()).any(|e| {
-        matches!(e.raw_os_error(), Some(ENOSYS | EPERM | EACCES | ENOENT | ENODEV))
-            || matches!(e.kind(), NotFound | PermissionDenied | Unsupported)
+        #[cfg(unix)]
+        let by_errno = {
+            use libc::*;
+            matches!(e.raw_os_error(), Some(ENOSYS | EPERM | EACCES | ENOENT | ENODEV))
+        };
+        #[cfg(not(unix))]
+        let by_errno = false;
+        by_errno || matches!(e.kind(), NotFound | PermissionDenied | Unsupported)
     })
 }
 
@@ -283,7 +288,16 @@ impl UblkParams {
 /// Execute a single `ublk` IO request against `backend` using `buf` as the transfer buffer.
 /// Returns the kernel `ublk` result code (`>= 0` bytes transferred, or negative `-errno`).
 pub fn handle_ublk_io_request(backend: &dyn BlockBackend, desc: &UblksrvIoDesc, buf: &mut [u8]) -> i32 {
+    #[cfg(unix)]
     use libc::*;
+    #[cfg(not(unix))]
+    const EIO: i32 = 5;
+    #[cfg(not(unix))]
+    const EINVAL: i32 = 22;
+    #[cfg(not(unix))]
+    const EROFS: i32 = 30;
+    #[cfg(not(unix))]
+    const ENOTSUP: i32 = 95;
     let (offset, len) = (desc.offset_bytes(), desc.len_bytes());
     let errno_or = |res: Result<()>, ok: i32| if res.is_ok() { ok } else { -EIO };
     match desc.op() {
@@ -1047,7 +1061,7 @@ mod linux_ublk {
 #[cfg(not(target_os = "linux"))]
 impl UblkServer {
     pub fn start(_backend: Arc<dyn BlockBackend>) -> Result<Self> {
-        Err(anyhow::Error::new(std::io::Error::from_raw_os_error(libc::ENOSYS))
+        Err(anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::Unsupported))
             .context("kernel ublk block device requires Linux 6.0+ with ublk_drv"))
     }
 

@@ -15,7 +15,7 @@
 
 use LeaseMode::*;
 use anyhow::{Result, bail};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::fs;
 
 /// Environment variable passed to child commands carrying the active ticket filename.

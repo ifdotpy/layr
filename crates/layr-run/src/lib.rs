@@ -628,7 +628,7 @@ fn run_local(
     // Keep every ephemeral path (including managed links) under the same
     // physical root. The failure snapshot verifies exact link targets.
     let mut canon_repo = repo.clone();
-    canon_repo.project_dir = repo.project_dir.canonicalize()?;
+    canon_repo.project_dir = layr_objects::fsutil::strip_win_verbatim(&repo.project_dir.canonicalize()?).into_owned();
     let repo = &canon_repo;
     let runs_dir = repo.project_dir.join("runs");
     fs::create_dir_all(&runs_dir)?;

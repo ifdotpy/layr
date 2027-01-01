@@ -15,12 +15,14 @@ layr-net.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 globset.workspace = true
-libc.workspace = true
 rusqlite.workspace = true
-rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+rustix.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

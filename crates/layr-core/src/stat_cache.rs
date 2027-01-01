@@ -7,21 +7,22 @@ use crate::{
     repo::{FlatFile, Repo},
 };
 use anyhow::Result;
+#[cfg(unix)]
+use layr_objects::fsutil;
 use layr_objects::{
     GitHashAlgo, GitObjKind, GitOid,
     cost::{self, Cost},
-    fsutil::{self, FileStatKey},
+    fsutil::FileStatKey,
     git_hash_with, hash_git_blob_file_with,
 };
 use rusqlite::{Connection, Result as SqlResult, Row, Transaction, params, params_from_iter, types::Value};
 use serde_json::to_string;
+use std::{collections::HashMap, fs::Metadata, path::Path};
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
-    collections::HashMap,
-    fs::{File, Metadata},
+    fs::File,
     io,
-    path::Path,
+    os::unix::fs::{MetadataExt, PermissionsExt},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

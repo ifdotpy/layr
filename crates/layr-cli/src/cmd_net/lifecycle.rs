@@ -6,11 +6,13 @@ use crate::context::open_lock_file;
 use layr_objects::fsutil::user_exec_cmd;
 #[cfg(target_os = "macos")]
 use layr_objects::fsutil::{LocalTool, local_tool_cmd};
+#[cfg(unix)]
+use std::io::Write;
+#[cfg(any(unix, test))]
+use std::{ffi::OsString, mem};
 use std::{
-    ffi::OsString,
     fs::{File, TryLockError},
-    io::{self, Write},
-    mem,
+    io,
     process::{self, Stdio},
     thread,
 };
@@ -26,21 +28,59 @@ fn is_locked(file: &File) -> bool {
     matches!(file.try_lock(), Err(TryLockError::WouldBlock))
 }
 
+#[cfg(not(unix))]
+fn pid_path(home: &Path, name: &str) -> PathBuf {
+    home.join(format!("{}.pid", name.strip_suffix(".lock").unwrap_or(name)))
+}
+
+#[cfg(unix)]
+fn read_owner_pid(home: &Path, name: &str) -> Result<String> {
+    Ok(fs::read_to_string(home.join(name))?)
+}
+
+#[cfg(not(unix))]
+fn read_owner_pid(home: &Path, name: &str) -> Result<String> {
+    Ok(layr_objects::fsutil::opt_io(fs::read_to_string(pid_path(home, name)))?.unwrap_or_default())
+}
+
+#[cfg(unix)]
+fn write_owner_pid(_home: &Path, _name: &str, mut file: &File) -> Result<()> {
+    file.set_len(0)?;
+    write!(file, "{}", process::id())?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_owner_pid(home: &Path, name: &str, _file: &File) -> Result<()> {
+    layr_objects::fsutil::write_file_atomic(&pid_path(home, name), process::id().to_string().as_bytes(), "host-pid", None, false)
+}
+
+#[cfg(unix)]
+fn clear_owner_pid(_home: &Path, _name: &str, file: &File) -> Result<()> {
+    Ok(file.set_len(0)?)
+}
+
+#[cfg(not(unix))]
+fn clear_owner_pid(home: &Path, name: &str, _file: &File) -> Result<()> {
+    layr_objects::fsutil::opt_io(fs::remove_file(pid_path(home, name)))?;
+    Ok(())
+}
+
 fn holds_lock(home: &Path, name: &str, file: &File, pid: u32) -> Result<bool> {
-    Ok(is_locked(file) && fs::read_to_string(home.join(name))? == pid.to_string())
+    Ok(is_locked(file) && read_owner_pid(home, name)? == pid.to_string())
 }
 
 pub(super) fn state_matches(home: &Path, st: &HostStateFile) -> bool {
     load_host_state(home).is_some_and(|s| s.pid == st.pid && s.control_addr == st.control_addr)
 }
 
-fn mark_owner(mut file: &File) -> Result<()> {
-    file.set_len(0)?;
-    write!(file, "{}", process::id())?;
-    Ok(())
+#[cfg(windows)]
+pub(super) fn stop_signal_path(home: &Path, pid: u32) -> PathBuf {
+    home.join(format!("host.stop.{pid}"))
 }
 
 pub(super) struct Lease {
+    home: PathBuf,
     owner: File,
     waiting: Option<File>,
     pub previous: Option<Box<HostStateFile>>,
@@ -52,13 +92,13 @@ impl Lease {
         let next = open_lock(home, NEXT)?;
         next.try_lock().context("a daemon handoff is already in progress")?;
         let owner = open_lock(home, OWNER)?;
-        if let Some(pid) = replace_pid {
+        let lease = if let Some(pid) = replace_pid {
             let previous = verified_host(home)?;
             if previous.pid != pid || !holds_lock(home, OWNER, &owner, pid)? {
                 bail!("daemon changed before restart");
             }
-            mark_owner(&next)?;
-            Ok(Self { owner, waiting: Some(next), previous: Some(Box::new(previous)) })
+            write_owner_pid(home, NEXT, &next)?;
+            Self { home: home.to_path_buf(), owner, waiting: Some(next), previous: Some(Box::new(previous)) }
         } else {
             owner.try_lock().context("a Layr daemon already owns this home")?;
             if let Some(st) = load_host_state(home)
@@ -67,15 +107,18 @@ impl Lease {
             {
                 bail!("an older daemon may still own this home (pid {}), stop it before starting a new daemon", st.pid);
             }
-            mark_owner(&owner)?;
-            Ok(Self { owner, waiting: None, previous: None })
-        }
+            write_owner_pid(home, OWNER, &owner)?;
+            Self { home: home.to_path_buf(), owner, waiting: None, previous: None }
+        };
+        #[cfg(windows)]
+        let _ = fs::remove_file(stop_signal_path(home, process::id()));
+        Ok(lease)
     }
 
     pub async fn wait_for_owner(&self) -> Result<()> {
         loop {
             match self.owner.try_lock() {
-                Ok(()) => return mark_owner(&self.owner),
+                Ok(()) => return write_owner_pid(&self.home, OWNER, &self.owner),
                 Err(TryLockError::WouldBlock) => sleep(Duration::from_millis(100)).await,
                 Err(e) => return Err(e.into()),
             }
@@ -89,20 +132,20 @@ impl Lease {
         let gate = host_vfs::mount_gate(home)?;
         gate.lock()?;
         if let Some(next) = &self.waiting {
-            next.set_len(0)?;
+            clear_owner_pid(home, NEXT, next)?;
             match self.owner.try_lock() {
                 Ok(()) => {}
                 Err(TryLockError::WouldBlock) => {
                     // A live predecessor alone must reclaim discovery, after
                     // NEXT releases and it has recovered the successor's lines.
-                    if !fs::read_to_string(home.join(OWNER))?.is_empty() {
+                    if !read_owner_pid(home, OWNER)?.is_empty() {
                         return Ok(());
                     }
                 }
                 Err(e) => return Err(e.into()),
             }
         } else {
-            self.owner.set_len(0)?;
+            clear_owner_pid(home, OWNER, &self.owner)?;
         }
         clear_owned_state(home);
         Ok(())
@@ -167,7 +210,7 @@ fn check_handoff(state: &VfsHostState, lease: &Lease) -> Result<Option<File>> {
                     Err(e) => return Err(e.into()),
                 }
                 if state.hub.list_mounted().is_empty() && holds_lock(&state.home, NEXT, &next, st.pid)? {
-                    lease.owner.set_len(0)?;
+                    clear_owner_pid(&state.home, OWNER, &lease.owner)?;
                     return Ok(Some(gate));
                 }
             }
@@ -177,9 +220,41 @@ fn check_handoff(state: &VfsHostState, lease: &Lease) -> Result<Option<File>> {
     Ok(None)
 }
 
+#[cfg(unix)]
 fn process_exists(pid: u32) -> bool {
     (2..=i32::MAX as u32).contains(&pid)
         && (unsafe { libc::kill(pid as i32, 0) } == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
+#[cfg(windows)]
+fn process_exists(pid: u32) -> bool {
+    use std::ffi::c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetExitCodeProcess(proc_h: *mut c_void, code: *mut u32) -> i32;
+        fn CloseHandle(h: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    if pid == 0 {
+        return false;
+    }
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    let mut code = 0u32;
+    let alive = unsafe { GetExitCodeProcess(h, &mut code) } != 0 && code == STILL_ACTIVE;
+    unsafe { CloseHandle(h) };
+    alive
+}
+
+#[cfg(not(any(unix, windows)))]
+fn process_exists(_pid: u32) -> bool {
+    false
 }
 
 pub(super) fn clear_owned_state(home: &Path) {
@@ -209,24 +284,46 @@ pub(super) fn stop(home: &Path, st: &HostStateFile) -> Result<()> {
     if !process_exists(st.pid) || !state_matches(home, st) {
         bail!("daemon changed before shutdown, leaving it untouched");
     }
+    #[cfg(unix)]
     if unsafe { libc::kill(st.pid as i32, libc::SIGTERM) } != 0 {
         return Err(io::Error::last_os_error().into());
     }
-
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if load_host_state(home).is_none_or(|s| s.pid != st.pid) && (legacy || owner.try_lock().is_ok()) {
-            if let Some(old) = &st.predecessor
-                && load_host_state(home).is_some_and(|s| s.pid == old.pid)
-            {
-                return stop(home, old);
+    #[cfg(windows)]
+    let stop_file = {
+        let p = stop_signal_path(home, st.pid);
+        if let Err(e) = fs::OpenOptions::new().create_new(true).write(true).open(&p)
+            && (e.kind() != io::ErrorKind::AlreadyExists || fs::symlink_metadata(&p)?.file_type().is_symlink())
+        {
+            return Err(e.into());
+        }
+        p
+    };
+    #[cfg(any(unix, windows))]
+    {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if load_host_state(home).is_none_or(|s| s.pid != st.pid) && (legacy || owner.try_lock().is_ok()) {
+                #[cfg(windows)]
+                let _ = fs::remove_file(&stop_file);
+                if let Some(old) = &st.predecessor
+                    && load_host_state(home).is_some_and(|s| s.pid == old.pid)
+                {
+                    return stop(home, old);
+                }
+                return Ok(());
             }
-            return Ok(());
+            if Instant::now() >= deadline {
+                #[cfg(windows)]
+                let _ = fs::remove_file(&stop_file);
+                bail!("timed out waiting for daemon {} to stop", st.pid);
+            }
+            thread::sleep(Duration::from_millis(40));
         }
-        if Instant::now() >= deadline {
-            bail!("timed out waiting for daemon {} to stop", st.pid);
-        }
-        thread::sleep(Duration::from_millis(40));
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (home, owner, legacy);
+        bail!("stopping daemon pid {} is unsupported on this OS", st.pid);
     }
 }
 
@@ -273,6 +370,7 @@ pub fn restart(ctx: &CliCtx) -> Result<()> {
 }
 
 /// Strip one-shot handoff flags (`--replace-pid`) before re-execing an updated daemon.
+#[cfg(any(unix, test))]
 pub(super) fn restart_args(args: &[OsString]) -> Vec<OsString> {
     let (mut out, mut skip_next) = (Vec::with_capacity(args.len()), false);
     for arg in args {
@@ -480,20 +578,29 @@ pub(super) fn exec_in_place(exe: &Path) -> Result<()> {
             );
         }
     }
-    use std::os::unix::process::CommandExt;
-    let raw_args: Vec<_> = env::args_os().skip(1).collect();
-    Err(user_exec_cmd(exe).args(restart_args(&raw_args)).exec())
-        .with_context(|| format!("re-execing updated layr binary {}", exe.display()))
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let raw_args: Vec<_> = env::args_os().skip(1).collect();
+        Err(user_exec_cmd(exe).args(restart_args(&raw_args)).exec())
+            .with_context(|| format!("re-execing updated layr binary {}", exe.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = exe;
+        bail!("in-place daemon re-exec is unsupported on this OS");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         launch_agent_home, launch_agent_program, launchd_job_is_running, launchd_job_pid, launchd_needs_lwcr_reload,
-        restart_args, shell_quote,
+        process_exists, restart_args, shell_quote,
     };
     use std::ffi::OsString;
     use std::path::PathBuf;
+    use std::process;
 
     #[test]
     fn restart_args_strips_replace_pid_forms() {
@@ -591,5 +698,28 @@ mod tests {
         assert_eq!(launch_agent_home(&eq_flag), Some(PathBuf::from("/tmp/custom")));
         assert_eq!(launch_agent_program(&serde_json::json!({"Label": ""})), None);
         assert_eq!(shell_quote("/Users/a b/c'd.plist"), "'/Users/a b/c'\\''d.plist'");
+    }
+
+    #[test]
+    fn process_exists_checks_self_and_invalid_pids() {
+        assert!(process_exists(process::id()));
+        assert!(!process_exists(0));
+        assert!(!process_exists(u32::MAX));
+    }
+
+    #[test]
+    fn lease_holds_lock_and_owner_alive_while_locked() {
+        let home = std::env::temp_dir().join(format!("layr-lease-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&home).unwrap();
+        let lease = super::Lease::claim(&home, None).unwrap();
+        let st = crate::host_vfs::HostStateFile::for_this_process("127.0.0.1:0".into(), String::new(), "peer-only".into());
+        let owner = super::open_lock(&home, super::OWNER).unwrap();
+        assert!(super::holds_lock(&home, super::OWNER, &owner, process::id()).unwrap());
+        assert!(super::owner_alive(&home, &st));
+        lease.begin_shutdown(&home).unwrap();
+        assert!(!super::owner_alive(&home, &st));
+        drop(owner);
+        drop(lease);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }

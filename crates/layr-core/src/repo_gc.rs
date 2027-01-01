@@ -23,11 +23,13 @@ use layr_objects::{
 use rusqlite::params;
 use serde_json::{Map, Value, from_reader, from_str};
 #[cfg(unix)]
+use std::collections::hash_map;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 #[cfg(test)]
 use std::{collections::BTreeSet, env, io::ErrorKind, slice};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, hash_map},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, canonicalize, read_dir, read_to_string, remove_file},
     io,
     path::{Path, PathBuf},
@@ -280,11 +282,29 @@ impl Repo {
             let (path, name_os) = (entry.path(), entry.file_name());
             let name = name_os.to_string_lossy();
             let Ok(meta) = path.symlink_metadata() else { continue };
-            if name.starts_with(".run-") && name.ends_with(".log") {
-                if meta.is_file() && older_than_grace(&meta, now, grace) && File::open(&path).is_ok_and(|f| f.try_lock().is_ok())
-                {
-                    for ext in ["log", "cancel", "result", "result.tmp"] {
-                        let _ = remove_file(path.with_extension(ext));
+            if name.starts_with(".run-") && (name.ends_with(".log") || name.ends_with(".log.lock")) {
+                if meta.is_file() && older_than_grace(&meta, now, grace) {
+                    let is_lock = name.ends_with(".lock");
+                    if is_lock
+                        && !fs::symlink_metadata(canon_runs.join(name.trim_end_matches(".lock")))
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        continue;
+                    }
+                    #[cfg(unix)]
+                    let unlocked = File::open(&path).is_ok_and(|f| f.try_lock().is_ok());
+                    #[cfg(not(unix))]
+                    let unlocked = match File::open(if is_lock { path.clone() } else { path.with_extension("log.lock") }) {
+                        Ok(f) => f.try_lock().is_ok(),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => !is_lock,
+                        Err(_) => false,
+                    };
+                    if unlocked && is_lock {
+                        let _ = remove_file(&path);
+                    } else if unlocked {
+                        for ext in ["log", "log.lock", "cancel", "result", "result.tmp"] {
+                            let _ = remove_file(path.with_extension(ext));
+                        }
                     }
                 }
                 continue;
@@ -837,6 +857,8 @@ pub(crate) fn move_to_trash(project_dir: &Path, target: &Path, kind: &str) -> bo
     let Some((cp, ct)) = validated_subdir_under(project_dir, TRASH_DIR) else {
         return false;
     };
+    #[cfg(not(unix))]
+    let _ = cp;
     #[cfg(unix)]
     if path_dev(&cp).is_none_or(|d| path_dev(&ct) != Some(d)) {
         return false;
@@ -943,6 +965,7 @@ fn remove_dir_safe_inner(path: &Path, expected_dev: Option<u64>, mounts: &HashSe
     #[cfg(windows)]
     if !meta.is_symlink() && meta.permissions().readonly() {
         let mut permissions = meta.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
         let _ = fs::set_permissions(path, permissions);
     }
@@ -1083,8 +1106,11 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
             }
             #[cfg(not(unix))]
             match canonicalize(&p) {
-                Ok(canon) if !visited.insert(canon) => continue,
-                Ok(_) => {}
+                Ok(canon) => {
+                    if !visited.insert(canon) {
+                        continue;
+                    }
+                }
                 Err(_) => {
                     complete = false;
                     continue;
@@ -2145,12 +2171,14 @@ fn trash_sweep_and_safe_remove_invariants() {
     fs::write(runs.join(".run-old.log"), b"log").unwrap();
     fs::write(runs.join(".run-old.cancel"), b"1").unwrap();
     fs::write(runs.join(".run-old.result"), b"0").unwrap();
+    fs::write(runs.join(".run-lone.log.lock"), b"").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(&mounted_root, runs.join("run-sym")).unwrap();
     repo.sweep_orphan_run_dirs(Duration::ZERO);
     assert!(!runs.join(".run-old.log").exists());
     assert!(!runs.join(".run-old.cancel").exists());
     assert!(!runs.join(".run-old.result").exists());
+    assert!(!runs.join(".run-lone.log.lock").exists());
     #[cfg(unix)]
     assert!(runs.join("run-sym").lstat_exists());
 

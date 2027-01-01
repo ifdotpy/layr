@@ -5,16 +5,19 @@
 //! `DebugSnapshotManifest`, returning a single 32-byte `state_id`. Any developer or agent can then
 //! run `layr debug restore <state_id> --out <dir>` to materialize the exact failed state in `<2s`.
 
-use crate::block_store::{
-    BlockBackend, ChunkStats, ChunkedBlockDevice, RemoteChunkFetcher, peer_client_from_cfg, push_tree_closure_to_peer,
-};
-use crate::erofs::{
-    BlockImageManifest, DEFAULT_IMAGE_CHUNK_SIZE, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_MANIFEST, build_mapped_tree, extract_erofs_bytes,
-};
 use crate::{
-    client::{node_freeze, node_mount},
-    daemon::{FreezeRequest, MountRequest},
+    block_store::{
+        BlockBackend, ChunkStats, ChunkedBlockDevice, RemoteChunkFetcher, peer_client_from_cfg, push_tree_closure_to_peer,
+    },
+    client::node_freeze,
+    daemon::FreezeRequest,
+    erofs::{
+        BlockImageManifest, DEFAULT_IMAGE_CHUNK_SIZE, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_MANIFEST, build_mapped_tree,
+        extract_erofs_bytes,
+    },
 };
+#[cfg(unix)]
+use crate::{client::node_mount, daemon::MountRequest};
 use anyhow::{Context, Result, anyhow, bail};
 use layr_core::{
     GlobalConfig,
@@ -241,27 +244,36 @@ pub fn debug_restore(
     fs::create_dir_all(out_dir)?;
     fs::write(out_dir.join("DEBUG_META.json"), to_vec_pretty(&manifest)?)?;
 
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let (mut mounted_path, mut extracted_files) = (None, 0u64);
     if let Some(tree_hex) = manifest.body.overlay_tree_id.as_deref().or(manifest.body.capture_tree_id.as_deref()) {
         if use_mount
             && let Some(sock) = node_socket
             && sock.exists()
         {
-            let mrep = node_mount(
-                sock,
-                &MountRequest {
-                    project: project.into(),
-                    pod_id: format!("debug-{}", &state_id[..12.min(state_id.len())]),
-                    tree_id: Some(tree_hex.into()),
-                    remote_url: remote_url.map(ToOwned::to_owned),
-                    mode: "overlay".into(),
-                    ..MountRequest::default()
-                },
-            )?;
-            let link = out_dir.join("state");
-            let _ = fs::remove_file(&link);
-            std::os::unix::fs::symlink(&mrep.merged_path, &link)?;
-            mounted_path = Some(mrep.merged_path);
+            #[cfg(unix)]
+            {
+                let mrep = node_mount(
+                    sock,
+                    &MountRequest {
+                        project: project.into(),
+                        pod_id: format!("debug-{}", &state_id[..12.min(state_id.len())]),
+                        tree_id: Some(tree_hex.into()),
+                        remote_url: remote_url.map(ToOwned::to_owned),
+                        mode: "overlay".into(),
+                        ..MountRequest::default()
+                    },
+                )?;
+                let link = out_dir.join("state");
+                let _ = fs::remove_file(&link);
+                std::os::unix::fs::symlink(&mrep.merged_path, &link)?;
+                mounted_path = Some(mrep.merged_path);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = sock;
+                bail!("state symlink is unsupported on this OS");
+            }
         }
 
         if mounted_path.is_none() {

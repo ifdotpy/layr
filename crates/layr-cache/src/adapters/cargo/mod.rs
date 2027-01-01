@@ -1,7 +1,7 @@
 //! Cargo build-cache relocation adapter.
 
 mod bin_dep;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod cargo_tests;
 mod env_dep;
 mod watch;

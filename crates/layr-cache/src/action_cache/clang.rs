@@ -25,13 +25,17 @@ use std::{
     time::SystemTime,
 };
 
+/// Whether Direct Mode is supported for `args`.
+/// Direct Mode requires `cfg!(unix)` because NTFS case-insensitive include lookup and Win32
+/// file-ID tracking are not yet wired; Windows uses Preprocessed Mode cleanly.
 pub(crate) fn supported(args: &[String]) -> bool {
     cfg!(unix)
-        && args.iter().all(|a| {
-            !matches!(a.as_str(), "-I-" | "-imacros")
+        && args.iter().all(|raw| {
+            let a = super::clang_cl::strip_clang_passthrough(raw).unwrap_or(raw);
+            !matches!(a, "-I-" | "-imacros")
                 && !a.starts_with("-iframeworkwithsysroot")
                 && !a.starts_with("-isystem-after")
-                && !a.contains(['\r', '\n', '\0'])
+                && !raw.contains(['\r', '\n', '\0'])
         })
 }
 
@@ -694,8 +698,8 @@ mod tests {
         for arg in ["-I-", "-imacros", "-iframeworkwithsysroot", "-isystem-after", "-DFOO=a\nb", "-DFOO=a\0b"] {
             assert!(!supported(&[arg.into()]), "expected rejection for {arg:?}");
         }
-        assert!(supported(&["-include".into(), "gen/abi_stamp.h".into()]));
-        assert!(supported(&["-D__DATE__=".into(), "-D_LIBCPP_CONSTINIT=constinit".into()]));
+        assert_eq!(supported(&["-include".into(), "gen/abi_stamp.h".into()]), cfg!(unix));
+        assert_eq!(supported(&["-D__DATE__=".into(), "-D_LIBCPP_CONSTINIT=constinit".into()]), cfg!(unix));
     }
 
     #[test]

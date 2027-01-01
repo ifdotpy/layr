@@ -6,21 +6,32 @@ use crate::daemon::{
     UnmountRequest,
 };
 use crate::engine::{RoLeaseRequest, RoLeaseResponse, RoReleaseRequest};
-use anyhow::{Context, Result, bail};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::{Result, bail};
+#[cfg(unix)]
 use layr_objects::fsutil::http1_exchange;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::from_slice;
-use std::{os::unix::net::UnixStream, path::Path, time::Duration};
+use std::path::Path;
+#[cfg(unix)]
+use std::{os::unix::net::UnixStream, time::Duration};
 
 pub const DEFAULT_NODE_SOCKET: &str = "/run/layr/api.sock";
 pub const DEFAULT_CACHE_NAME: &str = "target-erofs";
 
+#[cfg(unix)]
 fn unix_http_raw(socket_path: &Path, method: &str, path: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>)> {
     let mut stream =
         UnixStream::connect(socket_path).with_context(|| format!("connect to Layr NodeDaemon at {}", socket_path.display()))?;
     stream.set_read_timeout(Some(Duration::from_secs(120)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     Ok(http1_exchange(&mut stream, method, path, None, body.unwrap_or(&[]), false)?)
+}
+
+#[cfg(not(unix))]
+fn unix_http_raw(_socket_path: &Path, _method: &str, _path: &str, _body: Option<&[u8]>) -> Result<(u16, Vec<u8>)> {
+    bail!("NodeDaemon Unix socket client is unsupported on this OS")
 }
 
 fn ok_body(path: &str, (code, resp): (u16, Vec<u8>)) -> Result<Vec<u8>> {

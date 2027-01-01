@@ -61,6 +61,7 @@ pub(super) fn mount(
     host.hub.mount_line(key, vfs, config)
 }
 
+#[cfg(unix)]
 fn empty_mount_inode(point: &Path) -> Result<u64> {
     let meta = point.symlink_metadata()?;
     if !meta.is_dir() {
@@ -74,6 +75,11 @@ fn empty_mount_inode(point: &Path) -> Result<u64> {
         bail!("refusing to mount over nonempty directory {}", point.display());
     }
     Ok(meta.ino())
+}
+
+#[cfg(not(unix))]
+fn empty_mount_inode(point: &Path) -> Result<u64> {
+    bail!("mount recovery is unsupported on this OS: {}", point.display());
 }
 
 #[cfg(target_os = "linux")]

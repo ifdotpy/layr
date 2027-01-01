@@ -13,8 +13,9 @@ use layr_objects::fsutil::user_exec_cmd;
 #[cfg(target_os = "macos")]
 use layr_objects::fsutil::{LocalTool, local_tool_cmd};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::fs;
 use std::{
-    fs,
     path::{Path, PathBuf},
     process::Command,
 };

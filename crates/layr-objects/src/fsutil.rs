@@ -5,6 +5,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 #[cfg(unix)]
+use std::ffi::{CStr, CString, OsString};
+#[cfg(unix)]
 use std::os::{
     fd::FromRawFd,
     unix::{
@@ -15,7 +17,7 @@ use std::os::{
 };
 use std::{
     collections::BTreeMap,
-    ffi::{CStr, CString, OsStr, OsString},
+    ffi::OsStr,
     fs::{self, File, Metadata, OpenOptions},
     io::{Error as IoError, ErrorKind, Read, Result as IoResult, Write},
     path::{Component, Path},
@@ -118,17 +120,91 @@ impl LstatExt for Path {
     }
 }
 
-/// Open `path` without following symlinks (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix),
+#[cfg(any(windows, test))]
+fn strip_win_verbatim_str(s: &str) -> Option<String> {
+    let (out, tail) = if let Some(u) = s.strip_prefix(r"\\?\UNC\") {
+        let (srv, rest) = u.split_once('\\')?;
+        (u.len() < 246 && !srv.is_empty() && !rest.is_empty()).then(|| (format!(r"\\{u}"), u))?
+    } else {
+        let r = s.strip_prefix(r"\\?\")?;
+        (r.len() < 248 && matches!(r.as_bytes(), [d, b':', b'\\', ..] if d.is_ascii_alphabetic()))
+            .then(|| (r.to_owned(), &r[3..]))?
+    };
+    let ok = tail.split(['\\', '/']).all(|c| {
+        let st = c.split('.').next().unwrap_or(c).to_ascii_uppercase();
+        !c.ends_with(['.', ' '])
+            && !matches!(
+                st.as_bytes(),
+                b"CON" | b"PRN" | b"AUX" | b"NUL" | [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+            )
+    });
+    ok.then_some(out)
+}
+
+/// Strip Windows verbatim prefixes when safe (`\\?\X:\...` or `\\?\UNC\server\share\...`,
+/// `< 248` chars, no trailing dots/spaces or reserved DOS device names) so external tools
+/// (`git.exe`, `cmd.exe`) accept canonicalized paths.
+pub fn strip_win_verbatim(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(windows)]
+    if let Some(stripped) = path.to_str().and_then(strip_win_verbatim_str) {
+        return std::borrow::Cow::Owned(std::path::PathBuf::from(stripped));
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
+/// Open `path` without following symlinks (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix;
+/// `FILE_FLAG_OPEN_REPARSE_POINT` plus `FILE_ATTRIBUTE_REPARSE_POINT` check on the opened handle on Windows),
 /// optionally writable or requiring a directory (`O_DIRECTORY`).
 pub fn open_nofollow(path: &Path, writable: bool, dir: bool) -> IoResult<File> {
-    use libc::*;
+    open_nofollow_with(path, writable, dir, false)
+}
+
+/// Open `path` without following symlinks with attribute-write access so `set_modified`
+/// (`SetFileTime` on Windows, `futimens` on Unix) succeeds on regular files and directories.
+pub fn open_nofollow_for_mtime(path: &Path, dir: bool) -> IoResult<File> {
+    open_nofollow_with(path, false, dir, true)
+}
+
+fn open_nofollow_with(path: &Path, writable: bool, dir: bool, mtime: bool) -> IoResult<File> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     if writable {
         opts.write(true);
     }
-    opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | if dir { O_DIRECTORY } else { 0 });
-    opts.open(path)
+    #[cfg(unix)]
+    {
+        let _ = mtime;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | if dir { libc::O_DIRECTORY } else { 0 });
+        opts.open(path)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if mtime {
+            opts.access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES);
+        }
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | if dir { FILE_FLAG_BACKUP_SEMANTICS } else { 0 });
+        let f = opts.open(path)?;
+        let m = f.metadata()?;
+        if (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (dir && !m.is_dir()) {
+            return Err(IoError::from(InvalidInput));
+        }
+        Ok(f)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (dir, mtime);
+        let m = fs::symlink_metadata(path)?;
+        if m.file_type().is_symlink() {
+            return Err(IoError::from(InvalidInput));
+        }
+        opts.open(path)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -259,18 +335,26 @@ pub fn set_link_mtime(path: &Path, time: SystemTime) -> IoResult<()> {
 }
 
 pub(crate) fn set_link_mtime_inner(path: &Path, mtime: SystemTime, exact: bool) -> IoResult<()> {
-    use libc::*;
-    let (secs, nsec) = time_parts(mtime);
-    let cpath = CString::new(path.as_os_str().as_bytes())?;
-    let times = [timespec { tv_sec: 0, tv_nsec: UTIME_OMIT }, timespec { tv_sec: secs as time_t, tv_nsec: nsec as c_long }];
-    // SAFETY: the path is NUL-terminated and `times` holds two initialized values.
-    if unsafe { utimensat(AT_FDCWD, cpath.as_ptr(), times.as_ptr(), AT_SYMLINK_NOFOLLOW) } != 0 {
-        return Err(IoError::last_os_error());
+    #[cfg(unix)]
+    {
+        use libc::*;
+        let (secs, nsec) = time_parts(mtime);
+        let cpath = CString::new(path.as_os_str().as_bytes())?;
+        let times = [timespec { tv_sec: 0, tv_nsec: UTIME_OMIT }, timespec { tv_sec: secs as time_t, tv_nsec: nsec as c_long }];
+        // SAFETY: the path is NUL-terminated and `times` holds two initialized values.
+        if unsafe { utimensat(AT_FDCWD, cpath.as_ptr(), times.as_ptr(), AT_SYMLINK_NOFOLLOW) } != 0 {
+            return Err(IoError::last_os_error());
+        }
+        if exact && path.symlink_metadata()?.modified()? != mtime {
+            return Err(IoError::other("the filesystem did not keep the exact link time"));
+        }
+        Ok(())
     }
-    if exact && path.symlink_metadata()?.modified()? != mtime {
-        return Err(IoError::other("the filesystem did not keep the exact link time"));
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mtime, exact);
+        Err(IoError::new(ErrorKind::Unsupported, "set_link_mtime unsupported on Windows"))
     }
-    Ok(())
 }
 
 /// `(secs, nsec)` of `time` since the Unix epoch, signed like `timespec`: before 1970 the seconds
@@ -304,15 +388,11 @@ pub struct FileStatKey {
 impl FileStatKey {
     pub fn of(meta: &Metadata) -> Self {
         let (mtime_secs, mtime_nanos) = meta.modified().map_or((0, 0), time_parts);
-        Self {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            size: meta.len(),
-            mtime_secs,
-            mtime_nanos,
-            ctime_secs: meta.ctime(),
-            ctime_nanos: meta.ctime_nsec(),
-        }
+        #[cfg(unix)]
+        let (dev, ino, ctime_secs, ctime_nanos) = (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec());
+        #[cfg(not(unix))]
+        let (dev, ino, ctime_secs, ctime_nanos) = (0, 0, 0, 0);
+        Self { dev, ino, size: meta.len(), mtime_secs, mtime_nanos, ctime_secs, ctime_nanos }
     }
 
     /// Whether this key of the open `file`, read no earlier than `now` (a clock read before the
@@ -399,9 +479,12 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8], tag: &str, mode: Option<u32>
     let pid = std::process::id();
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
+    #[cfg(unix)]
     if let Some(m) = mode {
         opts.mode(m);
     }
+    #[cfg(not(unix))]
+    let _ = mode;
     let mut attempt = 0;
     let (tmp, mut file) = loop {
         attempt += 1;
@@ -810,6 +893,61 @@ mod tests {
             let dangling = dir.join("dangling");
             std::os::unix::fs::symlink(dir.join("missing"), &dangling).unwrap();
             assert!(lstat_opt(&dangling).unwrap().is_some_and(|m| m.file_type().is_symlink()));
+        }
+    }
+
+    #[test]
+    fn open_nofollow_for_mtime_updates_file_and_dir_times() {
+        let dir = std::env::temp_dir().join(format!("layr-fsutil-mtime-{}", rand::random::<u64>()));
+        let sub = dir.join("sub");
+        let file = sub.join("f.txt");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&file, b"ok").unwrap();
+        let target = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        let f = open_nofollow_for_mtime(&file, false).unwrap();
+        f.set_modified(target).unwrap();
+        assert_eq!(f.metadata().unwrap().modified().unwrap(), target);
+        let d = open_nofollow_for_mtime(&sub, true).unwrap();
+        d.set_modified(target).unwrap();
+        assert_eq!(d.metadata().unwrap().modified().unwrap(), target);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_win_verbatim_guards_drive_unc_and_reserved_names() {
+        for (input, expected) in [
+            (r"\\?\C:\work\repo", Some(r"C:\work\repo")),
+            (r"\\?\c:\", Some(r"c:\")),
+            (r"\\?\UNC\srv\share\repo", Some(r"\\srv\share\repo")),
+            (r"\\?\C:\dir\com0.txt", Some(r"C:\dir\com0.txt")),
+            (r"\\?\C:\dir\null.txt", Some(r"C:\dir\null.txt")),
+            (r"\\?\C:\dir\console", Some(r"C:\dir\console")),
+        ] {
+            assert_eq!(strip_win_verbatim_str(input).as_deref(), expected, "input={input}");
+        }
+        let long_drive = format!(r"\\?\C:\{}", "a".repeat(245));
+        let long_unc = format!(r"\\?\UNC\srv\share\{}", "a".repeat(236));
+        for input in [
+            r"\\?\C:",
+            r"\\?\C:rel",
+            r"\\?\1:\foo",
+            r"\\?\UNC\srv",
+            r"\\?\UNC\srv\",
+            r"\\?\Volume{abc}\x",
+            r"\\?\C:\dir\nul",
+            r"\\?\C:\dir\NUL.txt",
+            r"\\?\C:\dir\Con",
+            r"\\?\C:\dir\prn.dat",
+            r"\\?\C:\dir\aux",
+            r"\\?\C:\dir\com1",
+            r"\\?\C:\dir\LPT9.log",
+            r"\\?\C:\dir\trail.",
+            r"\\?\C:\dir\space ",
+            r"\\?\C:\dir\..\x",
+            long_drive.as_str(),
+            long_unc.as_str(),
+        ] {
+            assert_eq!(strip_win_verbatim_str(input), None, "expected None for {input}");
         }
     }
 }

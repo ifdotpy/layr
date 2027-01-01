@@ -1207,6 +1207,7 @@ fn glob_literal_prefix(pat: &str) -> String {
     let norm = pat.trim_start_matches("./").trim_start_matches('/');
     let mut out = String::new();
     let mut chars = norm.chars();
+    #[cfg_attr(not(unix), allow(clippy::while_let_on_iterator))]
     while let Some(c) = chars.next() {
         match c {
             #[cfg(unix)]

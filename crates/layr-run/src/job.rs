@@ -7,22 +7,27 @@ use layr_objects::{
 };
 use serde_json::{Value, from_str, json};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     fs::{self, File, remove_file},
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Condvar, LazyLock, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     thread,
     time::Duration,
+};
+#[cfg(unix)]
+use std::{
+    collections::HashMap,
+    os::unix::fs::MetadataExt,
+    sync::{Condvar, LazyLock},
 };
 
 #[derive(Debug)]
 pub struct Job {
     pub id: String,
     path: PathBuf,
-    _owner: File,
+    _owner: Option<File>,
     stored: OnceLock<ObjectId>,
     pub log_error: Arc<OnceLock<String>>,
     pub cache_warnings: Mutex<Vec<String>>,
@@ -42,12 +47,27 @@ impl Job {
         fs::create_dir_all(repo.project_dir.join("runs"))?;
         let path = Self::path(repo, &id)?;
         let _barrier = repo.pool.lock_gc_shared()?;
-        let owner = File::create_new(&path)?;
-        owner.lock()?;
+        #[cfg(not(unix))]
+        let owner = {
+            File::create_new(&path)?;
+            let lock = Self::lock_path(&path);
+            let f = File::create_new(&lock).inspect_err(|_| drop(fs::remove_file(&path)))?;
+            f.lock().inspect_err(|_| {
+                let _ = fs::remove_file(&lock);
+                let _ = fs::remove_file(&path);
+            })?;
+            f
+        };
+        #[cfg(unix)]
+        let owner = {
+            let f = File::create_new(&path)?;
+            f.lock()?;
+            f
+        };
         Ok(Self {
             id,
             path,
-            _owner: owner,
+            _owner: Some(owner),
             stored: OnceLock::new(),
             transient: false,
             notify,
@@ -65,6 +85,11 @@ impl Job {
             bail!("invalid run ID");
         }
         Ok(repo.validated_project_subdir("runs").context("missing runs directory")?.join(format!(".{id}.log")))
+    }
+
+    #[cfg(not(unix))]
+    fn lock_path(path: &Path) -> PathBuf {
+        path.with_extension("log.lock")
     }
 
     pub fn writer(&self) -> Result<File> {
@@ -182,6 +207,7 @@ impl Job {
 
     // Use the same no-follow traversal before and after the command. Only a
     // definite absence at launch makes an output eligible for collection.
+    #[cfg(unix)]
     fn open_output(root: &Path, path: &str) -> io::Result<File> {
         use rustix::fs::{Mode, OFlags, openat};
         let mut file = File::open(root)?;
@@ -193,6 +219,22 @@ impl Job {
             file = openat(&file, name, flags, Mode::empty())?.into();
         }
         Ok(file)
+    }
+
+    #[cfg(not(unix))]
+    fn open_output(root: &Path, path: &str) -> io::Result<File> {
+        let mut cur = root.to_path_buf();
+        let mut it = path.split('/').peekable();
+        while let Some(name) = it.next() {
+            if matches!(name, "" | "." | "..") || name.eq_ignore_ascii_case(".git") {
+                return Err(io::Error::other("invalid output path"));
+            }
+            cur.push(name);
+            if it.peek().is_some() {
+                open_nofollow(&cur, false, true)?;
+            }
+        }
+        open_nofollow(&cur, false, false)
     }
 
     pub(crate) fn prepare_outputs(&self, root: &Path, decl: &CheckDecl) {
@@ -231,7 +273,13 @@ impl Job {
                 }
                 let file = Self::open_output(root, path)?;
                 let meta = file.metadata()?;
-                if !meta.is_file() || meta.nlink() != 1 {
+                #[cfg(unix)]
+                let aliased = meta.nlink() != 1;
+                #[cfg(windows)]
+                let aliased = is_hardlinked(&file)?;
+                #[cfg(not(any(unix, windows)))]
+                let aliased = true;
+                if !meta.is_file() || aliased {
                     bail!("expected a regular file without aliases");
                 }
                 Ok(json!(repo.pool.put_file(file)?.to_hex()))
@@ -270,6 +318,7 @@ impl Job {
     /// The kernel wakes a waiter on release, so completion is seen without polling. A timed wait
     /// shares one waiter thread and descriptor per live log in this process, so repeated
     /// timeouts (for example in `layr mcp serve`) never add threads or descriptors.
+    #[cfg(unix)]
     fn lock_within(log: &File, limit: Option<Duration>) -> Result<bool> {
         type Waiter = (Mutex<bool>, Condvar);
         static WAITERS: LazyLock<Mutex<HashMap<(u64, u64), Arc<Waiter>>>> = LazyLock::new(Default::default);
@@ -319,6 +368,25 @@ impl Job {
         }
     }
 
+    #[cfg(not(unix))]
+    fn lock_within(log: &File, limit: Option<Duration>) -> Result<bool> {
+        let Some(limit) = limit else {
+            log.lock_shared()?;
+            return Ok(true);
+        };
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            match log.try_lock_shared() {
+                Ok(()) => return Ok(true),
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(fs::TryLockError::WouldBlock) => return Ok(false),
+                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+    }
+
     /// `None` reads the current state. `Some(None)` waits until the run ends. `Some(Some(limit))`
     /// waits at most `limit`; only a still-live run is then marked `timed_out`.
     pub fn inspect(
@@ -337,26 +405,34 @@ impl Job {
             if !f.metadata()?.is_file() {
                 bail!("invalid run log");
             }
-            match f.try_lock_shared() {
-                Err(fs::TryLockError::WouldBlock) => {
-                    if cancel
-                        && let Err(e) = File::create_new(&request)
-                        && e.kind() != ErrorKind::AlreadyExists
-                    {
-                        return Err(e.into());
+            #[cfg(unix)]
+            let lock_file = Some(f);
+            #[cfg(not(unix))]
+            let lock_owned = opt_io(open_nofollow(&Self::lock_path(&path), false, false))?;
+            #[cfg(not(unix))]
+            let lock_file = lock_owned.as_ref();
+            if let Some(lf) = lock_file {
+                match lf.try_lock_shared() {
+                    Err(fs::TryLockError::WouldBlock) => {
+                        if cancel
+                            && let Err(e) = File::create_new(&request)
+                            && e.kind() != ErrorKind::AlreadyExists
+                        {
+                            return Err(e.into());
+                        }
+                        // Cancellation always waits for cleanup.
+                        let done = match if cancel { Some(None) } else { wait } {
+                            Some(limit) => Self::lock_within(lf, limit)?,
+                            None => false,
+                        };
+                        if !done {
+                            live = true;
+                            state = if repo.project_dir.join("runs").join(id).exists() { "running" } else { "queued" };
+                        }
                     }
-                    // Cancellation always waits for cleanup.
-                    let done = match if cancel { Some(None) } else { wait } {
-                        Some(limit) => Self::lock_within(f, limit)?,
-                        None => false,
-                    };
-                    if !done {
-                        live = true;
-                        state = if repo.project_dir.join("runs").join(id).exists() { "running" } else { "queued" };
-                    }
+                    Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+                    Ok(()) => {}
                 }
-                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
-                Ok(()) => {}
             }
         }
         let saved: Option<(String, String)> =
@@ -408,6 +484,30 @@ impl Job {
     }
 }
 
+#[cfg(windows)]
+fn is_hardlinked(file: &File) -> io::Result<bool> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    // Win32 BY_HANDLE_FILE_INFORMATION: 10 DWORDs before nNumberOfLinks, 2 DWORDs after.
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileInfo {
+        _head: [u32; 10],
+        links: u32,
+        _tail: [u32; 2],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(file: *mut c_void, info: *mut FileInfo) -> i32;
+    }
+    let mut info = FileInfo::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.links != 1)
+}
+
+#[cfg(unix)]
 pub(crate) fn retry_eintr(mut lock: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     loop {
         match lock() {
@@ -423,6 +523,9 @@ impl Drop for Job {
             let _ = remove_file(&self.path);
         }
         let _ = remove_file(self.path.with_extension("cancel"));
+        drop(self._owner.take());
+        #[cfg(not(unix))]
+        let _ = fs::remove_file(Self::lock_path(&self.path));
     }
 }
 
@@ -466,6 +569,56 @@ mod tests {
             assert!(job.store(&repo).is_none());
         }
         fs::remove_dir_all(home)?;
+        Ok(())
+    }
+
+    #[test]
+    fn job_log_read_write_and_inspect_work_while_owner_lock_held() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("job-live-{}", uuid::Uuid::now_v7()));
+        let repo = Repo::init(&home, "test")?;
+        let job = Job::new(&repo, None)?;
+        let id = job.id.clone();
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/c", "echo hi"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo hi"]);
+            c
+        };
+        assert_eq!(job.execute(&mut cmd)?, 0);
+        assert!(job.log_error.get().is_none(), "unexpected log_error: {:?}", job.log_error.get());
+        let mut direct = String::new();
+        job.reader()?.read_to_string(&mut direct)?;
+        assert!(direct.contains("hi"), "expected hi in direct log read, got {direct:?}");
+        let inspected = Job::inspect(&repo, &id, None, false, Some(0), None)?;
+        assert_eq!(inspected["state"], "queued");
+        assert!(inspected["log"].as_str().is_some_and(|s| s.contains("hi")), "unexpected inspect: {inspected}");
+        assert!(job.store(&repo).is_some(), "storing live job log must succeed");
+        drop(job);
+        assert!(!home.join("projects/test/runs").join(format!(".{id}.log")).exists());
+        #[cfg(not(unix))]
+        assert!(!home.join("projects/test/runs").join(format!(".{id}.log.lock")).exists());
+        fs::remove_dir_all(home)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hardlink_check_detects_aliased_file() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("job-hlink-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&dir)?;
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, b"data")?;
+        assert!(!is_hardlinked(&File::open(&a)?)?);
+        fs::hard_link(&a, &b)?;
+        assert!(is_hardlinked(&File::open(&a)?)?);
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

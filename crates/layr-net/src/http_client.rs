@@ -405,6 +405,14 @@ impl LocalLoopbackClient {
     pub fn new(connect_timeout: Duration, timeout: Duration) -> Result<Self> {
         Ok(Self { connect_timeout, timeout })
     }
+    pub fn connect_stream(&self, addr: &str) -> LoopbackResult<TcpStream> {
+        let sa =
+            parse_loopback(addr).ok_or_else(|| LoopbackError(Error::new(PermissionDenied, format!("non-loopback '{addr}'"))))?;
+        #[expect(clippy::disallowed_methods)]
+        let stream = TcpStream::connect_timeout(&sa, self.connect_timeout.min(self.timeout)).map_err(LoopbackError)?;
+        let _ = stream.set_nodelay(true);
+        Ok(stream)
+    }
     pub fn exchange_raw(
         &self,
         method: &str,
@@ -414,12 +422,8 @@ impl LocalLoopbackClient {
         payload: &[u8],
         verify_content_length: bool,
     ) -> LoopbackResult<(u16, Vec<u8>)> {
-        let sa =
-            parse_loopback(addr).ok_or_else(|| LoopbackError(Error::new(PermissionDenied, format!("non-loopback '{addr}'"))))?;
         let deadline = Instant::now() + self.timeout;
-        #[expect(clippy::disallowed_methods)]
-        let stream = TcpStream::connect_timeout(&sa, self.connect_timeout.min(self.timeout)).map_err(LoopbackError)?;
-        let _ = stream.set_nodelay(true);
+        let stream = self.connect_stream(addr)?;
         let mut ds = DeadlineStream { stream, deadline };
         layr_objects::fsutil::http1_exchange(&mut ds, method, path, auth_bearer, payload, verify_content_length)
             .map_err(LoopbackError)

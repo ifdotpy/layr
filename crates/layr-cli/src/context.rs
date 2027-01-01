@@ -2,9 +2,11 @@ use anyhow::{Context, Result, bail};
 use layr_core::{GlobalConfig, LineRecord, MAIN_LAYER, ProjectDb, Repo, layr_home, layr_home_env};
 use layr_objects::fsutil::LstatExt;
 use serde::Serialize;
+#[cfg(unix)]
+use std::fs::metadata;
 use std::{
     env,
-    fs::{self, canonicalize, metadata, read_dir},
+    fs::{self, canonicalize, read_dir},
     path::{Component, Path, PathBuf},
 };
 
@@ -350,7 +352,9 @@ fn git_link_project(home: &Path, canon_cwd: &Path) -> Option<String> {
 /// which are canonical paths. This equals comparing canonical paths, but costs one `stat` per
 /// line instead of a `realpath`, which on a LayrFS mount is a round trip per path component.
 fn best_line(home: &Path, projects: &[String], canon_cwd: &Path) -> Option<(usize, String, String, PathBuf)> {
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
+    #[cfg(unix)]
     let ancestors: Vec<_> = canon_cwd.ancestors().filter_map(|a| metadata(a).ok().map(|m| (a, m.dev(), m.ino()))).collect();
     let mut best = None;
     for pname in projects {
@@ -360,12 +364,18 @@ fn best_line(home: &Path, projects: &[String], canon_cwd: &Path) -> Option<(usiz
             if !raw.is_absolute() {
                 continue;
             }
+            #[cfg(unix)]
             let held = match metadata(raw) {
                 Ok(m) => {
                     ancestors.iter().find(|(_, dev, ino)| (*dev, *ino) == (m.dev(), m.ino())).map(|(a, _, _)| a.to_path_buf())
                 }
                 // A missing line folder can only match by its recorded path.
                 Err(_) => canon_cwd.starts_with(raw).then(|| raw.to_path_buf()),
+            };
+            #[cfg(not(unix))]
+            let held = {
+                let target = canon_or(raw);
+                canon_cwd.starts_with(&target).then_some(target)
             };
             if let Some(lp) = held
                 && best.as_ref().is_none_or(|(bl, _, _, _)| lp.as_os_str().len() > *bl)
@@ -413,10 +423,16 @@ fn detect_from_cwd(home: &Path, cwd: &Path) -> Option<(String, Option<String>)> 
     None
 }
 
+#[cfg(unix)]
 fn owned_by_euid(path: &Path, regular: bool) -> bool {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     path.symlink_metadata().is_ok_and(|m| m.uid() == unsafe { libc::geteuid() } && if regular { m.is_file() } else { m.is_dir() })
+}
+
+#[cfg(not(unix))]
+fn owned_by_euid(_path: &Path, _regular: bool) -> bool {
+    false
 }
 
 /// Infer a non-default `LAYR_HOME` from `cwd` when neither `--home` nor `$LAYR_HOME` was given.
@@ -499,6 +515,7 @@ mod tests {
     /// A line outside the home is found by its `.git` link without opening other projects, a
     /// wrong or missing link falls back to checking every project, and a cwd reached through a
     /// symlink matches its line by directory identity, as canonical paths would.
+    #[cfg(unix)]
     #[test]
     fn cwd_detection_takes_the_git_link_hint_and_matches_lines_by_identity() {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -534,6 +551,7 @@ mod tests {
 
     /// An application's own `meta.sqlite` below a line, a project database copied into the line
     /// root and a symlinked project folder do not change which line holds the cwd.
+    #[cfg(unix)]
     #[test]
     fn cwd_detection_ignores_foreign_databases_and_follows_a_linked_project() {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -632,6 +650,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn infer_home_from_cwd_detects_custom_home_and_enforces_boundaries() {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();

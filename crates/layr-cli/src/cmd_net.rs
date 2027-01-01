@@ -23,12 +23,13 @@ use layr_run::build_remote_run_handler;
 use lifecycle::{Lease, clear_owned_state, exec_in_place, owner_alive, retire_when_idle, state_matches, stop as stop_daemon};
 use rusqlite::params;
 use serde_json::{Value, from_str, json, to_string, to_value};
+#[cfg(unix)]
+use std::mem;
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashSet},
     env, fs, future,
     io::Read,
-    mem,
     path::{Path, PathBuf},
     sync::Arc,
     sync::atomic::{AtomicBool, Ordering},
@@ -227,14 +228,52 @@ fn prewarm_object_pool_page_cache(home: &Path, stop: &AtomicBool) {
     );
 }
 
-async fn wait_for_shutdown_signal() -> Result<()> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut term = signal(SignalKind::terminate())?;
-    select! {
-        res = tokio::signal::ctrl_c() => { res?; }
-        _ = term.recv() => {}
+async fn wait_for_shutdown_signal(home: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = home;
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        select! {
+            res = tokio::signal::ctrl_c() => { res?; }
+            _ = term.recv() => {}
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(windows)]
+    {
+        let stop_file = lifecycle::stop_signal_path(home, std::process::id());
+        let poll = async {
+            loop {
+                if fs::symlink_metadata(&stop_file).is_ok() {
+                    let _ = fs::remove_file(&stop_file);
+                    break;
+                }
+                sleep(Duration::from_millis(40)).await;
+            }
+        };
+        select! {
+            res = tokio::signal::ctrl_c() => { res?; }
+            () = poll => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = home;
+        tokio::signal::ctrl_c().await?;
+        Ok(())
+    }
+}
+
+async fn shutdown_cc_server(cc: Option<(PathBuf, oneshot::Sender<()>)>) {
+    if let Some((sock, tx)) = cc {
+        let _ = tx.send(());
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while sock.exists() && Instant::now() < deadline {
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
 }
 
 pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
@@ -242,6 +281,10 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
     let flags = opts.flags;
     let policy = flags.to_store_policy();
     let _owner = (!flags.enable_pair).then(|| Lease::claim(&ctx.home, None)).transpose()?;
+    #[cfg(windows)]
+    if flags.enable_pair {
+        let _ = fs::remove_file(lifecycle::stop_signal_path(&ctx.home, std::process::id()));
+    }
     let pair_state = flags.enable_pair.then(|| {
         let proj = flags.pair_project.or_else(|| ctx.project.clone());
         Arc::new(match opts.pair_caps.clone() {
@@ -315,12 +358,12 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
             })
         });
 
-        wait_for_shutdown_signal().await?;
+        wait_for_shutdown_signal(&ctx.home).await?;
         stop_flag.store(true, Ordering::Relaxed);
         stop_notify.notify_waiters();
         if let Some(task) = gc_task { let _ = task.await; }
         if owns_host_files { clear_owned_state(&ctx.home); }
-        if let Some((_, cc_shutdown)) = cc_uds { let _ = cc_shutdown.send(()); }
+        shutdown_cc_server(cc_uds).await;
         server.shutdown();
         Ok::<_, Error>(())
     })
@@ -1062,7 +1105,7 @@ pub fn cmd_host_start(
         let (control_addr, control_shutdown) = bind_host_control_server(vfs_state.clone()).await?;
         // One signal subscription spans publication, handoff and active service.
         let shutdown = async {
-            let _ = wait_for_shutdown_signal().await;
+            let _ = wait_for_shutdown_signal(&ctx.home).await;
         };
         tokio::pin!(shutdown);
         let mut state_file = HostStateFile {
@@ -1208,9 +1251,7 @@ pub fn cmd_host_start(
         sync_task.abort();
         vfs_state.hub.overlap_registry().set_dirty_listener(None);
         let result = if !matches!(stop, HostStop::Retire(_)) { lease.begin_shutdown(&ctx.home) } else { Ok(()) };
-        if let Some((_, cc_shutdown)) = cc_uds {
-            let _ = cc_shutdown.send(());
-        }
+        shutdown_cc_server(cc_uds).await;
         let _ = control_shutdown.send(());
         let _ = vfs_state.hub.unmount_all();
         server.shutdown();
@@ -1362,6 +1403,7 @@ pub fn cmd_ref_import(ctx: &CliCtx, refs: Vec<String>, immutable: bool, dry_run:
     })
 }
 
+#[cfg(unix)]
 fn home_disk_space(home: &Path) -> Option<(u64, u64)> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -1373,6 +1415,11 @@ fn home_disk_space(home: &Path) -> Option<(u64, u64)> {
     }
     let fr = st.f_frsize as u64;
     Some(((st.f_bavail as u64).saturating_mul(fr), (st.f_blocks as u64).saturating_mul(fr)))
+}
+
+#[cfg(not(unix))]
+fn home_disk_space(_home: &Path) -> Option<(u64, u64)> {
+    None
 }
 
 pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {

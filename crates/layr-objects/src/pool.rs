@@ -20,6 +20,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, to_vec};
+#[cfg(unix)]
 use std::fs::Permissions;
 use std::str::from_utf8;
 use std::{
@@ -769,6 +770,8 @@ impl ObjectPool {
         if !touch_existing_file(path, min_len) {
             return Ok(false);
         }
+        #[cfg(not(unix))]
+        let _ = private;
         #[cfg(unix)]
         if private && (metadata(path)?.permissions().mode() & 0o777) != 0o600 {
             fs::set_permissions(path, Permissions::from_mode(0o600))?;
@@ -2341,6 +2344,8 @@ pub fn materialize_cache_tree(
         opts.open(p).with_context(|| format!("create destination file {} (possible case-collision)", p.display()))
     };
     let finish_dest = |(_, mode, mtime): &Dest, f: fs::File| -> Result<()> {
+        #[cfg(not(unix))]
+        let _ = mode;
         #[cfg(unix)]
         let _ = f.set_permissions(Permissions::from_mode(if *mode != 0 { *mode & 0o777 } else { 0o644 }));
         if let Some(t) = mtime {
@@ -2494,15 +2499,19 @@ pub fn materialize_cache_tree(
             })?;
         }
     }
+    #[cfg(unix)]
     for (p, target, time) in symlinks {
         if p.symlink_metadata().is_ok() {
             bail!("destination collision creating symlink {}", p.display());
         }
-        #[cfg(unix)]
         std::os::unix::fs::symlink(&target, &p)?;
         if let Some(t) = time {
             crate::fsutil::set_link_mtime(&p, t)?;
         }
+    }
+    #[cfg(not(unix))]
+    if let Some((p, _, _)) = symlinks.into_iter().next() {
+        bail!("symlinks unsupported on this OS: {}", p.display());
     }
     for (p, t) in dirs.into_iter().rev() {
         crate::fsutil::set_mtime(&File::open(&p)?, t)?;
@@ -2893,11 +2902,10 @@ mod git_pack_gc_tests {
 
         // A symlinked pack directory: GC never deletes in the link target.
         #[cfg(unix)]
-        let before = pool.plan_git_pack_gc(&HashSet::new(), GRACE);
-        let outside = base.join("outside");
-        rename(&dir, &outside).unwrap();
-        #[cfg(unix)]
         {
+            let before = pool.plan_git_pack_gc(&HashSet::new(), GRACE);
+            let outside = base.join("outside");
+            fs::rename(&dir, &outside).unwrap();
             std::os::unix::fs::symlink(&outside, &dir).unwrap();
             let mut rep = GcReport::default();
             let plan = pool.plan_git_pack_gc(&HashSet::new(), GRACE);

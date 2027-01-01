@@ -27,11 +27,12 @@ use hyper_util::rt::TokioIo;
 use layr_net::{ProjectMetaSnapshot, RemoteTransport, S3Store};
 use layr_objects::{ObjectId, ObjectPool, Tree};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::HashMap,
     fs,
     net::SocketAddr,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process,
     sync::{
@@ -41,13 +42,16 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    net::{TcpListener, UnixListener},
-    pin,
+    net::TcpListener,
     runtime::Handle,
-    select,
-    signal::ctrl_c,
     spawn,
     task::{JoinHandle, spawn_blocking},
+};
+#[cfg(unix)]
+use tokio::{
+    net::UnixListener,
+    pin, select,
+    signal::ctrl_c,
     time::{MissedTickBehavior, interval, sleep},
 };
 
@@ -892,6 +896,12 @@ pub async fn spawn_metrics_server(addr: &str, state: Arc<DaemonState>) -> Result
 
 /// Start the per-node Unix-socket HTTP daemon (`layr node serve`), optionally hosting the
 /// `containerd` proxy snapshotter in-process on the exact same `NodeImageEngine`.
+#[cfg(not(unix))]
+pub async fn run_node_daemon(_cfg: NodeDaemonConfig) -> Result<()> {
+    bail!("NodeDaemon is unsupported on this OS")
+}
+
+#[cfg(unix)]
 pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
     fs::create_dir_all(&cfg.data_root)?;
     fs::create_dir_all(&cfg.mount_root)?;
@@ -1134,10 +1144,15 @@ pub(crate) fn prune_old_state_dirs(states_root: &Path, max_keep: usize) {
     }
 }
 
+#[cfg(unix)]
 fn chown_path(path: &Path, uid: u32, gid: u32) {
     let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
 }
 
+#[cfg(not(unix))]
+fn chown_path(_path: &Path, _uid: u32, _gid: u32) {}
+
+#[cfg(unix)]
 async fn shutdown_signal() {
     use tokio::signal::unix::{SignalKind, signal};
     let Ok(mut sigterm) = signal(SignalKind::terminate()) else {

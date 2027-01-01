@@ -189,13 +189,15 @@ fn version(mut command: Command) -> Option<String> {
 }
 
 pub(crate) fn executable_path(bin: &str, search: &str, root: &Path) -> Option<PathBuf> {
-    env::split_paths(search).map(|p| root.join(p).join(bin)).find(|p| {
-        let Ok(meta) = p.metadata() else { return false };
+    env::split_paths(search).map(|p| root.join(p).join(bin)).find_map(|p| {
+        #[cfg(windows)]
+        let p = if !p.is_file() && p.extension().is_none() { p.with_extension("exe") } else { p };
+        let meta = p.metadata().ok()?;
         #[cfg(unix)]
         if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 == 0 {
-            return false;
+            return None;
         }
-        meta.is_file()
+        meta.is_file().then_some(p)
     })
 }
 

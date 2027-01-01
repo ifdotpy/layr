@@ -124,3 +124,26 @@ jobs:
         run: |
           cargo nextest run --locked --profile ${{ matrix.profile }} --workspace
           cargo test --locked --workspace --doc
+  windows-check:
+    name: Layr Windows clippy & clang-cl/loopback tests
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      LAYR_REQUIRE_CLANG_CL: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run cargo clippy (-D warnings)
+        run: cargo clippy --locked -p layr-objects -p layr-cache -p layr-net -p layr-run -p layr-cli --all-targets -- -D warnings
+      - name: Run clang-cl cache tests
+        run: cargo test --locked -p layr-cache --lib clang_cl
+      - name: Run loopback cc_daemon tests
+        run: cargo test --locked -p layr-cli --bin layr cc_daemon
+      - name: Run Windows fs, job, and lease tests
+        run: |
+          cargo test --locked -p layr-objects --lib open_nofollow_for_mtime_updates_file_and_dir_times
+          cargo test --locked -p layr-objects --lib strip_win_verbatim_guards_drive_unc_and_reserved_names
+          cargo test --locked -p layr-run --lib hardlink_check_detects_aliased_file
+          cargo test --locked -p layr-run --lib job_log_read_write_and_inspect_work_while_owner_lock_held
+          cargo test --locked -p layr-cli --bin layr lease_holds_lock_and_owner_alive_while_locked

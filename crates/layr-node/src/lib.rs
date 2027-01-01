@@ -8,13 +8,16 @@
 
 pub mod block_store;
 pub mod client;
+#[cfg_attr(not(unix), allow(dead_code))]
 pub mod daemon;
 pub mod debug;
+#[cfg_attr(not(unix), allow(dead_code))]
 pub mod engine;
 pub mod erofs;
 pub mod image;
 pub mod memo;
 pub mod nbd;
+#[cfg_attr(not(unix), allow(dead_code))]
 pub mod snapshotter;
 pub mod ublk;
 
@@ -48,7 +51,9 @@ pub use memo::{
     ExternalVfsTrace, MemoRunReport, MemoRunSpec, VfsAttestation, VfsAttestationBody, run_memoized, run_memoized_with_vfs_trace,
     verify_attestation_against_workspace,
 };
-pub use nbd::{AttachedNbd, NbdServer, attach_nbd, ensure_nbd_module, serve_nbd_stream};
+#[cfg(unix)]
+pub use nbd::serve_nbd_stream;
+pub use nbd::{AttachedNbd, NbdServer, attach_nbd, ensure_nbd_module};
 pub use snapshotter::{SnapshotterConfig, run_snapshotter_server, run_snapshotter_server_with_engine};
 pub use ublk::{
     BlockBackendMode, UBLK_IO_COMMIT_AND_FETCH_REQ, UBLK_IO_FETCH_REQ, UBLK_U_CMD_ADD_DEV, UBLK_U_CMD_DEL_DEV,
@@ -57,7 +62,7 @@ pub use ublk::{
     is_ublk_fallback_error, resolve_block_backend, ublk_available,
 };
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::erofs::verify_erofs_bytes;

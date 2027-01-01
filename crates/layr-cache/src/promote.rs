@@ -168,18 +168,16 @@ pub(crate) fn verify_dir_symlinks_contained(root: &Path) -> Result<()> {
 fn input_strictly_older_than(root: &Path, rel: &str, bound: Stamp) -> bool {
     let Ok(m) = root.join(rel).symlink_metadata() else { return false };
     let Ok(mt) = m.modified() else { return false };
-    if stamp_of(mt) >= bound {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let Ok(ns) = u32::try_from(m.ctime_nsec()) else { return false };
-        if ns >= 1_000_000_000 || m.ctime() <= 0 || (m.ctime(), ns) >= bound {
-            return false;
-        }
+        stamp_of(mt) < bound
+            && u32::try_from(m.ctime_nsec()).is_ok_and(|ns| ns < 1_000_000_000 && m.ctime() > 0 && (m.ctime(), ns) < bound)
     }
-    true
+    #[cfg(not(unix))]
+    {
+        stamp_of(mt) < bound
+    }
 }
 
 /// Verify whether a clean donor graph previously stamped at `old_commit` genuinely rebuilt every

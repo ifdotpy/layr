@@ -46,8 +46,8 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     env, fmt,
     fs::{
-        self, File, Metadata, Permissions, canonicalize, create_dir, create_dir_all, read_dir, read_link, read_to_string,
-        remove_dir, remove_dir_all, remove_file, rename, write,
+        self, File, Metadata, canonicalize, create_dir, create_dir_all, read_dir, read_link, read_to_string, remove_dir,
+        remove_dir_all, remove_file, rename, write,
     },
     io::{self, ErrorKind::*},
     mem,
@@ -60,6 +60,8 @@ use std::{
     },
 };
 
+#[cfg(unix)]
+use std::fs::Permissions;
 #[cfg(unix)]
 use std::os::unix::{
     ffi::OsStrExt,
@@ -153,11 +155,14 @@ impl FlatFile {
             return Err(Unsupported.into());
         }
         let mode = if self.mode == 0 { 0o644 } else { self.mode & 0o777 };
+        #[cfg(not(unix))]
+        let _ = mode;
         let mut opts = File::options();
         #[cfg(unix)]
         opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
         let mut file = opts.write(true).create(true).truncate(true).create_new(exclusive).open(path)?;
         let result = file.write_all(&self.bytes).and_then(|()| {
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut meta = file.metadata()?;
             #[cfg(unix)]
             if (meta.permissions().mode() & 0o777) != mode {
@@ -2361,6 +2366,8 @@ impl Repo {
                     }
                     let dst_path = root.join(&rel);
                     let mode = leaf.mode & 0o777;
+                    #[cfg(not(unix))]
+                    let _ = mode;
                     let mut dst_opts = File::options();
                     dst_opts.write(true).create_new(true);
                     #[cfg(unix)]
@@ -2371,6 +2378,7 @@ impl Repo {
                             if !src_matches() {
                                 return None;
                             }
+                            #[cfg_attr(not(unix), allow(unused_mut))]
                             let mut dm = dst_f.metadata().ok()?;
                             #[cfg(unix)]
                             if (dm.permissions().mode() & 0o777) != mode {

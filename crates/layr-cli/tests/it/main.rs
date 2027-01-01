@@ -1,3 +1,4 @@
+#![cfg(unix)]
 #![allow(clippy::disallowed_methods)]
 //! Unified Layr v2 CLI integration & scenario test binary.
 //!

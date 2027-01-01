@@ -21,7 +21,7 @@ use crate::{
 use layr_objects::{reflink_dir, reflink_file};
 use std::{
     collections::{BTreeMap, HashSet},
-    fs::{self, Permissions, remove_dir_all, set_permissions},
+    fs::{self, remove_dir_all},
     path::{Path, PathBuf},
     sync::atomic::{
         AtomicU64,
@@ -29,6 +29,8 @@ use std::{
     },
 };
 
+#[cfg(unix)]
+use std::fs::{Permissions, set_permissions};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
@@ -364,5 +366,7 @@ pub fn ensure_owner_rw_file(path: &Path) -> VfsResult<()> {
     {
         let _ = set_permissions(path, Permissions::from_mode(0o600));
     }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }

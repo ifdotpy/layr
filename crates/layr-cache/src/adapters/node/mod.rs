@@ -2,6 +2,7 @@
 
 mod lockfile;
 #[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use lockfile::install_identity;
 pub use lockfile::{InstallChecks, installed};
 pub(crate) use lockfile::{StagedInstall, installed_at, installed_at_with, legacy_lockfile_sidecar};
@@ -87,10 +88,17 @@ impl CacheAdapter for NodeAdapter {
                     }
                 };
                 let Some(new_target) = new_target else { return Ok(None) };
-                fs::remove_file(link)?;
                 #[cfg(unix)]
-                std::os::unix::fs::symlink(&new_target, link)?;
-                Ok(Some(target.is_relative()))
+                {
+                    fs::remove_file(link)?;
+                    std::os::unix::fs::symlink(&new_target, link)?;
+                    Ok(Some(target.is_relative()))
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = new_target;
+                    bail!("symlink rewrite unsupported on this OS: {}", link.display())
+                }
             })
             .collect::<Result<Vec<_>>>()?;
         let canon_root = canonicalize(&ctx.new_root).unwrap_or_else(|_| ctx.new_root.clone());
@@ -159,6 +167,6 @@ fn collect_symlinks(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "node_tests.rs"]
 mod node_tests;
