@@ -117,11 +117,7 @@ fn collect_root_commits(conn: &Connection) -> Result<(usize, BTreeSet<String>, H
     Ok((active_lines, root_commits, active_storage_keys))
 }
 
-fn plan_reachable_entries(
-    conn: &Connection,
-    leased_trees: &HashSet<String>,
-    recent_cutoff: Option<i64>,
-) -> Result<DbReachPlan> {
+fn plan_reachable_entries(conn: &Connection, leased_trees: &HashSet<String>, recent_cutoff: Option<i64>) -> Result<DbReachPlan> {
     let (active_lines, root_commits, active_storage_keys) = collect_root_commits(conn)?;
 
     let rows = query_cache_entries(conn, "", [])?;

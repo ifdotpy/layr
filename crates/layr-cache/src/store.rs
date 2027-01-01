@@ -36,8 +36,8 @@ use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, Result as SqlResult, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     cmp::Ordering,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env,
     fs::{
         self, File, Metadata, TryLockError, canonicalize, create_dir_all, metadata, read_dir, read_link, read_to_string,

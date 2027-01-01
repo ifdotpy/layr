@@ -26,8 +26,8 @@ pub mod seed;
 use self::clang_cl::{MsvcStep, PIN_MSVER, PIN_NOSTD, ShowIncludes, is_clang_cl_driver, strip_clang_passthrough};
 use crate::{
     cache_common::{
-        ResponseFiles, for_each_makefile_prereq, is_native_executable_binary, lookup_action_oid, read_json_file,
-        resolve_under, run_passthrough, touch_action_keys, upsert_action_row, write_json_file, write_output_file_atomic,
+        ResponseFiles, for_each_makefile_prereq, is_native_executable_binary, lookup_action_oid, read_json_file, resolve_under,
+        run_passthrough, touch_action_keys, upsert_action_row, write_json_file, write_output_file_atomic,
     },
     digest_cache::{
         HeaderFlags, hash_and_scan_file_cached, hash_file_blake3_with_memo, hash_open_file_blake3, stat_and_hash_file,
@@ -1021,9 +1021,8 @@ fn xclang_next(args: &[String], i: usize) -> Option<(&str, usize)> {
 
 fn observe_plugin_value(db: &ProjectDb, cwd: &Path, next: &str, val: &str) -> Result<Vec<(usize, String)>, String> {
     let mut files = vec![];
-    for (off, c) in once((0, val))
-        .chain(val.match_indices('=').map(|(p, _)| (p + 1, &val[p + 1..])))
-        .filter(|(_, s)| !s.is_empty())
+    for (off, c) in
+        once((0, val)).chain(val.match_indices('=').map(|(p, _)| (p + 1, &val[p + 1..]))).filter(|(_, s)| !s.is_empty())
     {
         let abs = resolve_under(cwd, Path::new(c));
         match metadata(&abs) {
