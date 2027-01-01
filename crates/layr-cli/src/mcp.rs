@@ -3,29 +3,27 @@
 //! All requests are dispatched in process. Only a detached background attempt
 //! outlives the session and gets its own worker.
 
-use crate::cmd_collab::{check_cache_source, execute_bisect_range};
-use crate::cmd_surface;
-use crate::cmd_vcs::{
-    DiffArgs, LandExtra, LandOutcome, LogFilter, close_line_checked, compact_attachments_json, discard,
-    execute_checkpoint_rollback, execute_checkpoint_save, execute_commit_and_sync, execute_land, land_merged_json,
-    query_blame_at, query_log, query_show_commit, query_show_file, query_status, query_who_else, query_why,
-    refuse_close_if_cwd_inside, resolve_cli_paths, resolve_cli_repo_path, undo_with_fuse_sync,
+use crate::{
+    cmd_collab::{check_cache_source, execute_bisect_range},
+    cmd_surface,
+    cmd_vcs::*,
+    context::CliCtx,
+    jobs,
 };
-use crate::context::CliCtx;
-use crate::jobs;
 use anyhow::{Error as AnyError, Result, anyhow, bail};
 use layr_api::{API_MAJOR, FileEncoding, RELEASE};
 use layr_cache::{ActionCache, CacheManager, PlatformKey, SaveOutcome, nothing_to_save};
 use layr_collab::{ChangeStatus, get_change, list_attachments, list_changes};
 use layr_core::{CommitOptions, short_oid};
 use layr_objects::ObjectId;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, from_str, json, to_string};
-use std::io::{self, BufRead, Write};
-use std::path::Path;
-use std::sync::LazyLock;
-use std::{env, error, fmt};
+use std::{
+    env, error, fmt,
+    io::{self, BufRead, Write},
+    path::Path,
+    sync::LazyLock,
+};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 

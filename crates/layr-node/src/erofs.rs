@@ -11,15 +11,18 @@
 use NodePayload::*;
 use anyhow::{Context, Result, anyhow, bail};
 use layr_cache::adapters::{CacheAdapter, adapter_for_cache_dir, cache_hotness_tier};
-use layr_objects::{EntryKind, ObjectId, ObjectPool, Tree, TreeEntry, fsutil::lossy};
+use layr_objects::{ObjectId, ObjectPool, Tree, TreeEntry, fsutil::lossy};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::to_vec_pretty;
-use std::collections::BTreeMap;
-use std::io::Read;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-use std::path::{Component, Path, PathBuf};
-use std::{fs, mem};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Read,
+    mem,
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+    path::{Component, Path, PathBuf},
+};
 
 pub const EROFS_SUPER_MAGIC_V1: u32 = 0xE0F5_E1E2;
 pub const EROFS_SUPER_OFFSET: usize = 1024;
@@ -225,9 +228,9 @@ pub(crate) fn build_mapped_tree(
     }
 
     // 3. Build sorted 4 KiB directory blocks for every directory node.
-    let node_nids: Vec<u64> = nodes.iter().map(|n| n.nid).collect();
-    let node_fts: Vec<u8> = nodes.iter().map(|n| n.file_type()).collect();
-    let node_names: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
+    let node_nids: Vec<_> = nodes.iter().map(|n| n.nid).collect();
+    let node_fts: Vec<_> = nodes.iter().map(|n| n.file_type()).collect();
+    let node_names: Vec<_> = nodes.iter().map(|n| n.name.clone()).collect();
 
     for idx in 0..nodes.len() {
         let parent_idx = nodes[idx].parent;
@@ -279,7 +282,7 @@ pub(crate) fn build_mapped_tree(
     // aligning metadata, tier boundaries, and files >= chunk_size to chunk boundaries so
     // growing one file never shifts subsequent big-file chunks.
     let hotness_adapter = adapter_for_cache_dir(dir);
-    let mut data_indices: Vec<(u8, bool, usize)> = nodes
+    let mut data_indices: Vec<_> = nodes
         .iter()
         .enumerate()
         .filter(|(_, n)| !matches!(n.payload, Dir { .. }))
@@ -449,15 +452,11 @@ fn finalize_block_image_tree(
     let manifest_oid = pool.put_blob(&manifest_bytes)?;
     let make_entry = |name: &str, size: u64, oid: ObjectId| TreeEntry {
         name: name.to_string(),
-        kind: EntryKind::File,
         mode: 0o644,
         size,
         mtime: manifest.baseline_mtime,
-        mtime_nsec: 0,
-        epoch_mtime: false,
-        git_oid: None,
         object_id: Some(oid),
-        symlink_target: None,
+        ..Default::default()
     };
     let mut entries = BTreeMap::new();
     entries.insert(image_entry_name.to_string(), make_entry(image_entry_name, manifest.total_bytes, image_oid));
@@ -577,7 +576,7 @@ fn walk_dir_recursive(
 
 fn encode_erofs_dir_blocks(entries: &[(&[u8], u64, u8)]) -> Result<(Vec<Vec<u8>>, u64)> {
     let mut blocks: Vec<Vec<u8>> = vec![];
-    let mut cur_entries: Vec<(&[u8], u64, u8)> = vec![];
+    let mut cur_entries = vec![];
     let mut cur_names_len: usize = 0;
 
     let encode_block = |items: &[(&[u8], u64, u8)]| -> (Vec<u8>, usize) {

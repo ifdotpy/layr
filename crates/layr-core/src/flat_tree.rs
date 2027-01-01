@@ -5,9 +5,7 @@
 use crate::repo_merge::GitTreeLeaf;
 use anyhow::{Context, Result};
 use layr_objects::GitOid;
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
+use std::{collections::BTreeMap, fs, path::Path};
 
 /// The flattened entries of `tree`, from the cache or from `read`, which then fills the cache.
 pub(crate) fn cached(

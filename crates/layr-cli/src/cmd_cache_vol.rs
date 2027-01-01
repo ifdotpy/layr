@@ -3,13 +3,18 @@
 //! Replaces multi-step CI glue (`new` + `snap` + `remote add` + `push` + `fork --pod-id` +
 //! `node unmount` + lockfile markers + size guards) with a single tool-agnostic volume lifecycle.
 
-use crate::cmd_node::build_and_record_image;
-use crate::context::{CliCtx, GIB, gib, mib};
+use crate::{
+    cmd_node::build_and_record_image,
+    context::{CliCtx, GIB, gib, mib},
+};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use layr_cache::{CacheEntryRecord, PlatformKey};
-use layr_core::db::{CACHE_FORMAT_EROFS, CACHE_FORMAT_EXT4};
-use layr_core::{CacheSyncPolicy, RemotePolicyConfig, Repo, now_unix, short_oid};
+use layr_core::{
+    CacheSyncPolicy, RemotePolicyConfig, Repo,
+    db::{CACHE_FORMAT_EROFS, CACHE_FORMAT_EXT4},
+    now_unix, short_oid,
+};
 use layr_net::{PushOptions, resolve_peer_client_url, sync_push_with_options};
 use layr_node::{
     DEFAULT_NODE_SOCKET, LeaseQueryRequest, MountRequest, NodeHealthResponse, node_health, node_lease_info, node_leases,
@@ -17,10 +22,12 @@ use layr_node::{
 };
 use layr_objects::ObjectId;
 use serde_json::json;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::{
+    fs::{self, canonicalize},
+    path::{Path, PathBuf},
+    thread::sleep,
+    time::{Duration, Instant},
+};
 
 #[derive(Args, Debug, Clone)]
 pub struct CacheMountArgs {
@@ -169,7 +176,7 @@ pub(crate) fn git_ancestors(workspace: &Path) -> (Vec<String>, Option<String>) {
 }
 
 pub(crate) fn mount_workspace_context(workspace: Option<&Path>) -> Result<(Option<PathBuf>, Vec<String>, Option<String>)> {
-    let canon_ws = workspace.filter(|w| w.is_dir()).map(fs::canonicalize).transpose()?;
+    let canon_ws = workspace.filter(|w| w.is_dir()).map(canonicalize).transpose()?;
     let (ancestors, head_oid) = canon_ws.as_deref().map_or_default(git_ancestors);
     Ok((canon_ws, ancestors, head_oid))
 }
@@ -332,7 +339,7 @@ pub fn cmd_cache_publish(ctx: &CliCtx, args: CachePublishArgs) -> Result<()> {
 
     // Resolve `--from`, following active node overlay leases safely.
     let src_path = if args.from.is_symlink() {
-        let target = fs::canonicalize(&args.from).with_context(|| format!("resolve symlink {}", args.from.display()))?;
+        let target = canonicalize(&args.from).with_context(|| format!("resolve symlink {}", args.from.display()))?;
         if target.is_dir() || target.is_file() {
             target
         } else {
@@ -345,7 +352,7 @@ pub fn cmd_cache_publish(ctx: &CliCtx, args: CachePublishArgs) -> Result<()> {
         bail!("publish source {} does not exist", src_path.display());
     }
 
-    let canon_ws = args.workspace.as_ref().filter(|w| w.is_dir()).map(fs::canonicalize).transpose()?;
+    let canon_ws = args.workspace.as_ref().filter(|w| w.is_dir()).map(canonicalize).transpose()?;
     let project = ctx.project_or(canon_ws.as_deref(), &args.name);
     let key_hash = args.key_file.as_deref().map(hash_file_blake3).transpose()?;
     let commit_oid = if let Some(ref k) = key_hash {

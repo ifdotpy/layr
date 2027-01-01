@@ -3,18 +3,24 @@
 //! Uses the compiler's real search list (`-v`) and expanded include spellings (`-dI`) from the
 //! same preprocessing invocation so system directories, `CPATH`/`C_INCLUDE_PATH`, quote-vs-angle
 //! ordering, `#include_next` root indices, directory collisions, and Apple frameworks stay exact.
-use super::probes::{IncludeProbe, is_virt, is_virt_path, parse_line_marker};
-use super::stat_tainted_during_prep;
+use super::{
+    probes::{IncludeProbe, is_virt, is_virt_path, parse_line_marker},
+    stat_tainted_during_prep,
+};
 use layr_objects::fsutil::FileStatKey;
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ffi::{OsStr, OsString};
-use std::fs::{Metadata, canonicalize, metadata, read_link, symlink_metadata};
-use std::io::ErrorKind::{InvalidInput, NotADirectory, NotFound};
-use std::path::{Component, Path, PathBuf};
-use std::str::from_utf8;
-use std::time::SystemTime;
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    env::temp_dir,
+    ffi::{OsStr, OsString},
+    fs::{Metadata, canonicalize, metadata, read_link, symlink_metadata},
+    io::{Error as IoError, ErrorKind::{InvalidInput, NotADirectory, NotFound}},
+    iter::once,
+    path::{Component, Path, PathBuf},
+    str::from_utf8,
+    time::SystemTime,
+};
 
 pub(crate) fn supported(args: &[String]) -> bool {
     cfg!(unix)
@@ -42,7 +48,7 @@ fn unc<T>(o: Option<T>) -> Result<T, TraceErr> {
     o.ok_or(Uncacheable)
 }
 
-fn io_trace_err(err: std::io::Error) -> TraceErr {
+fn io_trace_err(err: IoError) -> TraceErr {
     if matches!(err.kind(), NotADirectory | InvalidInput) { Uncacheable } else { Retryable }
 }
 
@@ -108,7 +114,7 @@ fn path_tainted_during_prep(path: &Path, started: SystemTime) -> bool {
     if chk(&m) {
         return true;
     }
-    let tmp = std::env::temp_dir();
+    let tmp = temp_dir();
     let ctmp = canonicalize(&tmp).ok();
     let stop = |a: &Path| a.as_os_str().is_empty() || a == Path::new("/") || a == tmp || ctmp.as_deref() == Some(a);
     let ancestors_tainted =
@@ -635,7 +641,7 @@ pub(crate) fn trace(
             } else {
                 if !is_next && is_quoted {
                     let extra = if msvc_include { inc_stack.as_slice() } else { &[] };
-                    for p in std::iter::once(parent_path).chain(extra) {
+                    for p in once(parent_path).chain(extra) {
                         if !deps_canon.contains(cm(p)?.as_os_str()) {
                             return Err(Uncacheable);
                         }

@@ -1,21 +1,23 @@
 //! Unified peer storage policy (`StorePolicy`), watermark/quota GC, and authenticated admin API
 //! (`GET /v2/admin/status`, `POST /v2/admin/gc`, `POST /v2/admin/prune`).
 
-use crate::gc_coord::GcCoordinator;
-use crate::protocol::{CacheEntryRecord, PeerClient};
-use crate::util::{project_db_path, run_blocking};
+use crate::{
+    gc_coord::GcCoordinator,
+    protocol::{CacheEntryRecord, PeerClient},
+    util::{project_db_path, run_blocking},
+};
 use anyhow::{Context, Result, anyhow, bail};
 use http::{Method, StatusCode};
 use layr_core::{ProjectDb, Repo};
-use layr_objects::ObjectPool;
-use layr_objects::cost::net_op::peer;
-use layr_objects::fsutil::unpoison;
+use layr_objects::{ObjectPool, cost::net_op::peer, fsutil::unpoison};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, json, to_vec};
-use std::path::{Path, PathBuf};
 use std::result::Result as StdResult;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::sync::Notify;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -179,12 +181,15 @@ impl StorePolicy {
         let (pool_blobs, pool_bytes) = pool.disk_stats().unwrap_or((0, 0));
         let mut projects = vec![];
         for (project, db_path) in home_project_dbs(home)? {
-            let Ok(db) = ProjectDb::open_existing(&db_path) else {
+            let Ok(conn) = ProjectDb::open_layr_probe(&db_path) else {
                 continue;
             };
-            let total_cache_bytes = db.total_cache_bytes().unwrap_or(0);
-            let caches = db
-                .cache_entries_summary()
+            let cache_bytes: i64 =
+                conn.query_row("SELECT COALESCE(SUM(bytes), 0) FROM cache_entries", [], |r| r.get(0)).unwrap_or(0);
+            let action_bytes: i64 =
+                conn.query_row("SELECT COALESCE(SUM(bytes), 0) FROM action_cache", [], |r| r.get(0)).unwrap_or(0);
+            let total_cache_bytes = cache_bytes.max(0) as u64 + action_bytes.max(0) as u64;
+            let caches = ProjectDb::cache_entries_summary_conn(&conn)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|(cache_name, format, toolchain, entries, bytes)| AdminCacheGroup {
@@ -270,7 +275,7 @@ pub fn delete_project_dir(home: &Path, project: &str) -> Result<usize> {
     }
     let db_path = project_db_path(home, project);
     let pruned = if db_path.is_file() {
-        ProjectDb::open_existing(&db_path).and_then(|db| db.prune_cache_entries(None)).unwrap_or(0)
+        open_for_sweep(&db_path, "project delete").ok().flatten().and_then(|db| db.prune_cache_entries(None).ok()).unwrap_or(0)
     } else {
         0
     };
@@ -284,9 +289,22 @@ pub fn prune_project_caches(home: &Path, project: &str, cache_name: Option<&str>
     if !db_path.is_file() {
         bail!("project '{project}' not found");
     }
-    let db = ProjectDb::open_existing(&db_path)?;
-    db.ensure_schema_not_newer("cache prune")?;
-    db.prune_cache_entries(cache_name)
+    let map_newer = |e: anyhow::Error| {
+        if ProjectDb::is_newer_schema_err(&e) {
+            anyhow!("{} was written by a newer Layr; upgrade Layr before running cache prune", db_path.display())
+        } else {
+            e
+        }
+    };
+    let db = ProjectDb::open_existing_project(&db_path, Some(""), |v| match v {
+        None => anyhow!(
+            "cannot read project '{project}' database {}: check permissions and locks, then run `layr --project {project} status` to recover the WAL",
+            db_path.display()
+        ),
+        Some(_) => anyhow!("invalid project '{project}' database {}", db_path.display()),
+    })
+    .map_err(map_newer)?;
+    db.prune_cache_entries(cache_name).map_err(map_newer)
 }
 
 /// Every project of `home` that has a metadata database.
@@ -299,17 +317,20 @@ fn home_project_dbs(home: &Path) -> Result<Vec<(String, PathBuf)>> {
 }
 
 /// Opens a project database for a home-wide pruner, or `None` when the project must be skipped
-/// (written by a newer Layr, whose rows this binary may not understand).
+/// (legacy or written by a newer Layr, validated strictly read-only so newer WALs are never
+/// checkpointed).
 fn open_for_sweep(db_path: &Path, what: &str) -> Result<Option<ProjectDb>> {
-    let db = match ProjectDb::open_existing(db_path) {
-        Ok(db) => db,
+    match ProjectDb::open_existing_project(db_path, Some(what), |v| {
+        anyhow!("cannot read project database {} ({v:?})", db_path.display())
+    }) {
+        Ok(db) => Ok(Some(db)),
         Err(e) if ProjectDb::is_legacy_schema_err(&e) => {
             eprintln!("warning: {what} skipped {}: {e:#}", db_path.display());
-            return Ok(None);
+            Ok(None)
         }
-        Err(e) => return Err(e),
-    };
-    Ok((!db.skip_for_sweep(what)).then_some(db))
+        Err(e) if ProjectDb::is_newer_schema_err(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Run `prune` on every sweepable project database and return the total number of pruned rows.
@@ -317,7 +338,11 @@ fn prune_each_project(home: &Path, what: &str, prune: impl Fn(&ProjectDb) -> Res
     let mut pruned = 0usize;
     for (_, db_path) in home_project_dbs(home)? {
         if let Some(db) = open_for_sweep(&db_path, what)? {
-            pruned += prune(&db)?;
+            match prune(&db) {
+                Ok(n) => pruned += n,
+                Err(e) if ProjectDb::is_newer_schema_err(&e) || ProjectDb::is_legacy_schema_err(&e) => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(pruned)
@@ -345,7 +370,7 @@ fn prune_over_project_quota(home: &Path, max_project_bytes: u64) -> Result<usize
 }
 
 fn prune_oldest_home_cache_entry_keeping_one(home: &Path) -> Result<bool> {
-    let mut projects_by_size: Vec<(u64, PathBuf)> = vec![];
+    let mut projects_by_size = vec![];
     for (_, db_path) in home_project_dbs(home)? {
         if let Ok(Some(db)) = open_for_sweep(&db_path, "pool size prune") {
             projects_by_size.push((db.total_cache_bytes().unwrap_or(0), db_path));
@@ -354,10 +379,13 @@ fn prune_oldest_home_cache_entry_keeping_one(home: &Path) -> Result<bool> {
     // Evict from the largest project first so one bloated repo bears eviction pressure first.
     projects_by_size.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
     for (_, db_path) in projects_by_size {
-        if let Some(db) = open_for_sweep(&db_path, "pool size prune")?
-            && db.prune_oldest_cache_entry_keeping_one()?
-        {
-            return Ok(true);
+        if let Some(db) = open_for_sweep(&db_path, "pool size prune")? {
+            match db.prune_oldest_cache_entry_keeping_one() {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(e) if ProjectDb::is_newer_schema_err(&e) || ProjectDb::is_legacy_schema_err(&e) => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(false)
@@ -380,14 +408,16 @@ impl PeerClient {
         self.post_signed_json(peer::ADMIN_PRUNE, "/v2/admin/prune", req, "decode AdminPruneResponse").await
     }
     pub fn admin_status_blocking(&self) -> Result<AdminStatusResponse> {
-        self.run_blocking(|me| async move { me.admin_status().await })
+        let me = self.clone();
+        crate::protocol::block_on_net(async move { me.admin_status().await })
     }
     pub fn admin_gc_blocking(&self) -> Result<AdminGcResponse> {
-        self.run_blocking(|me| async move { me.admin_gc().await })
+        let me = self.clone();
+        crate::protocol::block_on_net(async move { me.admin_gc().await })
     }
     pub fn admin_prune_blocking(&self, req: &AdminPruneRequest) -> Result<AdminPruneResponse> {
-        let req = req.clone();
-        self.run_blocking(move |me| async move { me.admin_prune(&req).await })
+        let (me, req) = (self.clone(), req.clone());
+        crate::protocol::block_on_net(async move { me.admin_prune(&req).await })
     }
 }
 
@@ -537,6 +567,51 @@ mod legacy_skip_tests {
         }
         assert_eq!(std::fs::read(&b_db).unwrap(), b_bytes_before, "legacy v22 DB must remain untouched");
         assert!(ProjectDb::open_existing(&b_db).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn newer_v24_project_wal_is_preserved_by_peer_prune() {
+        use rusqlite::{Connection, config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE};
+        let dir = std::env::temp_dir().join(format!("layr-net-v24-wal-{}", rand::random::<u64>()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = Repo::init(&dir, "a-healthy").unwrap();
+        let v24 = Repo::init(&dir, "b-newer-v24").unwrap();
+        a.db.write(|tx| {
+            tx.execute(
+                "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at, format)
+                 VALUES ('c1','build','linux','x86_64','tc','aa',1,100,1,1,'tree'),
+                        ('c2','build','linux','x86_64','tc','bb',2,100,2,2,'tree')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let v24_db = v24.db.path().to_path_buf();
+        drop(v24);
+        {
+            let c = Connection::open(&v24_db).unwrap();
+            c.execute_batch("PRAGMA wal_autocheckpoint=0; PRAGMA user_version = 24;").unwrap();
+            let _ = c.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
+        }
+        let mut wal_os = v24_db.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_path = std::path::PathBuf::from(wal_os);
+        let wal_before = std::fs::read(&wal_path).unwrap();
+        assert!(!wal_before.is_empty());
+
+        let pruned = prune_home_cache_entries(&dir, 1).unwrap();
+        assert_eq!(pruned, 1, "healthy sibling must still be pruned");
+        assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before, "v24 WAL must not be checkpointed or removed");
+        assert!(super::prune_project_caches(&dir, "b-newer-v24", None).is_err());
+        assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before, "single-project prune must also keep v24 WAL intact");
+
+        // Admin `collect_status` stays strictly read-only on v24 projects with a live WAL.
+        let pool = layr_objects::ObjectPool::open(dir.join("pool")).unwrap();
+        let status = super::StorePolicy::default().collect_status(&dir, &pool, None).unwrap();
+        assert!(status.projects.iter().any(|p| p.project == "b-newer-v24"), "v24 project must be visible in status");
+        assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before, "collect_status must not checkpoint v24 WAL");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

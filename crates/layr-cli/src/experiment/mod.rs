@@ -9,8 +9,7 @@ use anyhow::{Context, Result, bail};
 use layr_core::{Repo, run_delta::RunDelta};
 use layr_run::{Job, RunSpec};
 use serde::Serialize;
-use std::io::Read;
-use std::sync::Arc;
+use std::{io::Read, sync::Arc};
 
 pub fn validate(opts: &UnifiedRunOptions) -> Result<()> {
     let ctl = &opts.control;

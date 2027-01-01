@@ -8,11 +8,13 @@
 
 use Ordering::*;
 use layr_objects::{GitOid, LayerKey, ObjectId};
-use std::borrow::Borrow;
-use std::collections::{HashMap, VecDeque};
-use std::hash::Hash;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::{
+    borrow::Borrow,
+    collections::{HashMap, VecDeque},
+    hash::Hash,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::{Arc, Mutex},
+};
 
 /// Generic stamped LRU map (`HashMap` + lazy chronological `VecDeque`).
 ///
@@ -79,7 +81,7 @@ impl<K: Eq + Hash + Clone, V> StampedLru<K, V> {
 
     /// Remove every entry whose key matches `pred`, returning the removed values.
     pub fn remove_where(&mut self, mut pred: impl FnMut(&K) -> bool) -> Vec<V> {
-        let keys: Vec<K> = self.map.keys().filter(|k| pred(k)).cloned().collect();
+        let keys: Vec<_> = self.map.keys().filter(|k| pred(k)).cloned().collect();
         let removed = keys.iter().filter_map(|k| self.map.remove(k).map(|(v, _)| v)).collect();
         self.compact_if_needed();
         removed

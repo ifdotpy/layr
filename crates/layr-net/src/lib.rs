@@ -7136,4 +7136,243 @@ mod tests {
         assert_eq!(meta.refs.iter().find(|r| r.name == "refs/heads/feat").unwrap().target_oid, c2);
         let _ = (fs::remove_dir_all(&a), fs::remove_dir_all(&s3_dir));
     }
+
+    #[test]
+    fn repeat_peer_push_skips_remote_attachments_and_reuses_peers_db() {
+        let (hub_h, peer_h) = (init_named_home("b077-hub", "hub"), init_named_home("b077-peer", "peer"));
+        let hub = Repo::init(&hub_h, "demo").unwrap();
+        let _ = Repo::init(&peer_h, "demo").unwrap();
+        let peer_cfg = GlobalConfig::load_or_init(&peer_h).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let srv = rt.block_on(PeerServer::bind(&hub_h, "127.0.0.1:0", None, None)).unwrap();
+        let url = format!("http://{}", srv.local_addr());
+        let hub_peers = open_home_peers_db(&hub_h).unwrap();
+        register_peer(
+            &hub_peers,
+            &PeerRecord {
+                peer_id: peer_cfg.peer.id.clone(),
+                name: peer_cfg.peer.name.clone(),
+                pub_sign: peer_cfg.peer.sign_public_b64.clone(),
+                pub_box: peer_cfg.peer.box_public_b64.clone(),
+                caps: vec!["read".into(), "write".into(), "layer:*".into()],
+                added_at: 1,
+            },
+        )
+        .unwrap();
+        let mut pcfg = peer_cfg.clone();
+        pcfg.remotes
+            .insert("hub".into(), RemotePolicyConfig { url: url.clone(), caches: CacheSyncPolicy::Never, ..Default::default() });
+        pcfg.save(&peer_h).unwrap();
+        let peer = Repo::open(&peer_h, "demo").unwrap();
+
+        let m = review_line(&peer);
+        fs::write(m.join("f.txt"), "hello\n").unwrap();
+        let c0 = commit_layer(&peer, "main", "init", None)[0].oid.clone();
+        let blob_id = peer.pool.put_blob(b"attachment-blob-payload-b077").unwrap();
+        let att = AttachmentRecord {
+            id: "att-b077".into(),
+            target_kind: "commit".into(),
+            target_id: c0,
+            kind: "check".into(),
+            author_peer: peer_cfg.peer.id.clone(),
+            signature: "sig".into(),
+            payload_json: serde_json::json!({ "check": "fast", "exit_code": 0 }).to_string(),
+            blobs: vec![blob_id.to_hex()],
+            created_at: 1,
+        };
+        peer.db.write(|tx| att.insert_ignore_tx(tx)).unwrap();
+
+        let rep1 = sync_push(&peer, "hub", Some(false)).unwrap();
+        assert!(rep1.transferred_blobs >= 1, "initial push must upload attachment blob: {rep1:?}");
+        assert!(hub.pool.has_blob(&blob_id));
+
+        // B077: repeat identical push must transfer 0 blobs and 0 git objects (skips already-remote attachment).
+        let rep2 = sync_push(&peer, "hub", Some(false)).unwrap();
+        assert_eq!(rep2.transferred_blobs, 0, "repeat push must skip remote attachment blobs: {rep2:?}");
+        assert_eq!(rep2.transferred_git, 0, "repeat push must skip remote git objects: {rep2:?}");
+
+        // Lazy-cloned hub holding attachment metadata WITHOUT the blob must still receive it on push.
+        let blob_path = hub_h.join("objects/blobs").join(blob_id.bucket()).join(blob_id.to_hex());
+        fs::remove_file(&blob_path).unwrap();
+        assert!(!hub.pool.has_blob(&blob_id));
+        let rep3 = sync_push(&peer, "hub", Some(false)).unwrap();
+        assert!(rep3.transferred_blobs >= 1, "push must repair missing attachment blob on lazy peer: {rep3:?}");
+        assert!(hub.pool.has_blob(&blob_id), "missing attachment blob must be uploaded");
+
+        // Mid-upload peer revocation must be rejected (401) and must NOT store the uploaded blob.
+        let mid_payload = b"revoked-mid-upload-payload-0123456789abcdef";
+        let mid_id = peer.pool.put_blob(mid_payload).unwrap();
+        let mid_frame = peer.pool.get_blob_raw_frame(&mid_id).unwrap();
+        let put_path = format!("/v2/objects/blob/{}", mid_id.to_hex());
+        let auth = sign_request(&peer_cfg.peer, "PUT", &put_path, &mid_frame).unwrap();
+        {
+            use std::io::{Read, Write};
+            let mut tcp = std::net::TcpStream::connect(srv.local_addr()).unwrap();
+            let split = mid_frame.len() / 2;
+            let head = format!(
+                "PUT {put_path} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\n{}: {}\r\n{}: {}\r\n{}: {}\r\nConnection: close\r\n\r\n",
+                srv.local_addr(),
+                mid_frame.len(),
+                HEADER_PEER,
+                auth.peer_id,
+                HEADER_TS,
+                auth.ts,
+                HEADER_SIG,
+                auth.sig,
+            );
+            tcp.write_all(head.as_bytes()).unwrap();
+            tcp.write_all(&mid_frame[..split]).unwrap();
+            tcp.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            revoke_peer(&hub_peers, &peer_cfg.peer.id).unwrap();
+            tcp.write_all(&mid_frame[split..]).unwrap();
+            tcp.flush().unwrap();
+            let mut resp = String::new();
+            let _ = tcp.read_to_string(&mut resp);
+            assert!(resp.starts_with("HTTP/1.1 401"), "mid-upload revoked peer must get 401, got: {resp}");
+            assert!(!hub.pool.has_blob(&mid_id), "revoked peer's blob must not be stored");
+        }
+
+        // Subsequent push from revoked peer also fails with 401 immediately.
+        let err = sync_push(&peer, "hub", Some(false)).unwrap_err();
+        assert!(err.to_string().contains("401") || err.to_string().contains("unknown peer"), "revoked peer must fail: {err:#}");
+
+        srv.shutdown();
+        let _ = (fs::remove_dir_all(&hub_h), fs::remove_dir_all(&peer_h));
+    }
+
+    #[test]
+    fn s3_push_reuses_preflight_meta_and_retries_on_concurrent_update() {
+        use layr_core::RefRecord;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let gets = Arc::new(AtomicUsize::new(0));
+        let puts = Arc::new(AtomicUsize::new(0));
+        let inject_412 = Arc::new(AtomicBool::new(false));
+        let injected_ref: Arc<std::sync::Mutex<Option<RefRecord>>> = Arc::new(std::sync::Mutex::new(None));
+        let meta_state = Arc::new(std::sync::Mutex::new((
+            serde_json::to_vec(&ProjectMetaSnapshot { project: "demo".into(), ..Default::default() }).unwrap(),
+            "\"etag-1\"".to_string(),
+        )));
+        let blobs = Arc::new(std::sync::Mutex::new(HashMap::<String, Vec<u8>>::new()));
+        let (addr, mock) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (gets, puts, inject_412, injected_ref, meta_state, blobs) =
+                (gets.clone(), puts.clone(), inject_412.clone(), injected_ref.clone(), meta_state.clone(), blobs.clone());
+            let h = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else { break };
+                    let (gets, puts, inject_412, injected_ref, meta_state, blobs) =
+                        (gets.clone(), puts.clone(), inject_412.clone(), injected_ref.clone(), meta_state.clone(), blobs.clone());
+                    tokio::spawn(async move {
+                        use http_body_util::{BodyExt, Full};
+                        let svc = hyper::service::service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                            let (gets, puts, inject_412, injected_ref, meta_state, blobs) = (
+                                gets.clone(),
+                                puts.clone(),
+                                inject_412.clone(),
+                                injected_ref.clone(),
+                                meta_state.clone(),
+                                blobs.clone(),
+                            );
+                            async move {
+                                let m = req.method().clone();
+                                let path = req.uri().path().to_string();
+                                let if_match = req.headers().get("if-match").and_then(|v| v.to_str().ok()).map(str::to_string);
+                                let body = req.into_body().collect().await.unwrap().to_bytes();
+                                let mut resp = http::Response::new(Full::new(bytes::Bytes::new()));
+                                if path.ends_with("/meta.json") {
+                                    if m == http::Method::GET {
+                                        gets.fetch_add(1, Ordering::Relaxed);
+                                        let (b, et) = meta_state.lock().unwrap().clone();
+                                        resp.headers_mut().insert("etag", et.parse().unwrap());
+                                        *resp.body_mut() = Full::new(bytes::Bytes::from(b));
+                                    } else if m == http::Method::PUT {
+                                        puts.fetch_add(1, Ordering::Relaxed);
+                                        let mut st = meta_state.lock().unwrap();
+                                        if inject_412.swap(false, Ordering::SeqCst) {
+                                            if let Some(rr) = injected_ref.lock().unwrap().take() {
+                                                let mut snap: ProjectMetaSnapshot = serde_json::from_slice(&st.0).unwrap();
+                                                snap.refs.push(rr);
+                                                st.0 = serde_json::to_vec(&snap).unwrap();
+                                            }
+                                            st.1 = "\"etag-conflict\"".into();
+                                            *resp.status_mut() = http::StatusCode::PRECONDITION_FAILED;
+                                        } else if if_match.as_deref() != Some(st.1.as_str()) {
+                                            *resp.status_mut() = http::StatusCode::PRECONDITION_FAILED;
+                                        } else {
+                                            st.0 = body.to_vec();
+                                            st.1 = format!("\"etag-{}\"", puts.load(Ordering::Relaxed) + 1);
+                                        }
+                                    }
+                                } else if m == http::Method::HEAD {
+                                    if !blobs.lock().unwrap().contains_key(&path) {
+                                        *resp.status_mut() = http::StatusCode::NOT_FOUND;
+                                    }
+                                } else if m == http::Method::PUT {
+                                    blobs.lock().unwrap().insert(path, body.to_vec());
+                                } else if m == http::Method::GET {
+                                    if let Some(b) = blobs.lock().unwrap().get(&path).cloned() {
+                                        *resp.body_mut() = Full::new(bytes::Bytes::from(b));
+                                    } else {
+                                        *resp.status_mut() = http::StatusCode::NOT_FOUND;
+                                    }
+                                }
+                                Ok::<_, std::convert::Infallible>(resp)
+                            }
+                        });
+                        let _ = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
+                            .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                            .await;
+                    });
+                }
+            });
+            (addr, h)
+        });
+
+        let a = init_named_home("s3cas-a", "a");
+        let _ = Repo::init(&a, "demo").unwrap();
+        let url = format!("s3://testbkt?endpoint=http://{addr}");
+        let mut cfg = GlobalConfig::load_or_init(&a).unwrap();
+        cfg.remotes.insert(
+            "s3".into(),
+            RemotePolicyConfig { url, caches: CacheSyncPolicy::Never, auth_token: Some("tok".into()), ..Default::default() },
+        );
+        cfg.save(&a).unwrap();
+        let ra = Repo::open(&a, "demo").unwrap();
+        fs::write(review_line(&ra).join("a.txt"), "a1\n").unwrap();
+        let ca = commit_layer(&ra, "main", "a1", None)[0].oid.clone();
+
+        // 1. Uncontended push reuses preflight meta.json: exactly 1 GET and 1 PUT.
+        sync_push(&ra, "s3", Some(false)).unwrap();
+        assert_eq!(gets.load(Ordering::Relaxed), 1, "uncontended S3 push must reuse preflight GET");
+        assert_eq!(puts.load(Ordering::Relaxed), 1, "uncontended S3 push must do 1 PUT");
+
+        // 2. Contended push with real 412 injects concurrent `b-feat`, re-fetches once (2 GETs, 2 PUTs),
+        //    and preserves BOTH `a-feat` and `b-feat`.
+        gets.store(0, Ordering::Relaxed);
+        puts.store(0, Ordering::Relaxed);
+        *injected_ref.lock().unwrap() = Some(RefRecord {
+            layer: "main".into(),
+            name: "refs/heads/b-feat".into(),
+            target_oid: ca.clone(),
+            immutable: false,
+            updated_at: now_unix(),
+        });
+        inject_412.store(true, Ordering::SeqCst);
+        let la = ra.line_new("a-feat", Some(&ca), None).unwrap();
+        fs::write(Path::new(&la.path).join("a2.txt"), "a2\n").unwrap();
+        let ca2 = commit_layer(&ra, "a-feat", "a2", None)[0].oid.clone();
+        sync_push(&ra, "s3", Some(false)).unwrap();
+        assert_eq!(gets.load(Ordering::Relaxed), 2, "412 retry must re-fetch meta.json once");
+        assert_eq!(puts.load(Ordering::Relaxed), 2, "412 retry must PUT twice");
+        let final_meta: ProjectMetaSnapshot = serde_json::from_slice(&meta_state.lock().unwrap().0).unwrap();
+        assert_eq!(final_meta.refs.iter().find(|r| r.name == "refs/heads/a-feat").unwrap().target_oid, ca2);
+        assert_eq!(final_meta.refs.iter().find(|r| r.name == "refs/heads/b-feat").unwrap().target_oid, ca);
+
+        mock.abort();
+        let _ = fs::remove_dir_all(&a);
+    }
 }

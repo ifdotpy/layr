@@ -6,8 +6,7 @@ use super::{
 use Outcome::*;
 use anyhow::Result;
 use serde::Serialize;
-use std::collections::BTreeMap;
-use std::ops::Range;
+use std::{collections::BTreeMap, ops::Range};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Outcome {

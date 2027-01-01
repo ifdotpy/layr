@@ -32,7 +32,7 @@ pub fn eval_revset(ctx: &dyn RevsetContext, expr: &str) -> Result<Vec<String>> {
     // Union: a | b
     if let Some((l, r)) = split_top_level(s, "|") {
         let mut out = eval_revset(ctx, l)?;
-        let mut seen: HashSet<String> = out.iter().cloned().collect();
+        let mut seen: HashSet<_> = out.iter().cloned().collect();
         for oid in eval_revset(ctx, r)? {
             if seen.insert(oid.clone()) {
                 out.push(oid);
@@ -44,7 +44,7 @@ pub fn eval_revset(ctx: &dyn RevsetContext, expr: &str) -> Result<Vec<String>> {
     // Intersection: a & b
     if let Some((l, r)) = split_top_level(s, "&") {
         let lhs = eval_revset(ctx, l)?;
-        let rhs: HashSet<String> = eval_revset(ctx, r)?.into_iter().collect();
+        let rhs: HashSet<_> = eval_revset(ctx, r)?.into_iter().collect();
         return Ok(lhs.into_iter().filter(|x| rhs.contains(x)).collect());
     }
 
@@ -53,13 +53,13 @@ pub fn eval_revset(ctx: &dyn RevsetContext, expr: &str) -> Result<Vec<String>> {
         let lhs_roots = eval_revset(ctx, l)?;
         let rhs_roots = eval_revset(ctx, r)?;
         let excl = collect_ancestors(ctx, &lhs_roots, None, None)?;
-        let excl_set: HashSet<String> = excl.into_iter().collect();
+        let excl_set: HashSet<_> = excl.into_iter().collect();
         return collect_ancestors(ctx, &rhs_roots, None, Some(&excl_set));
     }
 
     // Negation: ~a
     if let Some(rest) = s.strip_prefix('~') {
-        let drop: HashSet<String> = eval_revset(ctx, rest)?.into_iter().collect();
+        let drop: HashSet<_> = eval_revset(ctx, rest)?.into_iter().collect();
         return Ok(ctx.all_commits()?.into_iter().filter(|x| !drop.contains(x)).collect());
     }
 

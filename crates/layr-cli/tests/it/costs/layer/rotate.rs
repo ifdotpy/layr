@@ -9,6 +9,6 @@ fn contract() {
             .ok()
             .unwrap();
         let (_, c) = sb.layr(layr_bin(), Some(&main), ["layer", "rotate", "secrets"]).measure().unwrap();
-        assert_cost!(c, { FilesHashed == 0, DbOpens <= 6, SqlWriteTxns <= 3 });
+        assert_cost!(c, { FilesHashed == 0, DbOpens <= 3, SqlWriteTxns <= 2 });
     });
 }

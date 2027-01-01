@@ -8,8 +8,11 @@
 //! ECS, SSO, and named profiles), then multiplexes all HEAD/GET/PUT requests concurrently
 //! over a single pooled HTTP/2 `MeteredHttpClient`.
 
-use crate::http_client::{MeteredHttpClient, MeteredResponse};
-use crate::protocol::{ProjectMetaSnapshot, merge_change_record, sanitize_wire_change};
+use crate::{
+    http_client::{MeteredHttpClient, MeteredResponse},
+    protocol::{ProjectMetaSnapshot, merge_change_record, sanitize_wire_change},
+    remote::{AwsLocalConfig, max_signed_epoch, run_aws_local},
+};
 use anyhow::{Result, bail};
 use http::{Method, StatusCode};
 use jiff::Timestamp;
@@ -22,9 +25,11 @@ use layr_objects::{
     fsutil::{percent_encode, sha256_hex},
 };
 use sha2::{Digest, Sha256};
-use std::env;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::{
+    env,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 #[derive(Clone, Debug)]
 pub struct AwsCredentials {
@@ -117,7 +122,7 @@ impl SigV4S3Client {
         let now = Timestamp::now();
         let (amz_date, date_stamp, payload_hash) =
             (now.strftime("%Y%m%dT%H%M%SZ").to_string(), now.strftime("%Y%m%d").to_string(), sha256_hex(body));
-        let mut hdrs: Vec<(String, String)> = vec![
+        let mut hdrs: Vec<_> = vec![
             ("host".into(), host),
             ("x-amz-content-sha256".into(), payload_hash.clone()),
             ("x-amz-date".into(), amz_date.clone()),
@@ -130,7 +135,7 @@ impl SigV4S3Client {
         }
         hdrs.sort_by(|a, b| a.0.cmp(&b.0));
         let canonical_headers: String = hdrs.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
-        let signed_headers: String = hdrs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(";");
+        let signed_headers = hdrs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(";");
         let canonical_request =
             format!("{}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}", method.as_str());
         let scope = format!("{date_stamp}/{region}/s3/aws4_request");
@@ -142,7 +147,7 @@ impl SigV4S3Client {
             "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={sig}",
             self.creds.access_key_id
         );
-        let mut req_hdrs: Vec<(&str, &str)> = vec![
+        let mut req_hdrs = vec![
             ("x-amz-content-sha256", payload_hash.as_str()),
             ("x-amz-date", amz_date.as_str()),
             ("authorization", authorization.as_str()),
@@ -221,7 +226,7 @@ fn resolve_aws_credentials(custom_endpoint: Option<&str>) -> Option<AwsCredentia
     if custom_endpoint.is_some() && env("AWS_PROFILE").is_none() {
         return None;
     }
-    let out = crate::remote::run_aws_local(crate::remote::AwsLocalConfig::ExportCredentials).ok()?;
+    let out = run_aws_local(AwsLocalConfig::ExportCredentials).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -246,7 +251,7 @@ fn resolve_aws_region() -> String {
         .into_iter()
         .find_map(|k| env::var(k).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
         .or_else(|| {
-            let o = crate::remote::run_aws_local(crate::remote::AwsLocalConfig::GetRegion).ok().filter(|o| o.status.success())?;
+            let o = run_aws_local(AwsLocalConfig::GetRegion).ok().filter(|o| o.status.success())?;
             let r = lossy(&o.stdout).trim().to_string();
             (!r.is_empty()).then_some(r)
         })
@@ -286,7 +291,6 @@ pub(crate) fn merge_meta_snapshots_checked(
     synced_refs: &std::collections::BTreeMap<String, String>,
 ) -> (ProjectMetaSnapshot, Vec<String>) {
     use crate::negotiate;
-    use crate::remote::max_signed_epoch;
     use std::collections::HashSet;
     for inc in &incoming.layers {
         if let Some(ex) = base.layers.iter_mut().find(|l| l.name == inc.name) {
@@ -342,7 +346,7 @@ pub(crate) fn merge_meta_snapshots_checked(
     if base.git_hash_algo.is_none() {
         base.git_hash_algo = incoming.git_hash_algo.clone();
     }
-    let mut commit_oids: HashSet<String> = base.commits.iter().map(|c| c.oid.clone()).collect();
+    let mut commit_oids: HashSet<_> = base.commits.iter().map(|c| c.oid.clone()).collect();
     for c in &incoming.commits {
         if commit_oids.insert(c.oid.clone()) {
             base.commits.push(c.clone());
@@ -419,7 +423,7 @@ pub(crate) fn merge_meta_snapshots_checked(
             base.changes.push(inc);
         }
     }
-    let mut att_ids: HashSet<String> = base.attachments.iter().map(|a| a.id.clone()).collect();
+    let mut att_ids: HashSet<_> = base.attachments.iter().map(|a| a.id.clone()).collect();
     for a in &incoming.attachments {
         if att_ids.insert(a.id.clone()) {
             base.attachments.push(a.clone());
@@ -461,8 +465,7 @@ pub(crate) fn prune_meta_snapshot_caches(meta: &mut ProjectMetaSnapshot, max_kee
             None => uncertain = true,
         }
     }
-    let enc_layers: HashSet<String> =
-        meta.layers.iter().filter(|l| l.visibility.is_encrypted()).map(|l| l.name.clone()).collect();
+    let enc_layers: HashSet<_> = meta.layers.iter().filter(|l| l.visibility.is_encrypted()).map(|l| l.name.clone()).collect();
     meta.cache_entries = kept_entries;
     if !uncertain {
         meta.commits.retain(|c| keep_oids.contains(&c.oid) || enc_layers.contains(&c.layer));

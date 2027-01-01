@@ -4,21 +4,28 @@
 //! Owns the single per-node NVMe `ObjectPool`, RAM `ChunkLru`, `ChunkStats`, and lease-counted
 //! shared read-only EROFS mounts (`SharedRoMount`).
 
-use crate::block_store::{BlockBackend, ChunkLru, ChunkStats, ChunkedBlockDevice, RemoteChunkFetcher, peer_client_from_url};
-use crate::erofs::{BlockImageKind, BlockImageManifest, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_EXT4, IMAGE_ENTRY_MANIFEST};
-use crate::nbd::NbdServer;
-use crate::ublk::{BlockBackendMode, UblkServer, is_ublk_fallback_error, resolve_block_backend};
+use crate::{
+    block_store::{BlockBackend, ChunkLru, ChunkStats, ChunkedBlockDevice, RemoteChunkFetcher, peer_client_from_url},
+    erofs::{BlockImageKind, BlockImageManifest, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_EXT4, IMAGE_ENTRY_MANIFEST},
+    nbd::NbdServer,
+    ublk::{BlockBackendMode, UblkServer, is_ublk_fallback_error, resolve_block_backend},
+};
 use EntryKind::*;
 use Ordering::*;
 use anyhow::{Context, Result, anyhow, bail};
 use layr_net::PeerClient;
-use layr_objects::{EntryKind, ObjectId, ObjectPool, Tree, decode_and_verify_blob_frame};
+use layr_objects::{
+    EntryKind, ObjectId, ObjectPool, Tree, decode_and_verify_blob_frame,
+    fsutil::{LocalTool, local_tool_cmd, lossy},
+};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, create_dir_all, read_dir},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 pub const MAX_IDLE_RO_MOUNTS: usize = 8;
 
@@ -106,6 +113,12 @@ pub struct NodeImageEngine {
 }
 
 impl NodeImageEngine {
+    fn mounts_l(&self) -> MutexGuard<'_, HashMap<String, Arc<SharedRoMount>>> {
+        self.ro_mounts.lock().unwrap()
+    }
+    fn leases_l(&self) -> MutexGuard<'_, HashMap<String, HashSet<String>>> {
+        self.ro_leases.lock().unwrap()
+    }
     pub fn new(
         data_root: PathBuf,
         mount_root: PathBuf,
@@ -116,8 +129,8 @@ impl NodeImageEngine {
         block_backend: BlockBackendMode,
         rt: tokio::runtime::Handle,
     ) -> Result<Self> {
-        fs::create_dir_all(&data_root)?;
-        fs::create_dir_all(&mount_root)?;
+        create_dir_all(&data_root)?;
+        create_dir_all(&mount_root)?;
         let pool = ObjectPool::open(data_root.join("objects"))?;
         let shared_lru = Arc::new(Mutex::new(ChunkLru::with_max_bytes(mem_cache_mb.saturating_mul(1024 * 1024))));
         Ok(Self {
@@ -157,10 +170,10 @@ impl NodeImageEngine {
         &self.stats
     }
     pub fn active_ro_trees(&self) -> usize {
-        self.ro_mounts.lock().unwrap().len()
+        self.mounts_l().len()
     }
     pub fn active_ro_lease_count(&self) -> usize {
-        self.ro_leases.lock().unwrap().values().map(HashSet::len).sum()
+        self.leases_l().values().map(HashSet::len).sum()
     }
     pub fn nvme_pool_bytes(&self) -> u64 {
         self.nvme_pool_bytes.load(Relaxed)
@@ -183,10 +196,10 @@ impl NodeImageEngine {
             return current_bytes;
         }
         let blobs_root = self.pool.root().join("blobs");
-        let Ok(buckets) = fs::read_dir(&blobs_root) else { return current_bytes };
-        let mut files: Vec<(std::time::SystemTime, u64, ObjectId, PathBuf)> = vec![];
+        let Ok(buckets) = read_dir(&blobs_root) else { return current_bytes };
+        let mut files = vec![];
         for b in buckets.flatten() {
-            let Ok(rd) = fs::read_dir(b.path()) else { continue };
+            let Ok(rd) = read_dir(b.path()) else { continue };
             for f in rd.flatten() {
                 let p = f.path();
                 let Ok(m) = fs::symlink_metadata(&p) else { continue };
@@ -248,7 +261,7 @@ impl NodeImageEngine {
     }
 
     pub(crate) fn ensure_blobs_batch_local(&self, ids: &[ObjectId], fetcher: &RemoteChunkFetcher) -> Result<()> {
-        let missing: Vec<ObjectId> = ids.iter().copied().filter(|id| !self.pool.has_blob(id)).collect();
+        let missing: Vec<_> = ids.iter().copied().filter(|id| !self.pool.has_blob(id)).collect();
         for batch in missing.chunks(64) {
             let frames = fetcher.fetch_batch_with_tier(&self.rt, batch)?;
             for id in batch {
@@ -380,7 +393,7 @@ impl NodeImageEngine {
     }
 
     fn touch_ro_mount(&self, key: &str) -> Option<Arc<SharedRoMount>> {
-        let mounts = self.ro_mounts.lock().unwrap();
+        let mounts = self.mounts_l();
         let existing = mounts.get(key)?.clone();
         existing.last_used_seq.store(self.ro_use_seq.fetch_add(1, Relaxed), Relaxed);
         Some(existing)
@@ -388,7 +401,7 @@ impl NodeImageEngine {
 
     fn record_ro_lease(&self, key: &str, holder_id: Option<&str>) {
         if let Some(h) = holder_id {
-            self.ro_leases.lock().unwrap().entry(key.to_owned()).or_default().insert(h.to_owned());
+            self.leases_l().entry(key.to_owned()).or_default().insert(h.to_owned());
         }
     }
 
@@ -425,7 +438,7 @@ impl NodeImageEngine {
         }
 
         let mount_point = self.mount_root.join("ro").join(&key);
-        fs::create_dir_all(&mount_point)?;
+        create_dir_all(&mount_point)?;
         let block_dev = self.attach_block_device(dev.clone())?;
         mount_fs("erofs", block_dev.dev_path(), &mount_point, "ro")?;
         let _ = dev.prefetch_hot_chunks();
@@ -437,7 +450,7 @@ impl NodeImageEngine {
             last_used_seq: AtomicU64::new(self.ro_use_seq.fetch_add(1, Relaxed)),
             _block_dev: block_dev,
         });
-        let entry = self.ro_mounts.lock().unwrap().entry(key.clone()).or_insert_with(|| shared.clone()).clone();
+        let entry = self.mounts_l().entry(key.clone()).or_insert_with(|| shared.clone()).clone();
         self.record_ro_lease(&key, holder_id);
         self.pin_tree_on_peer(peer_url, tree_id);
         Ok((entry, false, prefetched))
@@ -472,7 +485,7 @@ impl NodeImageEngine {
     /// RO mounts above `MAX_IDLE_RO_MOUNTS`.
     pub fn release_ro_lease(&self, holder_id: &str, tree_id: Option<&str>) -> bool {
         let mut removed = false;
-        let mut leases = self.ro_leases.lock().unwrap();
+        let mut leases = self.leases_l();
         if let Some(wanted) = tree_id {
             if let Some(holders) = leases.get_mut(wanted) {
                 removed = holders.remove(holder_id);
@@ -495,10 +508,10 @@ impl NodeImageEngine {
 
     /// Evict least-recently-used RO EROFS mounts not referenced by any active lease holder.
     pub fn evict_idle_ro_mounts(&self, keep_idle: usize) {
-        let active_keys: HashSet<String> = self.ro_leases.lock().unwrap().keys().cloned().collect();
+        let active_keys: HashSet<_> = self.leases_l().keys().cloned().collect();
         let evicted: Vec<Arc<SharedRoMount>> = {
-            let mut ro_map = self.ro_mounts.lock().unwrap();
-            let mut idle: Vec<(u64, String)> = ro_map
+            let mut ro_map = self.mounts_l();
+            let mut idle: Vec<_> = ro_map
                 .iter()
                 .filter(|(k, _)| !active_keys.contains(*k))
                 .map(|(k, v)| (v.last_used_seq.load(Relaxed), k.clone()))
@@ -521,8 +534,8 @@ impl NodeImageEngine {
 
     /// Tear down all RO mounts on daemon shutdown.
     pub fn shutdown_ro_mounts(&self) {
-        self.ro_leases.lock().unwrap().clear();
-        let ro_list: Vec<Arc<SharedRoMount>> = self.ro_mounts.lock().unwrap().drain().map(|(_, v)| v).collect();
+        self.leases_l().clear();
+        let ro_list: Vec<Arc<SharedRoMount>> = self.mounts_l().drain().map(|(_, v)| v).collect();
         for ro in ro_list {
             let _ = ro.device.flush_hotset();
             let _ = umount_lazy(&ro.mount_point);
@@ -531,24 +544,19 @@ impl NodeImageEngine {
 }
 
 pub(crate) fn mount_fs(fstype: &str, src: &Path, target: &Path, options: &str) -> Result<()> {
-    let out = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Mount)
+    let out = local_tool_cmd(LocalTool::Mount)
         .args(["-t", fstype, "-o", options, "--"])
         .arg(src)
         .arg(target)
         .output()
         .with_context(|| format!("exec mount -t {fstype}"))?;
     if !out.status.success() {
-        bail!(
-            "mount -t {fstype} -o {options} {} {} failed: {}",
-            src.display(),
-            target.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        bail!("mount -t {fstype} -o {options} {} {} failed: {}", src.display(), target.display(), lossy(&out.stderr).trim());
     }
     Ok(())
 }
 
 pub(crate) fn umount_lazy(target: &Path) -> Result<()> {
-    let _ = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Umount).args(["-l", "--"]).arg(target).status();
+    let _ = local_tool_cmd(LocalTool::Umount).args(["-l", "--"]).arg(target).status();
     Ok(())
 }

@@ -16,13 +16,16 @@ use crate::action_cache::probes::contains_bytes;
 use anyhow::{Result, bail};
 use layr_core::now_unix;
 use layr_objects::fsutil::FileStatKey;
-use std::borrow::Cow;
-use std::collections::HashMap;
-use std::ffi::OsString;
-use std::fs::File;
-use std::io::Read;
-use std::path::Path;
-use std::sync::{OnceLock, RwLock};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    ffi::OsString,
+    fs::File,
+    io::Read,
+    path::Path,
+    str::from_utf8,
+    sync::{OnceLock, RwLock},
+};
 
 const MAX_DIGEST_CACHE_ENTRIES: usize = 65_536;
 
@@ -88,7 +91,7 @@ impl HeaderFlags {
         let has_rewrite_sentinel = (contains_bytes(bytes, b" by -frewrite-includes")
             && any_b(&["disabled by -frewrite-includes", "evaluated by -frewrite-includes", "expanded by -frewrite-includes"]))
             || contains_bytes(bytes, b"clang -E -dI");
-        let (no_probes, gcc_raw_safe) = match std::str::from_utf8(bytes) {
+        let (no_probes, gcc_raw_safe) = match from_utf8(bytes) {
             Ok(s) if !bytes.contains(&0) && !["??", "##", "%:"].iter().any(|p| s.contains(p)) => {
                 let n = strip_line_splices(s);
                 let ok = !["__has_include", "__has_embed", "??", "##", "%:"].iter().any(|p| n.contains(p));

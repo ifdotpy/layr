@@ -7,18 +7,23 @@
 //! - O(1) lock-free 64-bit global inode bit-packing:
 //!   `global_ino = ((mount_id as u64) << 40) | (local_ino & ((1 << 40) - 1))`.
 
-use crate::mtime::wall_clock_now;
-use crate::overlap::OverlapRegistry;
-use crate::readdir::{DEFAULT_READDIR_CACHE_CAPACITY, DirEntry, ReaddirCache, ReaddirPage};
-use crate::tree_cache::TreeCache;
-use crate::types::{FileAttr, FileType, ROOT_INO, SetAttr, StatFs, VfsError, VfsResult, XattrPolicy, current_uid_gid};
-use crate::vfs::{LineVfs, validate_name};
+use crate::{
+    mtime::wall_clock_now,
+    overlap::OverlapRegistry,
+    readdir::{DEFAULT_READDIR_CACHE_CAPACITY, DirEntry, ReaddirCache, ReaddirPage},
+    tree_cache::TreeCache,
+    types::{FileAttr, FileType, ROOT_INO, SetAttr, StatFs, VfsError, VfsResult, XattrPolicy, current_uid_gid},
+    vfs::{LineVfs, validate_name},
+};
+use FileType::*;
 use VfsError::*;
-use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::{
+    collections::btree_map::Entry,
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    sync::atomic::{AtomicU32, Ordering},
+    sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
+};
 
 pub const PROJECT_ROOT_INO: u64 = 1;
 pub const LINES_DIR_INO: u64 = 2;
@@ -292,7 +297,7 @@ impl ProjectVfs {
         map.iter()
             .map(|(name, m)| DirEntry {
                 ino: encode_global_ino(m.mount_id, ROOT_INO),
-                kind: FileType::Directory,
+                kind: Directory,
                 name: name.clone(),
                 cookie: 0,
             })
@@ -336,8 +341,8 @@ impl ProjectVfs {
             return self.readdir_cache.page((local_dir, 0, version), cookie, max_entries, || {
                 Ok(match local_dir {
                     PROJECT_ROOT_INO => vec![
-                        DirEntry { ino: LINES_DIR_INO, kind: FileType::Directory, name: "lines".into(), cookie: 0 },
-                        DirEntry { ino: RUNS_DIR_INO, kind: FileType::Directory, name: "runs".into(), cookie: 0 },
+                        DirEntry { ino: LINES_DIR_INO, kind: Directory, name: "lines".into(), cookie: 0 },
+                        DirEntry { ino: RUNS_DIR_INO, kind: Directory, name: "runs".into(), cookie: 0 },
                     ],
                     LINES_DIR_INO => Self::readdir_mounted_children(&self.mounts_r().lines),
                     RUNS_DIR_INO => Self::readdir_mounted_children(&self.mounts_r().runs),
@@ -482,18 +487,15 @@ impl ProjectVfs {
         FileAttr {
             ino,
             generation: 1,
-            kind: FileType::Directory,
+            kind: Directory,
             mode: 0o755,
-            size: 0,
-            blocks: 0,
             nlink: 1,
             uid: self.uid,
             gid: self.gid,
             mtime: self.created_at,
-            mtime_nsec: 0,
             ctime: self.created_at,
-            ctime_nsec: 0,
             atime: self.created_at,
+            ..Default::default()
         }
     }
 }

@@ -6,9 +6,11 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use layr_objects::GitOid;
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Component, Path, PathBuf},
+    sync::{Arc, OnceLock},
+};
 
 pub struct RunDelta<'r> {
     repo: &'r Repo,

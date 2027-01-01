@@ -14,6 +14,6 @@ fn contract() {
         sb.cmd("git", Some(&src), ["commit", "-m", "init"]).ok().unwrap();
         let url = format!("file://{}", src.display());
         let (_, c) = sb.layr(layr_bin(), None, ["clone", &url, "demo-clone"]).measure().unwrap();
-        assert_cost!(c, { DbOpens <= 12, SqlWriteTxns <= 10 });
+        assert_cost!(c, { DbOpens <= 2, SqlWriteTxns <= 9 });
     });
 }

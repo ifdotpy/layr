@@ -6,6 +6,6 @@ fn contract() {
     cost::contract(|sb| {
         let main = init_cost_repo(sb);
         let (_, c) = sb.layr(layr_bin(), Some(&main), ["cache", "clean"]).measure().unwrap();
-        assert_cost!(c, { FilesHashed == 0, ObjectsWritten == 0, DbOpens <= 8 });
+        assert_cost!(c, { FilesHashed == 0, ObjectsWritten == 0, DbOpens <= 3 });
     });
 }

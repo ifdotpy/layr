@@ -12,6 +12,6 @@ fn contract() {
         std::fs::write(topic.join("t.txt"), "topic\n").unwrap();
         sb.layr(layr_bin(), Some(&topic), ["snap", "-m", "topic move"]).ok().unwrap();
         let (_, c) = sb.layr(layr_bin(), Some(&topic), ["git", "rebase", "main"]).measure().unwrap();
-        assert_cost!(c, { DbOpens <= 8, SqlWriteTxns <= 4 });
+        assert_cost!(c, { DbOpens <= 3, SqlWriteTxns <= 4 });
     });
 }

@@ -23,32 +23,42 @@ mod flags;
 pub(crate) mod probes;
 pub mod seed;
 mod thinlto_bc;
-use crate::cache_common::{
-    ResponseFiles, for_each_makefile_prereq, is_native_executable_binary, lookup_action_oid, read_json_file, resolve_under,
-    run_passthrough, touch_action_keys, upsert_action_row, write_json_file, write_output_file_atomic,
-};
-use crate::digest_cache::{
-    HeaderFlags, hash_and_scan_file_cached, hash_file_blake3_with_memo, hash_open_file_blake3, stat_and_hash_file,
+use crate::{
+    cache_common::{
+        ResponseFiles, for_each_makefile_prereq, is_native_executable_binary, lookup_action_oid, read_json_file,
+        resolve_under, run_passthrough, touch_action_keys, upsert_action_row, write_json_file, write_output_file_atomic,
+    },
+    digest_cache::{
+        HeaderFlags, hash_and_scan_file_cached, hash_file_blake3_with_memo, hash_open_file_blake3, stat_and_hash_file,
+    },
 };
 use CounterKind::*;
+use DirectPrep::*;
 use anyhow::{Context, Result, bail};
 use blake3::{Hash, Hasher};
-use clang::{Search, TraceErr, TraceState, normalize_lexical};
+use clang::{Search, TRACE_FLAGS, TraceErr, TraceState, normalize_lexical, supported, trace};
 use layr_core::{ProjectDb, now_unix};
-use layr_objects::fsutil::{FileStatKey, user_exec_cmd};
-use layr_objects::{ObjectId, ObjectPool};
+use layr_objects::{
+    ObjectId, ObjectPool,
+    cost::{Cost, inc},
+    fsutil::{FileStatKey, user_exec_cmd},
+};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::env;
-use std::fs::{self, File, canonicalize, create_dir_all, metadata, read};
-use std::io::{ErrorKind, Read};
-use std::mem::{replace, take};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output, id};
-use std::str::from_utf8;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use serde_json::{from_slice, to_vec};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    env,
+    fs::{File, canonicalize, create_dir_all, metadata, read, read_to_string, remove_file},
+    io::{ErrorKind, Read},
+    iter::once,
+    mem::{replace, take},
+    path::{Path, PathBuf},
+    process::{Command, Output, id},
+    str::from_utf8,
+    sync::atomic::{AtomicU64, Ordering},
+    sync::{Mutex, MutexGuard, OnceLock},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 const ARTIFACT_MAGIC: &[u8; 4] = b"LCC2";
 const STATS_FILE_NAME: &str = "action_cache_stats.json";
@@ -169,7 +179,7 @@ struct TempFileGuard(PathBuf);
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = remove_file(&self.0);
     }
 }
 
@@ -411,7 +421,7 @@ impl ActionCache {
             return Ok(None);
         }
         let got_dep = if let Some(df_path) = &prepared.dep_file {
-            let Ok(text) = fs::read_to_string(resolve_under(&prepared.cwd, df_path)) else {
+            let Ok(text) = read_to_string(resolve_under(&prepared.cwd, df_path)) else {
                 return Ok(None);
             };
             let ok = match &prepared.depfile {
@@ -518,7 +528,7 @@ fn global_cache_unlimited(db: &ProjectDb) -> bool {
     db.path()
         .ancestors()
         .nth(3)
-        .and_then(|home| fs::read_to_string(home.join("config.toml")).ok())
+        .and_then(|home| read_to_string(home.join("config.toml")).ok())
         .and_then(|text| toml::from_str::<layr_core::GlobalConfig>(&text).ok())
         .is_some_and(|cfg| cfg.defaults.cache_limit_gb == 0)
 }
@@ -599,7 +609,7 @@ pub(super) struct ParsedCompile {
 
 impl ParsedCompile {
     fn trace_eligible(&self) -> bool {
-        self.direct_allowed && clang::supported(&self.canonical_args)
+        self.direct_allowed && supported(&self.canonical_args)
     }
 
     fn allows_direct_mode(&self) -> bool {
@@ -874,7 +884,7 @@ fn trace_from_pp(
         .filter_map(|flag| file_flag(CONTENT_FLAGS, flag).map(|(_, raw)| resolve_under(&ctx.cwd, Path::new(raw))))
         .collect();
     let sdk = ctx.env.get("SDKROOT").map(String::as_str);
-    clang::trace(
+    trace(
         &ctx.cwd,
         &parsed.input_file,
         &pp.dependencies,
@@ -937,7 +947,6 @@ impl PreparedCompileMiss {
         deps_ok: impl FnOnce(&[String]) -> bool,
     ) -> PrepOutcome {
         use ActionKeyOutcome as AK;
-        use DirectPrep::*;
         use PrepOutcome::*;
         use TraceErr as TE;
         let CompilePrep { version, direct_key, direct: eligible, clang_pp, source_hash, source_stat, source_flags } = prep;
@@ -1134,7 +1143,7 @@ fn xclang_next(args: &[String], i: usize) -> Option<(&str, usize)> {
 
 fn observe_plugin_value(db: &ProjectDb, cwd: &Path, next: &str, val: &str) -> Result<Vec<(usize, String)>, String> {
     let mut files = vec![];
-    for (off, c) in std::iter::once((0, val))
+    for (off, c) in once((0, val))
         .chain(val.match_indices('=').map(|(p, _)| (p + 1, &val[p + 1..])))
         .filter(|(_, s)| !s.is_empty())
     {
@@ -1533,7 +1542,7 @@ fn preprocess(
     cmd.current_dir(&ctx.cwd).arg("-E");
     ActionExecCtx::apply_env(&mut cmd, &ctx.env);
     if trace {
-        cmd.args(clang::TRACE_FLAGS);
+        cmd.args(TRACE_FLAGS);
         if clang_pp {
             cmd.arg("-dD");
         }
@@ -1563,7 +1572,7 @@ fn preprocess(
         cmd.args(&parsed.dep_target_flags);
     }
     let out = cmd.output().ok().filter(|o| o.status.success())?;
-    let dep = fs::read_to_string(&tmp.0).ok().filter(|d| !d.is_empty())?;
+    let dep = read_to_string(&tmp.0).ok().filter(|d| !d.is_empty())?;
     Some((out, dep))
 }
 
@@ -1805,7 +1814,6 @@ fn headers_unchanged(headers: &[(String, String)]) -> bool {
 }
 
 fn inputs_unchanged(p: &PreparedCompileMiss) -> bool {
-    use DirectPrep::*;
     let ok = |path: &Path, wh: &str, ws: Option<&FileStatKey>| {
         stat_and_hash_file(path).is_ok_and(|(h, s)| h == wh && ws.is_none_or(|w| *w == s))
     };
@@ -1827,7 +1835,6 @@ fn store_direct_manifest(
     cap: Option<u64>,
     verified: bool,
 ) -> Result<DirectStoreOutcome> {
-    use DirectPrep::*;
     use DirectStoreOutcome as O;
     if !verified && !inputs_unchanged(prepared) {
         return Ok(O::Retryable);
@@ -1840,7 +1847,7 @@ fn store_direct_manifest(
         Disabled | Retryable => return Ok(O::Retryable),
         Ready(s) => s,
     };
-    let bytes = serde_json::to_vec(&DirectManifest {
+    let bytes = to_vec(&DirectManifest {
         action_key: prepared.action_key.clone(),
         headers: prepared.headers.clone(),
         search: (**search).clone(),
@@ -1858,7 +1865,7 @@ fn store_direct_manifest(
 fn load_valid_manifest(pool: &ObjectPool, db: &ProjectDb, direct_key: &str) -> Result<Option<DirectManifest>> {
     let Some(oid) = lookup_action_oid(db, direct_key)? else { return Ok(None) };
     let Ok(raw) = pool.get_blob(&oid) else { return Ok(None) };
-    let Ok(manifest) = serde_json::from_slice::<DirectManifest>(&raw) else { return Ok(None) };
+    let Ok(manifest) = from_slice::<DirectManifest>(&raw) else { return Ok(None) };
     let valid = manifest.search.unchanged() && headers_unchanged(&manifest.headers);
     Ok(valid.then_some(manifest))
 }
@@ -2113,8 +2120,6 @@ fn apply_remote_errors(c: &mut ActionCacheStats, errors: &RemoteActionErrors) {
 }
 
 fn bump_counter(db: &ProjectDb, kind: CounterKind<'_>) -> Result<()> {
-    use CounterKind::*;
-    use layr_objects::cost::{Cost, inc};
     match kind {
         Hit { .. } => inc(Cost::ActionHits),
         Miss => inc(Cost::ActionMisses),
@@ -2161,7 +2166,7 @@ fn update_counters(db: &ProjectDb, mutate: impl FnOnce(&mut ActionCacheStats)) -
         *err = truncate_diagnostic(err, MAX_REMOTE_ERROR_BYTES);
     }
     mutate(&mut counters);
-    write_output_file_atomic(&path, &serde_json::to_vec(&counters)?, "stats")
+    write_output_file_atomic(&path, &to_vec(&counters)?, "stats")
 }
 
 #[cfg(all(test, unix))]

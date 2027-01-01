@@ -8,6 +8,6 @@ fn contract() {
         std::fs::write(main.join("undo_me.txt"), "revert this\n").unwrap();
         sb.layr(layr_bin(), Some(&main), ["snap", "-m", "edit to undo"]).ok().unwrap();
         let (_, c) = sb.layr(layr_bin(), Some(&main), ["undo"]).measure().unwrap();
-        assert_cost!(c, { SqlWriteTxns <= 4, DbOpens <= 8 });
+        assert_cost!(c, { SqlWriteTxns <= 3, DbOpens <= 3 });
     });
 }

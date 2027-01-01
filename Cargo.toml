@@ -19,7 +19,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "2.24.3"
+version = "2.24.4"
 edition = "2024"
 rust-version = "1.101"
 license = "MIT"
@@ -67,7 +67,7 @@ proptest = "1"
 rand = "0.10"
 rayon = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
-rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache", "fallible_uint", "trace"] }
+rusqlite = { version = "0.44", default-features = false, features = ["backup", "bundled", "cache", "fallible_uint", "trace"] }
 rustix = { version = "1.1.7", features = ["fs", "net", "process", "thread", "event", "stdio", "pipe", "mount"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde = { version = "1", features = ["derive"] }

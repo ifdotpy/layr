@@ -10,10 +10,11 @@
 //! [`DELTA_CACHE_BYTES`] budget, and delta chains are resolved iteratively with a depth limit and
 //! a cycle check.
 
-use crate::fsutil::opt_io;
-use crate::fsutil::unpoison;
-use crate::git_codec::{GitHasher, GitObjKind, git_digest, git_hash_with};
-use crate::id::{GitHashAlgo, GitOid};
+use crate::{
+    fsutil::{opt_io, unpoison},
+    git_codec::{GitHasher, GitObjKind, git_digest, git_hash_with},
+    id::{GitHashAlgo, GitOid},
+};
 use EntryBase::*;
 #[cfg(test)]
 use GitHashAlgo::Sha1;
@@ -21,17 +22,21 @@ use GitObjKind::*;
 use Ordering::*;
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::{Compression, Crc, Decompress, FlushDecompress, Status, write::ZlibEncoder};
-use std::cell::RefCell;
-use std::cmp;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::OsString;
-use std::fmt;
-use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
-use std::time::SystemTime;
+use std::{
+    cell::RefCell,
+    cmp,
+    collections::{HashMap, HashSet, VecDeque},
+    ffi::OsString,
+    fmt,
+    fs::{self, File, OpenOptions, create_dir_all, metadata},
+    io::{self, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, RwLock, RwLockReadGuard,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::SystemTime,
+};
 
 const IDX_MAGIC: [u8; 4] = [0xff, b't', b'O', b'c'];
 const IDX_HEADER: usize = 8 + 256 * 4;
@@ -363,7 +368,7 @@ impl GitPack {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let (Ok(fm), Ok(pm)) = (self.file.metadata(), fs::metadata(&self.pack_path)) else {
+            let (Ok(fm), Ok(pm)) = (self.file.metadata(), metadata(&self.pack_path)) else {
                 return false;
             };
             pm.is_file() && fm.dev() == pm.dev() && fm.ino() == pm.ino()
@@ -498,7 +503,7 @@ enum EntryBase {
 /// twice. The caller verifies the object ID.
 fn read_packed(pack: &Arc<GitPack>, offset: u64, locate: LocateBase<'_>, limit: usize) -> Result<GitObject> {
     let mut deltas: Vec<(Arc<GitPack>, u64, Vec<u8>)> = vec![];
-    let mut seen: HashSet<(usize, u64)> = HashSet::new();
+    let mut seen = HashSet::new();
     let (mut cur, mut at, mut buffered) = (pack.clone(), offset, 0u64);
     let (kind, mut body) = loop {
         if deltas.len() > MAX_DELTA_CHAIN {
@@ -821,7 +826,7 @@ impl GitPackSet {
     /// arrives during the listing changes one of the two on the next check.
     /// A missing directory has no packs; any other error fails closed.
     fn scan(&self) -> Result<(Option<SystemTime>, Vec<OsString>)> {
-        let meta = opt_io(fs::metadata(&self.dir)).with_context(|| format!("stat {}", self.dir.display()))?;
+        let meta = opt_io(metadata(&self.dir)).with_context(|| format!("stat {}", self.dir.display()))?;
         Ok((meta.map(|m| m.modified()).transpose()?, idx_names(&self.dir)?))
     }
 
@@ -1022,9 +1027,9 @@ impl GitPackWriter {
     /// `count` is the number of objects the caller expects to append; appending fewer costs one
     /// extra pass over the file in `finish`, appending more is an error.
     pub fn create_with(tmp_dir: &Path, algo: GitHashAlgo, count: u32) -> Result<Self> {
-        fs::create_dir_all(tmp_dir)?;
+        create_dir_all(tmp_dir)?;
         let tmp_pack = tmp_dir.join(format!("tmp-gitpack-{}-{:016x}.pack", std::process::id(), rand::random::<u64>()));
-        let file = fs::OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
@@ -1138,13 +1143,13 @@ impl GitPackWriter {
         let idx_sum = git_digest(algo, &idx);
         idx.extend_from_slice(idx_sum.as_bytes());
         let tmp_idx = self.tmp_pack.with_extension("idx");
-        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp_idx)?;
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp_idx)?;
         f.write_all(&idx)?;
         f.sync_all()?;
         drop(f);
 
         if !pack_dir.is_dir() {
-            fs::create_dir_all(pack_dir)?;
+            create_dir_all(pack_dir)?;
             if let Some(parent) = pack_dir.parent() {
                 sync_dir(parent)?;
             }
@@ -2064,7 +2069,7 @@ mod tests {
         let objects = src.join(".git/objects");
         let calls = AtomicUsize::new(0);
         let count = |_: GitObjKind, _: &[u8]| {
-            calls.fetch_add(1, Ordering::Relaxed);
+            calls.fetch_add(1, Relaxed);
             false
         };
         let threads = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
@@ -2075,7 +2080,7 @@ mod tests {
             .install(|| pool.import_git_objects_packed_limited(&objects, &oids, &count, MAX_PACKED_OBJECT, budget))
             .unwrap();
         assert_eq!(report.packed, oids.len());
-        assert_eq!(calls.load(Ordering::Relaxed), oids.len());
+        assert_eq!(calls.load(Relaxed), oids.len());
         // Only the object the writer needs next may go past a tiny test budget.
         let one_object = 2 * SIZE + SIZE / 1024 + 64;
         assert!(report.peak_bytes > 0 && report.peak_bytes <= budget + one_object, "peak {} bytes", report.peak_bytes);
@@ -2089,7 +2094,7 @@ mod tests {
         let parallel = tmp_dir("budget-parallel");
         let parallel_pool = ObjectPool::open(&parallel).unwrap();
         let normal = threads.install(|| parallel_pool.import_git_objects_packed(&objects, &oids, &count)).unwrap();
-        assert_eq!(calls.load(Ordering::Relaxed), 2 * oids.len());
+        assert_eq!(calls.load(Relaxed), 2 * oids.len());
         assert!(normal.peak_bytes <= crate::pool::PACK_IMPORT_BUFFER);
         assert_eq!(
             only_file(&home.join("git/pack"), "pack").file_name(),

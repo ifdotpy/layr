@@ -6,15 +6,16 @@
 //! beneath them. Comparing `ctime` against `max(floor, settled_at)` catches timestamp-preserving
 //! rewrites (`touch -r`, `cp -p`) while ignoring clean source lowerings from a prior restore.
 
-use crate::adapters::Stamp;
-use crate::store::SkipReason;
+use crate::{adapters::Stamp, store::SkipReason};
 use layr_objects::{GitObjKind, GitOid, git_hash_with};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, Metadata};
-use std::io::{ErrorKind, Read};
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs::{self, Metadata},
+    io::{ErrorKind, Read},
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 /// Per-input comparison floor for a timestamp build graph.
 /// `global` applies to every tracked path; `subtrees` applies to a directory and
@@ -160,14 +161,14 @@ pub(crate) fn capture_obligations(
     };
     let backdated = |mt: Stamp, ct: Stamp| run_start.is_some_and(|s| ct >= s && ct > mt);
 
-    let dirs: BTreeSet<&str> = tracked.keys().flat_map(|rel| parent_dirs(rel)).collect();
+    let dirs: BTreeSet<_> = tracked.keys().flat_map(|rel| parent_dirs(rel)).collect();
     layr_objects::cost::add(layr_objects::cost::Cost::FilesStat, (tracked.len() + dirs.len()) as u64);
 
     // Check ancestor directories top-down (sorted by path so parents always precede children)
     // to prevent symlink traversal outside `root` and detect moved/swapped directories.
-    let mut bad_dirs: HashSet<&str> = HashSet::new();
+    let mut bad_dirs = HashSet::new();
     let mut dir_max_ct: HashMap<&str, Stamp> = HashMap::with_capacity(dirs.len());
-    let mut backdated_dirs: HashSet<&str> = HashSet::new();
+    let mut backdated_dirs = HashSet::new();
     let mut out = BTreeMap::new();
     for d in dirs {
         let parent = d.rfind('/').map(|i| &d[..i]);
@@ -231,7 +232,7 @@ pub(crate) fn capture_obligations(
             None
         })
     };
-    let files: Vec<(&String, &(GitOid, bool))> = tracked.iter().collect();
+    let files: Vec<_> = tracked.iter().collect();
     let hits = files
         .par_iter()
         .map(|&(rel, &(oid, is_link))| Ok(owed(rel, oid, is_link)?.map(|stamp| (rel, stamp))))

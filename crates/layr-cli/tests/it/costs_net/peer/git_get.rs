@@ -8,6 +8,6 @@ fn contract() {
         sb.layr(layr_bin(), Some(&main), ["push", &remote]).ok().unwrap();
         seed_peer_commit(&peer, &[], true, false);
         let (_, c) = sb.layr(layr_bin(), Some(&main), ["pull", &remote]).measure().unwrap();
-        assert_cost!(c, { NetRequests <= 4, NetObjectsReceived == 1, NetBytesReceived >= 32 });
+        assert_cost!(c, { NetRequests <= 3, NetObjectsReceived == 1, NetBytesReceived >= 32 });
     });
 }

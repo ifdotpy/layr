@@ -12,12 +12,12 @@ fn contract() {
         std::fs::write(main.join("unit.c"), "int f(void) { return 7; }\n").unwrap();
         let (_, c_miss) =
             sb.layr(layr_bin(), Some(&main), ["cache", "cc", "--", cc, "-c", "unit.c", "-o", "unit.o"]).measure().unwrap();
-        assert_cost!(c_miss, { ActionMisses == 1, ActionHits == 0, DbOpens <= 8 });
+        assert_cost!(c_miss, { ActionMisses == 1, ActionHits == 0, DbOpens <= 3 });
         std::fs::remove_file(main.join("unit.o")).unwrap();
         let (_, c_hit) =
             sb.layr(layr_bin(), Some(&main), ["cache", "cc", "--", cc, "-c", "unit.c", "-o", "unit.o"]).measure().unwrap();
-        assert_cost!(c_hit, { ActionHits == 1, ActionMisses == 0, ObjectsWritten == 0, DbOpens <= 8 });
+        assert_cost!(c_hit, { ActionHits == 1, ActionMisses == 0, ObjectsWritten == 0, DbOpens <= 3 });
         let (_, c_pt) = sb.layr(layr_bin(), Some(&main), ["cache", "cc", "--", cc, "--version"]).measure().unwrap();
-        assert_cost!(c_pt, { ActionPassthroughs == 1, ObjectsWritten == 0, DbOpens <= 8 });
+        assert_cost!(c_pt, { ActionPassthroughs == 1, ObjectsWritten == 0, DbOpens <= 3 });
     });
 }

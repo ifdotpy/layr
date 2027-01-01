@@ -5,16 +5,23 @@
 //! `cmd_net`, `cmd_node`, and `cmd_release` implementations so storage, security, and
 //! Git/OCI compatibility remain 100% identical while eliminating legacy command sprawl.
 
-use crate::context::{CliCtx, clip_chars};
-use crate::{cmd_collab::*, cmd_net::*, cmd_node::*, cmd_vcs::*, jobs};
+use crate::{
+    cmd_collab::*,
+    cmd_net::*,
+    cmd_node::*,
+    cmd_vcs::*,
+    context::{CliCtx, clip_chars},
+    jobs,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
-use layr_node::NodeDaemonConfig;
-use layr_node::client::DEFAULT_NODE_SOCKET;
+use layr_node::{NodeDaemonConfig, client::DEFAULT_NODE_SOCKET};
 use layr_run::resolve_lease_mode;
 use serde_json::{json, to_value};
-use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+};
 
 fn is_remote_source(s: &str) -> bool {
     ["peer://", "layr://", "layr+http://", "s3://", "s3+file://", "http://", "https://", "git://", "ssh://", "file://"]
@@ -65,32 +72,34 @@ pub fn cmd_new(
 }
 
 #[derive(Args, Debug)]
+#[command(next_help_heading = "Advanced")]
 pub struct PushOciArgs {
-    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, hide_short_help = true)]
     pub oci_token: Option<String>,
-    #[arg(long, default_value = "arm64", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, default_value = "arm64", hide_short_help = true)]
     pub arch: String,
-    #[arg(long, default_value = "linux", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, default_value = "linux", hide_short_help = true)]
     pub os: String,
-    #[arg(long = "entrypoint", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long = "entrypoint", hide_short_help = true)]
     pub entrypoint: Vec<String>,
-    #[arg(long = "cmd", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long = "cmd", hide_short_help = true)]
     pub cmd: Vec<String>,
-    #[arg(long = "env", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long = "env", hide_short_help = true)]
     pub env: Vec<String>,
-    #[arg(long, default_value = "/", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, default_value = "/", hide_short_help = true)]
     pub workdir: String,
-    #[arg(long, default_value = "0:0", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, default_value = "0:0", hide_short_help = true)]
     pub user: String,
 }
 
 #[derive(Args, Debug)]
+#[command(next_help_heading = "Advanced")]
 pub struct ImageSpecArgs {
-    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, hide_short_help = true)]
     pub remote: Option<String>,
-    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, hide_short_help = true)]
     pub s3: Option<String>,
-    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, hide_short_help = true)]
     pub push_oci: Option<String>,
     #[command(flatten)]
     pub oci: PushOciArgs,
@@ -365,6 +374,8 @@ pub struct SnapOptions {
     /// Snapshot artifact/cache without moving HEAD
     #[arg(long)]
     pub artifact: Option<String>,
+    /// Optional path filters
+    pub paths: Vec<String>,
     #[arg(long, default_value = "tree", hide_short_help = true, help_heading = "Advanced")]
     pub format: String,
     #[arg(long, hide_short_help = true, help_heading = "Advanced")]
@@ -379,8 +390,6 @@ pub struct SnapOptions {
     pub img: ImageSpecArgs,
     #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub notes: Option<String>,
-    /// Optional path filters
-    pub paths: Vec<String>,
 }
 
 /// `layr snap` — commit code (`HEAD`), save a 1ms checkpoint (`--checkpoint`), or snapshot an
@@ -502,6 +511,8 @@ pub struct UnifiedRunOptions {
     pub slots: Option<usize>,
     #[arg(long)]
     pub no_lease: bool,
+    #[arg(last = true)]
+    pub command: Vec<String>,
     #[command(flatten)]
     #[serde(flatten)]
     pub memo_options: MemoOptions,
@@ -512,8 +523,6 @@ pub struct UnifiedRunOptions {
     pub mount: Vec<String>,
     #[arg(long, default_value = DEFAULT_NODE_SOCKET, hide_short_help = true, help_heading = "Advanced")]
     pub socket: PathBuf,
-    #[arg(last = true)]
-    pub command: Vec<String>,
 }
 
 impl UnifiedRunOptions {
