@@ -339,10 +339,12 @@ whole-program devirtualization flags (`-flto`, `-flto=thin`, `-flto=full`,
 `MODULE_STRTAB_BLOCK` directly from the `.thinlto.bc` bitcode (without relying
 on `.imports` files), verifying that the primary input spelling is present,
 hashing every imported bitcode module in sorted order, rechecking all inputs
-and any `-fprofile-*` files (both metadata `FileStatKey` and content digest)
-before storing, validating object headers on store and restore, and keying the
-full expanded argument list plus `cwd` on COFF/CodeView targets (passing
-through on malformed indices or incompatible flags).
+and any `-fprofile-*` files (both metadata `FileStatKey` including symlink
+ancestors and content digest) before storing, validating object headers on store
+and restore, and keying the full expanded argument list plus `cwd` on
+COFF/CodeView targets (defaulting to the compiler's `--version` `Target:` line
+when no target flag is passed, and failing closed to CodeView when absent;
+passing through on malformed indices or incompatible flags).
 Projects that need additional deterministic single-token flags may opt them in
 under `[action_cache] allow_flags = [...]` in tracked or project-local
 `layr.toml` (soundness-hazard flags such as sidecar outputs, config files,

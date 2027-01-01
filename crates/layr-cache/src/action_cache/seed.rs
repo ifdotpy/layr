@@ -5,7 +5,7 @@ use super::{
     ActionExecCtx, CompilePrep, DirectPrep, ParsedCompile, PrepOutcome, PreparedCompileMiss, action_row_bytes, bin_stem_lower,
     compiler_version_fingerprint, effective_action_cache_budget, env_action_cache_max_bytes, inputs_unchanged,
     is_direct_uncacheable, is_supported_cc_binary, load_valid_manifest, parse_cacheable_compile, parse_makefile_deps,
-    profile_inputs_unchanged, prune_action_budget, resolve_mmd_dep, store_cc_object, store_direct_bytes,
+    profile_inputs_unchanged, profile_symlink_stats, prune_action_budget, resolve_mmd_dep, store_cc_object, store_direct_bytes,
 };
 use crate::cache_common::{lookup_action_oid, resolve_under};
 use anyhow::{Context, Result, bail};
@@ -394,12 +394,14 @@ fn check_object_fresh(cwd: &Path, parsed: &ParsedCompile, ninja_deps: &HashMap<P
     let obj_stat = FileStatKey::of(&obj_meta);
     let obj_m = (obj_stat.mtime_secs, obj_stat.mtime_nanos as i64);
     let obj_c = (obj_stat.ctime_secs, obj_stat.ctime_nanos);
+    let stat_newer = |s: &FileStatKey| {
+        let mt = (s.mtime_secs, s.mtime_nanos as i64);
+        let ct = (s.ctime_secs, s.ctime_nanos);
+        mt > obj_m || (s.ctime_secs > 0 && (ct > obj_m || ct > obj_c))
+    };
     for (prof_path, _) in &parsed.profile_inputs {
         let pm = metadata(prof_path).ok().filter(|m| m.is_file())?;
-        let ps = FileStatKey::of(&pm);
-        let pm_t = (ps.mtime_secs, ps.mtime_nanos as i64);
-        let pc_t = (ps.ctime_secs, ps.ctime_nanos);
-        if pm_t > obj_m || (ps.ctime_secs > 0 && (pc_t > obj_m || pc_t > obj_c)) {
+        if stat_newer(&FileStatKey::of(&pm)) || profile_symlink_stats(prof_path)?.iter().any(stat_newer) {
             return None;
         }
     }

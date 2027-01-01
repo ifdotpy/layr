@@ -259,6 +259,8 @@ pub struct PreparedCompileMiss {
     profile_inputs: Vec<(PathBuf, String)>,
     #[serde(default)]
     profile_stats: Vec<FileStatKey>,
+    #[serde(default)]
+    profile_link_stats: Vec<Vec<FileStatKey>>,
     plugin_inputs: Vec<(String, Vec<(usize, String)>)>,
     action_cache_max_bytes: Option<u64>,
 }
@@ -582,6 +584,7 @@ pub(super) struct ParsedCompile {
     content_paths: Vec<String>,
     profile_inputs: Vec<(PathBuf, String)>,
     profile_stats: Vec<FileStatKey>,
+    profile_link_stats: Vec<Vec<FileStatKey>>,
     /// Key-only `-Xclang` plugin entries `(flag, raw_value, [(byte_offset, blake3_hex)])`.
     /// Kept out of `canonical_args` so plugin payloads are never parsed as driver options.
     plugin_args: Vec<(String, String, Vec<(usize, String)>)>,
@@ -591,7 +594,7 @@ pub(super) struct ParsedCompile {
     lang_mode: probes::LangMode,
     msvc_target: bool,
     thinlto_index: Option<PathBuf>,
-    thinlto_codeview: bool,
+    thinlto_raw_args: Option<Vec<String>>,
 }
 
 impl ParsedCompile {
@@ -654,7 +657,7 @@ fn is_valid_object_bytes(b: &[u8]) -> bool {
     )
 }
 
-fn thinlto_uses_codeview(compiler: &str, args: &[String]) -> bool {
+fn thinlto_uses_codeview(compiler: &str, args: &[String], version: Option<&str>) -> bool {
     let stem = bin_stem_lower(compiler);
     if stem == "clang-cl" || stem.starts_with("clang-cl-") {
         return true;
@@ -675,7 +678,9 @@ fn thinlto_uses_codeview(compiler: &str, args: &[String]) -> bool {
     if prev_target {
         return true;
     }
-    let Some(t) = target else { return !cfg!(unix) };
+    let default_target =
+        version.and_then(|v| v.lines().find_map(|l| l.trim().strip_prefix("Target:")).map(str::trim).filter(|s| !s.is_empty()));
+    let Some(t) = target.or(default_target) else { return true };
     let t = t.to_ascii_lowercase();
     const NON_WIN: &[&str] = &[
         "darwin",
@@ -739,8 +744,15 @@ fn lookup_thinlto(
     let Some(abs_idx_s) = abs_idx.to_str() else { return pass("ThinLTO index path invalid") };
     let (mut headers, mut header_stats) = (vec![(abs_idx_s.to_owned(), i_hash.to_hex().to_string())], vec![i_stat]);
     let imports: BTreeSet<&str> = module_paths.iter().map(String::as_str).filter(|&p| p != primary_spelling).collect();
-    let mut hasher =
-        compile_key(b"layr-tlto-v2\0", &version, parsed, ctx, !parsed.explicit_compilation_dir || parsed.thinlto_codeview);
+    let cv = thinlto_uses_codeview(compiler, parsed.thinlto_raw_args.as_deref().unwrap_or(&[]), Some(&v));
+    let mut hasher = compile_key(
+        b"layr-tlto-v2\0",
+        &version,
+        parsed,
+        ctx,
+        !parsed.explicit_compilation_dir || cv,
+        cv.then_some(parsed.thinlto_raw_args.as_deref()).flatten(),
+    );
     hasher.update(p_hash.as_bytes());
     hasher.update(i_hash.as_bytes());
     hasher.update(&(imports.len() as u64).to_le_bytes());
@@ -773,6 +785,7 @@ fn lookup_thinlto(
         direct_prep: DirectPrep::Disabled,
         profile_inputs: parsed.profile_inputs.clone(),
         profile_stats: parsed.profile_stats.clone(),
+        profile_link_stats: parsed.profile_link_stats.clone(),
         action_cache_max_bytes: ctx.action_cache_max_bytes,
         ..Default::default()
     })))
@@ -1035,6 +1048,7 @@ impl PreparedCompileMiss {
             depfile,
             profile_inputs: parsed.profile_inputs.clone(),
             profile_stats: parsed.profile_stats.clone(),
+            profile_link_stats: parsed.profile_link_stats.clone(),
             plugin_inputs: parsed
                 .plugin_args
                 .iter()
@@ -1228,8 +1242,9 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
         mut content_paths,
         mut profile_inputs,
         mut profile_stats,
+        mut profile_link_stats,
         mut plugin_args,
-    ) = (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+    ) = (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
     let (mut x_lang, mut objc_cpp, mut std_opt, mut target, mut ms_compat) = (None, None, None, None, None);
 
     let mut i = 0;
@@ -1239,13 +1254,17 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
         let (step, keep) = if let Some((prefix, raw_path)) = content.or_else(|| file_flag(PROFILE_FLAGS, a)) {
             let abs = resolve_under(cwd, Path::new(raw_path));
             if let Some((digest, stat)) = profile_input_stat_and_digest(db, &abs) {
-                canonical_args.push(format!("{prefix}blake3:{digest}"));
                 if content.is_some() {
+                    canonical_args.push(format!("{prefix}blake3:{digest}"));
                     preprocess_args.push(a.clone());
                     content_paths.push(a.clone());
-                } else {
+                } else if let Some(links) = profile_symlink_stats(&abs) {
+                    canonical_args.push(format!("{prefix}blake3:{digest}"));
                     profile_inputs.push((abs, digest));
                     profile_stats.push(stat);
+                    profile_link_stats.push(links);
+                } else {
+                    push(format!("unreadable file in {prefix}"));
                 }
             } else {
                 push(format!("unreadable file in {prefix}"));
@@ -1452,9 +1471,9 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
     let lang_mode = probes::LangMode::from_std(is_cpp, std_opt);
     let msvc_target =
         ms_compat.unwrap_or_else(|| target.map_or(cfg!(target_env = "msvc"), |t| t.to_ascii_lowercase().contains("-msvc")));
-    let thinlto_codeview = thinlto_index.is_some() && thinlto_uses_codeview(compiler, &args);
+    let thinlto_raw_args = thinlto_index.is_some().then(|| args.to_vec());
     Ok(ParsedCompile {
-        recorded_args: (g_record || f_record || thinlto_codeview).then(|| args.into_owned()),
+        recorded_args: (g_record || f_record).then(|| args.into_owned()),
         response_files,
         input_file,
         output_file,
@@ -1470,13 +1489,14 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
         content_paths,
         profile_inputs,
         profile_stats,
+        profile_link_stats,
         plugin_args,
         canonical_args,
         preprocess_args,
         lang_mode,
         msvc_target,
         thinlto_index,
-        thinlto_codeview,
+        thinlto_raw_args,
     })
 }
 
@@ -1561,7 +1581,14 @@ fn hash_strs<'a>(h: &mut Hasher, items: impl IntoIterator<Item = &'a String>) {
     }
 }
 
-fn compile_key(domain: &[u8], version: &str, parsed: &ParsedCompile, ctx: &ActionExecCtx, include_cwd: bool) -> Hasher {
+fn compile_key(
+    domain: &[u8],
+    version: &str,
+    parsed: &ParsedCompile,
+    ctx: &ActionExecCtx,
+    include_cwd: bool,
+    recorded_override: Option<&[String]>,
+) -> Hasher {
     let mut hasher = Hasher::new();
     hasher.update(domain);
     hasher.update(version.as_bytes());
@@ -1586,7 +1613,7 @@ fn compile_key(domain: &[u8], version: &str, parsed: &ParsedCompile, ctx: &Actio
 
     // Output and dependency flags normally do not affect the object.
     // Once embedded, the complete argument sequence is part of its contents.
-    if let Some(recorded) = &parsed.recorded_args {
+    if let Some(recorded) = parsed.recorded_args.as_deref().or(recorded_override) {
         hasher.update(b"\0recorded\0");
         hash_strs(&mut hasher, recorded);
     }
@@ -1632,7 +1659,7 @@ fn compute_action_key(
     ctx: &ActionExecCtx,
 ) -> ActionKeyOutcome {
     use ActionKeyOutcome::{TimeMacro, Unreadable};
-    let mut hasher = compile_key(b"layr-cc-v4\0", version, parsed, ctx, !parsed.explicit_compilation_dir);
+    let mut hasher = compile_key(b"layr-cc-v4\0", version, parsed, ctx, !parsed.explicit_compilation_dir, None);
     hash_sized(&mut hasher, &pp.stdout);
 
     // -E can discard columns used by debug info and __builtin_COLUMN().
@@ -1687,7 +1714,7 @@ fn compute_action_key(
 
 fn compute_direct_key(version: &str, parsed: &ParsedCompile, source_hash: &Hash, ctx: &ActionExecCtx) -> String {
     // Clang-native direct manifest format (invalidates pre-Round-6 manifests).
-    let mut hasher = compile_key(b"layr-cc-direct-v11\0", version, parsed, ctx, true);
+    let mut hasher = compile_key(b"layr-cc-direct-v11\0", version, parsed, ctx, true, None);
     // Direct hits replay the exact depfile. Object reuse across other target names
     // remains possible through the preprocessed key.
     hasher.update(b"\0deps\0");
@@ -1942,6 +1969,27 @@ struct CachedFileDigest {
     version_output: Option<String>,
 }
 
+pub(super) fn profile_symlink_stats(path: &Path) -> Option<Vec<FileStatKey>> {
+    let mut out = Vec::new();
+    for anc in path.ancestors() {
+        let meta = std::fs::symlink_metadata(anc).ok()?;
+        if meta.file_type().is_symlink() {
+            out.push(FileStatKey::of(&meta));
+        }
+    }
+    Some(out)
+}
+
+pub(super) fn profile_inputs_unchanged(db: &ProjectDb, p: &PreparedCompileMiss) -> bool {
+    p.profile_inputs.iter().enumerate().all(|(i, (path, exp))| {
+        profile_input_stat_and_digest(db, path).is_some_and(|(got, stat)| {
+            got == *exp
+                && p.profile_stats.get(i).is_none_or(|w| *w == stat)
+                && p.profile_link_stats.get(i).is_none_or(|w| profile_symlink_stats(path).as_deref() == Some(w.as_slice()))
+        })
+    })
+}
+
 /// Racy-safe BLAKE3 digest for large read-only PGO profile files (`.profdata`, `.afdo`, etc.).
 /// Uses a two-tier memo on Unix: process-local memory cache (shared across requests in the daemon)
 /// and `profile_digests.json` alongside `meta.sqlite` (avoids re-hashing 300+ MiB `.profdata`
@@ -1950,13 +1998,6 @@ struct CachedFileDigest {
 /// edits with a restored mtime invalidate immediately, and always re-hashes inside the 1-second
 /// racy window for both `mtime` and `ctime`. On non-Unix platforms without reliable `ctime`,
 /// always re-hashes conservatively. Returns `None` for non-files (e.g. directories).
-pub(super) fn profile_inputs_unchanged(db: &ProjectDb, p: &PreparedCompileMiss) -> bool {
-    p.profile_inputs.iter().enumerate().all(|(i, (path, exp))| {
-        profile_input_stat_and_digest(db, path)
-            .is_some_and(|(got, stat)| got == *exp && p.profile_stats.get(i).is_none_or(|w| *w == stat))
-    })
-}
-
 fn profile_input_stat_and_digest(db: &ProjectDb, path: &Path) -> Option<(String, FileStatKey)> {
     let canon = canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let cache_path = db.path().with_file_name(PROFILE_DIGESTS_FILE_NAME);

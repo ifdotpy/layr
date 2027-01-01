@@ -4903,7 +4903,10 @@ fn thinlto_backend_parsing_fail_closed_and_toctou() {
         flags::check_user_allowed("-fthinlto-index=lto/a.o.thinlto.bc", &["-fthinlto-index=lto/a.o.thinlto.bc".into()]),
         flags::AllowVerdict::DeniedHazard
     );
-    let cv = |cc: &str, a: &[&str]| thinlto_uses_codeview(cc, &a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+    let cv_v = |cc: &str, a: &[&str], v: Option<&str>| {
+        thinlto_uses_codeview(cc, &a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(), v)
+    };
+    let cv = |cc: &str, a: &[&str]| cv_v(cc, a, Some("Target: arm64-apple-darwin"));
     for cc in ["clang-cl", "clang-cl.exe", "clang-cl-19"] {
         assert!(cv(cc, &["--target=arm64-apple-macos"]), "{cc} must default to CodeView");
     }
@@ -4933,7 +4936,10 @@ fn thinlto_backend_parsing_fail_closed_and_toctou() {
     ] {
         assert!(!cv("clang++", args), "expected CodeView=false for {args:?}");
     }
-    assert_eq!(cv("clang++", &[]), !cfg!(unix));
+    assert!(!cv_v("clang++", &[], Some("clang version 24\nTarget: arm64-apple-darwin\n")));
+    assert!(cv_v("clang++", &[], Some("clang version 24\nTarget: x86_64-pc-windows-msvc\n")));
+    assert!(cv_v("clang++", &[], Some("clang version 24\n")));
+    assert!(cv_v("clang++", &[], None));
 
     // R2-5: ARM64EC COFF + Wasm accepted, MZ rejected, all COFF/BigObj require >= 20 bytes.
     assert!(is_valid_object_bytes(b"\x00asm\x01\x00\x00\x00"));
@@ -5787,4 +5793,165 @@ fn clang_cold_miss_single_preprocess_and_deferred_mmd_soundness() {
     assert!(status.success());
     assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m).unwrap().is_none());
     assert!(lookup_action_oid(&co.repo.db, &m.action_key).unwrap().is_none());
+}
+
+#[test]
+fn thinlto_config_file_default_target_uses_codeview() {
+    let Some(llvm_bin) = ["/work/m160-seal-apple/src/third_party/llvm-build/Release+Asserts/bin"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.join("clang++").is_file() && p.join("lld-link").is_file())
+    else {
+        eprintln!("skipping thinlto_config_file_default_target_uses_codeview: missing Chromium LLVM");
+        return;
+    };
+    let co = Checkout::new("tlto-cfg-cv");
+    let work = co.out("work");
+    let bindir = co.root.join("cfgbin");
+    fs::create_dir_all(work.join("obj")).unwrap();
+    fs::create_dir_all(work.join("lto")).unwrap();
+    fs::create_dir_all(work.join("lto2")).unwrap();
+    fs::create_dir_all(&bindir).unwrap();
+    let cfg_cc = bindir.join("clang++");
+    fs::copy(llvm_bin.join("clang++"), &cfg_cc).unwrap();
+    fs::write(bindir.join("clang++.cfg"), "--target=x86_64-pc-windows-msvc\n").unwrap();
+    let ver = Command::new(&cfg_cc).arg("--version").output().unwrap();
+    assert!(ver.status.success());
+    assert!(
+        String::from_utf8_lossy(&ver.stdout).contains("Target: x86_64-pc-windows-msvc"),
+        "expected clang++.cfg Target: override, got: {}",
+        String::from_utf8_lossy(&ver.stdout)
+    );
+    fs::write(work.join("a.cc"), "extern \"C\" int helper(int); extern \"C\" int entry(int x) { return helper(x) + 1; }\n")
+        .unwrap();
+    fs::write(work.join("b.cc"), "extern \"C\" int helper(int x) { return x * 3 + 7; }\n").unwrap();
+    for name in ["a", "b"] {
+        let out = Command::new(&cfg_cc)
+            .current_dir(&work)
+            .args(["-O2", "-g", "-flto=thin", "-c", &format!("{name}.cc"), "-o", &format!("obj/{name}.o")])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let link = Command::new(llvm_bin.join("lld-link"))
+        .current_dir(&work)
+        .args([
+            "/dll",
+            "/noentry",
+            "/export:entry",
+            "/thinlto-index-only:lto/index.rsp",
+            "/thinlto-prefix-replace:obj/;lto/",
+            "obj/a.o",
+            "obj/b.o",
+        ])
+        .output()
+        .unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    fs::copy(work.join("lto/a.o.thinlto.bc"), work.join("lto2/a.o.thinlto.bc")).unwrap();
+    let a1: Vec<String> = [
+        cfg_cc.to_string_lossy().as_ref(),
+        "-x",
+        "ir",
+        "-O2",
+        "-g",
+        "-c",
+        "obj/a.o",
+        "-fthinlto-index=lto/a.o.thinlto.bc",
+        "-o",
+        "out.o",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let mut a2 = a1.clone();
+    a2[7] = "-fthinlto-index=lto2/a.o.thinlto.bc".into();
+    assert!(matches!(run_in_cwd(&co.repo.pool, &co.repo.db, &work, &a1), ActionExecOutcome::Miss { exit_code: 0, .. }));
+    let o1 = fs::read(work.join("out.o")).unwrap();
+    assert!(matches!(run_in_cwd(&co.repo.pool, &co.repo.db, &work, &a2), ActionExecOutcome::Miss { exit_code: 0, .. }));
+    let o2 = fs::read(work.join("out.o")).unwrap();
+    let strip_ts = |mut b: Vec<u8>| {
+        if b.len() >= 8 {
+            b[4..8].fill(0);
+        }
+        b
+    };
+    assert_ne!(strip_ts(o1), strip_ts(o2), "config-file MSVC default target must separate lto/ vs lto2/");
+}
+
+#[test]
+fn profile_symlink_retarget_refuses_seed_and_store() {
+    use super::seed::{CompDbEntry, SeedOptions, seed_compdb};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let co = Checkout::new("prof-symlink");
+    let a = co.out("A");
+    let shim = co.root.join("prof-sym-shim/clang++");
+    fs::create_dir_all(shim.parent().unwrap()).unwrap();
+    fs::write(
+        &shim,
+        r#"#!/bin/sh
+mode=; out=; mf=; src=; prof=; prev=
+for a in "$@"; do
+  case "$prev" in
+    -o) out=$a; prev=; continue ;;
+    -MF) mf=$a; prev=; continue ;;
+    -MQ|-MT) prev=; continue ;;
+  esac
+  case "$a" in
+    --version) echo "prof-sym-shim clang 1.0"; exit 0 ;;
+    -E) mode=E ;; -c) mode=C ;;
+    -o|-MF|-MQ|-MT) prev=$a ;;
+    -fprofile-use=*) prof=${a#*=} ;;
+    -*) ;;
+    *) src=$a ;;
+  esac
+done
+[ -n "$mf" ] && printf '%s: %s\n' "${out:-a.o}" "$src" > "$mf"
+if [ "$mode" = E ]; then cat "$src"; else printf 'OBJ:%s\n' "$(cat "$prof")" > "$out"; fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let p1 = a.join("p1.prof");
+    let p2 = a.join("p2.prof");
+    fs::write(&p1, "profile-one").unwrap();
+    fs::write(&p2, "profile-two").unwrap();
+    let f2 = fs::File::open(&p2).unwrap();
+    layr_objects::fsutil::set_mtime(&f2, std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+    drop(f2);
+    let cur = a.join("cur");
+    symlink(&p1, &cur).unwrap();
+    let args = command(shim.to_str().unwrap(), &["-fprofile-use=cur"]);
+    let ctx = ActionExecCtx { cwd: a.clone(), ..ActionExecCtx::from_current_process() };
+
+    // 1. Store TOCTOU: lookup cur->p1, retarget cur->p2 and compile, restore cur->p1 -> must refuse store.
+    let ActionLookupOutcome::Miss(m) = ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &args, &ctx, None).unwrap() else {
+        panic!("expected miss");
+    };
+    assert_eq!(m.profile_link_stats.len(), 1);
+    assert!(!m.profile_link_stats[0].is_empty());
+    let _ = layr_objects::fsutil::advance_clock_marker(&cur);
+    fs::remove_file(&cur).unwrap();
+    symlink(&p2, &cur).unwrap();
+    compile(&a, &args);
+    let _ = layr_objects::fsutil::advance_clock_marker(&cur);
+    fs::remove_file(&cur).unwrap();
+    symlink(&p1, &cur).unwrap();
+    assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m).unwrap().is_none());
+
+    // 2. Seed freshness: compile with cur->p1, retarget cur->older p2 -> seed must skip stale object.
+    let _ = layr_objects::fsutil::advance_clock_marker(&cur);
+    compile(&a, &args);
+    let _ = layr_objects::fsutil::advance_clock_marker(&a.join("obj/a.o"));
+    fs::remove_file(&cur).unwrap();
+    symlink(&p2, &cur).unwrap();
+    let entry = CompDbEntry {
+        directory: a.to_string_lossy().to_string(),
+        command: None,
+        arguments: Some(args.clone()),
+        file: None,
+        output: Some("obj/a.o".into()),
+    };
+    let opts = SeedOptions { jobs: Some(1), ..SeedOptions::default() };
+    let rep = seed_compdb(&co.repo.pool, &co.repo.db, &[entry], &opts).unwrap();
+    assert_eq!((rep.seeded, rep.skipped_stale), (0, 1));
 }
