@@ -11,12 +11,13 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener as StdTcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufReader as TokioBufReader};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_AUTH_LINE: usize = 512;
 const MAX_ADDR_BYTES: u64 = 1024;
 const TOKEN_HEX_LEN: usize = 64;
@@ -56,12 +57,23 @@ fn lock_addr(path: &Path) -> io::Result<File> {
         fs::create_dir_all(p)?;
     }
     let f = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path.with_extension("addr.lock"))?;
-    f.lock()?;
-    Ok(f)
+    let deadline = Instant::now() + LOCK_TIMEOUT;
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(f),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out acquiring cc addr lock"));
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
 }
 
 #[cfg(unix)]
-fn write_addr_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn write_addr_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     layr_objects::fsutil::write_file_atomic(path, bytes, "cc-addr", Some(0o600), true)
 }
 
@@ -146,8 +158,12 @@ mod win_acl {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         fs::create_dir_all(parent)?;
         let tmp = parent.join(format!(".layr-cc-addr.tmp.{}.{}", std::process::id(), super::hex32()));
-        let mut f =
-            OpenOptions::new().create_new(true).write(true).access_mode(0x0012_0116 | 0x0004_0000 | 0x0002_0000).open(&tmp)?;
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .share_mode(0)
+            .access_mode(0x0012_0116 | 0x0004_0000 | 0x0008_0000 | 0x0002_0000)
+            .open(&tmp)?;
         let res = (|| -> Result<()> {
             let len = 16 + unsafe { GetLengthSid(sid) } as usize;
             let mut acl = vec![0u32; len.div_ceil(4)];
@@ -155,15 +171,7 @@ mod win_acl {
             if unsafe { InitializeAcl(acl.as_mut_ptr().cast(), acl_bytes, 2) } == 0
                 || unsafe { AddAccessAllowedAce(acl.as_mut_ptr().cast(), 2, 0x001F_01FF, sid) } == 0
                 || unsafe {
-                    SetSecurityInfo(
-                        f.as_raw_handle(),
-                        1,
-                        0x8000_0004,
-                        null_mut(),
-                        null_mut(),
-                        acl.as_mut_ptr().cast(),
-                        null_mut(),
-                    )
+                    SetSecurityInfo(f.as_raw_handle(), 1, 0x8000_0005, sid, null_mut(), acl.as_mut_ptr().cast(), null_mut())
                 } != 0
             {
                 bail!("set owner-only DACL failed");
@@ -208,7 +216,7 @@ mod win_acl {
 }
 
 #[cfg(windows)]
-fn write_addr_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn write_addr_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     win_acl::write_owner_only(path, bytes)
 }
 
@@ -250,24 +258,29 @@ pub(super) fn remove_addr_state_if_owned(path: &Path, expected_token: &str) {
 async fn auth_server_conn(stream: tokio::net::TcpStream, expected: Arc<String>, state: Arc<CcDaemonState>) {
     let (r, mut w) = stream.into_split();
     let mut reader = TokioBufReader::new(r);
-    let mut line = String::new();
-    if !matches!(tokio::time::timeout(HANDSHAKE_TIMEOUT, read_line_max(&mut reader, &mut line, MAX_AUTH_LINE)).await, Ok(Ok(n)) if n > 0)
-    {
-        return;
+    let ok = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let mut line = String::new();
+        let n = read_line_max(&mut reader, &mut line, MAX_AUTH_LINE).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        let req = from_str::<AuthReq>(line.trim()).ok()?;
+        if req.nonce.len() != NONCE_HEX_LEN
+            || !req.nonce.bytes().all(|b| b.is_ascii_hexdigit())
+            || !constant_time_eq(req.auth.as_bytes(), proof(b"layr-cc-c2s\0", &expected, &req.nonce).as_bytes())
+        {
+            return None;
+        }
+        let mut out = to_vec(&AuthResp { auth: proof(b"layr-cc-s2c\0", &expected, &req.nonce) }).ok()?;
+        out.push(b'\n');
+        w.write_all(&out).await.ok()?;
+        w.flush().await.ok()?;
+        Some(())
+    })
+    .await;
+    if matches!(ok, Ok(Some(()))) {
+        serve_cc_io(reader, w, state).await;
     }
-    let Ok(req) = from_str::<AuthReq>(line.trim()) else { return };
-    if req.nonce.len() != NONCE_HEX_LEN
-        || !req.nonce.bytes().all(|b| b.is_ascii_hexdigit())
-        || !constant_time_eq(req.auth.as_bytes(), proof(b"layr-cc-c2s\0", &expected, &req.nonce).as_bytes())
-    {
-        return;
-    }
-    let Ok(mut out) = to_vec(&AuthResp { auth: proof(b"layr-cc-s2c\0", &expected, &req.nonce) }) else { return };
-    out.push(b'\n');
-    if w.write_all(&out).await.is_err() || w.flush().await.is_err() {
-        return;
-    }
-    serve_cc_io(reader, w, state).await;
 }
 
 pub fn spawn_cc_loopback_server(home: PathBuf) -> Result<(PathBuf, oneshot::Sender<()>)> {
@@ -300,21 +313,66 @@ pub fn spawn_cc_loopback_server(home: PathBuf) -> Result<(PathBuf, oneshot::Send
     Ok((ret, tx))
 }
 
+fn remaining(deadline: Instant) -> Option<Duration> {
+    deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+}
+
+fn write_all_deadline(s: &mut TcpStream, mut buf: &[u8], deadline: Instant) -> bool {
+    while !buf.is_empty() {
+        let Some(rem) = remaining(deadline) else { return false };
+        if s.set_write_timeout(Some(rem)).is_err() {
+            return false;
+        }
+        match s.write(buf) {
+            Ok(0) => return false,
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    let Some(rem) = remaining(deadline) else { return false };
+    s.set_write_timeout(Some(rem)).is_ok() && s.flush().is_ok()
+}
+
+fn read_line_deadline(r: &mut BufReader<TcpStream>, max: usize, deadline: Instant) -> Option<String> {
+    let mut out = Vec::new();
+    loop {
+        let rem = remaining(deadline)?;
+        r.get_ref().set_read_timeout(Some(rem)).ok()?;
+        let avail = match r.fill_buf() {
+            Ok([]) => return (!out.is_empty()).then(|| String::from_utf8(out).ok()).flatten(),
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        let (take, done) = match avail.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (avail.len(), false),
+        };
+        if out.len() + take > max {
+            return None;
+        }
+        out.extend_from_slice(&avail[..take]);
+        r.consume(take);
+        if done {
+            return String::from_utf8(out).ok();
+        }
+    }
+}
+
 fn client_handshake(s: &mut TcpStream, r: &mut BufReader<TcpStream>, token: &str) -> bool {
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let nonce = hex32()[..NONCE_HEX_LEN].to_string();
     let Ok(mut payload) = to_vec(&AuthReq { auth: proof(b"layr-cc-c2s\0", token, &nonce), nonce: nonce.clone() }) else {
         return false;
     };
     payload.push(b'\n');
-    let _ = (s.set_read_timeout(Some(HANDSHAKE_TIMEOUT)), s.set_write_timeout(Some(HANDSHAKE_TIMEOUT)));
-    if s.write_all(&payload).and_then(|()| s.flush()).is_err() {
+    if !write_all_deadline(s, &payload, deadline) {
         return false;
     }
-    let mut line = String::new();
-    let Ok(n) = r.by_ref().take(MAX_AUTH_LINE as u64 + 1).read_line(&mut line) else { return false };
-    (n > 0 && n <= MAX_AUTH_LINE)
-        && from_str::<AuthResp>(line.trim())
-            .is_ok_and(|resp| constant_time_eq(resp.auth.as_bytes(), proof(b"layr-cc-s2c\0", token, &nonce).as_bytes()))
+    let Some(line) = read_line_deadline(r, MAX_AUTH_LINE, deadline) else { return false };
+    from_str::<AuthResp>(line.trim())
+        .is_ok_and(|resp| constant_time_eq(resp.auth.as_bytes(), proof(b"layr-cc-s2c\0", token, &nonce).as_bytes()))
 }
 
 pub fn try_exec_via_cc_loopback(home: &Path, project: &str, args: &[String]) -> Option<i32> {

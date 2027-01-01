@@ -7,13 +7,13 @@ use anyhow::Result;
 use layr_cache::{ActionCache, ActionCacheRemote, ActionExecCtx, ActionLookupOutcome, PreparedCompileMiss};
 use layr_core::Repo;
 use layr_net::PeerActionCache;
-use layr_objects::fsutil::{sha256_hex, unpoison, user_exec_cmd};
+use layr_objects::fsutil::{unpoison, user_exec_cmd};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_str, to_vec};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader as TokioBufReader};
@@ -29,12 +29,12 @@ const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(25);
 
 /// Select the release-versioned IPC path (shortening Unix socket paths for macOS's 104-byte limit).
 #[cfg(unix)]
-pub fn cc_socket_path(home: &Path) -> PathBuf {
+pub fn cc_socket_path(home: &std::path::Path) -> PathBuf {
     let direct = home.join(concat!("cc-", env!("CARGO_PKG_VERSION"), ".sock"));
     if direct.as_os_str().len() <= 96 {
         return direct;
     }
-    let tag = &sha256_hex(direct.as_os_str().as_encoded_bytes())[..16];
+    let tag = &layr_objects::fsutil::sha256_hex(direct.as_os_str().as_encoded_bytes())[..16];
     std::env::temp_dir().join(format!("layr-cc-{tag}.sock"))
 }
 
@@ -260,6 +260,7 @@ mod unix_imp {
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::net::UnixStream;
+    use std::path::Path;
     #[cfg(not(target_os = "linux"))]
     use tokio::net::UnixListener;
 
@@ -343,15 +344,13 @@ mod unix_imp {
 pub use unix_imp::{spawn_cc_uds_server, try_exec_via_cc_daemon};
 
 #[cfg(windows)]
-pub use loopback::{
-    cc_addr_path as cc_socket_path, spawn_cc_loopback_server as spawn_cc_uds_server,
-    try_exec_via_cc_loopback as try_exec_via_cc_daemon,
-};
+pub use loopback::{spawn_cc_loopback_server as spawn_cc_uds_server, try_exec_via_cc_loopback as try_exec_via_cc_daemon};
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::Path;
 
     #[test]
     fn cc_socket_includes_the_layr_release() {
@@ -369,7 +368,7 @@ mod tests {
 
     #[test]
     fn cc_daemon_uds_roundtrip_miss_store_and_direct_hit() {
-        let Some(real_cc) = ["clang", "cc", "gcc"]
+        let Some(real_cc) = ["clang", "cc", "gcc", r"C:\Program Files\LLVM\bin\clang.exe", "clang.exe"]
             .into_iter()
             .find(|c| std::process::Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success()))
         else {
@@ -425,6 +424,7 @@ mod loopback_tests {
     use super::*;
     use std::fs;
     use std::net::{TcpListener as StdTcpListener, TcpStream};
+    use std::path::Path;
 
     #[test]
     fn read_addr_state_rejects_bad_entries_symlinks_and_loose_modes() {
@@ -441,13 +441,17 @@ mod loopback_tests {
             r#"{"addr":"127.0.0.1:1234","token":"short"}"#.to_string(),
             format!(r#"{{"addr":"127.0.0.1:1234","token":"{}"}}"#, "z".repeat(64)),
         ] {
-            fs::write(&path, &bad).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-            }
+            loopback::write_addr_bytes(&path, bad.as_bytes()).unwrap();
             assert!(read_addr_state(&path).is_none(), "should reject {bad}");
+        }
+        #[cfg(windows)]
+        {
+            let plain = dir.join("inherited.addr");
+            fs::write(&plain, format!(r#"{{"addr":"127.0.0.1:54321","token":"{good_tok}"}}"#)).unwrap();
+            assert!(read_addr_state(&plain).is_none(), "should reject file with inherited Windows ACL");
+            loopback::write_addr_bytes(&plain, format!(r#"{{"addr":"127.0.0.1:54321","token":"{good_tok}"}}"#).as_bytes())
+                .unwrap();
+            assert_eq!(read_addr_state(&plain).unwrap().addr, "127.0.0.1:54321");
         }
         #[cfg(unix)]
         {
@@ -468,7 +472,7 @@ mod loopback_tests {
 
     #[test]
     fn loopback_roundtrip_mutual_auth_timeout_and_owned_cleanup() {
-        let Some(real_cc) = ["clang", "cc", "gcc"]
+        let Some(real_cc) = ["clang", "cc", "gcc", r"C:\Program Files\LLVM\bin\clang.exe", "clang.exe"]
             .into_iter()
             .find(|c| std::process::Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success()))
         else {
@@ -494,15 +498,15 @@ mod loopback_tests {
 
         assert_eq!(try_exec_via_cc_loopback(&home, "demo", &args), None);
         let addr_path = cc_addr_path(&home);
-        let write_mode600 = |p: &Path, st: &CcAddrState| {
+        let write_owner_addr = |p: &Path, st: &CcAddrState| {
             let bytes = to_vec(st).unwrap();
-            layr_objects::fsutil::write_file_atomic(p, &bytes, "test-addr", Some(0o600), false).unwrap();
+            loopback::write_addr_bytes(p, &bytes).unwrap();
         };
 
         for mode in ["fake_hit", "reflect"] {
             let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
-            write_mode600(&addr_path, &CcAddrState { addr: addr.to_string(), token: "b".repeat(64) });
+            write_owner_addr(&addr_path, &CcAddrState { addr: addr.to_string(), token: "b".repeat(64) });
             let t = std::thread::spawn(move || {
                 let (mut s, _) = listener.accept().unwrap();
                 let mut r = BufReader::new(s.try_clone().unwrap());
@@ -523,7 +527,7 @@ mod loopback_tests {
         {
             let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
-            write_mode600(&addr_path, &CcAddrState { addr: addr.to_string(), token: "c".repeat(64) });
+            write_owner_addr(&addr_path, &CcAddrState { addr: addr.to_string(), token: "c".repeat(64) });
             let _hold = std::thread::spawn(move || {
                 let _conn = listener.accept();
                 std::thread::sleep(Duration::from_secs(4));
@@ -531,6 +535,36 @@ mod loopback_tests {
             let t0 = Instant::now();
             assert_eq!(try_exec_via_cc_loopback(&home, "demo", &args), None);
             assert!(t0.elapsed() < Duration::from_secs(6), "silent listener stalled for {:?}", t0.elapsed());
+        }
+
+        // P3-1: slow 1-byte/sec trickle server must hit the single 2s overall handshake deadline.
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            write_owner_addr(&addr_path, &CcAddrState { addr: addr.to_string(), token: "d".repeat(64) });
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_t = stop.clone();
+            let trickle = std::thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let _ = s.write_all(b"{");
+                    for _ in 0..10 {
+                        if stop_t.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(900));
+                        if s.write_all(b" ").is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            let t0 = Instant::now();
+            assert_eq!(try_exec_via_cc_loopback(&home, "demo", &args), None);
+            let elapsed = t0.elapsed();
+            stop.store(true, Ordering::Relaxed);
+            let _ = trickle.join();
+            assert!(elapsed < Duration::from_secs(4), "slow trickle bypassed overall deadline: {elapsed:?}");
         }
 
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -544,7 +578,7 @@ mod loopback_tests {
         assert_eq!(fs::read(&out).unwrap(), obj1);
         assert!(dep.is_file());
         let stats = ActionCache::stats(&repo.db).unwrap();
-        assert_eq!((stats.misses, stats.hits, stats.direct_hits), (1, 1, 1));
+        assert_eq!((stats.misses, stats.hits, stats.direct_hits), (1, 1, u64::from(cfg!(unix))));
 
         for payload in [format!(r#"{{"auth":"{}","nonce":"{}"}}"#, "0".repeat(64), "1".repeat(32)), "a".repeat(1024)] {
             let mut s = TcpStream::connect(&state.addr).unwrap();

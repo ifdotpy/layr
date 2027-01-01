@@ -5733,7 +5733,9 @@ mod tests {
 
     #[test]
     fn s3_push_divergence_amend_rotate_and_lazy_2m_private_and_git_hydration() {
+        #[cfg(unix)]
         use layr_objects::{ObjectId, Tree};
+        #[cfg(unix)]
         use std::collections::HashSet;
         let (home_a, home_b, home_c) =
             (init_named_home("s3sig-a", "a"), init_named_home("s3sig-b", "b"), init_named_home("s3sig-c", "c"));

@@ -82,8 +82,11 @@ pub(crate) fn resolve_block_backend_with(requested: BlockBackendMode, has_ublk: 
 pub fn is_ublk_fallback_error(err: &anyhow::Error) -> bool {
     use std::io::ErrorKind;
     err.chain().filter_map(|cause| cause.downcast_ref::<io::Error>()).any(|e| {
-        matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM | libc::EACCES | libc::ENOENT | libc::ENODEV))
-            || matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::Unsupported)
+        #[cfg(unix)]
+        let by_errno = matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM | libc::EACCES | libc::ENOENT | libc::ENODEV));
+        #[cfg(not(unix))]
+        let by_errno = false;
+        by_errno || matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::Unsupported)
     })
 }
 
@@ -283,17 +286,27 @@ impl UblkParams {
 /// Execute a single `ublk` IO request against `backend` using `buf` as the transfer buffer.
 /// Returns the kernel `ublk` result code (`>= 0` bytes transferred, or negative `-errno`).
 pub fn handle_ublk_io_request(backend: &dyn BlockBackend, desc: &UblksrvIoDesc, buf: &mut [u8]) -> i32 {
+    #[cfg(unix)]
+    use libc::{EINVAL, EIO, ENOTSUP, EROFS};
+    #[cfg(not(unix))]
+    const EIO: i32 = 5;
+    #[cfg(not(unix))]
+    const EINVAL: i32 = 22;
+    #[cfg(not(unix))]
+    const EROFS: i32 = 30;
+    #[cfg(not(unix))]
+    const ENOTSUP: i32 = 95;
     let (offset, len) = (desc.offset_bytes(), desc.len_bytes());
-    let errno_or = |res: Result<()>, ok: i32| if res.is_ok() { ok } else { -libc::EIO };
+    let errno_or = |res: Result<()>, ok: i32| if res.is_ok() { ok } else { -EIO };
     match desc.op() {
-        UBLK_IO_OP_WRITE if backend.read_only() => -libc::EROFS,
-        UBLK_IO_OP_READ | UBLK_IO_OP_WRITE if len > buf.len() => -libc::EINVAL,
+        UBLK_IO_OP_WRITE if backend.read_only() => -EROFS,
+        UBLK_IO_OP_READ | UBLK_IO_OP_WRITE if len > buf.len() => -EINVAL,
         UBLK_IO_OP_READ => errno_or(backend.read_at(offset, &mut buf[..len]), len as i32),
         UBLK_IO_OP_WRITE => errno_or(backend.write_at(offset, &buf[..len]), len as i32),
         UBLK_IO_OP_FLUSH => errno_or(backend.flush(), UBLK_IO_RES_OK),
         UBLK_IO_OP_DISCARD => UBLK_IO_RES_OK,
-        UBLK_IO_OP_WRITE_ZEROES => -libc::ENOTSUP,
-        _ => -libc::ENOTSUP,
+        UBLK_IO_OP_WRITE_ZEROES => -ENOTSUP,
+        _ => -ENOTSUP,
     }
 }
 
@@ -1058,7 +1071,7 @@ mod linux_ublk {
 #[cfg(not(target_os = "linux"))]
 impl UblkServer {
     pub fn start(_backend: Arc<dyn BlockBackend>) -> Result<Self> {
-        Err(anyhow::Error::new(std::io::Error::from_raw_os_error(libc::ENOSYS))
+        Err(anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::Unsupported))
             .context("kernel ublk block device requires Linux 6.0+ with ublk_drv"))
     }
 

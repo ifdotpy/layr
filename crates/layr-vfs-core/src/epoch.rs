@@ -356,5 +356,7 @@ pub fn ensure_owner_rw_file(path: &Path) -> VfsResult<()> {
     {
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }

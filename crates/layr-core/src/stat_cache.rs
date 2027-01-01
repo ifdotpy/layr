@@ -6,14 +6,19 @@ use crate::model::{LineRecord, WriteActivity, now_unix};
 use crate::repo::{FlatFile, Repo};
 use anyhow::Result;
 use layr_objects::cost::{self, Cost};
-use layr_objects::fsutil::{self, FileStatKey};
+#[cfg(unix)]
+use layr_objects::fsutil;
+use layr_objects::fsutil::FileStatKey;
 use layr_objects::{GitHashAlgo, GitObjKind, GitOid, git_hash_with, hash_git_blob_file_with};
 use rusqlite::{Connection, Transaction, params};
 use std::collections::HashMap;
-use std::fs::{File, Metadata};
+#[cfg(unix)]
+use std::fs::File;
+use std::fs::Metadata;
 use std::path::Path;
 
 use serde_json::to_string;
+#[cfg(unix)]
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};

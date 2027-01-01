@@ -27,12 +27,14 @@ use crate::types::{
 use layr_objects::{EntryKind, GitOid, ObjectPool, TreeEntry};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::io;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::{fmt, io, mem, ptr};
+use std::{fmt, mem, ptr};
 
 use FileType::*;
 use JournalOp::{Rename, Unlink};

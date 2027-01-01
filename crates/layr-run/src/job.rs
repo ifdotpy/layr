@@ -6,13 +6,18 @@ use layr_objects::{
     fsutil::{open_nofollow, opt_io},
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+#[cfg(unix)]
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(unix)]
+use std::sync::{Condvar, LazyLock};
 use std::thread;
 use std::time::Duration;
 
@@ -180,6 +185,7 @@ impl Job {
 
     // Use the same no-follow traversal before and after the command. Only a
     // definite absence at launch makes an output eligible for collection.
+    #[cfg(unix)]
     fn open_output(root: &Path, path: &str) -> io::Result<File> {
         use rustix::fs::{Mode, OFlags, openat};
         let mut file = File::open(root)?;
@@ -191,6 +197,22 @@ impl Job {
             file = openat(&file, name, flags, Mode::empty())?.into();
         }
         Ok(file)
+    }
+
+    #[cfg(not(unix))]
+    fn open_output(root: &Path, path: &str) -> io::Result<File> {
+        let mut cur = root.to_path_buf();
+        let mut it = path.split('/').peekable();
+        while let Some(name) = it.next() {
+            if matches!(name, "" | "." | "..") || name.eq_ignore_ascii_case(".git") {
+                return Err(io::Error::other("invalid output path"));
+            }
+            cur.push(name);
+            if it.peek().is_some() {
+                open_nofollow(&cur, false, true)?;
+            }
+        }
+        open_nofollow(&cur, false, false)
     }
 
     pub(crate) fn prepare_outputs(&self, root: &Path, decl: &CheckDecl) {
@@ -229,7 +251,11 @@ impl Job {
                 }
                 let file = Self::open_output(root, path)?;
                 let meta = file.metadata()?;
-                if !meta.is_file() || meta.nlink() != 1 {
+                #[cfg(unix)]
+                let aliased = meta.nlink() != 1;
+                #[cfg(not(unix))]
+                let aliased = false;
+                if !meta.is_file() || aliased {
                     bail!("expected a regular file without aliases");
                 }
                 Ok(json!(repo.pool.put_file(file)?.to_hex()))
@@ -268,6 +294,7 @@ impl Job {
     /// The kernel wakes a waiter on release, so completion is seen without polling. A timed wait
     /// shares one waiter thread and descriptor per live log in this process, so repeated
     /// timeouts (for example in `layr mcp serve`) never add threads or descriptors.
+    #[cfg(unix)]
     fn lock_within(log: &File, limit: Option<Duration>) -> Result<bool> {
         type Waiter = (Mutex<bool>, Condvar);
         static WAITERS: LazyLock<Mutex<HashMap<(u64, u64), Arc<Waiter>>>> = LazyLock::new(Default::default);
@@ -314,6 +341,25 @@ impl Job {
             Ok(()) => Ok(true),
             Err(fs::TryLockError::WouldBlock) => Ok(false),
             Err(fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn lock_within(log: &File, limit: Option<Duration>) -> Result<bool> {
+        let Some(limit) = limit else {
+            log.lock_shared()?;
+            return Ok(true);
+        };
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            match log.try_lock_shared() {
+                Ok(()) => return Ok(true),
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(fs::TryLockError::WouldBlock) => return Ok(false),
+                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
         }
     }
 
@@ -406,6 +452,7 @@ impl Job {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn retry_eintr(mut lock: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     loop {
         match lock() {

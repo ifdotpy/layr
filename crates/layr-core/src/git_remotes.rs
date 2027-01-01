@@ -181,6 +181,8 @@ fn write_atomic_replacing(
         Err(e) => return Err(e.into()),
     };
     let written = (|| -> Result<()> {
+        #[cfg(not(unix))]
+        let _ = copy_mode;
         #[cfg(unix)]
         if copy_mode {
             use std::os::unix::fs::PermissionsExt;

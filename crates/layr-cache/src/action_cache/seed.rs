@@ -158,8 +158,12 @@ fn norm_rel(mut s: &str) -> String {
     s.to_string()
 }
 
-fn is_win_cc(tok: &str) -> bool {
-    tok.to_ascii_lowercase().ends_with(".exe") || super::is_clang_cl_driver(tok) || tok.contains(":\\") || tok.starts_with("\\\\")
+fn is_win_path(tok: &str) -> bool {
+    tok.starts_with("\\\\")
+        || (tok.len() >= 3
+            && tok.as_bytes()[0].is_ascii_alphabetic()
+            && tok.as_bytes()[1] == b':'
+            && matches!(tok.as_bytes()[2], b'\\' | b'/'))
 }
 
 fn looks_windows_cmd(cmd: &str) -> bool {
@@ -167,7 +171,7 @@ fn looks_windows_cmd(cmd: &str) -> bool {
     if let Some((q, _)) = t.strip_prefix('"').and_then(|r| r.split_once('"'))
         && !is_cc_wrapper(&bin_stem_lower(q))
     {
-        return is_win_cc(q);
+        return is_win_path(q);
     }
     let mut it = t.split_ascii_whitespace();
     while let Some(first) = it.next() {
@@ -175,7 +179,7 @@ fn looks_windows_cmd(cmd: &str) -> bool {
         if bin_stem_lower(clean) == "layr" && it.clone().take(3).eq(["cache", "cc", "--"]) {
             it.nth(2);
         } else if !is_cc_wrapper(&bin_stem_lower(clean)) {
-            return is_win_cc(clean);
+            return is_win_path(clean);
         }
     }
     false
@@ -673,7 +677,24 @@ mod tests {
             win,
             vec![r"C:\Program Files\LLVM\bin\clang-cl.exe", "/nologo", "/c", r"/Foout\a.obj", r"src\a.cc", r#"-DFOO="bar""#,]
         );
-        assert!(split_shell_command(r#"clang-cl.exe "unterminated"#).is_none());
+        // P2-R2-2: on Unix, plain clang-cl and POSIX paths keep POSIX shell splitting; drive/UNC paths use Windows splitting.
+        assert_eq!(
+            split_shell_command("clang-cl /c /DA='1' /Foa.obj a.cc").unwrap(),
+            vec!["clang-cl", "/c", "/DA=1", "/Foa.obj", "a.cc"]
+        );
+        assert_eq!(
+            split_shell_command("/opt/llvm/bin/clang-cl /c /DA='1' /Foa.obj a.cc").unwrap(),
+            vec!["/opt/llvm/bin/clang-cl", "/c", "/DA=1", "/Foa.obj", "a.cc"]
+        );
+        assert_eq!(
+            split_shell_command(r"C:/LLVM/bin/clang-cl.exe /c /Foout\a.obj a.cc").unwrap(),
+            vec!["C:/LLVM/bin/clang-cl.exe", "/c", r"/Foout\a.obj", "a.cc"]
+        );
+        assert_eq!(
+            split_shell_command(r"\\srv\share\clang-cl.exe /c /Foout\a.obj a.cc").unwrap(),
+            vec![r"\\srv\share\clang-cl.exe", "/c", r"/Foout\a.obj", "a.cc"]
+        );
+        assert!(split_shell_command(r#"C:\LLVM\bin\clang-cl.exe "unterminated"#).is_none());
         let cl_args: Vec<String> = ["/c", "/Fob", "a.cc"].into_iter().map(String::from).collect();
         assert_eq!(extract_output_arg("clang-cl.exe", &cl_args), Some(PathBuf::from("b.obj")));
         let bare_fo: Vec<String> = ["/c", "/Fo", "b.obj", "a.cc"].into_iter().map(String::from).collect();
@@ -811,6 +832,49 @@ mod tests {
         let rep_d2 = seed_compdb(&repo.pool, &repo.db, &unc_entry, &opts).unwrap();
         assert_eq!((rep_d2.seeded, rep_d2.already_cached), (0, 1));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seed_cc_unix_clang_cl_uses_posix_shell_splitting() {
+        let Some(cc) = [
+            "/opt/homebrew/opt/llvm@22/bin/clang-cl",
+            "/opt/homebrew/opt/llvm/bin/clang-cl",
+            "/usr/local/opt/llvm/bin/clang-cl",
+            "clang-cl",
+        ]
+        .into_iter()
+        .find(|c| Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success())) else {
+            eprintln!("skipping seed_cc_unix_clang_cl_uses_posix_shell_splitting: clang-cl not found");
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("layr-seed-cl-posix-{}", rand::random::<u64>()));
+        let repo = Repo::init(root.join("home"), "seedcl").unwrap();
+        let build = root.join("out");
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join("a.cc"), "int v() { return A; }\n").unwrap();
+        let cmd_str = format!("{cc} /nologo /c /Brepro /DA='1' /Foa.obj a.cc");
+        let st = Command::new("sh").current_dir(&build).args(["-c", &cmd_str]).status().unwrap();
+        assert!(st.success(), "sh -c failed for {cmd_str}");
+        let orig_obj = fs::read(build.join("a.obj")).unwrap();
+        let entry = CompDbEntry {
+            directory: build.to_string_lossy().into_owned(),
+            command: Some(cmd_str),
+            arguments: None,
+            file: Some("a.cc".into()),
+            output: Some("a.obj".into()),
+        };
+        let rep = seed_compdb(&repo.pool, &repo.db, &[entry], &SeedOptions::default()).unwrap();
+        assert_eq!((rep.seeded, rep.skipped_passthrough, rep.skipped_stale), (1, 0, 0), "{rep:?}");
+        fs::remove_file(build.join("a.obj")).unwrap();
+        let ctx = ActionExecCtx { cwd: fs::canonicalize(&build).unwrap(), ..ActionExecCtx::from_current_process() };
+        let argv: Vec<String> =
+            [cc, "/nologo", "/c", "/Brepro", "/DA=1", "/Foa.obj", "a.cc"].into_iter().map(String::from).collect();
+        assert!(matches!(
+            ActionCache::lookup_in_ctx(&repo.pool, &repo.db, &argv, &ctx, None).unwrap(),
+            crate::ActionLookupOutcome::Hit { .. }
+        ));
+        assert_eq!(fs::read(build.join("a.obj")).unwrap(), orig_obj);
         let _ = fs::remove_dir_all(&root);
     }
 }

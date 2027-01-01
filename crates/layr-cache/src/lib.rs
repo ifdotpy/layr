@@ -39,10 +39,10 @@ pub use store::{
     sync_workspace_source_mtimes_from_git, verify_unbumpable_dir, work_slot_eligible,
 };
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod lifecycle_tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use layr_core::{CacheDecl, CommitOptions, Repo};

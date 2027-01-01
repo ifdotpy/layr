@@ -30,11 +30,13 @@ use serde_json::{Value, from_str, json, to_string, to_value};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read;
+#[cfg(unix)]
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
-use std::{env, fs, future, mem};
+use std::{env, fs, future};
 use tokio::runtime::Runtime;
 use tokio::select;
 use tokio::sync::{Notify, oneshot};
@@ -227,13 +229,21 @@ fn prewarm_object_pool_page_cache(home: &Path, stop: &AtomicBool) {
 }
 
 async fn wait_for_shutdown_signal() -> Result<()> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut term = signal(SignalKind::terminate())?;
-    select! {
-        res = tokio::signal::ctrl_c() => { res?; }
-        _ = term.recv() => {}
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        select! {
+            res = tokio::signal::ctrl_c() => { res?; }
+            _ = term.recv() => {}
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        Ok(())
+    }
 }
 
 pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {

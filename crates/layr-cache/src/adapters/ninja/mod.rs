@@ -20,7 +20,7 @@ use log::verify_ninja_deps;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NinjaAdapter;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod ninja_tests;
 
 impl CacheAdapter for NinjaAdapter {

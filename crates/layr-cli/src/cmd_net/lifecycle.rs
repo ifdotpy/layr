@@ -6,9 +6,13 @@ use crate::context::open_lock_file;
 use layr_objects::fsutil::user_exec_cmd;
 #[cfg(target_os = "macos")]
 use layr_objects::fsutil::{LocalTool, local_tool_cmd};
+#[cfg(any(unix, test))]
 use std::ffi::OsString;
 use std::fs::{File, TryLockError};
-use std::io::{self, Write};
+#[cfg(unix)]
+use std::io;
+use std::io::Write;
+#[cfg(any(unix, test))]
 use std::mem;
 use std::process::{self, Stdio};
 use std::thread;
@@ -181,7 +185,33 @@ fn process_exists(pid: u32) -> bool {
         && (unsafe { libc::kill(pid as i32, 0) } == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn process_exists(pid: u32) -> bool {
+    use std::ffi::c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetExitCodeProcess(proc_h: *mut c_void, code: *mut u32) -> i32;
+        fn CloseHandle(h: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    if pid == 0 {
+        return false;
+    }
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    let mut code = 0u32;
+    let alive = unsafe { GetExitCodeProcess(h, &mut code) } != 0 && code == STILL_ACTIVE;
+    unsafe { CloseHandle(h) };
+    alive
+}
+
+#[cfg(not(any(unix, windows)))]
 fn process_exists(_pid: u32) -> bool {
     false
 }
@@ -214,26 +244,30 @@ pub(super) fn stop(home: &Path, st: &HostStateFile) -> Result<()> {
         bail!("daemon changed before shutdown, leaving it untouched");
     }
     #[cfg(unix)]
-    if unsafe { libc::kill(st.pid as i32, libc::SIGTERM) } != 0 {
-        return Err(io::Error::last_os_error().into());
+    {
+        if unsafe { libc::kill(st.pid as i32, libc::SIGTERM) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if load_host_state(home).is_none_or(|s| s.pid != st.pid) && (legacy || owner.try_lock().is_ok()) {
+                if let Some(old) = &st.predecessor
+                    && load_host_state(home).is_some_and(|s| s.pid == old.pid)
+                {
+                    return stop(home, old);
+                }
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!("timed out waiting for daemon {} to stop", st.pid);
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
     }
     #[cfg(not(unix))]
-    bail!("stopping daemon pid {} is unsupported on this OS", st.pid);
-
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if load_host_state(home).is_none_or(|s| s.pid != st.pid) && (legacy || owner.try_lock().is_ok()) {
-            if let Some(old) = &st.predecessor
-                && load_host_state(home).is_some_and(|s| s.pid == old.pid)
-            {
-                return stop(home, old);
-            }
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            bail!("timed out waiting for daemon {} to stop", st.pid);
-        }
-        thread::sleep(Duration::from_millis(40));
+    {
+        let _ = (home, owner, legacy);
+        bail!("stopping daemon pid {} is unsupported on this OS", st.pid);
     }
 }
 
@@ -280,6 +314,7 @@ pub fn restart(ctx: &CliCtx) -> Result<()> {
 }
 
 /// Strip one-shot handoff flags (`--replace-pid`) before re-execing an updated daemon.
+#[cfg(any(unix, test))]
 pub(super) fn restart_args(args: &[OsString]) -> Vec<OsString> {
     let (mut out, mut skip_next) = (Vec::with_capacity(args.len()), false);
     for arg in args {
@@ -505,10 +540,11 @@ pub(super) fn exec_in_place(exe: &Path) -> Result<()> {
 mod tests {
     use super::{
         launch_agent_home, launch_agent_program, launchd_job_is_running, launchd_job_pid, launchd_needs_lwcr_reload,
-        restart_args, shell_quote,
+        process_exists, restart_args, shell_quote,
     };
     use std::ffi::OsString;
     use std::path::PathBuf;
+    use std::process;
 
     #[test]
     fn restart_args_strips_replace_pid_forms() {
@@ -606,5 +642,12 @@ mod tests {
         assert_eq!(launch_agent_home(&eq_flag), Some(PathBuf::from("/tmp/custom")));
         assert_eq!(launch_agent_program(&serde_json::json!({"Label": ""})), None);
         assert_eq!(shell_quote("/Users/a b/c'd.plist"), "'/Users/a b/c'\\''d.plist'");
+    }
+
+    #[test]
+    fn process_exists_checks_self_and_invalid_pids() {
+        assert!(process_exists(process::id()));
+        assert!(!process_exists(0));
+        assert!(!process_exists(u32::MAX));
     }
 }

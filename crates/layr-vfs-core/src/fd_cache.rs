@@ -223,6 +223,44 @@ pub fn pwrite(file: &File, offset: u64, data: &[u8]) -> VfsResult<usize> {
     Ok(written)
 }
 
+#[cfg(windows)]
+pub fn pread_into(file: &File, offset: u64, dst: &mut [std::mem::MaybeUninit<u8>]) -> VfsResult<usize> {
+    use std::io::ErrorKind;
+    use std::os::windows::fs::FileExt;
+    let mut stack = [0u8; 8192];
+    let mut total = 0usize;
+    while total < dst.len() {
+        let take = (dst.len() - total).min(stack.len());
+        match file.seek_read(&mut stack[..take], offset.saturating_add(total as u64)) {
+            Ok(0) => break,
+            Ok(n) => {
+                for (slot, &byte) in dst[total..total + n].iter_mut().zip(&stack[..n]) {
+                    slot.write(byte);
+                }
+                total += n;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(windows)]
+pub fn pwrite(file: &File, offset: u64, data: &[u8]) -> VfsResult<usize> {
+    use std::os::windows::fs::FileExt;
+    let mut written = 0usize;
+    while written < data.len() {
+        match file.seek_write(&data[written..], offset.saturating_add(written as u64)) {
+            Ok(0) if written == 0 => return Err(VfsError::Io("short write".into())),
+            Err(e) if written == 0 => return Err(e.into()),
+            Ok(0) | Err(_) => break,
+            Ok(n) => written += n,
+        }
+    }
+    Ok(written)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -10,6 +10,7 @@
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

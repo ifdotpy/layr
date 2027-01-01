@@ -18,6 +18,7 @@ use layr_objects::{DecodedBlobFrame, ObjectId, ObjectPool, decode_and_verify_blo
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
@@ -1299,7 +1300,10 @@ impl BlockBackend for CowBlockDevice {
             let take = buf.len().min(self.block_size - in_blk);
             let st = self.state.lock().unwrap();
             if let Some(slot) = st.map.get(&blk_idx) {
+                #[cfg(unix)]
                 st.file.read_exact_at(&mut buf[..take], slot * bs + in_blk as u64)?;
+                #[cfg(not(unix))]
+                file_read_exact_at(&st.file, &mut buf[..take], slot * bs + in_blk as u64)?;
             } else {
                 drop(st);
                 self.base.read_at(pos, &mut buf[..take])?;
@@ -1334,12 +1338,18 @@ impl BlockBackend for CowBlockDevice {
                 } else {
                     let s = st.next_slot;
                     st.next_slot += 1;
+                    #[cfg(unix)]
                     st.file.write_all_at(&full_blk, s * bs)?;
+                    #[cfg(not(unix))]
+                    file_write_all_at(&st.file, &full_blk, s * bs)?;
                     st.map.insert(blk_idx, s);
                     s
                 }
             };
+            #[cfg(unix)]
             st.file.write_all_at(&data[..take], slot * bs + in_blk as u64)?;
+            #[cfg(not(unix))]
+            file_write_all_at(&st.file, &data[..take], slot * bs + in_blk as u64)?;
 
             data = &data[take..];
             pos += take as u64;
@@ -1355,6 +1365,40 @@ impl BlockBackend for CowBlockDevice {
     fn runtime_handle(&self) -> Option<Handle> {
         self.base.runtime_handle()
     }
+}
+
+#[cfg(windows)]
+fn file_io_all(
+    n: usize,
+    mut off: u64,
+    eof: std::io::ErrorKind,
+    mut step: impl FnMut(usize, u64) -> std::io::Result<usize>,
+) -> std::io::Result<()> {
+    let mut pos = 0;
+    while pos < n {
+        match step(pos, off) {
+            Ok(0) => return Err(std::io::Error::from(eof)),
+            Ok(k) => {
+                pos += k;
+                off += k as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn file_read_exact_at(file: &File, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    file_io_all(buf.len(), off, std::io::ErrorKind::UnexpectedEof, |p, o| file.seek_read(&mut buf[p..], o))
+}
+
+#[cfg(windows)]
+fn file_write_all_at(file: &File, buf: &[u8], off: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    file_io_all(buf.len(), off, std::io::ErrorKind::WriteZero, |p, o| file.seek_write(&buf[p..], o))
 }
 
 #[cfg(test)]

@@ -21,6 +21,7 @@ use serde_json::{json, to_vec};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -146,7 +147,13 @@ fn copy_dir_merge(src: &Path, dst: &Path) -> Result<()> {
         if ft.is_symlink() {
             let target = fs::read_link(&sp)?;
             let _ = fs::remove_file(&dp);
+            #[cfg(unix)]
             symlink(&target, &dp)?;
+            #[cfg(not(unix))]
+            {
+                let _ = target;
+                anyhow::bail!("symlinks unsupported on this OS");
+            }
         } else if ft.is_dir() {
             fs::create_dir_all(&dp)?;
             copy_dir_merge(&sp, &dp)?;

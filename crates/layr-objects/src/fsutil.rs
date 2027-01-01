@@ -99,7 +99,7 @@ pub fn lstat_opt(path: &Path) -> io::Result<Option<Metadata>> {
 }
 
 /// Open `path` without following symlinks (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix;
-/// `FILE_FLAG_OPEN_REPARSE_POINT` plus `symlink_metadata` check on Windows),
+/// `FILE_FLAG_OPEN_REPARSE_POINT` plus `FILE_ATTRIBUTE_REPARSE_POINT` check on the opened handle on Windows),
 /// optionally writable or requiring a directory (`O_DIRECTORY`).
 pub fn open_nofollow(path: &Path, write: bool, dir: bool) -> io::Result<File> {
     let mut opts = OpenOptions::new();
@@ -280,10 +280,13 @@ pub(crate) fn set_link_mtime_inner(path: &Path, time: SystemTime, exact: bool) -
         if exact && path.symlink_metadata()?.modified()? != time {
             return Err(io::Error::other("the filesystem did not keep the exact link time"));
         }
+        Ok(())
     }
     #[cfg(not(unix))]
-    let _ = (path, time, exact);
-    Ok(())
+    {
+        let _ = (path, time, exact);
+        Err(io::Error::new(ErrorKind::Unsupported, "set_link_mtime unsupported on Windows"))
+    }
 }
 
 /// `(secs, nsec)` of `time` since the Unix epoch, signed like `timespec`: before 1970 the seconds

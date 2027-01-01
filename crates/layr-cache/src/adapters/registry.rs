@@ -846,6 +846,7 @@ mod tests {
                             assert_eq!(hidden["lockfileVersion"], 3);
                             assert_eq!(hidden["packages"]["node_modules/demo"]["version"], "1.0.0");
                         }
+                        #[cfg_attr(not(unix), allow(unused_variables))]
                         let rep = adapter_impl
                             .relocate(&ctx)
                             .unwrap_or_else(|e| panic!("node failed on valid fixture formats/{case}/: {e:#}"));

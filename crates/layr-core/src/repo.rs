@@ -141,11 +141,14 @@ impl FlatFile {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let mode = if self.mode == 0 { 0o644 } else { self.mode & 0o777 };
+        #[cfg(not(unix))]
+        let _ = mode;
         let mut opts = fs::File::options();
         #[cfg(unix)]
         opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
         let mut file = opts.write(true).create(true).truncate(true).create_new(exclusive).open(path)?;
         let result = file.write_all(&self.bytes).and_then(|()| {
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut meta = file.metadata()?;
             #[cfg(unix)]
             if (meta.permissions().mode() & 0o777) != mode {
@@ -2345,6 +2348,8 @@ impl Repo {
                     }
                     let dst_path = root.join(&rel);
                     let mode = leaf.mode & 0o777;
+                    #[cfg(not(unix))]
+                    let _ = mode;
                     let mut dst_opts = fs::File::options();
                     dst_opts.write(true).create_new(true);
                     #[cfg(unix)]
@@ -2355,6 +2360,7 @@ impl Repo {
                             if !src_matches() {
                                 return None;
                             }
+                            #[cfg_attr(not(unix), allow(unused_mut))]
                             let mut dm = dst_f.metadata().ok()?;
                             #[cfg(unix)]
                             if (dm.permissions().mode() & 0o777) != mode {

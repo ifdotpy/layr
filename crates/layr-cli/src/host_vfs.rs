@@ -16,7 +16,9 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use layr_core::Repo;
-use layr_objects::fsutil::{http1_exchange, parse_query, percent_encode};
+#[cfg(unix)]
+use layr_objects::fsutil::http1_exchange;
+use layr_objects::fsutil::{parse_query, percent_encode};
 use layr_objects::{GitOid, ObjectId, ObjectPool};
 use layr_vfs_core::overlap::{collect_line_overlaps, collect_line_who_else};
 use layr_vfs_core::{LayerSpec, LineConfig, LineVfs, OverlapRegistry, TreeCache, WritePolicy};
@@ -781,6 +783,8 @@ pub fn fskit_control(home: &Path, project: &str) -> Option<PathBuf> {
 }
 
 pub fn has_live_vfs_control(home: &Path, project: &str) -> bool {
+    #[cfg(not(unix))]
+    let _ = project;
     #[cfg(unix)]
     if fskit_control(home, project).is_some() {
         return true;
@@ -1084,9 +1088,12 @@ fn fskit_try_json<Req: Serialize, Resp: DeserializeOwned>(
     path_and_query: &str,
     body: Option<&Req>,
 ) -> Option<Resp> {
+    #[cfg(unix)]
     if let Some(sock) = fskit_control(home, project) {
         return unix_http_status_json(&sock, method, path_and_query, body)?.1;
     }
+    #[cfg(not(unix))]
+    let _ = (home, project, method, path_and_query, body);
     None
 }
 
@@ -1176,6 +1183,7 @@ fn edit_fskit_lines<T>(
     }
 }
 
+#[cfg(unix)]
 fn update_macos_fskit_manifest_heads(
     home: &Path,
     project: &str,
@@ -1294,7 +1302,7 @@ pub fn host_try_switch_base(
 
 /// Query a running LayrFS host for live pre-edit overlap on `rel_path`.
 /// Returns a map of `mounted_line_name -> is_dirty_on_rel_path` for lines covered by the host.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub fn host_try_who_else(home: &Path, project: &str, rel_path: &str) -> Option<HashMap<String, bool>> {
     let out = host_try_who_else_raw(home, project, rel_path)?;
     let dirty_set: HashSet<String> = out.dirty_lines.into_iter().collect();
@@ -1343,6 +1351,8 @@ fn host_try_who_else_raw(home: &Path, project: &str, rel_path: &str) -> Option<W
 /// A crashed extension may leave a socket behind. Only fall back to the
 /// offline journal when there is no mounted volume.
 pub fn fskit_monitor(repo: &Repo, line: &str) -> Result<Option<FsMonitorResponse>> {
+    #[cfg(not(unix))]
+    let _ = (repo, line);
     #[cfg(unix)]
     {
         let sock = fskit_sock_path(&repo.home, &repo.project);
@@ -1396,7 +1406,7 @@ pub fn host_try_fsmonitor(home: &Path, project: &str, line_name: &str, token: &s
 /// Write/update `<home>/projects/<project>/layrfs2-project.json` consumed by `LayrFS2Shim.swift`
 /// on macOS 27 when mounting the single per-project FSKit volume (`mount -F -t layrfs <project_dir> <mnt>`;
 /// `layrfs` is the extension's `FSShortName`, and `mount` lists the volume with that type).
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 pub fn ensure_fskit_manifest(repo: &Repo) -> Result<()> {
     let (path, _lock) = lock_fskit_manifest(&repo.home, &repo.project)?;
     if !path.try_exists()? {

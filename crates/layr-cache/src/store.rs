@@ -1236,7 +1236,7 @@ impl CacheManager {
         Ok(None)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn materialize_into_line(
         repo: &Repo,
         line_name: &str,
@@ -1249,7 +1249,7 @@ impl CacheManager {
         Self::restore_line(repo, &line, &cache_name, cache_decl, commit_oid, &platform, direct_unpack_enabled())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn materialize_into_line_with_platform(
         repo: &Repo,
         line_name: &str,
@@ -1269,7 +1269,7 @@ impl CacheManager {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn materialize_into_line_with_options(
         repo: &Repo,
         line_name: &str,
@@ -1458,8 +1458,7 @@ impl CacheManager {
                 if let Some(p) = link.parent() {
                     fs::create_dir_all(p)?;
                 }
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(&backing, &link)?;
+                create_symlink(&backing, &link)?;
             }
             Ok(MaterializeReport {
                 exact_hit: true,
@@ -1665,7 +1664,7 @@ impl CacheManager {
         Ok(rep)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn restore_line(
         repo: &Repo,
         line: &LineRecord,
@@ -2015,7 +2014,7 @@ impl CacheManager {
 // Internal helpers
 // =============================================================================
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn resolve_cache_name(repo: &Repo, line_name: &str, cache_decl: &CacheDecl) -> Result<String> {
     if let Some(line) = repo.get_line(line_name)? {
         let cfg = repo.load_effective_config(Some(Path::new(&line.path)))?;
@@ -2098,8 +2097,7 @@ fn copy_slot_dir_contained(src: &Path, dst: &Path, skip: &[&str]) -> Result<Opti
                 if target.is_absolute() || target.components().any(|c| matches!(c, Component::ParentDir)) {
                     bail!("unsafe symlink in cache slot: {}", sp.display());
                 }
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(&target, &dp)?;
+                create_symlink(&target, &dp)?;
                 fsutil::set_link_mtime(&dp, meta.modified()?)?;
             }
         }
@@ -2939,32 +2937,59 @@ pub(crate) fn remove_path_any(path: &Path) -> Result<()> {
     }
 }
 
+fn create_symlink(target: &Path, link: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        let probe =
+            if target.is_absolute() { target.to_path_buf() } else { link.parent().unwrap_or(Path::new(".")).join(target) };
+        if probe.is_dir() {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        Err(io::Error::new(io::ErrorKind::Unsupported, "symlinks unsupported on this OS"))
+    }
+}
+
 /// Rename a staged link over the old link atomically. Move a physical directory aside
 /// only after staging succeeds, and restore it if publication fails.
 pub(crate) fn install_managed_symlink(native_dir: &Path, symlink_path: &Path) -> Result<()> {
     if fs::read_link(symlink_path).ok().as_deref() == Some(native_dir) {
         return Ok(());
     }
-    use std::os::unix::fs::{MetadataExt, symlink};
     let parent = symlink_path.parent().context("missing cache link parent")?;
     fs::create_dir_all(parent)?;
-    match symlink(native_dir, symlink_path) {
+    match create_symlink(native_dir, symlink_path) {
         Ok(()) => return Ok(()),
         Err(e) if e.kind() == AlreadyExists => {}
         Err(e) => return Err(e.into()),
     }
     // An attached workspace may be on another filesystem. Rename only within one device.
-    let local = parent.metadata()?.dev() != native_dir.metadata()?.dev();
+    #[cfg(unix)]
+    let local = {
+        use std::os::unix::fs::MetadataExt;
+        parent.metadata()?.dev() != native_dir.metadata()?.dev()
+    };
+    #[cfg(not(unix))]
+    let local = true;
     let staged = tmp_sibling(if local { symlink_path } else { native_dir }, "link")?;
     let directory = symlink_path.symlink_metadata()?.is_dir();
-    symlink(native_dir, &staged)?;
+    create_symlink(native_dir, &staged)?;
     let result = if directory {
         replace_dir(&staged, symlink_path, |_| Ok(()))
     } else {
         fs::rename(&staged, symlink_path).map_err(Into::into)
     };
     if result.is_err() {
-        let _ = fs::remove_file(staged);
+        let _ = fs::remove_file(&staged).or_else(|_| fs::remove_dir(&staged));
     }
     result.with_context(|| format!("link {}", symlink_path.display()))
 }
@@ -4002,6 +4027,7 @@ impl RootDir {
 
 /// Walk all parent directories of `rel` under `root` via `openat(..., O_DIRECTORY | O_NOFOLLOW)`,
 /// returning `(parent_dir_fd_or_none_for_root, leaf_component)` or `None` if an ancestor is missing.
+#[cfg(unix)]
 fn open_parent_dir(root: &RootDir, rel: &Path) -> io::Result<Option<(Option<std::os::fd::OwnedFd>, std::ffi::CString)>> {
     use std::ffi::CString;
     use std::os::fd::{FromRawFd, OwnedFd};
@@ -4047,6 +4073,7 @@ fn open_parent_dir(root: &RootDir, rel: &Path) -> io::Result<Option<(Option<std:
     Ok(Some((owned_dir, leaf)))
 }
 
+#[cfg(unix)]
 fn read_link_nofollow(root: &RootDir, rel: &Path) -> io::Result<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     let Some((owned_dir, leaf)) = open_parent_dir(root, rel)? else { return Err(NotFound.into()) };
@@ -4069,6 +4096,7 @@ fn read_link_nofollow(root: &RootDir, rel: &Path) -> io::Result<PathBuf> {
 
 /// Pin `rel` under `root` via step-by-step `openat(..., O_NOFOLLOW)` so swapping an ancestor or
 /// leaf component cannot escape the workspace or race with the expected-mtime check.
+#[cfg(unix)]
 fn open_regular_nofollow(root: &RootDir, rel: &Path) -> io::Result<OpenRegular> {
     use std::os::fd::FromRawFd;
     let Some((owned_dir, leaf)) = open_parent_dir(root, rel)? else { return Ok(OpenRegular::Skipped) };
@@ -4087,6 +4115,66 @@ fn open_regular_nofollow(root: &RootDir, rel: &Path) -> io::Result<OpenRegular> 
     }
     // SAFETY: `fd` is a newly opened descriptor owned exclusively by this `File`.
     Ok(OpenRegular::File(unsafe { fs::File::from_raw_fd(fd) }))
+}
+
+#[cfg(not(unix))]
+struct RootDir(PathBuf);
+
+#[cfg(not(unix))]
+impl RootDir {
+    fn open(root: &Path) -> io::Result<Self> {
+        let _ = fsutil::open_nofollow(root, false, true)?;
+        Ok(Self(root.to_path_buf()))
+    }
+
+    fn file(&self) -> io::Result<fs::File> {
+        fsutil::open_nofollow(&self.0, false, true)
+    }
+
+    fn walk_path(&self, rel: &Path) -> io::Result<Option<PathBuf>> {
+        let inv = |msg: &str| io::Error::new(InvalidInput, msg);
+        let mut cur = self.0.clone();
+        let mut it = rel.components().peekable();
+        while let Some(c) = it.next() {
+            let s = match c {
+                Component::Normal(s) if s == ".git" => return Err(inv("path enters .git")),
+                Component::Normal(s) => s,
+                Component::CurDir => continue,
+                _ => return Err(inv("invalid workspace relative path")),
+            };
+            cur.push(s);
+            if it.peek().is_some() {
+                match fsutil::lstat_opt(&cur)? {
+                    None => return Ok(None),
+                    Some(m) if m.file_type().is_symlink() => return Err(inv("ancestor component is a symbolic link")),
+                    Some(m) if !m.is_dir() => return Ok(None),
+                    Some(_) => {}
+                }
+            }
+        }
+        Ok((cur != self.0).then_some(cur))
+    }
+}
+
+#[cfg(not(unix))]
+fn read_link_nofollow(root: &RootDir, rel: &Path) -> io::Result<PathBuf> {
+    let Some(path) = root.walk_path(rel)? else { return Err(NotFound.into()) };
+    fs::read_link(path)
+}
+
+#[cfg(not(unix))]
+fn open_regular_nofollow(root: &RootDir, rel: &Path) -> io::Result<OpenRegular> {
+    let Some(path) = root.walk_path(rel)? else { return Ok(OpenRegular::Skipped) };
+    let Some(meta) = fsutil::lstat_opt(&path)? else { return Ok(OpenRegular::Skipped) };
+    if meta.file_type().is_symlink() {
+        return Ok(OpenRegular::Symlink);
+    }
+    match fsutil::open_nofollow(&path, false, meta.is_dir()) {
+        Ok(f) => Ok(OpenRegular::File(f)),
+        Err(e) if e.kind() == InvalidInput => Ok(OpenRegular::Symlink),
+        Err(e) if e.kind() == NotFound => Ok(OpenRegular::Skipped),
+        Err(e) => Err(e),
+    }
 }
 
 fn try_lower_mtime(
@@ -4146,7 +4234,10 @@ fn set_regular_file_mtime(
     let Some(after) = try_lower_mtime(&file, current, target, expected)? else {
         return Ok(SetMtime::Skipped);
     };
+    #[cfg(unix)]
     let mode = std::os::unix::fs::PermissionsExt::mode(&after.permissions()) & 0o777;
+    #[cfg(not(unix))]
+    let mode = 0o644;
     Ok(SetMtime::Updated(Some((FileStatKey::of(&meta), FileStatKey::of(&after), mode))))
 }
 
@@ -4190,7 +4281,7 @@ pub(crate) fn verify_live_install_origin(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl CacheManager {
     /// Stage `src_dir` through the save gate and record the entry it publishes. `origin` is the
     /// caller's evidence for its outputs.
@@ -4252,6 +4343,6 @@ impl CacheManager {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "store_tests.rs"]
 mod symlink_mtime_tests;

@@ -511,6 +511,7 @@ mod tests {
     /// A line outside the home is found by its `.git` link without opening other projects, a
     /// wrong or missing link falls back to checking every project, and a cwd reached through a
     /// symlink matches its line by directory identity, as canonical paths would.
+    #[cfg(unix)]
     #[test]
     fn cwd_detection_takes_the_git_link_hint_and_matches_lines_by_identity() {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -546,6 +547,7 @@ mod tests {
 
     /// An application's own `meta.sqlite` below a line, a project database copied into the line
     /// root and a symlinked project folder do not change which line holds the cwd.
+    #[cfg(unix)]
     #[test]
     fn cwd_detection_ignores_foreign_databases_and_follows_a_linked_project() {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -644,6 +646,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn infer_home_from_cwd_detects_custom_home_and_enforces_boundaries() {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();

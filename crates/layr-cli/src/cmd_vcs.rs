@@ -5,11 +5,13 @@ use crate::cmd_collab::{
 use crate::cmd_node::cmd_node_unmount;
 use crate::cmd_surface::{CloseArgs, ForkOptions};
 use crate::context::{CliCtx, canon_or, clip_chars, preview};
+#[cfg(unix)]
+use crate::host_vfs;
 use crate::host_vfs::{
-    self, Detach, ForkLineRequest, MountLineRequest, SwitchBaseStatus, delete_with_fskit_manifest, fskit_live_dirty_all,
-    fskit_monitor, fskit_volume, has_live_vfs_control, host_health, host_try_checkpoint, host_try_fork, host_try_fsmonitor,
-    host_try_mount_line, host_try_recover_line, host_try_rollback, host_try_switch_base, host_try_unmount_line,
-    host_try_who_else_verified, host_unmount_checked, mount_fskit, trigger_trash_reap, write_macos_fskit_manifest,
+    Detach, ForkLineRequest, MountLineRequest, SwitchBaseStatus, delete_with_fskit_manifest, fskit_live_dirty_all, fskit_monitor,
+    fskit_volume, has_live_vfs_control, host_health, host_try_checkpoint, host_try_fork, host_try_fsmonitor, host_try_mount_line,
+    host_try_recover_line, host_try_rollback, host_try_switch_base, host_try_unmount_line, host_try_who_else_verified,
+    host_unmount_checked, mount_fskit, trigger_trash_reap, write_macos_fskit_manifest,
 };
 use crate::jobs;
 use CloseOutcome::*;

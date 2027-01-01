@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::to_vec_pretty;
 use std::collections::BTreeMap;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::{fs, mem};
@@ -479,7 +480,14 @@ fn file_hotness_tier(adapter: &dyn CacheAdapter, nodes: &[FsNode], idx: usize) -
 }
 
 fn is_mtime_at_or_before(meta: &fs::Metadata, cutoff_secs: i64) -> bool {
-    (meta.mtime(), meta.mtime_nsec()) <= (cutoff_secs, 0)
+    #[cfg(unix)]
+    {
+        (meta.mtime(), meta.mtime_nsec()) <= (cutoff_secs, 0)
+    }
+    #[cfg(not(unix))]
+    {
+        meta.modified().map(layr_objects::fsutil::time_parts).is_ok_and(|(s, ns)| (s, ns) <= (cutoff_secs, 0))
+    }
 }
 
 impl FsNode {
@@ -533,7 +541,10 @@ fn walk_dir_recursive(
             continue;
         };
         let ft = meta.file_type();
+        #[cfg(unix)]
         let perm = (meta.permissions().mode() & 0o7777) as u16;
+        #[cfg(not(unix))]
+        let perm = if ft.is_dir() { 0o755 } else { 0o644 };
 
         let idx = nodes.len();
         if ft.is_symlink() {
@@ -917,8 +928,16 @@ pub fn extract_erofs_bytes(img: &[u8], dst: &Path) -> Result<u64> {
                 S_IFLNK => {
                     let target = lossy(r.checked_slice(cblk, csize)?);
                     let _ = fs::remove_file(&child_path);
-                    symlink(target.as_ref(), &child_path)?;
-                    *extracted += 1;
+                    #[cfg(unix)]
+                    {
+                        symlink(target.as_ref(), &child_path)?;
+                        *extracted += 1;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = target;
+                        bail!("EROFS symlink extraction is unsupported on this OS");
+                    }
                 }
                 _ => {
                     let data = r.checked_slice(cblk, csize)?;
@@ -926,7 +945,10 @@ pub fn extract_erofs_bytes(img: &[u8], dst: &Path) -> Result<u64> {
                         fs::remove_file(&child_path)?;
                     }
                     fs::write(&child_path, data)?;
+                    #[cfg(unix)]
                     let _ = fs::set_permissions(&child_path, fs::Permissions::from_mode((cmode & 0o7777) as u32));
+                    #[cfg(not(unix))]
+                    let _ = cmode;
                     *extracted += 1;
                 }
             }

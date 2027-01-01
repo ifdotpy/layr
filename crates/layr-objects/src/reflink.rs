@@ -213,6 +213,7 @@ pub fn make_tree_removable(root: &Path) {
         {
             let mut perms = m.permissions();
             if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
                 perms.set_readonly(false);
                 let _ = fs::set_permissions(&d, perms);
             }
@@ -388,6 +389,8 @@ impl CopyPlan {
                     }
                     #[cfg(unix)]
                     std::os::unix::fs::symlink(root.dst.join(rel), dst)?;
+                    #[cfg(not(unix))]
+                    let _ = (rel, dst);
                     return Ok(true);
                 }
             }

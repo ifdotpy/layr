@@ -19,7 +19,9 @@ use rusqlite::params;
 use serde_json::{Map, Value, from_str};
 #[cfg(test)]
 use std::collections::BTreeSet;
-use std::collections::{BTreeMap, HashMap, HashSet, hash_map};
+#[cfg(unix)]
+use std::collections::hash_map;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 #[cfg(test)]
 use std::io::ErrorKind;
@@ -843,6 +845,8 @@ pub(crate) fn move_to_trash(project_dir: &Path, target: &Path, kind: &str) -> bo
     let Some((cp, ct)) = validated_subdir_under(project_dir, TRASH_DIR) else {
         return false;
     };
+    #[cfg(not(unix))]
+    let _ = cp;
     #[cfg(unix)]
     if path_dev(&cp).is_none_or(|d| path_dev(&ct) != Some(d)) {
         return false;
@@ -949,6 +953,7 @@ fn remove_dir_safe_inner(path: &Path, expected_dev: Option<u64>, mounts: &HashSe
     #[cfg(windows)]
     if !meta.is_symlink() && meta.permissions().readonly() {
         let mut permissions = meta.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
         let _ = fs::set_permissions(path, permissions);
     }
@@ -1082,8 +1087,11 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
             }
             #[cfg(not(unix))]
             match fs::canonicalize(&p) {
-                Ok(canon) if !visited.insert(canon) => continue,
-                Ok(_) => {}
+                Ok(canon) => {
+                    if !visited.insert(canon) {
+                        continue;
+                    }
+                }
                 Err(_) => {
                     complete = false;
                     continue;

@@ -10,19 +10,25 @@
 use crate::client::{node_ro_acquire, node_ro_release};
 use crate::engine::{NodeImageEngine, RoLeaseRequest, RoReleaseRequest};
 use crate::image::{ANNO_LAYR_PEER, ANNO_LAYR_PROJECT, ANNO_LAYR_S3, ANNO_LAYR_TREE_ID};
-use anyhow::{Context, Result, anyhow};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::{Result, anyhow};
 use bytes::{BufMut, Bytes, BytesMut};
 use http::{HeaderValue, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
+#[cfg(unix)]
 use hyper::server::conn::http2;
+#[cfg(unix)]
 use hyper::service::service_fn;
+#[cfg(unix)]
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use tokio::net::UnixListener;
 
 #[derive(Clone, Debug)]
@@ -223,6 +229,7 @@ pub async fn run_snapshotter_server(cfg: SnapshotterConfig) -> Result<()> {
 }
 
 /// Start the `containerd` snapshotter sharing an in-process `NodeImageEngine` when provided.
+#[cfg(unix)]
 pub async fn run_snapshotter_server_with_engine(cfg: SnapshotterConfig, engine: Option<Arc<NodeImageEngine>>) -> Result<()> {
     if let Some(parent) = cfg.socket_path.parent() {
         fs::create_dir_all(parent)?;
@@ -246,6 +253,11 @@ pub async fn run_snapshotter_server_with_engine(cfg: SnapshotterConfig, engine: 
             let _ = http2::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(stream), svc).await;
         });
     }
+}
+
+#[cfg(not(unix))]
+pub async fn run_snapshotter_server_with_engine(_cfg: SnapshotterConfig, _engine: Option<Arc<NodeImageEngine>>) -> Result<()> {
+    anyhow::bail!("containerd snapshotter is unsupported on this OS")
 }
 
 fn grpc_res<T>(res: Result<T>, err_code: u32, enc: impl FnOnce(T) -> Vec<u8>) -> (u32, String, Vec<u8>) {

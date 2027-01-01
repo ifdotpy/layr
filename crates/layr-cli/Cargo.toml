@@ -45,8 +45,10 @@ uuid.workspace = true
 blake3.workspace = true
 insta.workspace = true
 layr-testkit.workspace = true
-layr-vfs-fskit = { path = "../layr-vfs-fskit" }
 syn = { version = "2", features = ["full", "visit"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+layr-vfs-fskit = { path = "../layr-vfs-fskit" }
 
 [lints]
 workspace = true

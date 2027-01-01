@@ -125,7 +125,7 @@ pub struct ActionCacheStats {
     pub stored_bytes: u64,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 type PersistedCounters = ActionCacheStats;
 
 pub fn env_flag(name: &str) -> bool {
@@ -192,21 +192,6 @@ pub struct ActionExecCtx {
     pub action_cache_max_bytes: Option<u64>,
 }
 
-const CLANG_CL_ONLY_ENV_VARS: &[&str] = &[
-    "INCLUDE",
-    "EXTERNAL_INCLUDE",
-    "LIB",
-    "CL",
-    "_CL_",
-    "VCINSTALLDIR",
-    "VCToolsInstallDir",
-    "VCToolsVersion",
-    "WindowsSdkDir",
-    "WindowsSDKVersion",
-    "UniversalCRTSdkDir",
-    "UCRTVersion",
-];
-
 pub const CODEGEN_ENV_VARS: &[&str] = &[
     "PATH",
     "SDKROOT",
@@ -235,6 +220,8 @@ pub const CODEGEN_ENV_VARS: &[&str] = &[
     "UniversalCRTSdkDir",
     "UCRTVersion",
 ];
+
+const CLANG_CL_ONLY_ENV_VARS: &[&str] = CODEGEN_ENV_VARS.split_at(14).1;
 
 impl ActionExecCtx {
     pub fn from_current_process() -> Self {
@@ -328,7 +315,7 @@ pub struct ActionCache;
 impl ActionCache {
     /// Multicall entry point: execute a compiler command with transparent C/C++ `.o` caching.
     /// Returns the process exit code (0 on cache hit or successful compile).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn exec_compiler(pool: &ObjectPool, db: &ProjectDb, args: &[String]) -> i32 {
         Self::exec_compiler_with_remote(pool, db, args, None)
     }
@@ -348,7 +335,7 @@ impl ActionCache {
     }
 
     /// Detailed variant returning whether the command was a `Hit`, `Miss`, or `Passthrough`.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn exec_compiler_detailed(pool: &ObjectPool, db: &ProjectDb, args: &[String]) -> Result<ActionExecOutcome> {
         Self::exec_compiler_detailed_with_remote(pool, db, args, None)
     }
@@ -575,7 +562,7 @@ fn prune_action_budget(db: &ProjectDb, cap: Option<u64>, items: &[(&str, u64)]) 
     let _ = db.prune_action_cache_to_bytes_keeping(cap, target, &keep);
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn enforce_action_cache_budget(db: &ProjectDb, cwd: &Path, override_bytes: Option<u64>, keep: &[&str]) {
     if let Some(cap) = effective_action_cache_budget(db, cwd, override_bytes) {
         let target = if cap >= 1024 * 1024 { cap - cap / 10 } else { cap };
@@ -601,6 +588,7 @@ pub(super) struct ParsedCompile {
     is_clang_cl: bool,
     show_includes: Option<ShowIncludes>,
     key_output_spelling: bool,
+    key_abs_output_path: bool,
     msvc_pins: u8,
     has_sys_header_deps: bool,
     direct_allowed: bool,
@@ -971,18 +959,30 @@ fn flag_takes_separate_arg(f: &str) -> bool {
     .contains(&f)
 }
 
+fn is_abs_compilation_dir(dir: &str) -> bool {
+    dir.starts_with(['/', '\\'])
+        || (dir.len() >= 3
+            && dir.as_bytes()[0].is_ascii_alphabetic()
+            && dir.as_bytes()[1] == b':'
+            && matches!(dir.as_bytes()[2], b'/' | b'\\'))
+}
+
 // Deterministic integrated-assembler flags that only alter relocation encoding or debug compilation dir.
-fn assembler_flag(arg: &str) -> Option<bool> {
+fn assembler_flag(arg: &str) -> Option<(bool, bool)> {
     let mut it = arg.strip_prefix("-Wa,").filter(|r| !r.is_empty())?.split(',');
-    let mut cd = false;
+    let (mut cd, mut abs) = (false, false);
     while let Some(o) = it.next() {
         match o {
             "--crel" | "--no-crel" | "--allow-experimental-crel" => {}
-            "-fdebug-compilation-dir" if it.next().is_some_and(|s| !s.is_empty()) => cd = true,
+            "-fdebug-compilation-dir" => {
+                let val = it.next().filter(|s| !s.is_empty())?;
+                cd = true;
+                abs = is_abs_compilation_dir(val);
+            }
             _ => return None,
         }
     }
-    Some(cd)
+    Some((cd, abs))
 }
 
 fn xclang_target_feature(value: &str) -> bool {
@@ -1115,8 +1115,10 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
     };
     let (mut saw_unknown, mut has_c, mut explicit_compilation_dir, mut has_sys_header_deps, mut has_md) =
         (false, false, false, false, false);
-    let (mut direct_allowed, mut g_record, mut f_record, mut debug_info, mut no_cv_cmd, mut after_dd) =
-        (true, false, false, false, false, false);
+    let (mut direct_allowed, mut g_record, mut f_record, mut after_dd) = (true, false, false, false);
+    let (mut debug_native, mut debug_pt): (bool, Option<bool>) = (false, None);
+    let (mut no_cv_native, mut no_cv_pt): (bool, Option<bool>) = (false, None);
+    let (mut abs_cd_native, mut abs_cd_pt): (bool, Option<bool>) = (false, None);
     let mut msvc_pins = 0u8;
     let mut output_spelling: Option<String> = None;
     let (mut dep_file, mut input_file, mut isysroot, mut ac_cfg, mut show_includes) = (None, None, None, None, None);
@@ -1192,7 +1194,7 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
                     }
                     Allowed(f) => {
                         msvc_pins |= u8::from(f == "X") * PIN_NOSTD;
-                        debug_info |= matches!(f, "Z7" | "Zi");
+                        debug_native |= matches!(f, "Z7" | "Zi");
                         if matches!(f, "TP" | "TC") {
                             x_lang = Some(f == "TP");
                         } else if let Some(s) = f.strip_prefix("std:") {
@@ -1354,34 +1356,63 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
             (step, true)
         } else if let Some(("-fdebug-compilation-dir" | "-ffile-compilation-dir", dir)) = tok.split_once('=') {
             explicit_compilation_dir = !dir.is_empty();
+            let is_abs = is_abs_compilation_dir(dir);
+            if mode == GnuMode::ClangPassthrough {
+                abs_cd_pt = Some(is_abs);
+            } else {
+                abs_cd_native = is_abs;
+            }
             (1, true)
         } else if tok.strip_prefix("--gcc-toolchain=").is_some_and(|v| !v.is_empty()) {
             direct_allowed = false;
             (1, true)
-        } else if let Some(cdir) = assembler_flag(tok) {
+        } else if let Some((cdir, cdir_abs)) = assembler_flag(tok) {
             explicit_compilation_dir |= cdir;
+            if cdir {
+                abs_cd_native = cdir_abs;
+            }
             canonical_args.push(a.clone());
             (1, false)
         } else if flags::driver(tok, is_clang) || (is_clang_cl && flags::driver_clang_cl(tok)) {
             if let Some(rest) = tok.strip_prefix("--sysroot=").filter(|r| !r.is_empty()) {
                 isysroot = Some(resolve_under(cwd, Path::new(rest)));
             }
+            let is_pt = mode == GnuMode::ClangPassthrough;
             match tok {
                 "-grecord-command-line" | "-grecord-gcc-switches" => g_record = true,
                 "-gno-record-command-line" | "-gno-record-gcc-switches" => g_record = false,
                 "-frecord-command-line" | "-frecord-gcc-switches" => f_record = true,
                 "-fno-record-command-line" | "-fno-record-gcc-switches" => f_record = false,
-                "-gno-codeview-command-line" if is_clang_cl => no_cv_cmd = true,
-                "-gcodeview-command-line" if is_clang_cl => no_cv_cmd = false,
-                "-g0" if is_clang_cl && mode == GnuMode::ClangPassthrough => debug_info = false,
+                "-gno-codeview-command-line" if is_clang_cl => {
+                    if is_pt {
+                        no_cv_pt = Some(true);
+                    } else {
+                        no_cv_native = true;
+                    }
+                }
+                "-gcodeview-command-line" if is_clang_cl => {
+                    if is_pt {
+                        no_cv_pt = Some(false);
+                    } else {
+                        no_cv_native = false;
+                    }
+                }
+                "-g0" if is_clang_cl && is_pt => debug_pt = Some(false),
                 "-nostdinc" if is_clang_cl => msvc_pins |= PIN_NOSTD,
                 _ => {}
             }
             if is_clang_cl {
-                debug_info |= matches!(
+                if matches!(
                     tok,
                     "-g" | "-g1" | "-g2" | "-g3" | "-ggdb" | "-gline-tables-only" | "-gcodeview" | "-gcodeview-ghash"
-                ) || tok.starts_with("-gdwarf");
+                ) || tok.starts_with("-gdwarf")
+                {
+                    if is_pt {
+                        debug_pt = Some(true);
+                    } else {
+                        debug_native = true;
+                    }
+                }
                 if tok.starts_with("-fmsc-version=") || tok.starts_with("-fms-compatibility-version=") {
                     msvc_pins |= PIN_MSVER;
                 }
@@ -1473,7 +1504,10 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
     } else {
         ms_compat.unwrap_or_else(|| target.map_or(cfg!(target_env = "msvc"), |t| t.to_ascii_lowercase().contains("-msvc")))
     };
+    let debug_info = debug_pt.unwrap_or(debug_native);
+    let no_cv_cmd = no_cv_pt.unwrap_or(no_cv_native);
     let key_output_spelling = is_clang_cl && debug_info;
+    let key_abs_output_path = key_output_spelling && abs_cd_pt.unwrap_or(abs_cd_native);
     let recorded_args = (g_record || f_record || (is_clang_cl && debug_info && !no_cv_cmd)).then(|| args.into_owned());
     Ok(ParsedCompile {
         recorded_args,
@@ -1489,6 +1523,7 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
         is_clang_cl,
         show_includes,
         key_output_spelling,
+        key_abs_output_path,
         msvc_pins,
         has_sys_header_deps,
         direct_allowed,
@@ -1646,6 +1681,11 @@ fn compile_key(domain: &[u8], version: &str, parsed: &ParsedCompile, ctx: &Actio
     if parsed.key_output_spelling {
         hasher.update(b"\0out\0");
         hash_terminated(&mut hasher, parsed.output_spelling.as_bytes());
+        if parsed.key_abs_output_path {
+            let abs_out = normalize_lexical(&resolve_under(&ctx.cwd, &parsed.output_file));
+            hasher.update(b"\0abs-out\0");
+            hash_terminated(&mut hasher, abs_out.as_os_str().as_encoded_bytes());
+        }
     }
 
     // Output and dependency flags normally do not affect the object.
