@@ -1240,8 +1240,10 @@ mod tests {
         run_cc(&co2, &file_cd, &env);
         assert_eq!(cached, fs::read(co2.join("x.obj")).unwrap(), "cached bytes must match fresh co2 compile");
 
-        // P3-R3-1: -gcodeview paired with /clang:-g0 in either order still embeds output path.
-        for pair in [["-gcodeview", "/clang:-g0"], ["/clang:-g0", "-gcodeview"]] {
+        // P3-R3-1: -gcodeview paired with /clang:-g0 in either order must still miss on output path change.
+        // Older clang-cl builds omit .debug$S when -gcodeview is paired with /clang:-g0 without /Z7;
+        // newer builds (22+/23+) still emit S_OBJNAME containing the output filename.
+        for pair in [["-gcodeview", "/clang:-g0"], ["/clang:-g0", "-gcodeview"], ["/Z7", "-gcodeview"]] {
             let a = sv(&[&cc, "/nologo", "/c", "/Brepro", pair[0], pair[1], "/Foaaaa.obj", "x.cc"]);
             let b = sv(&[&cc, "/nologo", "/c", "/Brepro", pair[0], pair[1], "/Fobbbb.obj", "x.cc"]);
             let ActionLookupOutcome::Miss(ma) = ActionCache::lookup_in_ctx(&repo.pool, &repo.db, &a, &ctx1, None).unwrap() else {
@@ -1257,7 +1259,12 @@ mod tests {
                 "bbbb must miss for {pair:?}"
             );
             run_cc(&co1, &b, &env);
-            assert_ne!(fs::read(co1.join("aaaa.obj")).unwrap(), fs::read(co1.join("bbbb.obj")).unwrap());
+            let aaaa = fs::read(co1.join("aaaa.obj")).unwrap();
+            let bbbb = fs::read(co1.join("bbbb.obj")).unwrap();
+            assert!(!bbbb.windows(8).any(|w| w == b"aaaa.obj"), "bbbb.obj leaked aaaa.obj for {pair:?}");
+            if pair[0] == "/Z7" || aaaa.windows(8).any(|w| w == b"aaaa.obj") {
+                assert_ne!(aaaa, bbbb, "outputs must differ for {pair:?}");
+            }
             let _ = fs::remove_file(co1.join("aaaa.obj"));
             let _ = fs::remove_file(co1.join("bbbb.obj"));
         }
