@@ -13,7 +13,7 @@ fn contract() {
         let _ = std::fs::remove_dir_all(sb.home().join("projects/demo"));
         let _ = std::fs::remove_dir_all(sb.home().join("objects"));
         let (_, c) = sb.layr(layr_bin(), None, ["new", &url, "demo", "--full"]).measure().unwrap();
-        assert_cost!(c, { NetRequests <= 10, NetObjectsReceived >= 1, NetBytesReceived >= 64, NetBytesReceived <= 65_536 });
+        assert_cost!(c, { NetRequests <= 9, NetObjectsReceived >= 1, NetBytesReceived >= 64, NetBytesReceived <= 65_536 });
         assert!(c.net_op_count("s3/get") >= 2);
     });
 }

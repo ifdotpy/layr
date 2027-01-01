@@ -9,11 +9,11 @@ use crate::resolve_line_git_dir;
 use GitObjKind::*;
 use WriteActivity::*;
 use anyhow::{Result, bail};
-use layr_objects::fsutil::lossy;
 use layr_objects::{
-    EntryKind, GcReport, GcSweepPlan, GitObjKind, GitOid, ObjectId, ObjectPool, Tree,
-    fsutil::{lstat_opt, opt_io},
+    Tree,
+    fsutil::{lossy, lstat_opt, opt_io},
     git_codec::git_tree_entries_with,
+    *,
 };
 use rusqlite::params;
 use serde_json::{Map, Value, from_str};
@@ -150,8 +150,8 @@ impl Repo {
         let (mut b_all, mut g_all, mut repos_to_sweep) = (discovered_ok, discovered_ok, vec![]);
         for pdir in project_dirs {
             let pname = pdir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let r = match Self::open_dir(home, pdir, pname.clone()) {
-                Ok(r) if !r.db.skip_for_sweep("GC") => r,
+            let r = match Self::open_dir_for_sweep(home, pdir, pname.clone(), "GC") {
+                Ok(Some(r)) => r,
                 res => {
                     if let Err(e) = res {
                         eprintln!("warning: GC skipped project '{pname}' (pool sweep paused for safety): {e:#}");
@@ -214,16 +214,12 @@ impl Repo {
         let mut pruned = 0usize;
         for pdir in discover_project_dirs(&home.join("projects")).0 {
             let db_path = pdir.join("meta.sqlite");
-            if !db_path.is_file() {
-                continue;
-            }
             let pname = pdir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let Ok(db) = ProjectDb::open_existing(&db_path) else {
+            let Ok(db) =
+                ProjectDb::open_existing_project(&db_path, Some("corrupt cache prune"), |v| Self::probe_error(&pdir, &pname, v))
+            else {
                 continue;
             };
-            if db.skip_for_sweep("corrupt cache prune") {
-                continue;
-            }
             let bad: Vec<_> = db
                 .read(|conn| {
                     let mut stmt =

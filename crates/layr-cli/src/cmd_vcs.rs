@@ -5,12 +5,7 @@ use crate::cmd_collab::{
 use crate::cmd_node::cmd_node_unmount;
 use crate::cmd_surface::{CloseArgs, ForkOptions};
 use crate::context::{CliCtx, canon_or, clip_chars, preview};
-use crate::host_vfs::{
-    self, Detach, ForkLineRequest, MountLineRequest, SwitchBaseStatus, delete_with_fskit_manifest, fskit_live_dirty_all,
-    fskit_monitor, fskit_volume, has_live_vfs_control, host_health, host_try_checkpoint, host_try_fork, host_try_fsmonitor,
-    host_try_mount_line, host_try_recover_line, host_try_rollback, host_try_switch_base, host_try_unmount_line,
-    host_try_who_else_verified, host_unmount_checked, mount_fskit, trigger_trash_reap, write_macos_fskit_manifest,
-};
+use crate::host_vfs::{self, *};
 use crate::jobs;
 use CloseOutcome::*;
 use ErrorKind::*;
@@ -28,11 +23,7 @@ use layr_core::conflict::Diff;
 use layr_core::git::{FSMONITOR_OFFLINE_NOTICE, live_fsmonitor_hook, mark_index_fsmonitor_valid};
 use layr_core::git_remotes::{GIT_ORIGIN_KEY, origin_setting_ok, sync_git_info_exclude};
 use layr_core::repo::MergeTargetChanged;
-use layr_core::{
-    ArchiveCandidate, CloneProjectGuard, CommitOptions, CommitRecord, ConflictStop, FileChangeKind, FlatFile, LayerVisibility,
-    LineRecord, LiveLower, MAIN_LAYER, MergeResult, OpLogEntry, RawFileAtRev, Repo, RepoConfig, UnionMerge, add_union_merges,
-    format_age, new_change_id, normalize_repo_path, now_unix, path_is_within, resolve_line_git_dir, shell_quote_arg, short_oid,
-};
+use layr_core::*;
 use layr_net::{decode_box_public, find_peer_in_home, get_peer, grant_caps, open_home_peers_db};
 use layr_objects::{GitObjKind, fsutil::write_file_atomic, reflink_file};
 use layr_run::{GateCaches, Job, RunSpec};

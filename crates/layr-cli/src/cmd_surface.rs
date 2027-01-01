@@ -367,6 +367,8 @@ pub struct SnapOptions {
     /// Snapshot artifact/cache without moving HEAD
     #[arg(long)]
     pub artifact: Option<String>,
+    /// Optional path filters
+    pub paths: Vec<String>,
     #[arg(long, default_value = "tree", hide_short_help = true, help_heading = "Advanced")]
     pub format: String,
     #[arg(long, hide_short_help = true, help_heading = "Advanced")]
@@ -381,8 +383,6 @@ pub struct SnapOptions {
     pub img: ImageSpecArgs,
     #[arg(long, hide_short_help = true, help_heading = "Advanced")]
     pub notes: Option<String>,
-    /// Optional path filters
-    pub paths: Vec<String>,
 }
 
 /// `layr snap` — commit code (`HEAD`), save a 1ms checkpoint (`--checkpoint`), or snapshot an
@@ -504,6 +504,8 @@ pub struct UnifiedRunOptions {
     pub slots: Option<usize>,
     #[arg(long)]
     pub no_lease: bool,
+    #[arg(last = true)]
+    pub command: Vec<String>,
     #[command(flatten)]
     #[serde(flatten)]
     pub memo_options: MemoOptions,
@@ -514,8 +516,6 @@ pub struct UnifiedRunOptions {
     pub mount: Vec<String>,
     #[arg(long, default_value = DEFAULT_NODE_SOCKET, hide_short_help = true, help_heading = "Advanced")]
     pub socket: PathBuf,
-    #[arg(last = true)]
-    pub command: Vec<String>,
 }
 
 impl UnifiedRunOptions {

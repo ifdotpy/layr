@@ -23,14 +23,11 @@ use GitHashAlgo::*;
 use GitObjKind::*;
 use anyhow::{Context, Result, anyhow, bail};
 use layr_objects::{
-    EntryKind, GitCommitData, GitHashAlgo, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, TreeEntry,
+    Tree,
     cost::{self, Cost},
-    decode_git_commit, encode_git_commit,
     fsutil::{lossy, lstat_opt, open_nofollow, opt_io, unpoison},
-    wrap_layer_key,
+    *,
 };
-#[cfg(test)]
-use layr_objects::{GitTreeEntry, encode_git_tree};
 use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, Result as SqlResult, Row, Transaction, params};
 use serde_json::{Value as JsonValue, from_str, json, to_string, to_vec, to_writer};
@@ -507,7 +504,7 @@ impl Repo {
         Ok(())
     }
 
-    fn probe_error(dir: &Path, project: &str, verdict: Option<bool>) -> anyhow::Error {
+    pub(crate) fn probe_error(dir: &Path, project: &str, verdict: Option<bool>) -> anyhow::Error {
         match verdict {
             None => anyhow!(
                 "cannot read {}: check permissions and locks, then run layr --project {project} status to recover the WAL",
@@ -521,10 +518,10 @@ impl Repo {
     /// or running schema migrations. Respects project-name validation, DB identity, and clone guards.
     pub fn open_project_db_readonly(home: impl AsRef<Path>, project: &str) -> Result<(PathBuf, Connection)> {
         let (_, project_dir) = Self::resolve_project_dir(home.as_ref(), project)?;
-        // One probe connection both checks that this is a Layr project DB and serves the reads.
+        // One probe connection checks Layr identity + schema version and serves the reads.
         let db_path = project_dir.join("meta.sqlite");
-        let conn = ProjectDb::open_layr_probe(&db_path).map_err(|v| Self::probe_error(&project_dir, project, v))?;
-        let ver: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let (conn, ver) =
+            ProjectDb::open_layr_probe_versioned(&db_path).map_err(|v| Self::probe_error(&project_dir, project, v))?;
         if ver < crate::db::CURRENT_SCHEMA_VERSION {
             return Err(ProjectDb::legacy_schema_err(&db_path, ver));
         }
@@ -532,10 +529,29 @@ impl Repo {
         Ok((project_dir, conn))
     }
 
+    /// Open a project for sweeping, skipping newer-schema DBs during read-only inspection so their
+    /// WALs are never checkpointed.
+    pub fn open_for_sweep(home: impl AsRef<Path>, project: &str, what: &str) -> Result<Option<Self>> {
+        let (home, project_dir) = Self::resolve_project_dir(home.as_ref(), project)?;
+        Self::open_dir_for_sweep(&home, project_dir, project.to_owned(), what)
+    }
+
+    pub(crate) fn open_dir_for_sweep(home: &Path, project_dir: PathBuf, project: String, what: &str) -> Result<Option<Self>> {
+        match Self::open_dir_inner(home, project_dir, project, Some(what)) {
+            Ok(r) => Ok(Some(r)),
+            Err(e) if ProjectDb::is_newer_schema_err(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     pub(crate) fn open_dir(home: &Path, project_dir: PathBuf, project: String) -> Result<Self> {
+        Self::open_dir_inner(home, project_dir, project, None)
+    }
+
+    fn open_dir_inner(home: &Path, project_dir: PathBuf, project: String, sweep_what: Option<&str>) -> Result<Self> {
         Self::ensure_project_not_cloning(&project_dir, &project)?;
         let db_path = project_dir.join("meta.sqlite");
-        let db = ProjectDb::open_existing_project(&db_path, |v| Self::probe_error(&project_dir, &project, v))?;
+        let db = ProjectDb::open_existing_project(&db_path, sweep_what, |v| Self::probe_error(&project_dir, &project, v))?;
         Self::ensure_project_not_cloning(&project_dir, &project)?;
         let global_cfg = GlobalConfig::load_or_init(home)?;
         let pool = ObjectPool::open(home.join("objects"))?;

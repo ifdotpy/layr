@@ -624,16 +624,12 @@ fn walk_workspace(root: &Path, dir: &Path, excludes: &[String], files: &mut BTre
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod linux_tracer {
     use super::*;
-    use libc::{
-        _exit, AT_FDCWD, EINTR, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL, O_RDWR, O_TRUNC, O_WRONLY, SIGKILL, SIGSTOP,
-        SIGTRAP, SYS_process_vm_readv, SYS_ptrace, WEXITSTATUS, WIFEXITED, WIFSIGNALED, WIFSTOPPED, WSTOPSIG, WTERMSIG, c_int,
-        c_long, c_ulong, close, iovec, kill, pid_t, pipe2, syscall, waitpid,
-    };
+    use libc::*;
     use std::collections::HashSet;
     use std::ffi::CString;
     use std::io::{Error, ErrorKind, Read};
-    use std::mem::size_of;
     use std::os::unix::io::FromRawFd;
+    use std::ptr::null;
     use std::thread;
 
     const BPF_LD: u16 = 0x00;
@@ -810,8 +806,8 @@ mod linux_tracer {
         // Prepare CStrings before fork so the child does zero heap allocation after fork!
         let c_prog = CString::new(command[0].as_str())?;
         let c_args: Vec<CString> = command.iter().map(|a| CString::new(a.as_str())).collect::<std::result::Result<_, _>>()?;
-        let mut c_argv: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
-        c_argv.push(std::ptr::null());
+        let mut c_argv: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+        c_argv.push(null());
         let mut c_env_owned: Vec<CString> = vec![];
         if !extra_env.is_empty() {
             use std::os::unix::ffi::OsStrExt;
@@ -826,9 +822,9 @@ mod linux_tracer {
                 c_env_owned.push(CString::new(format!("{k}={v}"))?);
             }
         }
-        let mut c_envp: Vec<*const libc::c_char> = c_env_owned.iter().map(|s| s.as_ptr()).collect();
+        let mut c_envp: Vec<*const c_char> = c_env_owned.iter().map(|s| s.as_ptr()).collect();
         if !c_envp.is_empty() {
-            c_envp.push(std::ptr::null());
+            c_envp.push(null());
         }
         let c_cwd = CString::new(workspace.to_string_lossy().as_bytes())?;
         let bpf = build_seccomp_bpf();
@@ -847,7 +843,7 @@ mod linux_tracer {
             bail!("pipe2(stderr) failed");
         }
 
-        let pid = unsafe { libc::fork() };
+        let pid = unsafe { fork() };
         if pid < 0 {
             let err = Error::last_os_error();
             unsafe {
@@ -863,31 +859,31 @@ mod linux_tracer {
             unsafe {
                 close(out_pipe[0]);
                 close(err_pipe[0]);
-                libc::dup2(out_pipe[1], libc::STDOUT_FILENO);
-                libc::dup2(err_pipe[1], libc::STDERR_FILENO);
+                dup2(out_pipe[1], STDOUT_FILENO);
+                dup2(err_pipe[1], STDERR_FILENO);
                 close(out_pipe[1]);
                 close(err_pipe[1]);
 
-                if libc::chdir(c_cwd.as_ptr()) != 0 {
+                if chdir(c_cwd.as_ptr()) != 0 {
                     _exit(126);
                 }
                 if syscall(SYS_ptrace, PTRACE_TRACEME, 0, 0, 0) != 0 {
                     _exit(125);
                 }
                 // Stop so parent can attach PTRACE_O_TRACESECCOMP before we install the filter!
-                libc::raise(SIGSTOP);
+                raise(SIGSTOP);
 
-                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     _exit(124);
                 }
                 let fprog = SockFprog { len: bpf.len() as u16, filter: bpf.as_ptr() };
-                if libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &fprog as *const SockFprog, 0, 0) != 0 {
+                if prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog as *const SockFprog, 0, 0) != 0 {
                     _exit(123);
                 }
                 if c_envp.is_empty() {
-                    libc::execvp(c_prog.as_ptr(), c_argv.as_ptr());
+                    execvp(c_prog.as_ptr(), c_argv.as_ptr());
                 } else {
-                    libc::execvpe(c_prog.as_ptr(), c_argv.as_ptr(), c_envp.as_ptr());
+                    execvpe(c_prog.as_ptr(), c_argv.as_ptr(), c_envp.as_ptr());
                 }
                 _exit(127);
             }
@@ -1068,7 +1064,7 @@ mod linux_tracer {
     fn openat2_write_flags(pid: pid_t, how_ptr: u64) -> (bool, bool) {
         let mut flags = 0u64;
         let local = iovec { iov_base: (&mut flags as *mut u64).cast(), iov_len: size_of::<u64>() };
-        let remote = iovec { iov_base: how_ptr as *mut libc::c_void, iov_len: size_of::<u64>() };
+        let remote = iovec { iov_base: how_ptr as *mut c_void, iov_len: size_of::<u64>() };
         let n = unsafe {
             syscall(SYS_process_vm_readv, pid, &local as *const iovec, 1usize, &remote as *const iovec, 1usize, 0usize)
         };
@@ -1119,7 +1115,7 @@ mod linux_tracer {
         let page_rem = 4096 - ((addr as usize) & 4095);
         let first_len = page_rem.min(buf.len());
         let local_iov = iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: first_len };
-        let remote_iov = iovec { iov_base: addr as *mut libc::c_void, iov_len: first_len };
+        let remote_iov = iovec { iov_base: addr as *mut c_void, iov_len: first_len };
         let n = unsafe {
             syscall(SYS_process_vm_readv, pid, &local_iov as *const iovec, 1usize, &remote_iov as *const iovec, 1usize, 0usize)
         };

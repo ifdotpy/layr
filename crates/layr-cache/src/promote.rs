@@ -1,18 +1,10 @@
 //! Line-local CoW reflink cache adoption on `layr fork` and promotion on `layr land`.
 
 use crate::action_cache::truncate_diagnostic;
-use crate::adapters::{
-    CACHE_META_FILE, CacheOriginMeta, Evidence, ORIGIN_VERSION, PlatformKey, RelocateReport, Stamp, adapter_for_name,
-    clamp_baseline_mtime,
-    node::{InstallChecks, installed, installed_at},
-};
+use crate::adapters::node::{InstallChecks, installed, installed_at};
+use crate::adapters::*;
 use crate::inputs::{InputFloor, capture_obligations, stamp_of};
-use crate::store::{
-    CacheManager, History, MAX_OBLIGATIONS, MAX_WARNING_SUMMARY_BYTES, MaterializeReport, RestoreBatch, dir_times,
-    graph_is_empty, install_managed_symlink, obligation_err, relocate_and_verify, relocate_dir, remove_path_any, replace_dir,
-    restore_order, summarize_warnings, tmp_sibling, validated_backing_dir, verify_donor_copy_mtimes, verify_live_install_origin,
-    verify_unbumpable_dir,
-};
+use crate::store::*;
 use Component::*;
 use History::*;
 use anyhow::{Context, Result, bail};

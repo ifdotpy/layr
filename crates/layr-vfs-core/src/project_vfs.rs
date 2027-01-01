@@ -484,16 +484,13 @@ impl ProjectVfs {
             generation: 1,
             kind: FileType::Directory,
             mode: 0o755,
-            size: 0,
-            blocks: 0,
             nlink: 1,
             uid: self.uid,
             gid: self.gid,
             mtime: self.created_at,
-            mtime_nsec: 0,
             ctime: self.created_at,
-            ctime_nsec: 0,
             atime: self.created_at,
+            ..Default::default()
         }
     }
 }

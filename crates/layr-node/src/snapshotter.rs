@@ -61,17 +61,6 @@ struct SnapshotterState {
 }
 
 impl SnapshotterState {
-    fn load(cfg: SnapshotterConfig, engine: Option<Arc<NodeImageEngine>>) -> Result<Self> {
-        fs::create_dir_all(cfg.root_dir.join("snapshots"))?;
-        let meta_path = cfg.root_dir.join("meta.json");
-        let store = if meta_path.is_file() {
-            serde_json::from_slice(&fs::read(&meta_path)?).unwrap_or_default()
-        } else {
-            SnapshotMetaStore { next_id: 1, records: BTreeMap::new() }
-        };
-        Ok(Self { cfg, engine, store: Mutex::new(store) })
-    }
-
     fn persist(&self, store: &SnapshotMetaStore) -> Result<()> {
         layr_objects::fsutil::write_file_atomic(
             &self.cfg.root_dir.join("meta.json"),
@@ -205,16 +194,6 @@ impl SnapshotterState {
     fn stat(&self, key: &str) -> Option<SnapshotRecord> {
         self.store.lock().unwrap().records.get(key).cloned()
     }
-
-    fn mounts(&self, key: &str) -> Result<Vec<PbMount>> {
-        let store = self.store.lock().unwrap();
-        let rec = store.records.get(key).ok_or_else(|| anyhow!("snapshot '{key}' not found"))?;
-        Ok(self.build_mounts(&store, rec))
-    }
-
-    fn list(&self) -> Vec<SnapshotRecord> {
-        self.store.lock().unwrap().records.values().cloned().collect()
-    }
 }
 
 /// Start the `containerd` v2 proxy snapshotter gRPC server over Unix domain socket.
@@ -230,7 +209,14 @@ pub async fn run_snapshotter_server_with_engine(cfg: SnapshotterConfig, engine: 
     if cfg.socket_path.exists() {
         let _ = fs::remove_file(&cfg.socket_path);
     }
-    let state = Arc::new(SnapshotterState::load(cfg.clone(), engine)?);
+    fs::create_dir_all(cfg.root_dir.join("snapshots"))?;
+    let meta_path = cfg.root_dir.join("meta.json");
+    let store = if meta_path.is_file() {
+        serde_json::from_slice(&fs::read(&meta_path)?).unwrap_or_default()
+    } else {
+        SnapshotMetaStore { next_id: 1, records: BTreeMap::new() }
+    };
+    let state = Arc::new(SnapshotterState { cfg: cfg.clone(), engine, store: Mutex::new(store) });
     let listener =
         UnixListener::bind(&cfg.socket_path).with_context(|| format!("bind snapshotter socket {}", cfg.socket_path.display()))?;
     eprintln!(
@@ -274,7 +260,16 @@ async fn handle_grpc(
                 .and_then(|r| r);
             grpc_res(r, 13, |m| encode_mounts_resp(&m))
         }
-        "Mounts" => grpc_res(state.mounts(&decode_single_key_req(msg)), 5, |m| encode_mounts_resp(&m)),
+        "Mounts" => {
+            let key = decode_single_key_req(msg);
+            let store = state.store.lock().unwrap();
+            let res = store
+                .records
+                .get(&key)
+                .ok_or_else(|| anyhow!("snapshot '{key}' not found"))
+                .map(|r| state.build_mounts(&store, r));
+            grpc_res(res, 5, |m| encode_mounts_resp(&m))
+        }
         "Commit" => {
             let (name, key, labels) = decode_key_pair_labels_req(msg);
             grpc_res(state.commit(name, key, labels), 13, |()| vec![])
@@ -288,7 +283,10 @@ async fn handle_grpc(
             let key = decode_single_key_req(msg);
             grpc_res(state.stat(&key).ok_or_else(|| anyhow!("snapshot {key} not found")), 5, |_| encode_usage_resp(4096, 1))
         }
-        "List" => (0, String::new(), encode_list_resp(&state.list())),
+        "List" => {
+            let recs: Vec<_> = state.store.lock().unwrap().records.values().cloned().collect();
+            (0, String::new(), encode_list_resp(&recs))
+        }
         "Cleanup" => (0, String::new(), vec![]),
         "Update" => (0, String::new(), state.stat(&decode_single_key_req(msg)).map_or_default(|r| encode_stat_resp(&r))),
         _ => (12, format!("unimplemented method {path}"), vec![]),

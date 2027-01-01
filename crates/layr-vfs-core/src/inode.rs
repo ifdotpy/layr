@@ -108,6 +108,9 @@ pub struct Inode {
     /// consumers (such as Git's `trustctime` index stat cache) observe every change.
     pub ctime_ns: AtomicU64,
     pub has_explicit_mtime: AtomicBool,
+    /// True when a clean lower file retains its last write/rename/ctime timestamp across `layr snap`
+    /// (unlike `has_explicit_mtime`, never forces copy-up preservation when the lower blob changes).
+    pub snapped_mtime: AtomicBool,
     /// Logical POSIX permission bits (`0o7777`).
     pub mode: AtomicU32,
     /// Fast-path atomic flag: true once this file/dir/symlink lives in the upper layer.
@@ -130,7 +133,7 @@ impl Inode {
     pub fn attr(&self, uid: u32, gid: u32, mtime_policy: &MtimePolicy) -> FileAttr {
         let size = self.size.load(Acquire);
         let in_upper = self.in_upper.load(Acquire);
-        let explicit = self.has_explicit_mtime.load(Acquire);
+        let explicit = self.has_explicit_mtime.load(Acquire) || self.snapped_mtime.load(Acquire);
         let raw = self.get_mtime();
         let (mtime, mtime_nsec) = if in_upper || explicit { raw } else { mtime_policy.lower_mtime(raw) };
         let (ctime, ctime_nsec) = ns_time(self.ctime_ns.load(Acquire));
@@ -205,6 +208,7 @@ impl Inode {
 }
 
 /// Initialization parameters for allocating a new inode in [`InodeSlab`].
+#[derive(Default)]
 pub struct InodeInit {
     pub kind: FileType,
     pub parent_ino: u64,
@@ -214,6 +218,7 @@ pub struct InodeInit {
     pub mtime: i64,
     pub mtime_nsec: u32,
     pub has_explicit_mtime: bool,
+    pub snapped_mtime: bool,
     pub in_upper: bool,
     pub initial_nlookup: u64,
     pub lower_ref: Option<LowerRef>,
@@ -226,24 +231,7 @@ pub struct InodeInit {
 
 impl InodeInit {
     pub fn new(kind: FileType, parent_ino: u64, name: String, mode: u32, mtime: i64) -> Self {
-        Self {
-            kind,
-            parent_ino,
-            name,
-            mode,
-            size: 0,
-            mtime,
-            mtime_nsec: 0,
-            has_explicit_mtime: false,
-            in_upper: false,
-            initial_nlookup: 0,
-            lower_ref: None,
-            upper_rel_path: None,
-            upper_epoch: None,
-            symlink_target: None,
-            is_managed_link: false,
-            opaque: false,
-        }
+        Self { kind, parent_ino, name, mode, mtime, ..Default::default() }
     }
 
     fn into_inode(self, ino: u64, generation: u64, ctime_ns: u64) -> Arc<Inode> {
@@ -256,6 +244,7 @@ impl InodeInit {
             mtime: Mutex::new((self.mtime, self.mtime_nsec)),
             ctime_ns: AtomicU64::new(ctime_ns),
             has_explicit_mtime: AtomicBool::new(self.has_explicit_mtime),
+            snapped_mtime: AtomicBool::new(self.snapped_mtime),
             mode: AtomicU32::new(self.mode & 0o7777),
             in_upper: AtomicBool::new(self.in_upper),
             nlink: AtomicU32::new(1),
@@ -544,6 +533,7 @@ mod tests {
             mtime: 100,
             mtime_nsec: 0,
             has_explicit_mtime: false,
+            snapped_mtime: false,
             in_upper: true,
             initial_nlookup: 1,
             lower_ref: None,
@@ -562,6 +552,7 @@ mod tests {
             mtime: 100,
             mtime_nsec: 0,
             has_explicit_mtime: false,
+            snapped_mtime: false,
             in_upper: true,
             initial_nlookup: 1,
             lower_ref: None,

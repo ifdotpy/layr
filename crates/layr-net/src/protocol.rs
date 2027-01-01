@@ -8,22 +8,14 @@ use crate::http_client::{MeteredHttpClient, MeteredResponse};
 pub use crate::negotiate::meta_etag;
 use crate::negotiate::{self, csv_param, if_none_match};
 use crate::pairing::{PairRequest, PeerPairState, handle_pair_request};
-use crate::peer::{
-    HEADER_PEER, HEADER_SIG, HEADER_TS, find_peer_cached, has_cap, has_layer_cap_for_project, register_peer, sign_request,
-    verify_request_sig,
-};
+use crate::peer::*;
 use crate::policy::StorePolicyState;
 use crate::transfer::{check_has_objects, parse_obj, read_batch_get_frames, store_batch_frames};
 use crate::util::project_db_path;
+use crate::wire::*;
 pub use crate::wire::{
     BATCH_KIND_BLOB, BATCH_KIND_GIT, BATCH_KIND_GIT_RAW, BATCH_MAGIC, BATCH_MEDIA_TYPE, BatchFrame, HEADER_PROTO, IDS_MAGIC,
     IDS_MEDIA_TYPE, MAX_NETWORK_FRAME_RAW_LEN, PROTO_VERSION, decode_batch_frames, encode_batch_frames, validate_raw_blob_frame,
-};
-use crate::wire::{
-    MAX_BATCH_GET_IDS, MAX_HAS_IDS, MAX_META_BODY_BYTES, MAX_PAIR_BODY_BYTES, MAX_PUSH_BODY_BYTES, MAX_REQUEST_BODY_BYTES,
-    MAX_SINGLE_GIT_BODY_BYTES, decode_action_bundle, decode_bitmask, encode_action_bundle, encode_bitmask, encode_lid1,
-    has_header_token, maybe_compress_request, maybe_decompress_body, parse_action_bundle, parse_ids_request, read_action_bundle,
-    reply_maybe_zstd,
 };
 use anyhow::Error as AnyError;
 use anyhow::{Context, Result, anyhow, bail};
@@ -1512,22 +1504,17 @@ impl PeerServer {
         self.pool.clone()
     }
     /// Gracefully stop accepting new connections.
-    pub fn shutdown(mut self) {
-        self.stop_inner();
-    }
-    fn stop_inner(&mut self) {
+    pub fn shutdown(self) {}
+}
+
+impl Drop for PeerServer {
+    fn drop(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
         if let Some(t) = self.task.take() {
             t.abort();
         }
-    }
-}
-
-impl Drop for PeerServer {
-    fn drop(&mut self) {
-        self.stop_inner();
     }
 }
 
@@ -1538,20 +1525,20 @@ fn reply(status: StatusCode, content_type: &'static str, body: impl Into<Bytes>)
     resp
 }
 
-fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<Bytes>> {
-    reply(status, "application/json", to_vec(body).unwrap_or_else(|_| b"{}".to_vec()))
+fn ok_reply(content_type: &'static str, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
+    reply(StatusCode::OK, content_type, body)
 }
 
 fn ok_json<T: Serialize>(body: &T) -> Response<Full<Bytes>> {
-    json_response(StatusCode::OK, body)
+    ok_reply("application/json", to_vec(body).unwrap_or_else(|_| b"{}".to_vec()))
 }
 
-fn to_json_vec<T: Serialize>(body: &T) -> HttpResult<Vec<u8>> {
-    to_vec(body).map_err(|e| internal_err(e.into()))
+fn ok_json_zstd<T: Serialize>(body: &T, headers: &http::HeaderMap) -> HttpResult<Response<Full<Bytes>>> {
+    Ok(reply_maybe_zstd(StatusCode::OK, "application/json", to_vec(body).map_err(|e| internal_err(e.into()))?, headers, true))
 }
 
 fn error_response(err: HttpError) -> Response<Full<Bytes>> {
-    json_response(err.status, &json!({ "error": err.message }))
+    reply(err.status, "application/json", to_vec(&json!({ "error": err.message })).unwrap_or_else(|_| b"{}".to_vec()))
 }
 
 async fn handle_http_request(state: Arc<ServerState>, req: Request<Incoming>) -> Response<Full<Bytes>> {
@@ -1615,7 +1602,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
 
     let is_public =
         (method == Method::GET && (path == "/v2/health" || path == "/metrics")) || (method == Method::POST && path == "/v2/pair");
-    let pre_peer = if is_public {
+    let auth_target = if is_public {
         None
     } else {
         let peer_id = headers
@@ -1626,11 +1613,10 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
             .strip_prefix("/v2/projects/")
             .and_then(|r| r.split('/').next())
             .filter(|s| !s.is_empty() && Repo::validate_open_project_name(s).is_ok());
-        Some(
-            find_peer_cached(&state.home, project_opt, peer_id, Some(&state.peers_db))
-                .map_err(internal_err)?
-                .ok_or_else(|| unauthorized(format!("unknown peer '{peer_id}'")))?,
-        )
+        find_peer_cached(&state.home, project_opt, peer_id, Some(&state.peers_db))
+            .map_err(internal_err)?
+            .ok_or_else(|| unauthorized(format!("unknown peer '{peer_id}'")))?;
+        Some((peer_id.to_owned(), project_opt.map(str::to_owned)))
     };
     let body_cap = if method == Method::GET && is_public {
         0
@@ -1669,7 +1655,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
         }));
     }
     if method == Method::GET && path == "/metrics" {
-        return Ok(reply(StatusCode::OK, PROMETHEUS_CONTENT_TYPE, render_prometheus_metrics(&state).await));
+        return Ok(ok_reply(PROMETHEUS_CONTENT_TYPE, render_prometheus_metrics(&state).await));
     }
     if method == Method::POST && path == "/v2/pair" {
         let Some(ps) = &state.pair_state else {
@@ -1683,7 +1669,15 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
         return Ok(ok_json(&resp));
     }
 
-    let auth = |scope: &str| authenticate_request(pre_peer.as_ref(), &method, &path_and_query, &headers, &body_bytes, scope);
+    let auth = |scope: &str| -> HttpResult<PeerRecord> {
+        let peer = match &auth_target {
+            Some((peer_id, proj)) => {
+                find_peer_cached(&state.home, proj.as_deref(), peer_id, Some(&state.peers_db)).map_err(internal_err)?
+            }
+            None => None,
+        };
+        authenticate_request(peer.as_ref(), &method, &path_and_query, &headers, &body_bytes, scope)
+    };
     let open_existing_repo = |project: &str| -> HttpResult<Repo> {
         if !project_db_path(&state.home, project).is_file() {
             return Err(not_found(format!("project '{project}' not found")));
@@ -1715,7 +1709,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
         )
         .await
         .map_err(|(s, m)| http_err(s, m))?;
-        return Ok(reply(StatusCode::OK, "application/json", body));
+        return Ok(ok_reply("application/json", body));
     }
 
     // 3. POST /v2/objects/has (JSON or v2.2 LID1 -> bitmask)
@@ -1729,7 +1723,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
         })
         .await?;
         if is_lid1 {
-            return Ok(reply(StatusCode::OK, "application/octet-stream", encode_bitmask(&[bh, gh].concat())));
+            return Ok(ok_reply("application/octet-stream", encode_bitmask(&[bh, gh].concat())));
         }
         fn split_hex<T>(ids: Vec<T>, hits: Vec<bool>, hex: fn(T) -> String) -> (Vec<String>, Vec<String>) {
             let (mut have, mut miss) = (vec![], vec![]);
@@ -1740,8 +1734,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
         }
         let (have_blobs, missing_blobs) = split_hex(blobs, bh, |id| id.to_hex());
         let (have_git, missing_git) = split_hex(git, gh, |o| o.to_hex());
-        let r = ObjectsHasResponse { have_blobs, missing_blobs, have_git, missing_git };
-        return Ok(reply_maybe_zstd(StatusCode::OK, "application/json", to_json_vec(&r)?, &headers, true));
+        return ok_json_zstd(&ObjectsHasResponse { have_blobs, missing_blobs, have_git, missing_git }, &headers);
     }
 
     // 3b. POST /v2/objects/batch-put (LBP1 Kinds 1/2/3, optional zstd)
@@ -1797,7 +1790,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
                     }
                     pool.get_git_raw(&oid).map_err(internal_err)?
                 };
-                return Ok(reply(StatusCode::OK, "application/octet-stream", bytes));
+                return Ok(ok_reply("application/octet-stream", bytes));
             }
             Method::PUT => {
                 let (_peer, _g) = (auth("write")?, state.gc.read_owned().await);
@@ -1870,7 +1863,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
                             Ok(())
                         });
                     }
-                    let mut resp = reply(StatusCode::OK, ct, body);
+                    let mut resp = ok_reply(ct, body);
                     resp.headers_mut().insert(HEADER_OBJECT_ID, HeaderValue::from_str(&oid.to_hex()).expect("hex"));
                     return Ok(resp);
                 }
@@ -1969,7 +1962,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
                     if !have.is_empty() {
                         negotiate::filter_snapshot_for_have(&repo, &mut snap, &have);
                     }
-                    let mut resp = reply_maybe_zstd(StatusCode::OK, "application/json", to_json_vec(&snap)?, &headers, true);
+                    let mut resp = ok_json_zstd(&snap, &headers)?;
                     resp.headers_mut().insert(header::ETAG, HeaderValue::from_str(&etag).expect("etag"));
                     return Ok(resp);
                 }
@@ -2438,41 +2431,34 @@ impl PeerClient {
         Ok(())
     }
 
-    pub(crate) fn run_blocking<F, Fut, T>(&self, f: F) -> T
-    where
-        F: FnOnce(Self) -> Fut,
-        Fut: Future<Output = T> + Send + 'static,
-        T: Send + 'static,
-    {
-        block_on_net(f(self.clone()))
-    }
     pub fn get_project_meta_blocking(
         &self,
         project: &str,
         layers: Option<&[String]>,
         include_caches: bool,
     ) -> Result<ProjectMetaSnapshot> {
-        let (project, layers) = (project.to_owned(), layers.map(<[String]>::to_vec));
-        self.run_blocking(|me| async move { me.get_project_meta(&project, layers.as_deref(), include_caches).await })
+        let (me, project, layers) = (self.clone(), project.to_owned(), layers.map(<[String]>::to_vec));
+        block_on_net(async move { me.get_project_meta(&project, layers.as_deref(), include_caches).await })
     }
     pub fn get_project_meta_opt_blocking(&self, project: &str, include_caches: bool) -> Result<Option<ProjectMetaSnapshot>> {
-        let project = project.to_owned();
-        self.run_blocking(|me| async move { me.get_project_meta_opt_with_have(&project, None, include_caches, &[]).await })
+        let (me, project) = (self.clone(), project.to_owned());
+        block_on_net(async move { me.get_project_meta_opt_with_have(&project, None, include_caches, &[]).await })
     }
     pub fn push_project_meta_blocking(&self, project: &str, req: &ProjectPushRequest) -> Result<ProjectPushResponse> {
-        let (project, req) = (project.to_owned(), req.clone());
-        self.run_blocking(|me| async move { me.push_project_meta(&project, &req).await })
+        let (me, project, req) = (self.clone(), project.to_owned(), req.clone());
+        block_on_net(async move { me.push_project_meta(&project, &req).await })
     }
     pub fn get_action_blocking(&self, project: &str, key: &str) -> Result<Option<(ObjectId, Vec<u8>)>> {
-        let (project, key) = (project.to_owned(), key.to_owned());
-        self.run_blocking(|me| async move { me.get_action(&project, &key).await })
+        let (me, project, key) = (self.clone(), project.to_owned(), key.to_owned());
+        block_on_net(async move { me.get_action(&project, &key).await })
     }
     pub fn put_action_blocking(&self, project: &str, key: &str, object_id: &ObjectId, payload: &[u8]) -> Result<()> {
-        let (project, key, object_id, payload) = (project.to_owned(), key.to_owned(), *object_id, payload.to_vec());
-        self.run_blocking(|me| async move { me.put_action(&project, &key, &object_id, &payload).await })
+        let (me, project, key, object_id, payload) =
+            (self.clone(), project.to_owned(), key.to_owned(), *object_id, payload.to_vec());
+        block_on_net(async move { me.put_action(&project, &key, &object_id, &payload).await })
     }
     pub fn remote_run_blocking(&self, project: &str, req: &RemoteRunRequest) -> Result<RemoteRunResponse> {
-        let (project, req) = (project.to_owned(), req.clone());
-        self.run_blocking(|me| async move { me.remote_run(&project, &req).await })
+        let (me, project, req) = (self.clone(), project.to_owned(), req.clone());
+        block_on_net(async move { me.remote_run(&project, &req).await })
     }
 }

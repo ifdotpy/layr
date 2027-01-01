@@ -33,23 +33,24 @@ pub type VfsResult<T> = std::result::Result<T, VfsError>;
 impl VfsError {
     /// Convert to standard POSIX errno value for FUSE/FSKit/C-ABI shims.
     pub fn to_errno(&self) -> i32 {
+        use libc::*;
         match self {
-            Self::NotFound => libc::ENOENT,
-            Self::AlreadyExists => libc::EEXIST,
-            Self::NotDir => libc::ENOTDIR,
-            Self::IsDir => libc::EISDIR,
-            Self::NotEmpty => libc::ENOTEMPTY,
-            Self::InvalidInput(_) | Self::InvalidCookie => libc::EINVAL,
+            Self::NotFound => ENOENT,
+            Self::AlreadyExists => EEXIST,
+            Self::NotDir => ENOTDIR,
+            Self::IsDir => EISDIR,
+            Self::NotEmpty => ENOTEMPTY,
+            Self::InvalidInput(_) | Self::InvalidCookie => EINVAL,
             #[cfg(any(target_os = "linux", not(unix)))]
-            Self::NoXattr => libc::ENODATA,
+            Self::NoXattr => ENODATA,
             #[cfg(all(unix, not(target_os = "linux")))]
-            Self::NoXattr => libc::ENOATTR,
-            Self::PermissionDenied => libc::EACCES,
-            Self::ReadOnly => libc::EROFS,
-            Self::CrossDevice => libc::EXDEV,
-            Self::Busy => libc::EBUSY,
-            Self::Stale => libc::ESTALE,
-            Self::Io(_) | Self::Other(_) => libc::EIO,
+            Self::NoXattr => ENOATTR,
+            Self::PermissionDenied => EACCES,
+            Self::ReadOnly => EROFS,
+            Self::CrossDevice => EXDEV,
+            Self::Busy => EBUSY,
+            Self::Stale => ESTALE,
+            Self::Io(_) | Self::Other(_) => EIO,
         }
     }
 }
@@ -96,8 +97,9 @@ impl From<anyhow::Error> for VfsError {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FileType {
+    #[default]
     Regular,
     Directory,
     Symlink,
@@ -114,7 +116,7 @@ impl FileType {
 }
 
 /// Virtual file attributes returned by `lookup`, `getattr`, `setattr`, `create`, `mkdir`, `symlink`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileAttr {
     pub ino: u64,
     pub generation: u64,

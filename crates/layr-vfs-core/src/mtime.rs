@@ -6,7 +6,10 @@
 //!   wall-clock `mtime` (and strictly `> baseline_mtime` when wall-clock time
 //!   equals or lags the baseline so build tools never miss a dirty edit).
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{
+    AtomicI64,
+    Ordering::{Acquire, Release},
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Per-line deterministic `mtime` policy.
@@ -26,13 +29,13 @@ impl MtimePolicy {
 
     #[inline]
     pub fn baseline_mtime(&self) -> i64 {
-        self.baseline_mtime.load(Ordering::Acquire)
+        self.baseline_mtime.load(Acquire)
     }
 
     /// Update the baseline mtime (e.g., when a newer warm `Cache` is attached).
     #[inline]
     pub fn set_baseline_mtime(&self, baseline: i64) {
-        self.baseline_mtime.store(baseline, Ordering::Release);
+        self.baseline_mtime.store(baseline, Release);
     }
 
     /// Compute deterministic `(secs, nsec)` for an unmodified read-only lower-layer entry.
@@ -40,8 +43,8 @@ impl MtimePolicy {
     /// Always at or below `(baseline_mtime, 0)`; an older entry keeps its nanoseconds.
     #[inline]
     pub fn lower_mtime(&self, entry: (i64, u32)) -> (i64, u32) {
-        let baseline = self.baseline_mtime.load(Ordering::Acquire);
-        let effective = if entry > (0, 0) { entry } else { (self.default_lower_mtime.load(Ordering::Acquire), 0) };
+        let baseline = self.baseline_mtime.load(Acquire);
+        let effective = if entry > (0, 0) { entry } else { (self.default_lower_mtime.load(Acquire), 0) };
         effective.min((baseline, 0))
     }
 
@@ -54,7 +57,7 @@ impl MtimePolicy {
     #[inline]
     pub fn upper_mtime(&self) -> (i64, u32) {
         let now = wall_clock_now();
-        now.max((self.baseline_mtime.load(Ordering::Acquire), 1))
+        now.max((self.baseline_mtime.load(Acquire), 1))
     }
 }
 

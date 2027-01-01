@@ -290,6 +290,29 @@ fn live_fork_and_remount_keep_policy_and_child_links() -> Result<()> {
         host_try_switch_base(&repo.home, "p", "child", Some(43), req.layer_heads.clone(), false, vec!["input".into()]),
         SwitchBaseStatus::Switched
     ));
+    // Preserving switch (`None`) keeps `baselineMtime == 43` on both live FSKit and manifest,
+    // and Linux `SwitchBaseRequest` wire JSON remains deserializable by v2.24.3 hosts (`i64`).
+    assert!(matches!(
+        host_try_switch_base(&repo.home, "p", "child", None, req.layer_heads.clone(), false, vec!["input".into()]),
+        SwitchBaseStatus::Switched
+    ));
+    let manifest_raw: Value = serde_json::from_slice(&fs::read(repo.project_dir.join("layrfs2-project.json"))?)?;
+    assert_eq!(manifest_raw["lines"][0]["baselineMtime"], 43);
+    #[derive(Deserialize)]
+    struct LegacySwitchBase {
+        #[allow(dead_code)]
+        baseline_mtime: i64,
+    }
+    let wire = serde_json::to_vec(&SwitchBaseRequest {
+        project: "p".into(),
+        line_name: "child".into(),
+        baseline_mtime: 43,
+        keep_baseline: true,
+        layer_heads: req.layer_heads.clone(),
+        reset_upper: false,
+        clear_paths: vec![],
+    })?;
+    let _: LegacySwitchBase = serde_json::from_slice(&wire)?;
     let parent = volume.lookup(LAYR_VFS_LINES_DIR_INO, "child");
     assert_eq!(
         unsafe { layr_vfs_unlink_v2(volume.0, parent, c"build".as_ptr(), 5, std::ptr::null_mut(), std::ptr::null_mut()) },

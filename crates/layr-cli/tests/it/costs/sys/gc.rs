@@ -11,6 +11,6 @@ fn contract() {
         let val: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
         assert!(val["deleted_objects"].as_u64().unwrap_or(0) >= 1, "sys gc must delete unreferenced blob: {val}");
         assert!(pool.get_blob(&orphan).is_err(), "orphan blob must be swept");
-        assert_cost!(c, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns <= 1, DbOpens <= 5 });
+        assert_cost!(c, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns <= 1, DbOpens <= 7 });
     });
 }

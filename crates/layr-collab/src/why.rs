@@ -44,20 +44,12 @@ pub fn explain_why(repo: &Repo, oid: &str, rel_path: &str, range: Option<(usize,
     }
     if !unresolved_lines.is_empty() {
         origins.push(WhyOrigin {
-            merge: false,
             oid: "unknown".to_string(),
-            change_id: String::new(),
             author: "unknown".to_string(),
             subject: blame.truncated_reason.clone().unwrap_or_else(|| "blame history incomplete".to_string()),
-            timestamp: 0,
             spans: collapse_spans(&unresolved_lines),
             unresolved: true,
-            source_head_unrecorded: false,
-            changes: vec![],
-            related_commits: vec![],
-            reviews: vec![],
-            checks: vec![],
-            notes: vec![],
+            ..Default::default()
         });
     }
 

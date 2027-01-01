@@ -1,12 +1,8 @@
 //! First-class `Cache` store, `inherit-warm` ancestor lookup, native reflink
 //! materialization with managed symlinks, and unified LRU eviction (ADR-0006).
 
-use crate::adapters::{
-    CACHE_META_FILE, CacheOriginMeta, MtimeUnavailable, ORIGIN_VERSION, RelocateContext, RelocateReport, Stamp, adapter_for_name,
-    adapter_known_non_mtime, clamp_baseline_mtime, dir_disk_usage, legacy_rows_enabled,
-    node::{InstallChecks, StagedInstall, installed, installed_at, installed_at_with, legacy_lockfile_sidecar},
-    raw_toolchain, registry, stamp_to_system_time,
-};
+use crate::adapters::node::{InstallChecks, StagedInstall, installed, installed_at, installed_at_with, legacy_lockfile_sidecar};
+use crate::adapters::*;
 use crate::inputs::{InputFloor, capture_obligations, lower_to, stamp_of};
 use Admission::*;
 use History::*;
@@ -957,10 +953,7 @@ impl CacheManager {
         checks: &mut InstallChecks,
     ) -> Result<bool> {
         let evidence = adapter_evidence(&decl.adapter);
-        if evidence == Evidence::None {
-            return Ok(true);
-        }
-        let origin = load_origin(dir)?;
+        let origin = if evidence == Evidence::None { None } else { load_origin(dir)? };
         let history = if in_line { Layr(repo) } else { Git(root) };
         Ok(matches!(
             Self::admit(&decl.adapter, name, dir, Some(root), Path::new(&decl.path), platform, origin.as_ref(), history, head, None, checks)?,
@@ -3021,6 +3014,24 @@ fn unix_time(secs: i64) -> SystemTime {
 ///
 /// Mandatory times (L, P) are written and read back while the graph can still roll back; optional
 /// lowering (P, U) runs in `finish`, which then records each graph's evidence once.
+#[derive(Clone)]
+struct RestoredGraph {
+    baseline: i64,
+    newest: Option<i64>,
+    owed: HashSet<String>,
+    bump_diff: Option<HashSet<String>>,
+    raw_diff: Option<HashSet<String>>,
+    bump_mem_dirs: BTreeSet<String>,
+    raw_mem_dirs: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy)]
+enum DiffState {
+    Bump,
+    Neutral,
+    Unchanged,
+}
+
 #[derive(Clone, Default)]
 pub struct RestoreBatch {
     head: Option<String>,
@@ -3054,10 +3065,8 @@ pub struct RestoreBatch {
     replay: BTreeMap<String, SystemTime>,
     /// Latest replayed obligation timestamp propagated to each ancestor directory.
     dir_replay: BTreeMap<String, SystemTime>,
-    /// `(baseline, newest output second, owed, diff, mem_dirs)` of each restored graph.
-    restored: Vec<(i64, Option<i64>, HashSet<String>, Option<HashSet<String>>, BTreeSet<String>)>,
-    /// `(owed, diff, mem_dirs)` of the graph most recently prepared.
-    last_graph: Option<(HashSet<String>, HashSet<String>, BTreeSet<String>)>,
+    restored: Vec<RestoredGraph>,
+    last_graph: Option<(HashSet<String>, HashSet<String>, HashSet<String>, BTreeSet<String>, BTreeSet<String>)>,
     unbumpable: HashSet<String>,
     /// Changed links whose in-workspace target got the fresh time (Cargo still checks dep-info).
     bumped_links: HashSet<String>,
@@ -3123,17 +3132,42 @@ impl RestoreBatch {
         if let Some(w) = warm {
             self.diffs.insert(w.to_owned(), raw_diff.clone());
         }
-        let diff: HashSet<String> = match floor.filter(|f| f.global.is_none()) {
-            Some(f) => raw_diff.iter().filter(|p| f.for_file(p).is_some()).cloned().collect(),
-            None => raw_diff,
-        };
         let owed_paths: HashSet<String> = owed.into_iter().flatten().map(|(p, _)| p.clone()).collect();
-        // A live fork (`eff == None`) with `floor` already verified donor dirty files via
-        // `capture_obligations`: keep them fixed without bumping clean already-built edits to `fresh`.
+        let scoped_floor = floor.filter(|f| f.global.is_none());
         let live_verified = eff.is_none() && floor.is_some();
-        let mut uncertain: HashSet<String> = if live_verified { HashSet::new() } else { self.dirty.iter().cloned().collect() };
-        if live_verified {
-            self.fixed.extend(self.dirty.iter().cloned());
+        if (!raw_diff.is_empty() && scoped_floor.is_some()) || (live_verified && !self.dirty.is_empty()) {
+            for commit in warm.iter().chain(&head) {
+                self.load(history, commit)?;
+            }
+        }
+        let diff: HashSet<String> = match scoped_floor {
+            Some(f) => {
+                let (old_l, new_l) = (warm.and_then(|w| self.listings.get(w)), head.and_then(|h| self.listings.get(h)));
+                raw_diff
+                    .iter()
+                    .filter(|p| {
+                        f.for_file(p).is_some()
+                            || old_l.and_then(|l| l.get(p.as_str())).is_some_and(|e| e.1)
+                            || new_l.and_then(|l| l.get(p.as_str())).is_some_and(|e| e.1)
+                    })
+                    .cloned()
+                    .collect()
+            }
+            None => raw_diff.clone(),
+        };
+        // A live fork (`eff == None`) with `floor` verified committed regular files in `warm`'s
+        // listing via `capture_obligations`: only those positively verified paths avoid bumping to
+        // `fresh`, while uncommitted additions, symlinks, and owed paths remain `uncertain`.
+        let mut uncertain: HashSet<String> = HashSet::new();
+        let warm_listing = warm.and_then(|w| self.listings.get(w));
+        for p in &self.dirty {
+            if live_verified && warm_listing.and_then(|l| l.get(p)).is_some_and(|&(_, is_link)| !is_link) {
+                if !owed_paths.contains(p) {
+                    self.fixed.insert(p.clone());
+                }
+            } else {
+                uncertain.insert(p.clone());
+            }
         }
         let mut owed_times = vec![];
         for (p, &stamp) in owed.into_iter().flatten() {
@@ -3195,13 +3229,19 @@ impl RestoreBatch {
         bump_dirs(&root_dir, dir_max)?;
         // L, with every input fixed so far: each graph's adapter checks the links among them.
         let mut relevant: HashSet<String> = uncertain.iter().chain(&diff).chain(self.bumped.keys()).cloned().collect();
-        let (warm, head) = (warm.filter(|_| !relevant.is_empty()), head.filter(|_| !relevant.is_empty()));
+        let need_listings = !relevant.is_empty() || !raw_diff.is_empty();
+        let (warm, head) = (warm.filter(|_| need_listings), head.filter(|_| need_listings));
         for commit in warm.iter().chain(&head) {
             self.load(history, commit)?;
         }
         let (old, new) = (warm.map(|w| &self.listings[w]), head.map(|h| &self.listings[h]));
         let mem_dirs = old.zip(new).map(|(old, new)| membership_dirs(old, new, &diff)).unwrap_or_default();
-        self.last_graph = Some((owed_paths, diff, mem_dirs.clone()));
+        let raw_mem_dirs = if diff.len() == raw_diff.len() {
+            mem_dirs.clone()
+        } else {
+            old.zip(new).map(|(old, new)| membership_dirs(old, new, &raw_diff)).unwrap_or_default()
+        };
+        self.last_graph = Some((owed_paths, diff, raw_diff, mem_dirs.clone(), raw_mem_dirs));
         let is_source = |rel: &str| new.and_then(|l| l.get(rel)).is_some_and(|e| !e.1);
         // An uncertain path may be a directory whose entries changed: it and every directory above it.
         let fixed_d: BTreeSet<String> = uncertain
@@ -3238,10 +3278,12 @@ impl RestoreBatch {
     /// A restored mtime graph: its baseline and newest output second (`None`: no outputs).
     /// Returns how many pending inputs it carries, all replayed.
     pub(crate) fn restored_graph(&mut self, baseline: i64, newest: Option<i64>) -> usize {
-        let (owed, diff, mem_dirs) =
-            self.last_graph.take().map_or_else(|| (HashSet::new(), None, BTreeSet::new()), |(o, d, m)| (o, Some(d), m));
+        let (owed, bump_diff, raw_diff, bump_mem_dirs, raw_mem_dirs) = self.last_graph.take().map_or_else(
+            || (HashSet::new(), None, None, BTreeSet::new(), BTreeSet::new()),
+            |(o, bd, rd, bm, rm)| (o, Some(bd), Some(rd), bm, rm),
+        );
         let replayed = owed.len();
-        self.restored.push((baseline, newest, owed, diff, mem_dirs));
+        self.restored.push(RestoredGraph { baseline, newest, owed, bump_diff, raw_diff, bump_mem_dirs, raw_mem_dirs });
         replayed
     }
 
@@ -3392,15 +3434,21 @@ impl RestoreBatch {
         &self,
         path: &str,
         p_time: Option<SystemTime>,
-        changed_in: impl Fn(&Option<HashSet<String>>, &BTreeSet<String>) -> bool,
+        classify: impl Fn(&RestoredGraph) -> DiffState,
     ) -> Option<SystemTime> {
         let (mut floor, mut upper) = (None::<i64>, self.live_floor);
-        for (baseline, newest, owed, diff, mem_dirs) in &self.restored {
-            if changed_in(diff, mem_dirs) {
-                let Some(newest) = newest else { continue };
-                floor = floor.max(Some((*newest).max(*baseline)));
-            } else if !owed.contains(path) {
-                upper = Some(upper.map_or(*baseline, |u| u.min(*baseline)));
+        for g in &self.restored {
+            match classify(g) {
+                DiffState::Bump => {
+                    let Some(newest) = g.newest else { continue };
+                    floor = floor.max(Some(newest.max(g.baseline)));
+                }
+                DiffState::Neutral => {}
+                DiffState::Unchanged => {
+                    if !g.owed.contains(path) {
+                        upper = Some(upper.map_or(g.baseline, |u| u.min(g.baseline)));
+                    }
+                }
             }
         }
         if let Some(p_time) = p_time {
@@ -3446,7 +3494,15 @@ impl RestoreBatch {
         candidates.par_iter().filter(|(rel, _, _)| !self.fixed.contains(rel)).try_for_each(
             |(rel, orig_time, pin)| -> Result<()> {
                 let p_time = self.replay.get(rel).copied();
-                let Some(target) = self.lower_target(rel, p_time, |diff, _| diff.as_ref().is_none_or(|d| d.contains(rel))) else {
+                let Some(target) = self.lower_target(rel, p_time, |g| {
+                    if g.bump_diff.as_ref().is_none_or(|d| d.contains(rel)) {
+                        DiffState::Bump
+                    } else if g.raw_diff.as_ref().is_some_and(|d| d.contains(rel)) {
+                        DiffState::Neutral
+                    } else {
+                        DiffState::Unchanged
+                    }
+                }) else {
                     return Ok(());
                 };
                 let expected =
@@ -3477,7 +3533,15 @@ impl RestoreBatch {
                     continue;
                 }
                 let p_time = self.dir_replay.get(dir).copied();
-                let Some(target) = self.lower_target(dir, p_time, |_, mem| mem.contains(dir)) else {
+                let Some(target) = self.lower_target(dir, p_time, |g| {
+                    if g.bump_mem_dirs.contains(dir) {
+                        DiffState::Bump
+                    } else if g.raw_mem_dirs.contains(dir) {
+                        DiffState::Neutral
+                    } else {
+                        DiffState::Unchanged
+                    }
+                }) else {
                     continue;
                 };
                 let expected = self.bumped_dirs.get(dir).copied().or(p_time).map_or(*orig_time, |t| (*orig_time).max(t));
@@ -3664,9 +3728,9 @@ fn plan_git_workspace_mtimes(
     if !unbumpable.is_empty() || !links.is_empty() {
         verify(&unbumpable, &links)?;
     }
-    if let Some((_, d, m)) = &batch.last_graph {
-        batch.fixed.extend(d.iter().cloned());
-        batch.fixed_dirs.extend(m.iter().cloned());
+    if let Some((_, _, rd, _, rm)) = &batch.last_graph {
+        batch.fixed.extend(rd.iter().cloned());
+        batch.fixed_dirs.extend(rm.iter().cloned());
     }
     batch.restored_graph(baseline, None);
     Ok(batch)

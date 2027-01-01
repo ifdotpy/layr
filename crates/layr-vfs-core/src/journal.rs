@@ -114,6 +114,7 @@ pub enum JournalOp {
         path: String,
         mtime: i64,
         mtime_nsec: u32,
+        snapped: bool,
     },
     EpochPush {
         epoch_id: u64,
@@ -451,7 +452,7 @@ journal_op_codec! {
     TAG_REMOVE_MANAGED_LINK => RemoveManagedLink { path; mtime_ns, whiteout },
     TAG_CHMOD => Chmod { path, mode },
     TAG_TRUNCATE => Truncate { path, upper_file, epoch, size, mtime; mtime_nsec },
-    TAG_SET_MTIME => SetMtime { path, mtime, mtime_nsec },
+    TAG_SET_MTIME => SetMtime { path, mtime, mtime_nsec; snapped },
     TAG_EPOCH_PUSH => EpochPush { epoch_id, label, timestamp },
     TAG_EPOCH_ROLLBACK => EpochRollback { target_epoch, new_active_epoch },
     TAG_DEMOTE => Demote { path },

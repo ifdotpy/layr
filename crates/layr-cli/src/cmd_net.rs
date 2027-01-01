@@ -11,17 +11,8 @@ use layr_cache::CacheManager;
 use layr_core::db::CURRENT_SCHEMA_VERSION;
 use layr_core::git::{LocalGitSubcmd, local_git_cmd};
 use layr_core::git::{PushMode, push_tracked};
-use layr_core::{
-    CacheSyncPolicy, CloneProjectGuard, LineRecord, MAIN_LAYER, ProjectDb, RemotePolicyConfig, Repo, SyncMode, git_ls_remote_oid,
-    shell_quote_arg, short_oid,
-};
-use layr_net::{
-    AdminPruneRequest, PeerPairState, PeerServer, PushOptions, RemoteTransport, StorePolicy, SyncReport, caps_for_role,
-    compute_allowed_layers, effective_remotes, get_peer, grant_caps, has_layer_cap_for_project, lazy_clone_project, list_peers,
-    open_home_peers_db, pair_with_peer, resolve_peer_client_url, resolve_remote_policy, revoke_caps, revoke_peer,
-    rotate_private_layer_key, sync_fetch, sync_pull, sync_pull_git_layers, sync_push_git_layers_with_expect, sync_push_tags,
-    sync_push_with_options,
-};
+use layr_core::*;
+use layr_net::*;
 use layr_objects::{GitOid, ObjectPool};
 use layr_run::build_remote_run_handler;
 use lifecycle::{Lease, clear_owned_state, exec_in_place, owner_alive, retire_when_idle, state_matches, stop as stop_daemon};
@@ -442,8 +433,9 @@ pub fn cmd_trust_revoke(ctx: &CliCtx, peer_id: String, caps: Vec<String>, all: b
     let explicit_layer_caps: BTreeSet<_> =
         caps.iter().filter_map(|c| c.trim().strip_prefix("layer:")).filter(|l| !l.is_empty() && *l != "*").collect();
     let (mut rotated, mut rotations) = (BTreeSet::new(), vec![]);
+    let is_local = ctx.global_config().is_ok_and(|c| c.peer.id == peer_id);
     let peer_after = if full_revoke { None } else { get_peer(&db, &peer_id)? };
-    for proj in Repo::list_projects(&ctx.home)? {
+    for proj in if is_local { vec![] } else { Repo::list_projects(&ctx.home)? } {
         let Ok(repo) = Repo::open(&ctx.home, &proj) else {
             continue;
         };
@@ -583,7 +575,7 @@ pub fn cmd_remote_add(ctx: &CliCtx, args: RemoteAddArgs) -> Result<()> {
         ..Default::default()
     };
     let (scope, project) = edit_remotes(ctx, local, |remotes| {
-        if let Some(prev) = remotes.get(&name).filter(|p| p.url == remote_cfg.url) {
+        if let Some(prev) = remotes.get(&name).filter(|p| RemoteTransport::parse(&p.url).is_ok_and(|t| t == transport)) {
             remote_cfg.peer_id = prev.peer_id.clone();
             remote_cfg.auth_token = prev.auth_token.clone();
         }
@@ -1500,16 +1492,14 @@ pub fn cmd_gc(ctx: &CliCtx, stats_only: bool, grace_secs: u64, max_cache_gb: Opt
     }
     let grace = Duration::from_secs(grace_secs);
     for proj in Repo::list_projects(&ctx.home)? {
-        let repo = match Repo::open(&ctx.home, &proj) {
-            Ok(r) => r,
+        let repo = match Repo::open_for_sweep(&ctx.home, &proj, "sys gc") {
+            Ok(Some(r)) => r,
+            Ok(None) => continue,
             Err(e) => {
                 eprintln!("warning: sys gc skipped project '{proj}': {e:#}");
                 continue;
             }
         };
-        if repo.db.skip_for_sweep("sys gc") {
-            continue;
-        }
         if let Some(gb) = max_cache_gb {
             let rep = CacheManager::evict_lru(&repo, 3, gb * GIB)?;
             if !ctx.json {
@@ -1921,12 +1911,12 @@ mod tests {
         );
         gcfg.save(&home).unwrap();
 
-        // Updating policy on the SAME URL preserves peer_id & auth_token.
+        // Updating policy on the SAME normalized URL (including trailing slash) preserves peer_id & auth_token.
         cmd_remote_add(
             &ctx,
             RemoteAddArgs {
                 name: "hub".into(),
-                url: "http://127.0.0.1:7420".into(),
+                url: "http://127.0.0.1:7420/".into(),
                 priority: 10,
                 caches: "auto".into(),
                 layers: vec!["*".into()],
@@ -1957,24 +1947,48 @@ mod tests {
         let g3 = GlobalConfig::load_or_init(&home).unwrap();
         assert!(g3.remotes["hub"].peer_id.is_none() && g3.remotes["hub"].auth_token.is_none());
 
-        // B078: removing a project-local remote without `--local` hints `--local`, and `--local` removes it.
+        // B078: project-local remote preserves creds on same URL, non-local remove hints `--local`,
+        // `--local` removes cleanly (including `--json`), and revoking the local peer ID does NOT
+        // trigger automatic private-layer key rotation.
+        let mut pcfg = repo.load_project_local_config().unwrap();
+        pcfg.remotes.insert(
+            "loconly".into(),
+            RemotePolicyConfig {
+                url: "http://127.0.0.1:8888".into(),
+                peer_id: Some("loc-peer".into()),
+                auth_token: Some("loc-tok".into()),
+                ..Default::default()
+            },
+        );
+        repo.save_repo_config(&pcfg).unwrap();
         cmd_remote_add(
             &ctx,
             RemoteAddArgs {
                 name: "loconly".into(),
-                url: "http://127.0.0.1:8888".into(),
+                url: "http://127.0.0.1:8888/".into(),
                 priority: 50,
-                caches: "on-demand".into(),
-                layers: vec![],
+                caches: "auto".into(),
+                layers: vec!["*".into()],
                 sync: "manual".into(),
                 local: true,
             },
         )
         .unwrap();
+        let pcfg2 = repo.load_project_local_config().unwrap();
+        assert_eq!(pcfg2.remotes["loconly"].peer_id.as_deref(), Some("loc-peer"));
+        assert_eq!(pcfg2.remotes["loconly"].auth_token.as_deref(), Some("loc-tok"));
         let err = cmd_remote_remove(&ctx, "loconly".into(), false).unwrap_err();
         assert!(err.to_string().contains("--local"), "must hint --local: {err:#}");
-        cmd_remote_remove(&ctx, "loconly".into(), true).unwrap();
+        let json_ctx = CliCtx { json: true, ..ctx.clone() };
+        cmd_remote_remove(&json_ctx, "loconly".into(), true).unwrap();
         assert!(!repo.load_project_local_config().unwrap().remotes.contains_key("loconly"));
+
+        // Revoking the local peer ID must not auto-rotate private layers.
+        repo.create_private_layer("priv", vec!["secret/**".into()]).unwrap();
+        let key_before = repo.list_layers().unwrap().into_iter().find(|l| l.name == "priv").unwrap().key_id;
+        cmd_trust_revoke(&ctx, g3.peer.id.clone(), vec![], true, vec![]).unwrap();
+        let key_after = repo.list_layers().unwrap().into_iter().find(|l| l.name == "priv").unwrap().key_id;
+        assert_eq!(key_before, key_after, "revoking local peer ID must not rotate private layers");
 
         let _ = std::fs::remove_dir_all(&home);
     }

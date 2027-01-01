@@ -10,6 +10,6 @@ fn contract() {
         std::fs::write(target.join("state.txt"), "ok\n").unwrap();
         let (_, c) =
             sb.layr(layr_bin(), Some(&main), ["debug", "freeze", "--dir", target.to_str().unwrap(), "--json"]).measure().unwrap();
-        assert_cost!(c, { ObjectsWritten <= 8, SqlWriteTxns <= 1, DbOpens <= 2 });
+        assert_cost!(c, { ObjectsWritten <= 7, SqlWriteTxns <= 1, DbOpens <= 2 });
     });
 }

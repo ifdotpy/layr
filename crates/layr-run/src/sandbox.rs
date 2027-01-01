@@ -148,7 +148,9 @@ fn build_linux_landlock_command(
     _layr_home: &Path,
     policy: &SandboxPolicy,
 ) -> Result<Command> {
+    use libc::*;
     use std::ffi::CString;
+    use std::io::Error;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::CommandExt;
 
@@ -185,12 +187,7 @@ fn build_linux_landlock_command(
 
     // Probe kernel Landlock ABI version before spawning!
     let abi = unsafe {
-        libc::syscall(
-            libc::SYS_landlock_create_ruleset,
-            std::ptr::null::<LandlockRulesetAttr>(),
-            0usize,
-            LANDLOCK_CREATE_RULESET_VERSION,
-        )
+        syscall(SYS_landlock_create_ruleset, std::ptr::null::<LandlockRulesetAttr>(), 0usize, LANDLOCK_CREATE_RULESET_VERSION)
     };
     if abi < 1 {
         bail!("Linux kernel Landlock LSM unavailable (abi={abi}); cannot enforce --sandbox");
@@ -243,33 +240,23 @@ fn build_linux_landlock_command(
     unsafe {
         cmd.pre_exec(move || {
             let attr = LandlockRulesetAttr { handled_access_fs: handled_fs };
-            let ruleset_fd = libc::syscall(
-                libc::SYS_landlock_create_ruleset,
-                &attr as *const LandlockRulesetAttr,
-                std::mem::size_of::<LandlockRulesetAttr>(),
-                0u32,
-            ) as i32;
+            let ruleset_fd =
+                syscall(SYS_landlock_create_ruleset, &attr as *const LandlockRulesetAttr, size_of::<LandlockRulesetAttr>(), 0u32)
+                    as i32;
             if ruleset_fd < 0 {
-                return Err(std::io::Error::last_os_error());
+                return Err(Error::last_os_error());
             }
 
             let add_paths = |paths: &[CString], access: u64, is_dir: bool| {
-                let flags =
-                    if is_dir { libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY } else { libc::O_PATH | libc::O_CLOEXEC };
+                let flags = if is_dir { O_PATH | O_CLOEXEC | O_DIRECTORY } else { O_PATH | O_CLOEXEC };
                 for cpath in paths {
-                    let fd = libc::open(cpath.as_ptr(), flags);
+                    let fd = open(cpath.as_ptr(), flags);
                     if fd < 0 {
                         continue;
                     }
                     let rule = LandlockPathBeneathAttr { allowed_access: access, parent_fd: fd };
-                    let _ = libc::syscall(
-                        libc::SYS_landlock_add_rule,
-                        ruleset_fd,
-                        LANDLOCK_RULE_PATH_BENEATH,
-                        &rule as *const LandlockPathBeneathAttr,
-                        0u32,
-                    );
-                    libc::close(fd);
+                    let _ = syscall(SYS_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &rule as *const _, 0u32);
+                    close(fd);
                 }
             };
 
@@ -278,10 +265,10 @@ fn build_linux_landlock_command(
             add_paths(&dev_ro_files, dev_ro_access, false);
             add_paths(&dev_rw_files, dev_file_access, false);
 
-            let restricted = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
-                && libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0u32) == 0;
-            let err = std::io::Error::last_os_error();
-            libc::close(ruleset_fd);
+            let restricted =
+                prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && syscall(SYS_landlock_restrict_self, ruleset_fd, 0u32) == 0;
+            let err = Error::last_os_error();
+            close(ruleset_fd);
             if restricted { Ok(()) } else { Err(err) }
         });
     }

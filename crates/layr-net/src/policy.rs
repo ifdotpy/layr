@@ -380,14 +380,16 @@ impl PeerClient {
         self.post_signed_json(peer::ADMIN_PRUNE, "/v2/admin/prune", req, "decode AdminPruneResponse").await
     }
     pub fn admin_status_blocking(&self) -> Result<AdminStatusResponse> {
-        self.run_blocking(|me| async move { me.admin_status().await })
+        let me = self.clone();
+        crate::protocol::block_on_net(async move { me.admin_status().await })
     }
     pub fn admin_gc_blocking(&self) -> Result<AdminGcResponse> {
-        self.run_blocking(|me| async move { me.admin_gc().await })
+        let me = self.clone();
+        crate::protocol::block_on_net(async move { me.admin_gc().await })
     }
     pub fn admin_prune_blocking(&self, req: &AdminPruneRequest) -> Result<AdminPruneResponse> {
-        let req = req.clone();
-        self.run_blocking(move |me| async move { me.admin_prune(&req).await })
+        let (me, req) = (self.clone(), req.clone());
+        crate::protocol::block_on_net(async move { me.admin_prune(&req).await })
     }
 }
 

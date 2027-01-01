@@ -408,9 +408,11 @@ impl<'a> LineQuery<'a> {
                 let (Ok(ta), Ok(tb)) = (parse_oid(&ta), parse_oid(&tb)) else { return Ok(vec![]) };
                 let mut out = vec![];
                 self.repo.diff_git_tree_entries(b"", Some(ta), Some(tb), &mut |p, _, _| {
-                    out.push(lossy(&p).into_owned());
+                    out.push(String::from_utf8(p)?);
                     Ok(())
                 })?;
+                out.sort();
+                out.dedup();
                 out
             }
             _ => self.repo.changed_paths_between(&base, head)?.unwrap_or_default(),
@@ -1676,5 +1678,46 @@ fn sibling_merge_bases_read_each_commit_once() -> Result<()> {
     assert_eq!(reads, 128 + 3);
     add("other", &["missing"])?;
     assert_eq!(graph.merge_base(&conn, "main", "other")?, None);
+    Ok(())
+}
+
+#[test]
+fn unlanded_returns_sorted_paths_and_rejects_non_utf8_tree_entries() -> Result<()> {
+    let home = std::env::temp_dir().join(format!("layr-unlanded-{}", uuid::Uuid::now_v7()));
+    let repo = Repo::init(&home, "demo")?;
+    let main_dir = std::path::PathBuf::from(repo.get_line("main")?.unwrap().path);
+    std::fs::write(main_dir.join("base.txt"), "base\n")?;
+    let base = repo.commit("main", crate::CommitOptions { message: "base".into(), ..Default::default() })?[0].oid.clone();
+
+    let feat = repo.line_new("feat", Some(&base), None)?;
+    let feat_dir = std::path::PathBuf::from(&feat.path);
+    std::fs::write(feat_dir.join("z.txt"), "z\n")?;
+    std::fs::write(feat_dir.join("a.txt"), "a\n")?;
+    std::fs::write(feat_dir.join("m.txt"), "m\n")?;
+    let feat_head = repo.commit("feat", crate::CommitOptions { message: "feat".into(), ..Default::default() })?[0].oid.clone();
+    std::fs::write(main_dir.join("a.txt"), "main-a\n")?;
+    repo.commit("main", crate::CommitOptions { message: "main-div".into(), ..Default::default() })?;
+
+    let unlanded = repo.db.read(|conn| LineQuery::new(&repo, conn, "refs/heads/main")?.unlanded(&feat_head))?;
+    assert_eq!(unlanded, vec!["a.txt", "m.txt", "z.txt"], "unlanded must be deterministically sorted");
+
+    // Non-UTF-8 raw Git tree entry must fail strictly instead of silently corrupting via lossy UTF-8.
+    let blob = repo.pool.put_git_object(Blob, b"x")?;
+    let mut raw_tree = b"100644 bad\xffname\0".to_vec();
+    raw_tree.extend_from_slice(blob.as_bytes());
+    let bad_tree = repo.pool.put_git_object(Tree, &raw_tree)?;
+    let bad_oid = "1111111111111111111111111111111111111111";
+    repo.db.write(|tx| {
+        tx.execute(
+            "INSERT INTO commits(oid, layer, change_id, parents_json, tree_id, author, message_blob, timestamp)
+             VALUES (?1, 'main', 'chg-bad', ?2, ?3, 'test', X'', 1)",
+            params![bad_oid, to_string(&[&base])?, bad_tree.to_hex()],
+        )?;
+        Ok(())
+    })?;
+    let err = repo.db.read(|conn| LineQuery::new(&repo, conn, "refs/heads/main")?.unlanded(bad_oid)).unwrap_err();
+    assert!(err.to_string().contains("utf-8") || err.to_string().contains("UTF-8"), "expected UTF-8 error: {err:#}");
+
+    let _ = std::fs::remove_dir_all(&home);
     Ok(())
 }

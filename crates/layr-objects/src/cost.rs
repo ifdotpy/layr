@@ -7,7 +7,7 @@
 use crate::fsutil::unpoison;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::Result;
@@ -103,18 +103,18 @@ impl NetOp {
 include!(concat!(env!("OUT_DIR"), "/net_ops.rs"));
 
 pub fn enable() {
-    ENABLED.store(true, Ordering::Release);
+    ENABLED.store(true, Release);
 }
 
 #[inline(always)]
 pub fn is_enabled() -> bool {
-    ENABLED.load(Ordering::Relaxed)
+    ENABLED.load(Relaxed)
 }
 
 #[inline(always)]
 pub fn add(c: Cost, n: u64) {
-    if ENABLED.load(Ordering::Relaxed) {
-        COUNTERS[c as usize].fetch_add(n, Ordering::Relaxed);
+    if ENABLED.load(Relaxed) {
+        COUNTERS[c as usize].fetch_add(n, Relaxed);
     }
 }
 
@@ -125,7 +125,7 @@ pub fn inc(c: Cost) {
 
 #[inline(always)]
 pub fn record_net_op(op: NetOp) {
-    if ENABLED.load(Ordering::Relaxed) {
+    if ENABLED.load(Relaxed) {
         let map = NET_OPS.get_or_init(|| Mutex::new(BTreeMap::new()));
         *unpoison(map.lock()).entry(op.as_str()).or_insert(0) += 1;
     }
@@ -157,7 +157,7 @@ impl CostSnapshot {
 }
 
 pub fn snapshot() -> CostSnapshot {
-    CostSnapshot(Cost::ALL.iter().map(|&c| (c, COUNTERS[c as usize].load(Ordering::Relaxed))).filter(|(_, n)| *n > 0).collect())
+    CostSnapshot(Cost::ALL.iter().map(|&c| (c, COUNTERS[c as usize].load(Relaxed))).filter(|(_, n)| *n > 0).collect())
 }
 
 /// CLI cost report emitted by `--cost-out <path>`, pairing the clap-resolved

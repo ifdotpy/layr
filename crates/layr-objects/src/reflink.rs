@@ -46,26 +46,15 @@ fn apply_file_mtime(file: &File, dst: &Path, time: SystemTime, exact: bool) -> R
 pub fn try_ficlone_fd(src: &File, dst: &File) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
+        use libc::*;
         use std::os::unix::io::AsRawFd;
-        const FICLONE: libc::c_ulong = 0x4004_9409;
+        const FICLONE: c_ulong = 0x4004_9409;
         // SAFETY: FICLONE ioctl takes source fd by value on two open regular-file descriptors.
-        if unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) } == 0 {
+        if unsafe { ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) } == 0 {
             return Ok(true);
         }
         let err = io::Error::last_os_error();
-        if matches!(
-            err.raw_os_error(),
-            Some(
-                libc::EOPNOTSUPP
-                    | libc::EXDEV
-                    | libc::EINVAL
-                    | libc::ENOSYS
-                    | libc::EROFS
-                    | libc::EPERM
-                    | libc::EACCES
-                    | libc::ETXTBSY
-            )
-        ) {
+        if matches!(err.raw_os_error(), Some(EOPNOTSUPP | EXDEV | EINVAL | ENOSYS | EROFS | EPERM | EACCES | ETXTBSY)) {
             return Ok(false);
         }
         Err(err)

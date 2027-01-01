@@ -5,10 +5,7 @@ use crate::negotiate::commit_ancestry;
 use crate::protocol::{MetaFetch, PeerClient, ProjectMetaSnapshot, WireCommitRecord, block_on_net};
 use crate::remote::{RemoteTransport, S3Store};
 use crate::util::run_blocking;
-use crate::wire::{
-    BATCH_KIND_BLOB, BATCH_KIND_GIT, BATCH_KIND_GIT_RAW, BatchFrame, MAX_BATCH_GET_BYTES, MAX_BATCH_GET_GIT_RAW_BYTES,
-    MAX_BATCH_GET_IDS, MAX_HAS_IDS, decode_git_raw, encode_batch_frames, encode_git_raw, validate_raw_blob_frame,
-};
+use crate::wire::*;
 use WireObject::*;
 use anyhow::{Result, anyhow, bail};
 use layr_objects::cost::{self, Cost};
@@ -502,7 +499,6 @@ pub(crate) fn collect_push_objects(
     caches: bool,
     common: &[String],
     remote_refs: &HashSet<(&str, &str)>,
-    remote_attachments: &HashSet<&str>,
 ) -> Result<(BTreeMap<ObjectId, bool>, BTreeSet<GitOid>, Vec<WireCommitRecord>, usize)> {
     let (pool, mut blobs, mut git) = (&repo.pool, BTreeMap::new(), BTreeSet::new());
     let keys = repo.all_layer_keys().unwrap_or_default();
@@ -585,14 +581,7 @@ pub(crate) fn collect_push_objects(
             }
         }
     }
-    let mut pubs: Vec<&String> = vec![];
-    for a in &snap.attachments {
-        if remote_attachments.contains(a.id.as_str()) {
-            skipped += a.blobs.len();
-        } else {
-            pubs.extend(&a.blobs);
-        }
-    }
+    let mut pubs: Vec<&String> = snap.attachments.iter().flat_map(|a| &a.blobs).collect();
     if caches {
         for ce in &snap.cache_entries {
             collect_cache_tree_closure(pool, &ce.tree_id, &mut blobs, false)?;

@@ -6,30 +6,18 @@
 //! `git://` remotes strictly admit `Layer("main")` ONLY and refuse/filter private layers.
 
 use crate::http_client::{MeteredHttpClient, parse_cloud_scope_url};
-use crate::negotiate::{
-    self, CURSOR_FULL_SYNC_SECS, SyncCursor, build_have_oids, cursor_state_hash, load_cursor, prune_unreachable_push_commits,
-    ref_key, reset_cursor_hydration, save_cursor,
-};
-use crate::protocol::{
-    ApplyMetaOutcome, MetaFetch, PeerClient, ProjectMetaSnapshot, ProjectPushRequest, ProjectPushResponse, WireCommitRecord,
-    apply_project_meta_checked, apply_project_meta_reconcile, block_on_net, filter_attachments_to_snapshot_with_known,
-    read_project_meta_snapshot,
-};
+use crate::negotiate::{self, *};
+use crate::protocol::*;
 use crate::s3_sigv4::{SigV4S3Client, merge_meta_snapshots_checked};
-use crate::transfer::{
-    ObjectBackend, TransferCount, WireObject, collect_push_objects, parse_oid, pull_missing_objects_parallel, push_objects_peer,
-    push_objects_s3,
-};
+use crate::transfer::*;
 use crate::util::run_blocking;
 use PullOutcome::*;
 use RemoteTransport::*;
 use anyhow::{Context, Result, anyhow, bail};
 use http::{Method, StatusCode};
 use layr_core::{
-    CacheSyncPolicy, CloneProjectGuard, GlobalConfig, LayerRecord, LayerVisibility, MAIN_LAYER, RefRecord, RemotePolicyConfig,
-    Repo,
     git::{GitPushOutcome, PushMode, git_push_public_outcome, push_tracked, validate_strict_git_ref_name},
-    git_remotes, now_unix, short_oid,
+    *,
 };
 use layr_objects::cost::{self, Cost, net_op::s3};
 use layr_objects::fsutil::lossy;
@@ -898,19 +886,13 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
                         .into_iter()
                         .flat_map(|m| m.refs.iter().map(|r| (r.layer.as_str(), r.target_oid.as_str())))
                         .collect();
-                    let remote_attachments: HashSet<&str> = existing
-                        .as_ref()
-                        .filter(|m| !m.common.is_empty())
-                        .into_iter()
-                        .flat_map(|m| m.attachments.iter().map(|a| a.id.as_str()))
-                        .collect();
                     let push_with_common = |common_oids: &[String],
-                                            rrefs: &HashSet<(&str, &str)>,
-                                            ratts: &HashSet<&str>|
+                                            rrefs: &HashSet<(&str, &str)>|
                      -> Result<(TransferCount, ProjectPushResponse)> {
                         let (blobs, git_oids, delta_commits, pruned) =
-                            collect_push_objects(repo, &snapshot, include_caches, common_oids, rrefs, ratts)?;
-                        let skip_has = !common_oids.is_empty() && !include_caches;
+                            collect_push_objects(repo, &snapshot, include_caches, common_oids, rrefs)?;
+                        let skip_has =
+                            !common_oids.is_empty() && !include_caches && snapshot.attachments.iter().all(|a| a.blobs.is_empty());
                         let mut objects =
                             block_on_net(push_objects_peer(repo.pool.clone(), client.clone(), blobs, git_oids, skip_has))?;
                         objects.skipped += pruned;
@@ -921,11 +903,11 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
                         let push_resp = client.push_project_meta_blocking(&repo.project, &push_req)?;
                         Ok((objects, push_resp))
                     };
-                    let (objects, push_resp) = match push_with_common(&common, &remote_refs, &remote_attachments) {
+                    let (objects, push_resp) = match push_with_common(&common, &remote_refs) {
                         Ok(res) => res,
                         Err(e) if !common.is_empty() && e.to_string().contains("delta push parent commit") => {
                             // Server ref deleted + GC raced between negotiation and push: retry full push.
-                            push_with_common(&[], &HashSet::new(), &HashSet::new())?
+                            push_with_common(&[], &HashSet::new())?
                         }
                         Err(e) => return Err(e),
                     };
@@ -954,12 +936,11 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
                         first_meta.as_ref().and_then(|o| o.as_ref().map(|(m, _)| m)),
                         &mut snapshot,
                     )?;
-                    let (blobs, git_oids, _, _) =
-                        collect_push_objects(repo, &snapshot, include_caches, &[], &HashSet::new(), &HashSet::new())?;
+                    let (blobs, git_oids, _, _) = collect_push_objects(repo, &snapshot, include_caches, &[], &HashSet::new())?;
                     let objects = block_on_net(push_objects_s3(repo.pool.clone(), s3.clone(), blobs, git_oids))?;
                     let mut cursor = load_cursor(repo, remote_name, &policy.url)?.unwrap_or_default();
                     let mut final_merged = None;
-                    for _ in 0..4 {
+                    for _ in 0..5 {
                         let fetched = match first_meta.take() {
                             Some(cached) => cached,
                             None => s3.get_project_meta_with_etag(&repo.project)?,

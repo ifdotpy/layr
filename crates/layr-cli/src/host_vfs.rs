@@ -108,8 +108,9 @@ dto! {
     pub struct SwitchBaseRequest {
         pub project: String,
         pub line_name: String,
+        pub baseline_mtime: i64,
         #[serde(default)]
-        pub baseline_mtime: Option<i64>,
+        pub keep_baseline: bool,
         pub layer_heads: BTreeMap<String, String>,
         #[serde(default = "default_true")]
         pub reset_upper: bool,
@@ -559,9 +560,10 @@ async fn handle_control_req(state: Arc<VfsHostState>, req: Request<Incoming>) ->
         ("POST", "/_host/switch-base") => {
             let r = body_json!(SwitchBaseRequest);
             let (key, vfs) = mounted_vfs!(&r.project, &r.line_name);
+            let baseline = (!r.keep_baseline).then_some(r.baseline_mtime);
             ok_or_500(
                 resolve_layer_specs(&state.home, &r.project, &r.layer_heads)
-                    .and_then(|specs| state.hub.switch_base_line(&key, specs, r.baseline_mtime, r.reset_upper, &r.clear_paths))
+                    .and_then(|specs| state.hub.switch_base_line(&key, specs, baseline, r.reset_upper, &r.clear_paths))
                     .and_then(|_| recovery::save_baseline(&vfs))
                     .map(|_| json!({ "ok": true })),
             )
@@ -1264,7 +1266,8 @@ pub fn host_try_switch_base(
         &SwitchBaseRequest {
             project: project.into(),
             line_name: line_name.into(),
-            baseline_mtime,
+            baseline_mtime: baseline_mtime.unwrap_or_else(layr_core::now_unix),
+            keep_baseline: baseline_mtime.is_none(),
             layer_heads,
             reset_upper,
             clear_paths,

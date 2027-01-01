@@ -98,13 +98,14 @@ pub fn lstat_opt(path: &Path) -> io::Result<Option<Metadata>> {
 
 /// Open `path` without following symlinks (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix),
 /// optionally writable or requiring a directory (`O_DIRECTORY`).
-pub fn open_nofollow(path: &Path, write: bool, dir: bool) -> io::Result<File> {
+pub fn open_nofollow(path: &Path, writable: bool, dir: bool) -> io::Result<File> {
+    use libc::*;
     let mut opts = OpenOptions::new();
     opts.read(true);
-    if write {
+    if writable {
         opts.write(true);
     }
-    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | if dir { libc::O_DIRECTORY } else { 0 });
+    opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | if dir { O_DIRECTORY } else { 0 });
     opts.open(path)
 }
 
@@ -235,18 +236,16 @@ pub fn set_link_mtime(path: &Path, time: SystemTime) -> io::Result<()> {
     set_link_mtime_inner(path, time, true)
 }
 
-pub(crate) fn set_link_mtime_inner(path: &Path, time: SystemTime, exact: bool) -> io::Result<()> {
-    let (secs, nsec) = time_parts(time);
+pub(crate) fn set_link_mtime_inner(path: &Path, mtime: SystemTime, exact: bool) -> io::Result<()> {
+    use libc::*;
+    let (secs, nsec) = time_parts(mtime);
     let cpath = CString::new(path.as_os_str().as_bytes())?;
-    let times = [
-        libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
-        libc::timespec { tv_sec: secs as libc::time_t, tv_nsec: nsec as libc::c_long },
-    ];
+    let times = [timespec { tv_sec: 0, tv_nsec: UTIME_OMIT }, timespec { tv_sec: secs as time_t, tv_nsec: nsec as c_long }];
     // SAFETY: the path is NUL-terminated and `times` holds two initialized values.
-    if unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+    if unsafe { utimensat(AT_FDCWD, cpath.as_ptr(), times.as_ptr(), AT_SYMLINK_NOFOLLOW) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    if exact && path.symlink_metadata()?.modified()? != time {
+    if exact && path.symlink_metadata()?.modified()? != mtime {
         return Err(io::Error::other("the filesystem did not keep the exact link time"));
     }
     Ok(())
@@ -337,11 +336,11 @@ impl DirCursor {
 
     /// Open `name` in the deepest open directory.
     fn open_child(&self, name: &OsStr, kind: libc::c_int) -> Option<File> {
+        use libc::*;
         let parent = self.stack.last().map_or(&self.root, |(_, f)| f);
         let c = CString::new(name.as_bytes()).ok()?;
         // SAFETY: `parent` is open and `c` is NUL-terminated; a non-negative result is a new descriptor.
-        let fd =
-            unsafe { libc::openat(parent.as_raw_fd(), c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | kind) };
+        let fd = unsafe { openat(parent.as_raw_fd(), c.as_ptr(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | kind) };
         (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })
     }
 

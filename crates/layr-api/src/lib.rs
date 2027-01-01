@@ -298,7 +298,7 @@ pub struct WhyCheckEvidence {
     pub basis: WhyBasis,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WhyOrigin {
     #[serde(default, skip_serializing_if = "Not::not")]
     pub merge: bool,

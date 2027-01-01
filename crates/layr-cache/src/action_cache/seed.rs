@@ -1,12 +1,7 @@
 //! Seed `layr-cc` action cache (`cc:` + `dm:` Direct Mode) directly from existing warm
 //! `.o` objects in a Ninja/GN out-dir or `compile_commands.json` without recompiling.
 
-use super::{
-    ActionExecCtx, ParsedCompile, PreparedCompileMiss, action_row_bytes, bin_stem_lower, clang, compiler_version_fingerprint,
-    compute_action_key, compute_direct_key, contains_time_macro, effective_action_cache_budget, encode_artifact,
-    env_action_cache_max_bytes, has_include_probe, is_supported_cc_binary, load_valid_manifest, parse_cacheable_compile,
-    parse_makefile_deps, prune_action_budget, run_preprocessor, store_direct_manifest,
-};
+use super::*;
 use crate::cache_common::{lookup_action_oid, resolve_under, upsert_action_row};
 use EntryOutcome::*;
 use WorkItem::*;

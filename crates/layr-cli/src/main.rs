@@ -878,12 +878,12 @@ enum MemoCmd {
     Run {
         #[arg(long)]
         name: String,
-        #[command(flatten)]
-        options: cmd_node::MemoOptions,
         #[arg(long)]
         remote: Option<String>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
+        #[command(flatten)]
+        options: cmd_node::MemoOptions,
     },
 }
 

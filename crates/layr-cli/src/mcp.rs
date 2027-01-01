@@ -5,12 +5,7 @@
 
 use crate::cmd_collab::{check_cache_source, execute_bisect_range};
 use crate::cmd_surface;
-use crate::cmd_vcs::{
-    DiffArgs, LandExtra, LandOutcome, LogFilter, close_line_checked, compact_attachments_json, discard,
-    execute_checkpoint_rollback, execute_checkpoint_save, execute_commit_and_sync, execute_land, land_merged_json,
-    query_blame_at, query_log, query_show_commit, query_show_file, query_status, query_who_else, query_why,
-    refuse_close_if_cwd_inside, resolve_cli_paths, resolve_cli_repo_path, undo_with_fuse_sync,
-};
+use crate::cmd_vcs::*;
 use crate::context::CliCtx;
 use crate::jobs;
 use anyhow::{Error as AnyError, Result, anyhow, bail};

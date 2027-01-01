@@ -4333,29 +4333,67 @@ mod tests {
         let new_after = vfs.getattr(new_ino).unwrap();
         assert_eq!((new_after.mtime, new_after.mtime_nsec), (new_edited.mtime, new_edited.mtime_nsec));
 
-        // 2. Second snap in `sub/` must still demote `sub/` cleanly despite `sub/new.txt` keeping explicit mtime.
+        // 2. Second snap in `sub/` must still demote `sub/` cleanly despite `sub/new.txt` keeping snapped mtime,
+        //    and dropping an already-effective whiteout during snap must NOT advance parent dir ctime.
         let other_ino = vfs.create(sub_ino, "other.txt", 0o644).unwrap().ino;
         vfs.write(other_ino, 0, b"n2\n").unwrap();
         vfs.switch_base_clearing_paths(vec![LayerSpec::git("main", t2, base)], None, false, &["sub/other.txt".into()]).unwrap();
         assert!(vfs.dirty_paths().is_empty(), "second snap in sub/ must leave dirty_paths empty: {:?}", vfs.dirty_paths());
 
+        vfs.unlink(sub_ino, "other.txt").unwrap();
+        let sub_before_wo_snap = vfs.getattr(sub_ino).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        vfs.switch_base_clearing_paths(vec![LayerSpec::git("main", t1, base)], None, false, &["sub/other.txt".into()]).unwrap();
+        let sub_after_wo_snap = vfs.getattr(sub_ino).unwrap();
+        assert_eq!(
+            (sub_after_wo_snap.ctime, sub_after_wo_snap.ctime_nsec),
+            (sub_before_wo_snap.ctime, sub_before_wo_snap.ctime_nsec),
+            "dropping effective whiteout during snap must not advance parent dir ctime"
+        );
+        assert!(vfs.dirty_paths().is_empty());
+
+        // 2b. Renaming/backdating (`mv` or `edit + touch -r`) then snapping must store max(mtime, ctime)
+        //     so post-snap builds never see a stale pre-rename mtime, and must survive reopen.
+        let alt_ino = vfs.create(ROOT_INO, "alt.txt", 0o644).unwrap().ino;
+        vfs.write(alt_ino, 0, b"a1\n").unwrap();
+        vfs.setattr(alt_ino, SetAttr { mtime: Some(base - 500), mtime_nsec: Some(0), ..Default::default() }).unwrap();
+        vfs.rename(ROOT_INO, "alt.txt", ROOT_INO, "a.txt").unwrap();
+        let a_renamed = vfs.lookup(ROOT_INO, "a.txt").unwrap();
+        assert_eq!(a_renamed.mtime, base - 500);
+        assert!(a_renamed.ctime > base, "rename must advance ctime");
+        vfs.switch_base_clearing_paths(vec![LayerSpec::git("main", t1, base)], None, false, &["a.txt".into()]).unwrap();
+        let a_after_rename_snap = vfs.lookup(ROOT_INO, "a.txt").unwrap();
+        assert!(
+            (a_after_rename_snap.mtime, a_after_rename_snap.mtime_nsec) >= (a_renamed.ctime, a_renamed.ctime_nsec),
+            "snapped rename/backdated file must carry max(mtime, ctime)"
+        );
+
         // 3. Reopen after compacted journal preserves snapped pre-snap mtime on `a.txt` and `sub/new.txt`.
         vfs.unmount();
         drop(vfs);
-        let re = open_vfs("snap-warm", state, pool, tc, vec![LayerSpec::git("main", t2, base)], base);
+        let re = open_vfs("snap-warm", state, pool, tc, vec![LayerSpec::git("main", t1, base)], base);
         let a_re = re.lookup(ROOT_INO, "a.txt").unwrap();
-        assert_eq!((a_re.mtime, a_re.mtime_nsec), (a_edited.mtime, a_edited.mtime_nsec));
+        assert_eq!((a_re.mtime, a_re.mtime_nsec), (a_after_rename_snap.mtime, a_after_rename_snap.mtime_nsec));
         let sub_re = re.lookup(ROOT_INO, "sub").unwrap();
         let new_re = re.lookup(sub_re.ino, "new.txt").unwrap();
         assert_eq!((new_re.mtime, new_re.mtime_nsec), (new_edited.mtime, new_edited.mtime_nsec));
         assert!(re.dirty_paths().is_empty());
 
-        // 4. Undo-style base switch (`Some(new_baseline)`) DOES advance baseline_mtime and restart ctime.
+        // 3b. Switching lower content on a snapped file WITHOUT listing it in `clear_paths` must NEVER
+        //     resurrect old content into upper or leave `dirty_paths` non-empty.
+        re.switch_base_clearing_paths(vec![LayerSpec::git("main", t0, base)], None, false, &[]).unwrap();
+        assert!(re.dirty_paths().is_empty(), "lower change on snapped file must not resurrect upper: {:?}", re.dirty_paths());
+        let a_switched = re.lookup(ROOT_INO, "a.txt").unwrap();
+        assert_eq!(re.read(a_switched.ino, 0, 16).unwrap(), b"a0\n", "must expose new lower blob");
+        assert_eq!(a_switched.mtime, base, "lower identity change must clear snapped mtime");
+
+        // 4. Undo-style base switch (`Some(new_baseline)`) DOES advance baseline_mtime, restart ctime,
+        //    and leave `dirty_paths` empty even with `clear_paths = []`.
         let new_base = base + 500;
         let b_re_before = re.lookup(ROOT_INO, "b.txt").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
-        re.switch_base_clearing_paths(vec![LayerSpec::git("main", t0, new_base)], Some(new_base), false, &["a.txt".into()])
-            .unwrap();
+        re.switch_base_clearing_paths(vec![LayerSpec::git("main", t1, new_base)], Some(new_base), false, &[]).unwrap();
+        assert!(re.dirty_paths().is_empty(), "Some(new_base) switch must leave dirty_paths empty");
         assert_eq!(re.baseline_mtime(), new_base);
         let c_re_after = re.lookup(ROOT_INO, "c.txt").unwrap();
         assert_eq!(c_re_after.mtime, new_base);
