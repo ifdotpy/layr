@@ -9,7 +9,7 @@ use layr_objects::fsutil::FileStatKey;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs::{Metadata, canonicalize, metadata};
+use std::fs::{Metadata, canonicalize, metadata, read_link, symlink_metadata};
 use std::io::ErrorKind::{InvalidInput, NotADirectory, NotFound};
 use std::path::{Component, Path, PathBuf};
 use std::str::from_utf8;
@@ -82,25 +82,52 @@ fn canon_marker(path: &Path, deps: &BTreeSet<PathBuf>) -> Result<PathBuf, TraceE
     canonicalize(path).map_err(|e| if e.kind() == NotFound && !deps.contains(path) { Uncacheable } else { io_trace_err(e) })
 }
 
-pub(crate) fn stderr_search_dirs(cwd: &Path, stderr: &[u8]) -> Vec<PathBuf> {
-    let mut s = Search::default();
-    let _ = from_utf8(stderr).map(|t| s.roots(cwd, t));
-    s.identities.into_keys().chain(s.absent).collect()
+fn path_tainted_during_prep(path: &Path, started: SystemTime) -> bool {
+    let chk = |m: &Metadata| stat_tainted_during_prep(&FileStatKey::of(m), started, SystemTime::now());
+    let Ok(m) = metadata(path) else { return true };
+    if chk(&m) {
+        return true;
+    }
+    let tmp = std::env::temp_dir();
+    let ctmp = canonicalize(&tmp).ok();
+    let stop = |a: &Path| a.as_os_str().is_empty() || a == Path::new("/") || a == tmp || ctmp.as_deref() == Some(a);
+    let ancestors_tainted =
+        |p: &Path| p.ancestors().take_while(|a| !stop(a)).any(|a| !symlink_metadata(a).is_ok_and(|am| !chk(&am)));
+    for p in path.ancestors().take_while(|a| !stop(a)) {
+        let Ok(am) = symlink_metadata(p) else { return true };
+        if chk(&am) {
+            return true;
+        }
+        if am.file_type().is_symlink() {
+            let mut lp = p.to_path_buf();
+            for hop in 0..=8 {
+                if hop == 8 {
+                    return true;
+                }
+                let Ok(tgt) = read_link(&lp) else { return true };
+                let next = if tgt.is_absolute() { tgt } else { lp.parent().unwrap_or(Path::new(".")).join(tgt) };
+                if ancestors_tainted(&next) {
+                    return true;
+                }
+                let Ok(nm) = symlink_metadata(&next) else { return true };
+                if chk(&nm) {
+                    return true;
+                }
+                if !nm.file_type().is_symlink() {
+                    break;
+                }
+                lp = next;
+            }
+        }
+    }
+    let Ok(cp) = canonicalize(path) else { return true };
+    cp != path && ancestors_tainted(&cp)
 }
 
 impl Search {
     #[cfg(test)]
     pub(crate) fn absent_paths(&self) -> &BTreeSet<PathBuf> {
         &self.absent
-    }
-
-    pub(crate) fn dir_paths(&self) -> Vec<PathBuf> {
-        self.identities
-            .iter()
-            .filter(|(_, x)| x.2)
-            .map(|(p, _)| p.clone())
-            .chain(self.absent.iter().filter_map(|p| p.parent().map(Path::to_path_buf)))
-            .collect()
     }
 
     pub(crate) fn unchanged(&self) -> bool {
@@ -325,6 +352,7 @@ pub(crate) struct TraceState {
     seen: BTreeSet<PathBuf>,
     probed: BTreeSet<PathBuf>,
     dependencies: BTreeSet<PathBuf>,
+    deps_canon: BTreeSet<PathBuf>,
     header_roots: BTreeMap<PathBuf, i32>,
     msvc_include: bool,
     prep_started: Option<SystemTime>,
@@ -361,9 +389,8 @@ impl TraceState {
             self.msvc_include,
             name,
         )? {
-            if self.prep_started.is_some_and(|t| {
-                metadata(&path).is_ok_and(|m| stat_tainted_during_prep(&FileStatKey::of(&m), t, SystemTime::now()))
-            }) {
+            let cp = canon(&path)?;
+            if !self.deps_canon.contains(&cp) && self.prep_started.is_some_and(|t| path_tainted_during_prep(&path, t)) {
                 return Err(Retryable);
             }
             self.search.pin(&path, false)?;
@@ -376,8 +403,8 @@ impl TraceState {
     /// `-dI`, forced `-include`, metadata deps, or a literal `__has_include` probe, then pin all.
     pub(crate) fn finish(mut self) -> Result<Search, TraceErr> {
         let cs = |ps: &BTreeSet<PathBuf>| ps.iter().map(|p| canon(p)).collect::<Result<BTreeSet<_>, _>>();
-        let (seen, deps, probed) = (cs(&self.seen)?, cs(&self.dependencies)?, cs(&self.probed)?);
-        if !seen.is_subset(&deps) || !deps.iter().all(|d| seen.contains(d) || probed.contains(d)) {
+        let (seen, deps, probed) = (cs(&self.seen)?, &self.deps_canon, cs(&self.probed)?);
+        if !seen.is_subset(deps) || !deps.iter().all(|d| seen.contains(d) || probed.contains(d)) {
             return Err(Uncacheable);
         }
         for p in &self.dependencies {
@@ -479,12 +506,7 @@ pub(crate) fn trace(
                     } else if !virt {
                         match pending_root.take() {
                             Some(p) if same_marker(&p.0, &fpath)? => p.1,
-                            Some(p)
-                                if prep_started.is_some_and(|t| {
-                                    metadata(&p.0)
-                                        .is_ok_and(|m| stat_tainted_during_prep(&FileStatKey::of(&m), t, SystemTime::now()))
-                                }) =>
-                            {
+                            Some(p) if prep_started.is_some_and(|t| path_tainted_during_prep(&p.0, t)) => {
                                 return Err(Retryable);
                             }
                             _ => None,
@@ -562,7 +584,17 @@ pub(crate) fn trace(
     if stack.len() != 1 {
         return Err(Uncacheable);
     }
-    Ok(TraceState { search, roots, seen, probed: BTreeSet::new(), dependencies, header_roots, msvc_include, prep_started })
+    Ok(TraceState {
+        search,
+        roots,
+        seen,
+        probed: BTreeSet::new(),
+        dependencies,
+        deps_canon,
+        header_roots,
+        msvc_include,
+        prep_started,
+    })
 }
 
 #[cfg(test)]

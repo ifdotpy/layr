@@ -985,6 +985,7 @@ if [ "$mode" = E ]; then
 elif [ "$mode" = C ]; then
   content=$(cat "$rule")
   [ "$content" = "deny" ] && exit 1
+  [ -n "$mf" ] && printf '%s: %s\n' "${out:-a.o}" "$src" > "$mf"
   printf 'OBJ:%s\n' "$content" > "$out"
 fi
 "#,
@@ -3499,7 +3500,7 @@ fn real_clang_direct_mode_round4_regressions() {
     assert_eq!(run_ctx(&ch_args).0, "miss");
     assert_eq!(run_ctx(&ch_args).0, "pp");
 
-    // P3-11: TOCTOU absent_witnesses for Disabled (-imacros, including subdir) and Uncacheable(None) (#line).
+    // P3-11: -MD/-MMD depfile verification rejects shadows for Disabled (-imacros, including subdir) and Uncacheable(None) (#line).
     let (ti1, ti2) = (co.root.join("r4_ti1"), co.root.join("r4_ti2"));
     fs::create_dir_all(ti1.join("sub")).unwrap();
     fs::create_dir_all(ti2.join("sub")).unwrap();
@@ -3522,8 +3523,8 @@ fn real_clang_direct_mode_round4_regressions() {
         };
         assert!(matches!(m.direct_prep, DirectPrep::Disabled), "{label}");
         std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(&shadow, "#define VA 999\n#define VS 999\n").unwrap();
         compile(&a, &im_args);
-        fs::write(&shadow, "#define SHADOW 999\n").unwrap();
         assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m).unwrap().is_none(), "{label} must reject store");
         assert!(lookup_action_oid(&co.repo.db, &m.action_key).unwrap().is_none(), "{label} must not store cc:");
         assert!(lookup_action_oid(&co.repo.db, &m.direct_key).unwrap().is_none(), "{label} must not store dm:");
@@ -3545,9 +3546,9 @@ fn real_clang_direct_mode_round4_regressions() {
     };
     assert!(matches!(m.direct_prep, DirectPrep::Uncacheable(None)), "line_ex_leave");
     std::thread::sleep(std::time::Duration::from_millis(5));
-    compile(&a, &lex_args);
     let shadow = ti1.join("ta.h");
     fs::write(&shadow, "#define VA 999\n").unwrap();
+    compile(&a, &lex_args);
     assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m).unwrap().is_none(), "line_ex_leave must reject store");
     assert!(lookup_action_oid(&co.repo.db, &m.action_key).unwrap().is_none(), "line_ex_leave must not store cc:");
     assert!(lookup_action_oid(&co.repo.db, &m.direct_key).unwrap().is_none(), "line_ex_leave must not store dm:");
@@ -3646,10 +3647,11 @@ fn real_clang_direct_mode_round5_regressions() {
         let ctx = ActionExecCtx { cwd: cwd.to_path_buf(), ..base_ctx.clone() };
         let out_pos = args.iter().position(|a| a == "-o").unwrap();
         let out_path = cwd.join(&args[out_pos + 1]);
+        let before_dh = ActionCache::stats(&co.repo.db).unwrap().direct_hits;
         match ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, args, &ctx, None).unwrap() {
-            ActionLookupOutcome::Hit { key, object_id } => {
+            ActionLookupOutcome::Hit { object_id, .. } => {
                 let raw = co.repo.pool.get_blob(&object_id).unwrap();
-                let kind = if key.starts_with("dm:") { "direct" } else { "pp" };
+                let kind = if ActionCache::stats(&co.repo.db).unwrap().direct_hits > before_dh { "direct" } else { "pp" };
                 (kind, decode_artifact(&raw).unwrap().to_vec())
             }
             ActionLookupOutcome::Miss(m) => {
@@ -3810,12 +3812,18 @@ fn real_clang_direct_mode_round5_regressions() {
         (misses.into_inner(), hits.into_inner())
     };
     assert_eq!(run_parallel("pass1"), (48, 0));
+    let dh_before = ActionCache::stats(&co.repo.db).unwrap().direct_hits;
     assert_eq!(run_parallel("pass2"), (0, 48), "parallel in-tree build must achieve 48/48 hits on pass 2");
+    assert_eq!(
+        ActionCache::stats(&co.repo.db).unwrap().direct_hits - dh_before,
+        48,
+        "all 48 parallel in-tree hits on pass 2 must be direct hits"
+    );
 }
 
 #[test]
 fn real_clang_direct_mode_round6_regressions() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     if !system_clang() {
         return;
     }
@@ -3846,10 +3854,12 @@ fn real_clang_direct_mode_round6_regressions() {
         let ctx = ActionExecCtx { cwd: cwd.to_path_buf(), ..base_ctx.clone() };
         let out_pos = args.iter().position(|a| a == "-o").unwrap();
         let out_path = cwd.join(&args[out_pos + 1]);
+        let before_dh = ActionCache::stats(&co.repo.db).unwrap().direct_hits;
         match ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, args, &ctx, None).unwrap() {
-            ActionLookupOutcome::Hit { key, object_id } => {
+            ActionLookupOutcome::Hit { object_id, .. } => {
                 let raw = co.repo.pool.get_blob(&object_id).unwrap();
-                (if key.starts_with("dm:") { "direct" } else { "pp" }, decode_artifact(&raw).unwrap().to_vec())
+                let kind = if ActionCache::stats(&co.repo.db).unwrap().direct_hits > before_dh { "direct" } else { "pp" };
+                (kind, decode_artifact(&raw).unwrap().to_vec())
             }
             ActionLookupOutcome::Miss(m) => {
                 compile_in(cwd, args);
@@ -3875,11 +3885,11 @@ fn real_clang_direct_mode_round6_regressions() {
             m.direct_prep
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
-        compile_in(cwd, args);
         if let Some(p) = shadow.parent() {
             fs::create_dir_all(p).unwrap();
         }
         fs::write(shadow, body).unwrap();
+        compile_in(cwd, args);
         assert!(
             ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m).unwrap().is_none(),
             "{label}: shadow must block store_prepared"
@@ -3887,17 +3897,15 @@ fn real_clang_direct_mode_round6_regressions() {
         assert!(lookup_action_oid(&co.repo.db, &m.action_key).unwrap().is_none(), "{label}: must not store cc:");
         let _ = fs::remove_file(shadow);
     };
-    let make_wrapper = |name: &str, trigger: &str, target: &Path, body: &str| -> PathBuf {
+    let make_wrapper_cmd = |name: &str, trigger: &str, action: &str| -> PathBuf {
         let dir = co.root.join(format!("wrap_{name}"));
         fs::create_dir_all(&dir).unwrap();
         let flag = dir.join("fired");
         let path = dir.join("clang");
         let script = format!(
-            "#!/bin/sh\n\"{real_clang}\" \"$@\"\nrc=$?\nfor a in \"$@\"; do\n  if [ \"$a\" = \"{trigger}\" ] && [ ! -f \"{}\" ]; then\n    : > \"{}\"\n    sleep 0.01\n    mkdir -p \"{}\"\n    printf '%s' '{body}' > \"{}\"\n    break\n  fi\ndone\nexit $rc\n",
+            "#!/bin/sh\n\"{real_clang}\" \"$@\"\nrc=$?\nfor a in \"$@\"; do\n  if [ \"$a\" = \"{trigger}\" ] && [ ! -f \"{}\" ]; then\n    : > \"{}\"\n    sleep 0.01\n    {action}\n    break\n  fi\ndone\nexit $rc\n",
             flag.display(),
             flag.display(),
-            target.parent().unwrap().display(),
-            target.display(),
         );
         fs::write(&path, script).unwrap();
         let mut perms = fs::metadata(&path).unwrap().permissions();
@@ -3905,8 +3913,13 @@ fn real_clang_direct_mode_round6_regressions() {
         fs::set_permissions(&path, perms).unwrap();
         path
     };
+    let set_old_mtime = |p: &Path| {
+        let out = Command::new("touch").args(["-t", "202001010000"]).arg(p).output().unwrap();
+        assert!(out.status.success(), "touch -t failed for {}", p.display());
+    };
 
-    // P2-1 Case 1: -I. -Iinc, <t.h> in inc/, shadow ./t.h with -o out/s.o (-imacros and #line).
+    // P2-1/P2-3 depfile verification cases (with -MD so clang -c writes the real depfile).
+    // Case 1: -I. -Iinc, <t.h> in inc/, shadow ./t.h with -o out/s.o (-imacros and #line).
     let c1 = co.root.join("r6_c1");
     fs::create_dir_all(c1.join("inc")).unwrap();
     fs::create_dir_all(c1.join("out")).unwrap();
@@ -3920,6 +3933,9 @@ fn real_clang_direct_mode_round6_regressions() {
         &c1,
         &[
             "clang".into(),
+            "-MD".into(),
+            "-MF".into(),
+            "out/s_im.d".into(),
             "-I.".into(),
             "-Iinc".into(),
             "-imacros".into(),
@@ -3935,12 +3951,23 @@ fn real_clang_direct_mode_round6_regressions() {
     assert_rejects_shadow_during_compile(
         "c1_line",
         &c1,
-        &["clang".into(), "-I.".into(), "-Iinc".into(), "-c".into(), "s_ln.c".into(), "-o".into(), "out/s.o".into()],
+        &[
+            "clang".into(),
+            "-MD".into(),
+            "-MF".into(),
+            "out/s_ln.d".into(),
+            "-I.".into(),
+            "-Iinc".into(),
+            "-c".into(),
+            "s_ln.c".into(),
+            "-o".into(),
+            "out/s.o".into(),
+        ],
         &c1.join("t.h"),
         "#define T 99\n",
     );
 
-    // P2-1 Case 2: r2/d/a.h includes "t.h" from r1/, shadow r2/d/t.h (-imacros and #line).
+    // Case 2: r2/d/a.h includes "t.h" from r1/, shadow r2/d/t.h (-imacros and #line).
     let c2 = co.root.join("r6_c2");
     fs::create_dir_all(c2.join("r1")).unwrap();
     fs::create_dir_all(c2.join("r2/d")).unwrap();
@@ -3956,6 +3983,9 @@ fn real_clang_direct_mode_round6_regressions() {
         &c2,
         &[
             "clang".into(),
+            "-MD".into(),
+            "-MF".into(),
+            "out/s_im.d".into(),
             "-Ir1".into(),
             "-Ir2/d".into(),
             "-imacros".into(),
@@ -3971,14 +4001,25 @@ fn real_clang_direct_mode_round6_regressions() {
     assert_rejects_shadow_during_compile(
         "c2_line",
         &c2,
-        &["clang".into(), "-Ir1".into(), "-Ir2/d".into(), "-c".into(), "s_ln.c".into(), "-o".into(), "out/s.o".into()],
+        &[
+            "clang".into(),
+            "-MD".into(),
+            "-MF".into(),
+            "out/s_ln.d".into(),
+            "-Ir1".into(),
+            "-Ir2/d".into(),
+            "-c".into(),
+            "s_ln.c".into(),
+            "-o".into(),
+            "out/s.o".into(),
+        ],
         &c2.join("r2/d/t.h"),
         "#define T 99\n",
     );
 
-    // P2-1 Case 3: __has_include("opt.h") absent -> opt.h appears during -c (-imacros and #line).
+    // Case 3: __has_include("opt.h") absent -> opt.h appears during -c (-imacros and #line), plus nested sub/opt.h.
     let c3 = co.root.join("r6_c3");
-    fs::create_dir_all(c3.join("inc")).unwrap();
+    fs::create_dir_all(c3.join("inc/sub")).unwrap();
     fs::create_dir_all(c3.join("out")).unwrap();
     fs::write(c3.join("im.h"), "#define IM 1\n").unwrap();
     fs::write(c3.join("ex.h"), "#define EX 1\n").unwrap();
@@ -3988,11 +4029,19 @@ fn real_clang_direct_mode_round6_regressions() {
     )
     .unwrap();
     fs::write(c3.join("s_ln.c"), "#if __has_include(\"opt.h\")\n#line 1 \"ex.h\"\nint f(void) { return 99; }\n#else\n#line 1 \"ex.h\"\nint f(void) { return 1; }\n#endif\n").unwrap();
+    fs::write(
+        c3.join("s_sub.c"),
+        "#if __has_include(\"sub/opt.h\")\nint f(void) { return 99 + IM; }\n#else\nint f(void) { return 1 + IM; }\n#endif\n",
+    )
+    .unwrap();
     assert_rejects_shadow_during_compile(
         "c3_imacros",
         &c3,
         &[
             "clang".into(),
+            "-MD".into(),
+            "-MF".into(),
+            "out/s_im.d".into(),
             "-Iinc".into(),
             "-imacros".into(),
             "im.h".into(),
@@ -4007,22 +4056,54 @@ fn real_clang_direct_mode_round6_regressions() {
     assert_rejects_shadow_during_compile(
         "c3_line",
         &c3,
-        &["clang".into(), "-Iinc".into(), "-c".into(), "s_ln.c".into(), "-o".into(), "out/s.o".into()],
+        &[
+            "clang".into(),
+            "-MD".into(),
+            "-MF".into(),
+            "out/s_ln.d".into(),
+            "-Iinc".into(),
+            "-c".into(),
+            "s_ln.c".into(),
+            "-o".into(),
+            "out/s.o".into(),
+        ],
         &c3.join("inc/opt.h"),
         "#define OPT 1\n",
     );
+    assert_rejects_shadow_during_compile(
+        "c3_sub_opt",
+        &c3,
+        &[
+            "clang".into(),
+            "-MD".into(),
+            "-MF".into(),
+            "out/s_sub.d".into(),
+            "-Iinc".into(),
+            "-imacros".into(),
+            "im.h".into(),
+            "-c".into(),
+            "s_sub.c".into(),
+            "-o".into(),
+            "out/s.o".into(),
+        ],
+        &c3.join("inc/sub/opt.h"),
+        "#define OPT 1\n",
+    );
 
-    // P2-1 Case 4: Shadow created during -E before build_watched_dirs (-imacros + -o out/s.o).
+    // Case 4: Shadow created after -E returns, caught by -MD depfile check in store_prepared.
     let c4 = co.root.join("r6_c4");
     fs::create_dir_all(c4.join("inc")).unwrap();
     fs::create_dir_all(c4.join("out")).unwrap();
     fs::write(c4.join("inc/t.h"), "#define T 1\n").unwrap();
     fs::write(c4.join("im.h"), "#define IM 1\n").unwrap();
     fs::write(c4.join("s.c"), "#include <t.h>\nint f(void) { return T + IM; }\n").unwrap();
-    let w4 = make_wrapper("c4", "-E", &c4.join("t.h"), "#define T 99\n");
+    let w4 = make_wrapper_cmd("c4", "-E", &format!("printf '%s\\n' '#define T 99' > '{}'", c4.join("t.h").display()));
     let c4_ctx = ActionExecCtx { cwd: c4.clone(), ..base_ctx.clone() };
     let c4_args = vec![
         w4.to_string_lossy().into_owned(),
+        "-MD".into(),
+        "-MF".into(),
+        "out/s.d".into(),
         "-I.".into(),
         "-Iinc".into(),
         "-imacros".into(),
@@ -4036,12 +4117,14 @@ fn real_clang_direct_mode_round6_regressions() {
     else {
         panic!("c4: expected miss");
     };
-    assert!(matches!(m4.direct_prep, DirectPrep::Retryable), "c4: expected Retryable when shadow created during -E");
     compile_in(&c4, &c4_args);
     assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m4).unwrap().is_none(), "c4: must reject store");
     fs::remove_file(c4.join("t.h")).unwrap();
     let c4_clean = vec![
         real_clang.clone(),
+        "-MD".into(),
+        "-MF".into(),
+        "out/s_clean.d".into(),
         "-I.".into(),
         "-Iinc".into(),
         "-imacros".into(),
@@ -4067,7 +4150,7 @@ fn real_clang_direct_mode_round6_regressions() {
     compile_in(&c4, &c4_fresh);
     assert_eq!(o4_clean, fs::read(c4.join("out/s_fresh.o")).unwrap());
 
-    // P2-1 Case 5: Uncacheable(Some) with pasted __has_include("opt.h") and -o s.o.
+    // Case 5: Uncacheable(Some) with pasted __has_include("opt.h") and -MD -o s.o.
     let c5 = co.root.join("r6_c5");
     fs::create_dir_all(c5.join("inc")).unwrap();
     fs::write(
@@ -4076,18 +4159,19 @@ fn real_clang_direct_mode_round6_regressions() {
     )
     .unwrap();
     let c5_args: Vec<String> =
-        vec!["clang".into(), "-I.".into(), "-Iinc".into(), "-c".into(), "s.c".into(), "-o".into(), "s.o".into()];
+        vec!["clang".into(), "-MD".into(), "-I.".into(), "-Iinc".into(), "-c".into(), "s.c".into(), "-o".into(), "s.o".into()];
     assert_rejects_shadow_during_compile("c5_dot", &c5, &c5_args, &c5.join("opt.h"), "#define OPT 1\n");
     assert_rejects_shadow_during_compile("c5_inc", &c5, &c5_args, &c5.join("inc/opt.h"), "#define OPT 1\n");
     assert_eq!(run_in(&c5, &c5_args).0, "miss");
     assert_eq!(run_in(&c5, &c5_args).0, "pp", "c5: control build with -o s.o must store and pp-hit");
 
-    // P2-1 Case 6: Nested subdir shadow -I. -Iinc, inc/sub/t.h, pre-existing empty ./sub/.
+    // Case 6: Nested subdir shadow -I. -Iinc, inc/sub/t.h, pre-existing empty ./sub/, and dangling symlink ./t.h.
     let c6 = co.root.join("r6_c6");
     fs::create_dir_all(c6.join("inc/sub")).unwrap();
     fs::create_dir_all(c6.join("sub")).unwrap();
     fs::create_dir_all(c6.join("out")).unwrap();
     fs::write(c6.join("inc/sub/t.h"), "#define T 1\n").unwrap();
+    fs::write(c6.join("inc/t.h"), "#define T 1\n").unwrap();
     fs::write(c6.join("im.h"), "#define IM 1\n").unwrap();
     fs::write(c6.join("s.c"), "#include <sub/t.h>\nint f(void) { return T + IM; }\n").unwrap();
     assert_rejects_shadow_during_compile(
@@ -4095,6 +4179,9 @@ fn real_clang_direct_mode_round6_regressions() {
         &c6,
         &[
             "clang".into(),
+            "-MD".into(),
+            "-MF".into(),
+            "out/s.d".into(),
             "-I.".into(),
             "-Iinc".into(),
             "-imacros".into(),
@@ -4107,8 +4194,110 @@ fn real_clang_direct_mode_round6_regressions() {
         &c6.join("sub/t.h"),
         "#define T 99\n",
     );
+    fs::write(c6.join("sd.c"), "#include <t.h>\nint f(void) { return T + IM; }\n").unwrap();
+    let dlink_tgt = c6.join("missing_target.h");
+    symlink(&dlink_tgt, c6.join("t.h")).unwrap();
+    let sd_args: Vec<String> = vec![
+        "clang".into(),
+        "-MD".into(),
+        "-MF".into(),
+        "out/sd.d".into(),
+        "-I.".into(),
+        "-Iinc".into(),
+        "-imacros".into(),
+        "im.h".into(),
+        "-c".into(),
+        "sd.c".into(),
+        "-o".into(),
+        "out/sd.o".into(),
+    ];
+    let ActionLookupOutcome::Miss(md_sym) = ActionCache::lookup_in_ctx(
+        &co.repo.pool,
+        &co.repo.db,
+        &sd_args,
+        &ActionExecCtx { cwd: c6.clone(), ..base_ctx.clone() },
+        None,
+    )
+    .unwrap() else {
+        panic!("c6_dangling_symlink: expected miss");
+    };
+    fs::write(&dlink_tgt, "#define T 99\n").unwrap();
+    compile_in(&c6, &sd_args);
+    assert!(
+        ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &md_sym).unwrap().is_none(),
+        "c6_dangling_symlink: must reject store"
+    );
+    fs::remove_file(&dlink_tgt).unwrap();
+    fs::remove_file(c6.join("t.h")).unwrap();
 
-    // P2-1 Case 7: DirectPrep::Ready(s) record_probe prep-window TOCTOU during -frewrite-includes.
+    // P2-1 regression: parallel in-tree fallback builds (8 threads, 16 files, objects beside sources) hit 16/16 on passes 2 and 3.
+    for mode in ["imacros", "rsp", "line", "pasted"] {
+        let dir = co.root.join(format!("r7_par_{mode}"));
+        fs::create_dir_all(&dir).unwrap();
+        if mode == "imacros" {
+            fs::write(dir.join("im.h"), "#define IM 1\n").unwrap();
+        } else if mode == "rsp" {
+            fs::write(dir.join("f.rsp"), "-DFROM_RSP=1\n").unwrap();
+        } else if mode == "line" {
+            fs::write(dir.join("ex.h"), "#define EX 1\n").unwrap();
+        }
+        let mut cmds = Vec::new();
+        for i in 0..16 {
+            let src = format!("f{i}.c");
+            let obj = format!("f{i}.o");
+            let body = match mode {
+                "imacros" => format!("int fn{i}(void) {{ return IM + {i}; }}\n"),
+                "rsp" => format!("int fn{i}(void) {{ return FROM_RSP + {i}; }}\n"),
+                "line" => format!("#line 1 \"ex.h\"\nint fn{i}(void) {{ return {i}; }}\n"),
+                "pasted" => format!(
+                    "#define CAT(a,b) a##b\n#if CAT(__has_, include)(\"opt_{i}.h\")\nint fn{i}(void) {{ return 99; }}\n#else\nint fn{i}(void) {{ return {i}; }}\n#endif\n"
+                ),
+                _ => unreachable!(),
+            };
+            fs::write(dir.join(&src), body).unwrap();
+            let mut args = vec!["clang".into(), "-MD".into(), "-I.".into()];
+            if mode == "imacros" {
+                args.extend(["-imacros".into(), "im.h".into()]);
+            } else if mode == "rsp" {
+                args.push("@f.rsp".into());
+            }
+            args.extend(["-c".into(), src, "-o".into(), obj]);
+            cmds.push(args);
+        }
+        let run_par = |pass: &str| -> (usize, usize) {
+            let (misses, hits) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+            let idx = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(|| {
+                        while let Some(cmd) = cmds.get(idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                            let (kind, _) = run_in(&dir, cmd);
+                            match kind {
+                                "miss" => {
+                                    misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                "pp" | "direct" => {
+                                    hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                other => panic!("{mode}/{pass}: unexpected {other}"),
+                            }
+                        }
+                    });
+                }
+            });
+            (misses.into_inner(), hits.into_inner())
+        };
+        assert_eq!(run_par("pass1"), (16, 0), "{mode}: pass 1");
+        assert_eq!(run_par("pass2"), (0, 16), "{mode}: pass 2 must hit 16/16");
+        assert_eq!(run_par("pass3"), (0, 16), "{mode}: pass 3 must hit 16/16");
+    }
+
+    // P2-4: DirectPrep::Ready prep-window TOCTOU (WITHOUT -MD!).
+    let old_file = co.root.join("r7_old_opt.h");
+    fs::write(&old_file, "#define OPT 1\n").unwrap();
+    set_old_mtime(&old_file);
+
+    // 7a: regular file written during -frewrite-includes
     let c7 = co.root.join("r6_c7");
     fs::create_dir_all(c7.join("inc")).unwrap();
     fs::create_dir_all(c7.join("out")).unwrap();
@@ -4117,17 +4306,255 @@ fn real_clang_direct_mode_round6_regressions() {
         "#if __has_include(\"opt.h\")\nint f(void) { return 99; }\n#else\nint f(void) { return 1; }\n#endif\n",
     )
     .unwrap();
-    let w7 = make_wrapper("c7", "-frewrite-includes", &c7.join("inc/opt.h"), "#define OPT 1\n");
-    let c7_ctx = ActionExecCtx { cwd: c7.clone(), ..base_ctx.clone() };
+    let w7 = make_wrapper_cmd(
+        "c7",
+        "-frewrite-includes",
+        &format!("printf '%s\\n' '#define OPT 1' > '{}'", c7.join("inc/opt.h").display()),
+    );
     let c7_args =
         vec![w7.to_string_lossy().into_owned(), "-Iinc".into(), "-c".into(), "s.c".into(), "-o".into(), "out/s.o".into()];
-    let ActionLookupOutcome::Miss(m7) = ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &c7_args, &c7_ctx, None).unwrap()
-    else {
+    let ActionLookupOutcome::Miss(m7) = ActionCache::lookup_in_ctx(
+        &co.repo.pool,
+        &co.repo.db,
+        &c7_args,
+        &ActionExecCtx { cwd: c7.clone(), ..base_ctx.clone() },
+        None,
+    )
+    .unwrap() else {
         panic!("c7: expected miss");
     };
-    assert!(matches!(m7.direct_prep, DirectPrep::Retryable), "c7: expected Retryable on record_probe prep TOCTOU");
+    assert!(matches!(m7.direct_prep, DirectPrep::Retryable), "c7: expected Retryable");
     compile_in(&c7, &c7_args);
     assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m7).unwrap().is_none(), "c7: must reject store");
+
+    // 7b: opt.h appears as symlink to old file during -frewrite-includes
+    let c7b = co.root.join("r7_c7b");
+    fs::create_dir_all(c7b.join("inc")).unwrap();
+    fs::create_dir_all(c7b.join("out")).unwrap();
+    fs::write(
+        c7b.join("s.c"),
+        "#if __has_include(\"opt.h\")\nint f(void) { return 99; }\n#else\nint f(void) { return 1; }\n#endif\n",
+    )
+    .unwrap();
+    let w7b = make_wrapper_cmd(
+        "c7b",
+        "-frewrite-includes",
+        &format!("ln -s '{}' '{}'", old_file.display(), c7b.join("inc/opt.h").display()),
+    );
+    let c7b_args =
+        vec![w7b.to_string_lossy().into_owned(), "-Iinc".into(), "-c".into(), "s.c".into(), "-o".into(), "out/s.o".into()];
+    let ActionLookupOutcome::Miss(m7b) = ActionCache::lookup_in_ctx(
+        &co.repo.pool,
+        &co.repo.db,
+        &c7b_args,
+        &ActionExecCtx { cwd: c7b.clone(), ..base_ctx.clone() },
+        None,
+    )
+    .unwrap() else {
+        panic!("c7b: expected miss");
+    };
+    assert!(matches!(m7b.direct_prep, DirectPrep::Retryable), "c7b: symlink to old file must be Retryable");
+    compile_in(&c7b, &c7b_args);
+    assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m7b).unwrap().is_none(), "c7b: must reject store");
+
+    // 7c: inc/sub appears as renamed old directory containing old opt.h
+    let c7c = co.root.join("r7_c7c");
+    let old_sub_c = c7c.join("old_sub");
+    fs::create_dir_all(c7c.join("inc")).unwrap();
+    fs::create_dir_all(c7c.join("out")).unwrap();
+    fs::create_dir_all(&old_sub_c).unwrap();
+    fs::write(old_sub_c.join("opt.h"), "#define OPT 1\n").unwrap();
+    set_old_mtime(&old_sub_c.join("opt.h"));
+    set_old_mtime(&old_sub_c);
+    fs::write(
+        c7c.join("s.c"),
+        "#if __has_include(\"sub/opt.h\")\nint f(void) { return 99; }\n#else\nint f(void) { return 1; }\n#endif\n",
+    )
+    .unwrap();
+    let w7c = make_wrapper_cmd(
+        "c7c",
+        "-frewrite-includes",
+        &format!("mv '{}' '{}'", old_sub_c.display(), c7c.join("inc/sub").display()),
+    );
+    let c7c_args =
+        vec![w7c.to_string_lossy().into_owned(), "-Iinc".into(), "-c".into(), "s.c".into(), "-o".into(), "out/s.o".into()];
+    let ActionLookupOutcome::Miss(m7c) = ActionCache::lookup_in_ctx(
+        &co.repo.pool,
+        &co.repo.db,
+        &c7c_args,
+        &ActionExecCtx { cwd: c7c.clone(), ..base_ctx.clone() },
+        None,
+    )
+    .unwrap() else {
+        panic!("c7c: expected miss");
+    };
+    assert!(matches!(m7c.direct_prep, DirectPrep::Retryable), "c7c: renamed old dir must be Retryable");
+    compile_in(&c7c, &c7c_args);
+    assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m7c).unwrap().is_none(), "c7c: must reject store");
+
+    // 7d: inc/sub appears as symlink to old directory containing old opt.h
+    let c7d = co.root.join("r7_c7d");
+    let old_sub_d = c7d.join("old_sub");
+    fs::create_dir_all(c7d.join("inc")).unwrap();
+    fs::create_dir_all(c7d.join("out")).unwrap();
+    fs::create_dir_all(&old_sub_d).unwrap();
+    fs::write(old_sub_d.join("opt.h"), "#define OPT 1\n").unwrap();
+    set_old_mtime(&old_sub_d.join("opt.h"));
+    set_old_mtime(&old_sub_d);
+    fs::write(
+        c7d.join("s.c"),
+        "#if __has_include(\"sub/opt.h\")\nint f(void) { return 99; }\n#else\nint f(void) { return 1; }\n#endif\n",
+    )
+    .unwrap();
+    let w7d = make_wrapper_cmd(
+        "c7d",
+        "-frewrite-includes",
+        &format!("ln -s '{}' '{}'", old_sub_d.display(), c7d.join("inc/sub").display()),
+    );
+    let c7d_args =
+        vec![w7d.to_string_lossy().into_owned(), "-Iinc".into(), "-c".into(), "s.c".into(), "-o".into(), "out/s.o".into()];
+    let ActionLookupOutcome::Miss(m7d) = ActionCache::lookup_in_ctx(
+        &co.repo.pool,
+        &co.repo.db,
+        &c7d_args,
+        &ActionExecCtx { cwd: c7d.clone(), ..base_ctx.clone() },
+        None,
+    )
+    .unwrap() else {
+        panic!("c7d: expected miss");
+    };
+    assert!(matches!(m7d.direct_prep, DirectPrep::Retryable), "c7d: symlinked old dir must be Retryable");
+    compile_in(&c7d, &c7d_args);
+    assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m7d).unwrap().is_none(), "c7d: must reject store");
+
+    // 7e: dangling symlink inc/opt.h -> stage/real.h whose parent stage is renamed into place
+    let c7e = co.root.join("r7_c7e");
+    let old_stage = c7e.join("old_stage");
+    fs::create_dir_all(c7e.join("inc")).unwrap();
+    fs::create_dir_all(c7e.join("out")).unwrap();
+    fs::create_dir_all(&old_stage).unwrap();
+    fs::write(old_stage.join("real.h"), "#define OPT 1\n").unwrap();
+    set_old_mtime(&old_stage.join("real.h"));
+    set_old_mtime(&old_stage);
+    symlink("stage/real.h", c7e.join("inc/opt.h")).unwrap();
+    fs::write(
+        c7e.join("s.c"),
+        "#if __has_include(\"opt.h\")\nint f(void) { return 99; }\n#else\nint f(void) { return 1; }\n#endif\n",
+    )
+    .unwrap();
+    let w7e = make_wrapper_cmd(
+        "c7e",
+        "-frewrite-includes",
+        &format!("mv '{}' '{}'", old_stage.display(), c7e.join("inc/stage").display()),
+    );
+    let c7e_args =
+        vec![w7e.to_string_lossy().into_owned(), "-Iinc".into(), "-c".into(), "s.c".into(), "-o".into(), "out/s.o".into()];
+    let ActionLookupOutcome::Miss(m7e) = ActionCache::lookup_in_ctx(
+        &co.repo.pool,
+        &co.repo.db,
+        &c7e_args,
+        &ActionExecCtx { cwd: c7e.clone(), ..base_ctx.clone() },
+        None,
+    )
+    .unwrap() else {
+        panic!("c7e: expected miss");
+    };
+    assert!(matches!(m7e.direct_prep, DirectPrep::Retryable), "c7e: renamed stage dir for dangling symlink must be Retryable");
+    compile_in(&c7e, &c7e_args);
+    assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m7e).unwrap().is_none(), "c7e: must reject store");
+
+    // 7f: #include <t.h> shadowed by symlink to old file ./t.h -> old_t.h right after -E before clang::trace
+    let c7f = co.root.join("r7_c7f");
+    fs::create_dir_all(c7f.join("inc")).unwrap();
+    fs::create_dir_all(c7f.join("out")).unwrap();
+    let old_t = c7f.join("old_t.h");
+    fs::write(&old_t, "#define T 99\n").unwrap();
+    set_old_mtime(&old_t);
+    fs::write(c7f.join("inc/t.h"), "#define T 1\n").unwrap();
+    fs::write(c7f.join("s.c"), "#include <t.h>\nint f(void) { return T; }\n").unwrap();
+    let w7f = make_wrapper_cmd("c7f", "-E", &format!("ln -s '{}' '{}'", old_t.display(), c7f.join("t.h").display()));
+    let c7f_args = vec![
+        w7f.to_string_lossy().into_owned(),
+        "-I.".into(),
+        "-Iinc".into(),
+        "-c".into(),
+        "s.c".into(),
+        "-o".into(),
+        "out/s.o".into(),
+    ];
+    let ActionLookupOutcome::Miss(m7f) = ActionCache::lookup_in_ctx(
+        &co.repo.pool,
+        &co.repo.db,
+        &c7f_args,
+        &ActionExecCtx { cwd: c7f.clone(), ..base_ctx.clone() },
+        None,
+    )
+    .unwrap() else {
+        panic!("c7f: expected miss");
+    };
+    assert!(matches!(m7f.direct_prep, DirectPrep::Retryable), "c7f: symlink shadow after -E must be Retryable");
+    compile_in(&c7f, &c7f_args);
+    assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m7f).unwrap().is_none(), "c7f: must reject store");
+
+    // 7g: Positive control - inactive #elif __has_include("existing.h") still gets direct hit on pass 2.
+    let c7g = co.root.join("r7_c7g");
+    fs::create_dir_all(c7g.join("inc")).unwrap();
+    fs::create_dir_all(c7g.join("out")).unwrap();
+    let ex_h = c7g.join("inc/existing.h");
+    fs::write(&ex_h, "#define EX 1\n").unwrap();
+    set_old_mtime(&ex_h);
+    set_old_mtime(&c7g.join("inc"));
+    fs::write(
+        c7g.join("s.c"),
+        "#if 1\nint f(void) { return 1; }\n#elif __has_include(\"existing.h\")\nint f(void) { return 2; }\n#endif\n",
+    )
+    .unwrap();
+    let c7g_args = vec!["clang".into(), "-Iinc".into(), "-c".into(), "s.c".into(), "-o".into(), "out/s.o".into()];
+    assert_eq!(run_in(&c7g, &c7g_args).0, "miss");
+    assert_eq!(run_in(&c7g, &c7g_args).0, "direct", "c7g: inactive #elif with old existing.h must direct-hit");
+
+    // 7h: parent directory of -I root swapped during prep on canonical cwd (cp == path).
+    let c7h_raw = co.root.join("r7_c7h");
+    fs::create_dir_all(c7h_raw.join("stage/inc")).unwrap();
+    fs::create_dir_all(c7h_raw.join("old_stage/inc")).unwrap();
+    fs::create_dir_all(c7h_raw.join("out")).unwrap();
+    let c7h = fs::canonicalize(&c7h_raw).unwrap();
+    let h7h = c7h.join("old_stage/inc/opt.h");
+    fs::write(&h7h, "#define OPT 1\n").unwrap();
+    set_old_mtime(&h7h);
+    set_old_mtime(&c7h.join("old_stage/inc"));
+    set_old_mtime(&c7h.join("old_stage"));
+    fs::write(
+        c7h.join("s.c"),
+        "#if __has_include(\"opt.h\")\nint f(void) { return 99; }\n#else\nint f(void) { return 1; }\n#endif\n",
+    )
+    .unwrap();
+    let w7h = make_wrapper_cmd(
+        "c7h",
+        "-frewrite-includes",
+        &format!(
+            "mv '{}' '{}' && mv '{}' '{}'",
+            c7h.join("stage").display(),
+            c7h.join("stage.old").display(),
+            c7h.join("old_stage").display(),
+            c7h.join("stage").display(),
+        ),
+    );
+    let c7h_args =
+        vec![w7h.to_string_lossy().into_owned(), "-Istage/inc".into(), "-c".into(), "s.c".into(), "-o".into(), "out/s.o".into()];
+    let ActionLookupOutcome::Miss(m7h) = ActionCache::lookup_in_ctx(
+        &co.repo.pool,
+        &co.repo.db,
+        &c7h_args,
+        &ActionExecCtx { cwd: c7h.clone(), ..base_ctx.clone() },
+        None,
+    )
+    .unwrap() else {
+        panic!("c7h: expected miss");
+    };
+    assert!(matches!(m7h.direct_prep, DirectPrep::Retryable), "c7h: parent-of-root dir swap must be Retryable");
+    compile_in(&c7h, &c7h_args);
+    assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m7h).unwrap().is_none(), "c7h: must reject store");
 
     // P3-1: Real Clang tests for skip_pp_num divergences.
     let p3 = co.root.join("r6_p3");

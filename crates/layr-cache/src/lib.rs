@@ -1453,6 +1453,7 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
                exit 0\n\
              fi\n\
              if [ \"$mode\" = \"C\" ]; then\n\
+               if [ -n \"$mf\" ]; then printf 'out.o: %s\\n' \"$src\" > \"$mf\"; fi\n\
                prof_data=\"\"\n\
                if [ -n \"$prof\" ] && [ -f \"$prof\" ]; then prof_data=$(cat \"$prof\"); fi\n\
                printf 'OBJ:%s:%s' \"$(cat \"$src\")\" \"$prof_data\" > \"$out\"\n\
