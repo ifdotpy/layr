@@ -4872,8 +4872,8 @@ mod tests {
         vd2.unmount();
 
         // (e)-(h) Order-preserving tracked `ord/in > ord/out` + untouched ignored `ord/out.o` + direct tracked output `cur -> ord/out`
-        //         without restamping already-snapped `snapped.rs`; brand-new symlink stamps nothing; delete -> snap -> unrelated snap ->
-        //         reopen -> re-add -> snap stamps both; and `Some(new_base)` updates untouched loaded `pkg/keep` (`base -> nb`).
+        //         preserving order across dirty, same-snap, prior-snap, and explicit-mtime inputs; brand-new symlink stamps nothing;
+        //         delete -> snap -> unrelated snap -> reopen -> re-add -> snap stamps both; and `Some(new_base)` updates untouched loaded `pkg/keep`.
         let t_ord = put_tree(&mut [
             GitTreeEntry { mode: 0o100644, name: "in".into(), oid: b_in },
             GitTreeEntry { mode: 0o100644, name: "out".into(), oid: b_out },
@@ -4960,7 +4960,14 @@ mod tests {
             (sn_post.mtime, sn_post.mtime_nsec) > (sn_ts.mtime, sn_ts.mtime_nsec),
             "pull-in must lift prior-snapped input past stamped target"
         );
-        // Same-snap input edit + link retarget in ONE snap also preserves input > stamped output (catches missing pull-in!).
+        // Same-snap input edit + link retarget (`cur: pkg/a -> ord/out`, so `ord/in` is NOT an old link target!) preserves ord/in > ord/out.
+        let sl_a_root = gblob(&pool, b"pkg/a");
+        let t_e0_pkg = put_tree(&mut [
+            GitTreeEntry { mode: 0o040000, name: "ord".into(), oid: t_ord },
+            GitTreeEntry { mode: 0o040000, name: "pkg".into(), oid: t_pkg_i },
+            GitTreeEntry { mode: 0o100644, name: "snapped.rs".into(), oid: b_snapped },
+            GitTreeEntry { mode: 0o120000, name: "cur".into(), oid: sl_a_root },
+        ]);
         let t_e2_same = put_tree(&mut [
             GitTreeEntry {
                 mode: 0o040000,
@@ -4974,8 +4981,14 @@ mod tests {
             GitTreeEntry { mode: 0o100644, name: "snapped.rs".into(), oid: b_snapped },
             GitTreeEntry { mode: 0o120000, name: "cur".into(), oid: sl_cur_out },
         ]);
-        let ve_same =
-            open_vfs("r5-same", dir.join("state-same"), pool.clone(), tc.clone(), vec![LayerSpec::git("main", t_e0, base)], base);
+        let ve_same = open_vfs(
+            "r5-same",
+            dir.join("state-same"),
+            pool.clone(),
+            tc.clone(),
+            vec![LayerSpec::git("main", t_e0_pkg, base)],
+            base,
+        );
         let ord_s = ve_same.lookup(ROOT_INO, "ord").unwrap().ino;
         let in_s = ve_same.lookup(ord_s, "in").unwrap().ino;
         ve_same.write(in_s, 0, b"B\n").unwrap();
@@ -4992,9 +5005,15 @@ mod tests {
         let (in_sm, out_sm) = (ve_same.getattr(in_s).unwrap(), ve_same.lookup(ord_s, "out").unwrap());
         assert!((in_sm.mtime, in_sm.mtime_nsec) > (out_sm.mtime, out_sm.mtime_nsec), "same-snap ord/in > ord/out");
         ve_same.unmount();
-        // Explicit `touch` (`explicit_mtime`) on `ord/in` + retarget `cur -> ord/out` also preserves ord/in > ord/out!
-        let ve_tch =
-            open_vfs("r5-tch", dir.join("state-tch"), pool.clone(), tc.clone(), vec![LayerSpec::git("main", t_e0, base)], base);
+        // Explicit `touch` (`explicit_mtime`) on `ord/in` + retarget `cur: pkg/a -> ord/out` also preserves ord/in > ord/out!
+        let ve_tch = open_vfs(
+            "r5-tch",
+            dir.join("state-tch"),
+            pool.clone(),
+            tc.clone(),
+            vec![LayerSpec::git("main", t_e0_pkg, base)],
+            base,
+        );
         let ord_t = ve_tch.lookup(ROOT_INO, "ord").unwrap().ino;
         let in_t = ve_tch.lookup(ord_t, "in").unwrap().ino;
         ve_tch.setattr(in_t, SetAttr { mtime: Some(base + 10), mtime_nsec: Some(500), ..Default::default() }).unwrap();
@@ -5119,7 +5138,8 @@ mod tests {
             },
             GitTreeEntry { mode: 0o040000, name: "selected".into(), oid: t_sel_dir },
         ]);
-        let vj = open_vfs("r6-dir", dir.join("state-dir"), pool, tc, vec![LayerSpec::git("main", t_j0, base)], base);
+        let vj =
+            open_vfs("r6-dir", dir.join("state-dir"), pool.clone(), tc.clone(), vec![LayerSpec::git("main", t_j0, base)], base);
         let sj = vj.lookup(ROOT_INO, "src").unwrap().ino;
         vj.symlink(sj, "ign_trav", "../selected/../pkg/keep").unwrap();
         vj.symlink(sj, "brand_new_trav", "../selected/../pkg/keep").unwrap();
@@ -5138,5 +5158,84 @@ mod tests {
         assert!(vj.lookup(pk_j, "c").unwrap().mtime > base, "new link inside dir replacing symlink must stamp pkg/c");
         assert_eq!(vj.lookup(pk_j, "keep").unwrap().mtime, base, "ignored/brand-new traversing links must not stamp pkg/keep");
         vj.unmount();
+
+        // (k) Retargeting a directory link to a directory of 600 sibling symlinks must stamp ALL 600 targets (no 512-cap drop!).
+        let mut target_entries = vec![];
+        let mut link_entries = vec![];
+        for i in 0..600 {
+            let fname = format!("f{i:03}");
+            let lname = format!("l{i:03}");
+            let tgt = gblob(&pool, format!("../targets/{fname}").as_bytes());
+            target_entries.push(GitTreeEntry { mode: 0o100644, name: fname, oid: blob_a });
+            link_entries.push(GitTreeEntry { mode: 0o120000, name: lname, oid: tgt });
+        }
+        let t_targets = put_tree(&mut target_entries);
+        let t_links600 = put_tree(&mut link_entries);
+        let sl_v1 = gblob(&pool, b"pkg");
+        let sl_v2 = gblob(&pool, b"links600");
+        let t_k0 = put_tree(&mut [
+            GitTreeEntry { mode: 0o040000, name: "links600".into(), oid: t_links600 },
+            GitTreeEntry { mode: 0o040000, name: "pkg".into(), oid: t_pkg_i },
+            GitTreeEntry { mode: 0o040000, name: "targets".into(), oid: t_targets },
+            GitTreeEntry { mode: 0o120000, name: "cur".into(), oid: sl_v1 },
+        ]);
+        let t_k1 = put_tree(&mut [
+            GitTreeEntry { mode: 0o040000, name: "links600".into(), oid: t_links600 },
+            GitTreeEntry { mode: 0o040000, name: "pkg".into(), oid: t_pkg_i },
+            GitTreeEntry { mode: 0o040000, name: "targets".into(), oid: t_targets },
+            GitTreeEntry { mode: 0o120000, name: "cur".into(), oid: sl_v2 },
+        ]);
+        let vk =
+            open_vfs("r8-600", dir.join("state-600"), pool.clone(), tc.clone(), vec![LayerSpec::git("main", t_k0, base)], base);
+        vk.unlink(ROOT_INO, "cur").unwrap();
+        vk.symlink(ROOT_INO, "cur", "links600").unwrap();
+        vk.switch_base_clearing_paths(vec![LayerSpec::git("main", t_k1, base)], None, false, &["cur".into()]).unwrap();
+        let td = vk.lookup(ROOT_INO, "targets").unwrap().ino;
+        assert!(vk.lookup(td, "f000").unwrap().mtime > base, "first sibling target must stamp");
+        assert!(vk.lookup(td, "f599").unwrap().mtime > base, "600th sibling target must stamp (no 512 budget drop)");
+        vk.unmount();
+
+        // (l) 10-link branching traversal (`s0..s9` retargeted `d_a -> d_b`, creating 2^10 = 1024 speculative branches)
+        //     reached ONLY through unchanged `entry` (`pkg/alt`) and converging `c0: c2 -> c1 -> c2` (`pkg/a`):
+        //     deterministic resolution must never be starved by speculative branching or earlier speculative state visits.
+        let t_da = put_tree(&mut [GitTreeEntry { mode: 0o100644, name: "x".into(), oid: b_in }]);
+        let t_db = put_tree(&mut [GitTreeEntry { mode: 0o100644, name: "x".into(), oid: b_out }]);
+        let chain_tail = (0..10).map(|i| format!("s{i}/..")).collect::<Vec<_>>().join("/");
+        let sl_entry = gblob(&pool, format!("{chain_tail}/pkg/alt").as_bytes());
+        let sl_c2 = gblob(&pool, format!("{chain_tail}/pkg/a").as_bytes());
+        let (sl_c1, sl_to_c2) = (gblob(&pool, b"c1"), gblob(&pool, b"c2"));
+        let (sl_da, sl_db) = (gblob(&pool, b"d_a"), gblob(&pool, b"d_b"));
+        let mut ch0 = vec![
+            GitTreeEntry { mode: 0o040000, name: "d_a".into(), oid: t_da },
+            GitTreeEntry { mode: 0o040000, name: "d_b".into(), oid: t_db },
+            GitTreeEntry { mode: 0o040000, name: "pkg".into(), oid: t_pkg_i },
+            GitTreeEntry { mode: 0o120000, name: "entry".into(), oid: sl_entry },
+            GitTreeEntry { mode: 0o120000, name: "c0".into(), oid: sl_to_c2 },
+            GitTreeEntry { mode: 0o120000, name: "c1".into(), oid: sl_to_c2 },
+            GitTreeEntry { mode: 0o120000, name: "c2".into(), oid: sl_c2 },
+        ];
+        let mut ch1 = ch0.clone();
+        ch1[4] = GitTreeEntry { mode: 0o120000, name: "c0".into(), oid: sl_c1 };
+        for i in 0..10 {
+            ch0.push(GitTreeEntry { mode: 0o120000, name: format!("s{i}"), oid: sl_da });
+            ch1.push(GitTreeEntry { mode: 0o120000, name: format!("s{i}"), oid: sl_db });
+        }
+        let (t_ch0, t_ch1) = (put_tree(&mut ch0), put_tree(&mut ch1));
+        let vch = open_vfs("r8-ch10", dir.join("state-ch10"), pool, tc, vec![LayerSpec::git("main", t_ch0, base)], base);
+        vch.unlink(ROOT_INO, "c0").unwrap();
+        vch.symlink(ROOT_INO, "c0", "c1").unwrap();
+        let mut ch_clear = vec!["c0".to_string()];
+        for i in 0..10 {
+            let name = format!("s{i}");
+            vch.unlink(ROOT_INO, &name).unwrap();
+            vch.symlink(ROOT_INO, &name, "d_b").unwrap();
+            ch_clear.push(name);
+        }
+        vch.switch_base_clearing_paths(vec![LayerSpec::git("main", t_ch1, base)], None, false, &ch_clear).unwrap();
+        let pk_ch = vch.lookup(ROOT_INO, "pkg").unwrap().ino;
+        assert!(vch.lookup(pk_ch, "a").unwrap().mtime > base, "converging 10-link chain pkg/a must stamp");
+        assert!(vch.lookup(pk_ch, "alt").unwrap().mtime > base, "unchanged 10-link traversal pkg/alt must stamp");
+        assert_eq!(vch.lookup(pk_ch, "keep").unwrap().mtime, base, "unrelated pkg/keep must stay base");
+        vch.unmount();
     }
 }
