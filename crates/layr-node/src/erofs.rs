@@ -228,9 +228,9 @@ pub(crate) fn build_mapped_tree(
     }
 
     // 3. Build sorted 4 KiB directory blocks for every directory node.
-    let node_nids: Vec<u64> = nodes.iter().map(|n| n.nid).collect();
-    let node_fts: Vec<u8> = nodes.iter().map(|n| n.file_type()).collect();
-    let node_names: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
+    let node_nids: Vec<_> = nodes.iter().map(|n| n.nid).collect();
+    let node_fts: Vec<_> = nodes.iter().map(|n| n.file_type()).collect();
+    let node_names: Vec<_> = nodes.iter().map(|n| n.name.clone()).collect();
 
     for idx in 0..nodes.len() {
         let parent_idx = nodes[idx].parent;
@@ -282,7 +282,7 @@ pub(crate) fn build_mapped_tree(
     // aligning metadata, tier boundaries, and files >= chunk_size to chunk boundaries so
     // growing one file never shifts subsequent big-file chunks.
     let hotness_adapter = adapter_for_cache_dir(dir);
-    let mut data_indices: Vec<(u8, bool, usize)> = nodes
+    let mut data_indices: Vec<_> = nodes
         .iter()
         .enumerate()
         .filter(|(_, n)| !matches!(n.payload, Dir { .. }))
@@ -576,7 +576,7 @@ fn walk_dir_recursive(
 
 fn encode_erofs_dir_blocks(entries: &[(&[u8], u64, u8)]) -> Result<(Vec<Vec<u8>>, u64)> {
     let mut blocks: Vec<Vec<u8>> = vec![];
-    let mut cur_entries: Vec<(&[u8], u64, u8)> = vec![];
+    let mut cur_entries = vec![];
     let mut cur_names_len: usize = 0;
 
     let encode_block = |items: &[(&[u8], u64, u8)]| -> (Vec<u8>, usize) {

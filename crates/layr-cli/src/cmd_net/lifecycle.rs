@@ -481,7 +481,7 @@ pub(super) fn exec_in_place(exe: &Path) -> Result<()> {
         }
     }
     use std::os::unix::process::CommandExt;
-    let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
+    let raw_args: Vec<_> = env::args_os().skip(1).collect();
     Err(user_exec_cmd(exe).args(restart_args(&raw_args)).exec())
         .with_context(|| format!("re-execing updated layr binary {}", exe.display()))
 }

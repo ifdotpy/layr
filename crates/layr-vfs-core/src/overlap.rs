@@ -175,7 +175,7 @@ impl FsMonitorLog {
         let g = self.inner.lock().unwrap();
         let now = self.clock.load(Acquire);
         let full = token == 0 || token < g.reset_clock || token > now;
-        let mut out: Vec<String> =
+        let mut out: Vec<_> =
             g.changes.iter().filter(|&(_path, &tick)| full || tick > token).map(|(path, &_tick)| path.clone()).collect();
         out.sort();
         (now, out, full)
@@ -215,7 +215,7 @@ pub fn collect_line_overlaps(
     };
     siblings.sort_by(|a, b| a.0.cmp(&b.0));
     for p in dirty {
-        let sibs: Vec<String> = siblings
+        let sibs: Vec<_> = siblings
             .iter()
             .filter(|&(_name, v)| v.who_else_snapshot(&p).is_some_and(|(_, d)| d))
             .map(|(name, _v)| name.clone())

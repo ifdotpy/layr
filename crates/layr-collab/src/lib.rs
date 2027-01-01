@@ -136,7 +136,7 @@ fn canonical_sign_bytes(
     blobs: &[ObjectId],
     created_at: i64,
 ) -> Result<Vec<u8>> {
-    let hex_blobs: Vec<String> = blobs.iter().map(ObjectId::to_hex).collect();
+    let hex_blobs: Vec<_> = blobs.iter().map(ObjectId::to_hex).collect();
     Repo::canonical_attachment_sign_bytes(target_kind, target_id, kind.as_str(), author_peer, payload, &hex_blobs, created_at)
 }
 
@@ -201,7 +201,7 @@ pub fn attach_with_blobs(
 }
 
 pub fn verify_attachment(repo: &Repo, att: &AttachmentRecord) -> Result<bool> {
-    let hex_blobs: Vec<String> = att.blobs.iter().map(ObjectId::to_hex).collect();
+    let hex_blobs: Vec<_> = att.blobs.iter().map(ObjectId::to_hex).collect();
     repo.verify_attachment_sig(
         &att.target_kind,
         &att.target_id,
@@ -488,7 +488,7 @@ pub fn add_note(
     if trimmed.is_empty() {
         bail!("note body cannot be empty");
     }
-    let mut norm_paths: Vec<String> = paths
+    let mut norm_paths: Vec<_> = paths
         .iter()
         .map(|p| {
             let s = if cfg!(windows) { p.replace('\\', "/") } else { p.clone() };

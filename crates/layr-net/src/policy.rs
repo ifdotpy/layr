@@ -370,7 +370,7 @@ fn prune_over_project_quota(home: &Path, max_project_bytes: u64) -> Result<usize
 }
 
 fn prune_oldest_home_cache_entry_keeping_one(home: &Path) -> Result<bool> {
-    let mut projects_by_size: Vec<(u64, PathBuf)> = vec![];
+    let mut projects_by_size = vec![];
     for (_, db_path) in home_project_dbs(home)? {
         if let Ok(Some(db)) = open_for_sweep(&db_path, "pool size prune") {
             projects_by_size.push((db.total_cache_bytes().unwrap_or(0), db_path));

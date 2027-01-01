@@ -232,7 +232,7 @@ impl ReadThroughFetcher for ReadThroughCascade {
                 }
             }
             let mut guard = Guard(self, Some(owned));
-            let mut remaining: Vec<ObjectId> = guard.1.as_ref().unwrap().iter().map(|(id, _)| *id).collect();
+            let mut remaining: Vec<_> = guard.1.as_ref().unwrap().iter().map(|(id, _)| *id).collect();
             let conc = sync_concurrency();
             for remote in self.remotes.iter().filter(|r| !self.is_remote_backed_off(&r.name)) {
                 if remaining.is_empty() {

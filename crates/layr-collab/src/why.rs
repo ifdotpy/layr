@@ -20,9 +20,9 @@ pub fn explain_why(repo: &Repo, oid: &str, rel_path: &str, range: Option<(usize,
 
     // Group line numbers into contiguous spans per distinct origin OID, keeping unresolved
     // lines separated so truncated blame never attaches bogus reviews/checks.
-    let mut order: Vec<String> = vec![];
+    let mut order = vec![];
     let mut lines_by_origin: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    let mut unresolved_lines: Vec<usize> = vec![];
+    let mut unresolved_lines = vec![];
     for row in &blame.rows {
         if row.unresolved {
             unresolved_lines.push(row.line);
@@ -176,7 +176,7 @@ fn build_origin_evidence(
              ORDER BY created_at ASC",
             crate::CHANGE_COLS,
         ))?;
-        let changes: Vec<ChangeRecord> =
+        let changes: Vec<_> =
             ch_stmt.query_map(params![origin_oid, &change_id], crate::change_from_row)?.collect::<rusqlite::Result<_>>()?;
 
         // 2. Sibling commits sharing the same `change_id` in this layer (e.g. pre-rebase revisions).
@@ -204,7 +204,7 @@ fn build_origin_evidence(
             }
         }
 
-        let mut change_targets: Vec<(String, WhyBasis)> = vec![];
+        let mut change_targets = vec![];
         let mut seen_ch_targets = HashSet::new();
         for ch in &changes {
             let basis = classify_change_basis(ch, origin_oid);
@@ -226,7 +226,7 @@ fn build_origin_evidence(
              ORDER BY created_at ASC",
         )?;
 
-        let mut atts: Vec<(AttachmentRecord, WhyBasis)> = vec![];
+        let mut atts = vec![];
         let mut seen_att_ids = HashSet::new();
         for (kind_str, targets) in [("commit", &commit_targets), ("change", &change_targets)] {
             for (tid, basis) in targets {

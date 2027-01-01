@@ -137,7 +137,7 @@ impl MeteredHttpClient {
             cost::inc(Cost::NetRequests);
             cost::add(Cost::NetBytesSent, (path_len(&cur_url) + body.len()) as u64);
             cost::record_net_op(op);
-            let hop_hdrs: Vec<(&str, &str)> = if strip_auth {
+            let hop_hdrs: Vec<_> = if strip_auth {
                 headers
                     .iter()
                     .copied()

@@ -188,7 +188,7 @@ fn resolve_contained_path(base: &Path, rel: &str) -> Result<PathBuf, NotContaine
     if rel.contains('\0') {
         return Err(Unsafe);
     }
-    let comps: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    let comps: Vec<_> = rel.split('/').filter(|s| !s.is_empty()).collect();
     if comps.iter().any(|&c| c == "." || c == "..") {
         return Err(Unsafe);
     }

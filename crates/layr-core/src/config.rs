@@ -172,7 +172,7 @@ pub struct CacheLimits {
 pub fn take_cache_limits(tbl: &mut Table) -> Result<BTreeMap<String, CacheLimits>> {
     let mut out = BTreeMap::new();
     let Some(caches) = tbl.get_mut("caches").and_then(|v| v.as_table_mut()) else { return Ok(out) };
-    let partial: Vec<String> =
+    let partial: Vec<_> =
         caches.iter().filter(|(_, v)| v.as_table().is_some_and(|t| !t.contains_key("path"))).map(|(k, _)| k.clone()).collect();
     for name in partial {
         let value = caches.remove(&name).expect("listed above");
@@ -293,7 +293,7 @@ pub struct CacheDecl {
 /// workspace-relative stays as written for the mount's validation to reject.
 fn workspace_rel<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
     let raw = String::deserialize(d)?;
-    let parts: Vec<&str> = raw.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    let parts: Vec<_> = raw.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
     Ok(if raw.starts_with('/') || parts.is_empty() { raw } else { parts.join("/") })
 }
 

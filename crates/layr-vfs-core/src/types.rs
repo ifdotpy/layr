@@ -357,7 +357,7 @@ fn build_glob_set(patterns: &[String]) -> GlobSet {
 
 /// Whether `dir_path` can lead to a path that one of `patterns` matches.
 fn is_intermediate_dir_for_any(dir_path: &str, patterns: &[Vec<String>]) -> bool {
-    let dir_parts: Vec<&str> = dir_path.split('/').filter(|s| !s.is_empty()).collect();
+    let dir_parts: Vec<_> = dir_path.split('/').filter(|s| !s.is_empty()).collect();
     !dir_parts.is_empty()
         && patterns.iter().any(|pat_parts| {
             for (dseg, pseg) in dir_parts.iter().zip(pat_parts) {

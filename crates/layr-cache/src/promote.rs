@@ -303,8 +303,7 @@ fn transfer_live_cache(
             let Some(ref floor) = handler.input_floor(&staging, Some(donor_root), &decl.path)? else {
                 bail!("empty_graph: donor cache has no comparison outputs");
             };
-            let donor_dirty: Vec<String> =
-                repo.workspace_changes_unlocked(donor)?.into_values().flatten().map(|f| f.path).collect();
+            let donor_dirty: Vec<_> = repo.workspace_changes_unlocked(donor)?.into_values().flatten().map(|f| f.path).collect();
             let head_str = donor_head.as_deref().context("unverified: donor build history is unknown")?;
             let prior_commit = meta.commit().map(str::to_owned);
             let prior_clean = meta.obligations.as_ref().is_some_and(BTreeMap::is_empty);
@@ -483,7 +482,7 @@ fn candidate_donor_lines(
     };
     let hint_name = from_hint.map(|r| r.strip_prefix("refs/heads/").unwrap_or(r));
     // Filter to lines that actually have a non-empty cache directory before walking commit ancestry.
-    let eligible: Vec<(String, String)> = repo
+    let eligible: Vec<_> = repo
         .list_lines()?
         .into_iter()
         .filter_map(|line| {
@@ -501,13 +500,13 @@ fn candidate_donor_lines(
     if eligible.is_empty() {
         return Ok(vec![]);
     }
-    let need_ancestors: HashSet<&str> = eligible.iter().map(|(_, h)| h.as_str()).filter(|&h| h != dst_head).collect();
+    let need_ancestors: HashSet<_> = eligible.iter().map(|(_, h)| h.as_str()).filter(|&h| h != dst_head).collect();
     let dists = if allow_ancestors && !need_ancestors.is_empty() {
         ancestor_distances(repo, dst_head, &need_ancestors, 8192)?
     } else {
         HashMap::from([(dst_head.to_owned(), 0usize)])
     };
-    let mut ranked: Vec<(usize, u8, String)> = eligible
+    let mut ranked: Vec<_> = eligible
         .into_iter()
         .filter_map(|(name, h)| {
             let dist = if h == dst_head { 0 } else { *dists.get(&h)? };

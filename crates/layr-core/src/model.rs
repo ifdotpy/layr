@@ -1,6 +1,6 @@
 use layr_objects::{GitOid, ObjectId, WrappedLayerKey};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fmt, time};
+use std::{collections::BTreeMap, fmt, path::Path, time};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum LayerVisibility {
@@ -128,6 +128,9 @@ pub struct LineRecord {
 impl LineRecord {
     pub fn storage_key(&self) -> &str {
         self.storage_id.as_deref().unwrap_or(&self.name)
+    }
+    pub fn root(&self) -> &Path {
+        Path::new(&self.path)
     }
 }
 

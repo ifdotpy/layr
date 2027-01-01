@@ -4657,7 +4657,7 @@ mod tests {
         drop(svfs);
         // Reopen: all stamped targets (including private LayrTree, explicit mtime, upper rewrite,
         // unloaded pkg/alt, 12-hop chain, 70-file dir) retain their advanced mtimes; unrelated files stay at `base`.
-        let sre = open_vfs("sym-retarget", &state2, pool, tc, layers1, base);
+        let sre = open_vfs("sym-retarget", &state2, pool.clone(), tc.clone(), layers1, base);
         let pkg_re = sre.lookup(ROOT_INO, "pkg").unwrap().ino;
         let priv_re = sre.lookup(ROOT_INO, "priv").unwrap().ino;
         assert_eq!(sre.lookup(ROOT_INO, "gen.txt").unwrap().mtime, base);
@@ -4687,5 +4687,159 @@ mod tests {
             (pb_live.mtime, pb_live.mtime_nsec)
         );
         sre.unmount();
+
+        // 3. Round-4 edge cases: live upper intermediate override (`mid -> a`), intermediate
+        //    `c -> a -> b` retarget between snaps, absolute in-line symlink via `with_mount_path`,
+        //    unchanged `selected/../main.rs` traversal across `one/lib -> two/lib`, order-preserving
+        //    tracked `ord/in > ord/out` + untouched ignored `ord/out.o` + direct tracked output
+        //    symlink `cur -> ord/out` + `alt/up -> ..`, empty symlink blob, and explicit
+        //    `Some(new_base)` updating loaded unchanged inodes to match cold/reopened with invalidation.
+        let (bc, b_one, b_two, b_in, b_out, b_empty) = (
+            gblob(&pool, b"C\n"),
+            gblob(&pool, b"ONE\n"),
+            gblob(&pool, b"TWO\n"),
+            gblob(&pool, b"in\n"),
+            gblob(&pool, b"out\n"),
+            gblob(&pool, b""),
+        );
+        let mnt = dir.join("mnt-r4");
+        let abs_a = gblob(&pool, format!("{}/pkg/a", mnt.display()).as_bytes());
+        let abs_b = gblob(&pool, format!("{}/pkg/alt", mnt.display()).as_bytes());
+        let t_empty = put_tree(&mut [GitTreeEntry { mode: 0o100644, name: "k".into(), oid: blob_k }]);
+        let t_one = put_tree(&mut [
+            GitTreeEntry { mode: 0o100644, name: "main.rs".into(), oid: b_one },
+            GitTreeEntry { mode: 0o040000, name: "lib".into(), oid: t_empty },
+        ]);
+        let t_two = put_tree(&mut [
+            GitTreeEntry { mode: 0o100644, name: "main.rs".into(), oid: b_two },
+            GitTreeEntry { mode: 0o040000, name: "lib".into(), oid: t_empty },
+        ]);
+        let t_ord = put_tree(&mut [
+            GitTreeEntry { mode: 0o100644, name: "in".into(), oid: b_in },
+            GitTreeEntry { mode: 0o100644, name: "out".into(), oid: b_out },
+        ]);
+        let t_pkg_r4 = put_tree(&mut [
+            GitTreeEntry { mode: 0o100644, name: "a".into(), oid: blob_a },
+            GitTreeEntry { mode: 0o100644, name: "alt".into(), oid: blob_b },
+            GitTreeEntry { mode: 0o100644, name: "c".into(), oid: bc },
+            GitTreeEntry { mode: 0o100644, name: "keep".into(), oid: blob_k },
+        ]);
+        let (sl_mid_c, sl_main_mid, sl_c, sl_b, sl_sel1, sl_sel2, sl_trav, sl_cur_in, sl_cur_out, sl_up) = (
+            gblob(&pool, b"../pkg/c"),
+            gblob(&pool, b"mid"),
+            gblob(&pool, b"../pkg/c"),
+            gblob(&pool, b"../pkg/alt"),
+            gblob(&pool, b"one/lib"),
+            gblob(&pool, b"two/lib"),
+            gblob(&pool, b"../selected/../main.rs"),
+            gblob(&pool, b"ord/in"),
+            gblob(&pool, b"ord/out"),
+            gblob(&pool, b".."),
+        );
+        let t_src_r4_0 = put_tree(&mut [
+            GitTreeEntry { mode: 0o120000, name: "mid".into(), oid: sl_mid_c },
+            GitTreeEntry { mode: 0o120000, name: "main.rs".into(), oid: sl_main_mid },
+            GitTreeEntry { mode: 0o120000, name: "step.rs".into(), oid: sl_c },
+            GitTreeEntry { mode: 0o120000, name: "abs.rs".into(), oid: abs_a },
+            GitTreeEntry { mode: 0o120000, name: "trav.rs".into(), oid: sl_trav },
+            GitTreeEntry { mode: 0o120000, name: "empty".into(), oid: b_empty },
+        ]);
+        let t_src_r4_1 = put_tree(&mut [
+            GitTreeEntry { mode: 0o120000, name: "mid".into(), oid: sl_mid_c },
+            GitTreeEntry { mode: 0o120000, name: "main.rs".into(), oid: sl_b },
+            GitTreeEntry { mode: 0o120000, name: "step.rs".into(), oid: sl_b },
+            GitTreeEntry { mode: 0o120000, name: "abs.rs".into(), oid: abs_b },
+            GitTreeEntry { mode: 0o120000, name: "trav.rs".into(), oid: sl_trav },
+            GitTreeEntry { mode: 0o120000, name: "empty".into(), oid: b_empty },
+            GitTreeEntry { mode: 0o120000, name: "up".into(), oid: sl_up },
+        ]);
+        let t_r4_0 = put_tree(&mut [
+            GitTreeEntry { mode: 0o040000, name: "one".into(), oid: t_one },
+            GitTreeEntry { mode: 0o040000, name: "two".into(), oid: t_two },
+            GitTreeEntry { mode: 0o040000, name: "ord".into(), oid: t_ord },
+            GitTreeEntry { mode: 0o040000, name: "pkg".into(), oid: t_pkg_r4 },
+            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src_r4_0 },
+            GitTreeEntry { mode: 0o120000, name: "selected".into(), oid: sl_sel1 },
+            GitTreeEntry { mode: 0o120000, name: "cur".into(), oid: sl_cur_in },
+        ]);
+        let t_r4_1 = put_tree(&mut [
+            GitTreeEntry { mode: 0o040000, name: "one".into(), oid: t_one },
+            GitTreeEntry { mode: 0o040000, name: "two".into(), oid: t_two },
+            GitTreeEntry { mode: 0o040000, name: "ord".into(), oid: t_ord },
+            GitTreeEntry { mode: 0o040000, name: "pkg".into(), oid: t_pkg_r4 },
+            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src_r4_1 },
+            GitTreeEntry { mode: 0o120000, name: "selected".into(), oid: sl_sel2 },
+            GitTreeEntry { mode: 0o120000, name: "cur".into(), oid: sl_cur_out },
+        ]);
+        let state_r4 = dir.join("state-r4");
+        let r4 = LineVfs::open(
+            LineConfig::new("r4-sym", &state_r4, pool.clone(), tc.clone(), vec![LayerSpec::git("main", t_r4_0, base)], base)
+                .with_mount_path(&mnt),
+        )
+        .unwrap();
+        let src_r4 = r4.lookup(ROOT_INO, "src").unwrap().ino;
+        let ord_r4 = r4.lookup(ROOT_INO, "ord").unwrap().ino;
+        // Untracked/ignored build output `ord/out.o` created before editing tracked `ord/in`.
+        let out_o = r4.create(ord_r4, "out.o", 0o100644).unwrap().ino;
+        r4.write(out_o, 0, b"obj\n").unwrap();
+        let out_o_ts = r4.getattr(out_o).unwrap();
+        let ord_in = r4.lookup(ord_r4, "in").unwrap().ino;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        r4.write(ord_in, 0, b"in-dirty\n").unwrap();
+        let ord_in_pre = r4.getattr(ord_in).unwrap();
+        // Live upper override `src/mid -> ../pkg/a` (NOT snapped!), plus `step.rs`: c -> a -> alt.
+        r4.unlink(src_r4, "mid").unwrap();
+        r4.symlink(src_r4, "mid", "../pkg/a").unwrap();
+        r4.unlink(src_r4, "step.rs").unwrap();
+        r4.symlink(src_r4, "step.rs", "../pkg/a").unwrap();
+        r4.unlink(src_r4, "step.rs").unwrap();
+        r4.symlink(src_r4, "step.rs", "../pkg/alt").unwrap();
+        r4.unlink(src_r4, "main.rs").unwrap();
+        r4.symlink(src_r4, "main.rs", "../pkg/alt").unwrap();
+        r4.unlink(src_r4, "abs.rs").unwrap();
+        r4.symlink(src_r4, "abs.rs", &format!("{}/pkg/alt", mnt.display())).unwrap();
+        r4.symlink(src_r4, "up", "..").unwrap();
+        r4.unlink(ROOT_INO, "selected").unwrap();
+        r4.symlink(ROOT_INO, "selected", "two/lib").unwrap();
+        r4.unlink(ROOT_INO, "cur").unwrap();
+        r4.symlink(ROOT_INO, "cur", "ord/out").unwrap();
+        let clear_r4: Vec<String> =
+            ["src/main.rs", "src/step.rs", "src/abs.rs", "src/up", "selected", "cur"].map(Into::into).into();
+        r4.switch_base_clearing_paths(vec![LayerSpec::git("main", t_r4_1, base)], None, false, &clear_r4).unwrap();
+        // Ignored `ord/out.o` keeps its original mtime; tracked `ord/in` stays strictly newer than both `ord/out` and `ord/out.o`!
+        let out_o_post = r4.getattr(out_o).unwrap();
+        assert_eq!((out_o_post.mtime, out_o_post.mtime_nsec), (out_o_ts.mtime, out_o_ts.mtime_nsec));
+        let ord_in_post = r4.getattr(ord_in).unwrap();
+        let ord_out_post = r4.lookup(ord_r4, "out").unwrap();
+        assert!((ord_in_post.mtime, ord_in_post.mtime_nsec) > (ord_out_post.mtime, ord_out_post.mtime_nsec));
+        assert!((ord_in_post.mtime, ord_in_post.mtime_nsec) > (out_o_post.mtime, out_o_post.mtime_nsec));
+        // Live upper `pkg/a`, retired `pkg/c`, new `pkg/alt`, and `selected/../main.rs` targets (`one/main.rs`, `two/main.rs`) all advance!
+        let pkg_r4 = r4.lookup(ROOT_INO, "pkg").unwrap().ino;
+        let one_r4 = r4.lookup(ROOT_INO, "one").unwrap().ino;
+        let two_r4 = r4.lookup(ROOT_INO, "two").unwrap().ino;
+        for (lbl, attr) in [
+            ("pkg/a", r4.lookup(pkg_r4, "a").unwrap()),
+            ("pkg/alt", r4.lookup(pkg_r4, "alt").unwrap()),
+            ("pkg/c", r4.lookup(pkg_r4, "c").unwrap()),
+            ("one/main.rs", r4.lookup(one_r4, "main.rs").unwrap()),
+            ("two/main.rs", r4.lookup(two_r4, "main.rs").unwrap()),
+        ] {
+            assert!(
+                (attr.mtime, attr.mtime_nsec) > (ord_in_pre.mtime, ord_in_pre.mtime_nsec),
+                "{lbl} must advance past pre-snap time"
+            );
+        }
+        // Explicit `Some(new_base)` updates ALREADY-LOADED unchanged files to match cold & reopened, with invalidation!
+        let nb = base + 300;
+        let loaded_keep = r4.lookup(pkg_r4, "keep").unwrap();
+        let inv_nb = r4.switch_base_clearing_paths(vec![LayerSpec::git("main", t_r4_1, nb)], Some(nb), false, &[]).unwrap();
+        assert!(inv_nb.iter().any(|t| t.name == "keep" && t.ino == Some(loaded_keep.ino)));
+        assert_eq!(r4.getattr(loaded_keep.ino).unwrap().mtime, nb);
+        r4.unmount();
+        drop(r4);
+        let r4_re = open_vfs("r4-sym", &state_r4, pool, tc, vec![LayerSpec::git("main", t_r4_1, nb)], nb);
+        let pkg_r4_re = r4_re.lookup(ROOT_INO, "pkg").unwrap().ino;
+        assert_eq!(r4_re.lookup(pkg_r4_re, "keep").unwrap().mtime, nb);
+        r4_re.unmount();
     }
 }

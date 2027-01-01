@@ -153,7 +153,7 @@ pub fn run_memoized_with_vfs_trace(
 
     let mut env_with_home = vec![("LAYR_HOME".to_string(), layr_home.to_string_lossy().into_owned())];
     env_with_home.extend(spec.extra_env.iter().cloned());
-    let override_map: BTreeMap<&str, &str> = env_with_home.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let override_map: BTreeMap<_, _> = env_with_home.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let mut env_map = BTreeMap::new();
     for k in &spec.env_keys {
         if let Some(v) = override_map.get(k.as_str()) {
@@ -177,7 +177,7 @@ pub fn run_memoized_with_vfs_trace(
     fs::create_dir_all(&local_store_dir)?;
 
     // 1. Lookup existing attestations for `action_seed` and verify Ed25519 + reads + ENOENT + dirs!
-    let mut last_miss_reason: Option<String> = None;
+    let mut last_miss_reason = None;
     if !spec.no_cache {
         let candidates = load_candidate_attestations(&local_store_dir, peer_client.as_deref(), &spec.project, &action_seed);
         for (att_id, att) in candidates {
@@ -203,8 +203,7 @@ pub fn run_memoized_with_vfs_trace(
     let exec_ms = exec_start.elapsed().as_millis() as u64;
 
     // Combine explicit extra inputs + traced reads, excluding outputs written by the command itself.
-    let mut read_candidates: Vec<String> =
-        traced.read_paths.iter().filter(|p| !traced.written_paths.contains(*p)).cloned().collect();
+    let mut read_candidates: Vec<_> = traced.read_paths.iter().filter(|p| !traced.written_paths.contains(*p)).cloned().collect();
     for extra in &spec.extra_inputs {
         if let Some(rel) = normalize_rel_path(extra)
             && !read_candidates.contains(&rel)
@@ -223,10 +222,10 @@ pub fn run_memoized_with_vfs_trace(
     };
     let read_files = hash_all(&read_candidates, &|rel| hash_path_content(&workspace.join(rel)));
     // Negative lookups: exclude anything the command itself created during execution.
-    let negative_paths: Vec<String> =
+    let negative_paths: Vec<_> =
         traced.negative_paths.into_iter().filter(|p| !traced.written_paths.contains(p) && !workspace.join(p).exists()).collect();
     // Directory listings (sorted entry names hash) for sound `readdir`/`glob` invalidation.
-    let dir_vec: Vec<String> = traced.dir_paths.into_iter().collect();
+    let dir_vec: Vec<_> = traced.dir_paths.into_iter().collect();
     let dir_entries =
         hash_all(&dir_vec, &|rel| hash_dir_listing(&if rel.is_empty() { workspace.clone() } else { workspace.join(rel) }));
 
@@ -375,7 +374,7 @@ fn hash_path_content(path: &Path) -> Result<String> {
 }
 
 fn hash_dir_listing(dir: &Path) -> Result<String> {
-    let mut names: Vec<String> =
+    let mut names: Vec<_> =
         fs::read_dir(dir)?.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect::<Result<_>>()?;
     names.sort();
     let mut h = blake3::Hasher::new();
@@ -401,7 +400,7 @@ fn load_candidate_attestations(
     project: &str,
     action_seed: &str,
 ) -> Vec<(String, VfsAttestation)> {
-    let mut ids: Vec<String> = vec![];
+    let mut ids = vec![];
     let mut merge_idx = |bytes: &[u8]| {
         if let Ok(rec) = from_slice::<MemoIndexRecord>(bytes) {
             for id in rec.attestation_ids {
@@ -579,7 +578,7 @@ fn run_with_workspace_manifest_fallback(
     let mut after_dirs = BTreeSet::new();
     walk_workspace(workspace, workspace, exclude_prefixes, &mut after_files, &mut after_dirs);
 
-    let written_paths: BTreeSet<String> = after_files.difference(&before_files).cloned().collect();
+    let written_paths: BTreeSet<_> = after_files.difference(&before_files).cloned().collect();
 
     Ok(TraceResult {
         backend: "workspace-manifest".to_string(),
@@ -807,13 +806,13 @@ mod linux_tracer {
     ) -> Result<TraceResult> {
         // Prepare CStrings before fork so the child does zero heap allocation after fork!
         let c_prog = CString::new(command[0].as_str())?;
-        let c_args: Vec<CString> = command.iter().map(|a| CString::new(a.as_str())).collect::<std::result::Result<_, _>>()?;
-        let mut c_argv: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+        let c_args: Vec<_> = command.iter().map(|a| CString::new(a.as_str())).collect::<std::result::Result<_, _>>()?;
+        let mut c_argv: Vec<_> = c_args.iter().map(|s| s.as_ptr()).collect();
         c_argv.push(null());
-        let mut c_env_owned: Vec<CString> = vec![];
+        let mut c_env_owned = vec![];
         if !extra_env.is_empty() {
             use std::os::unix::ffi::OsStrExt;
-            let overrides: BTreeSet<&str> = extra_env.iter().map(|(k, _)| k.as_str()).collect();
+            let overrides: BTreeSet<_> = extra_env.iter().map(|(k, _)| k.as_str()).collect();
             for (k, v) in env::vars_os() {
                 if k.to_str().is_some_and(|ks| overrides.contains(ks) || ks == "LAYR_PROJECT" || ks == "LAYR_LINE") {
                     continue;
@@ -824,7 +823,7 @@ mod linux_tracer {
                 c_env_owned.push(CString::new(format!("{k}={v}"))?);
             }
         }
-        let mut c_envp: Vec<*const c_char> = c_env_owned.iter().map(|s| s.as_ptr()).collect();
+        let mut c_envp: Vec<_> = c_env_owned.iter().map(|s| s.as_ptr()).collect();
         if !c_envp.is_empty() {
             c_envp.push(null());
         }

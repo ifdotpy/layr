@@ -18,6 +18,7 @@ use layr_core::{
     CacheDecl, LineRecord, Repo, RepoConfig, WORK_SLOTS_DIR, db::WarmCacheAttach, git::LocalGitSubcmd, normalize_repo_path,
     now_unix,
 };
+use layr_objects::fsutil::LstatExt;
 use layr_objects::{
     GitHashAlgo, GitObjKind, GitOid, ObjectId, Tree, TreeEntry,
     cost::{self, Cost},
@@ -360,7 +361,7 @@ pub fn prepare_fuse_caches(
         out.baseline_mtime = commit.timestamp.min(now_unix().saturating_sub(3));
     }
     let rcfg = match source {
-        Some(line) => repo.load_effective_config(Some(Path::new(&line.path)))?,
+        Some(line) => repo.load_effective_config(Some(line.root()))?,
         None => repo.load_effective_config_at_commit(Some(cid))?,
     };
     for (cname, decl) in &restore_order(rcfg.caches) {
@@ -404,7 +405,7 @@ pub fn prepare_fuse_caches(
         let mut from = None;
         if let Some(line) = source {
             let parent = validated_backing_dir(repo, &line.name, cname, &decl.path)?;
-            let src = Path::new(&line.path);
+            let src = line.root();
             if read_link(src.join(&decl.path)).ok().as_ref() == Some(&parent) && is_nonempty_real_dir(&parent)? {
                 clone_parent_cache(repo, &parent, &dir, src, mount_root)?;
                 from = Some(src);
@@ -459,7 +460,7 @@ impl FuseWarmCaches {
         if self.fork {
             self.batch.workspace = Some(line.clone());
         }
-        self.finish_mount(repo, &line.name, Path::new(&line.path), line.layer_heads.get("main").map(String::as_str), None)
+        self.finish_mount(repo, &line.name, line.root(), line.layer_heads.get("main").map(String::as_str), None)
     }
 
     pub fn finish_mount(
@@ -690,7 +691,7 @@ pub fn nothing_to_save(adapter: &str, dir: &Path) -> Result<bool> {
 /// `.ninja_log` entry, excluding the root sidecar and adapter-defined root sentinels (`skip`).
 /// `Ok(None)` means the graph has no comparison outputs.
 pub(crate) fn comparison_floor_stamp(dir: &Path, skip: &[&str]) -> Result<Option<Stamp>> {
-    let mut floor: Option<Stamp> = None;
+    let mut floor = None;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         for e in read_dir(&d).with_context(|| format!("read {}", d.display()))? {
@@ -1239,7 +1240,7 @@ impl CacheManager {
         commit_oid: &str,
     ) -> Result<MaterializeReport> {
         let line = repo.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
-        let platform = PlatformKey::for_workspace(&cache_decl.adapter, Path::new(&line.path));
+        let platform = PlatformKey::for_workspace(&cache_decl.adapter, line.root());
         let cache_name = resolve_cache_name(repo, line_name, cache_decl)?;
         Self::restore_line(repo, &line, &cache_name, cache_decl, commit_oid, &platform, direct_unpack_enabled())
     }
@@ -1314,7 +1315,7 @@ impl CacheManager {
         batch: &mut RestoreBatch,
     ) -> Result<MaterializeReport> {
         let head = line.layer_heads.get("main").ok_or_else(|| anyhow!("line '{}' has no main commit", line.name))?;
-        let root = Path::new(&line.path);
+        let root = line.root();
         create_dir_all(root)?;
         let owned;
         let platform = match platform {
@@ -1671,7 +1672,7 @@ impl CacheManager {
         direct_unpack: bool,
     ) -> Result<MaterializeReport> {
         let line_name = &line.name;
-        let line_root = Path::new(&line.path);
+        let line_root = line.root();
         create_dir_all(line_root)?;
         let mut batch = RestoreBatch::for_workspace(line);
         let mut rep = Self::restore_into_workspace(
@@ -1945,9 +1946,9 @@ impl CacheManager {
         let mut report = CleanReport::default();
         let line_caches_dir = repo.project_dir.join("caches").join(line_name);
         if let Some(line) = repo.get_line(line_name)?
-            && Path::new(&line.path).is_dir()
+            && line.root().is_dir()
         {
-            unlink_managed_symlinks_in(Path::new(&line.path), &line_caches_dir, 0, &mut report.removed_symlinks)?;
+            unlink_managed_symlinks_in(line.root(), &line_caches_dir, 0, &mut report.removed_symlinks)?;
             repo.sync_line_cache_excludes(&line);
         }
         if line_caches_dir.is_dir() {
@@ -2021,7 +2022,7 @@ impl CacheManager {
 #[cfg(test)]
 fn resolve_cache_name(repo: &Repo, line_name: &str, cache_decl: &CacheDecl) -> Result<String> {
     if let Some(line) = repo.get_line(line_name)? {
-        let cfg = repo.load_effective_config(Some(Path::new(&line.path)))?;
+        let cfg = repo.load_effective_config(Some(line.root()))?;
         for (name, decl) in cfg.caches {
             if decl.path == cache_decl.path {
                 return Ok(name);
@@ -2097,7 +2098,7 @@ fn copy_slot_dir_contained(src: &Path, dst: &Path, skip: &[&str]) -> Result<Opti
         }
         Ok(())
     }
-    if dst.symlink_metadata().is_ok() {
+    if dst.lstat_exists() {
         bail!("destination already exists: {}", dst.display());
     }
     let (mut copies, mut oldest) = (Copies::default(), None);
@@ -2257,7 +2258,7 @@ fn check_row(
             let algo = GitOid::from_hex(commit).map(|o| o.algo()).unwrap_or(GitHashAlgo::Sha1);
             let StagedInstall { inputs: staged, self_verified } =
                 installed_at_with(&decl.adapter.to_ascii_lowercase(), workspace_root, rel, dir, algo)
-                    .ok_or_else(|| anyhow!("row_mismatch: legacy install does not match workspace lockfile"))?;
+                    .context("row_mismatch: legacy install does not match workspace lockfile")?;
             if upgrade_v223_node {
                 let m = meta.as_ref().unwrap();
                 if !self_verified || m.lockfile_hash.as_deref() != Some(staged.v3_id.as_str()) {
@@ -2424,7 +2425,7 @@ pub(crate) fn probe_unpacked_lock_noncreating(repo: &Repo, tree_hex: &str, share
 
 /// A directory itself, not a symlink to one.
 pub(crate) fn is_real_dir(path: &Path) -> bool {
-    path.symlink_metadata().is_ok_and(|m| m.is_dir())
+    path.is_plain_dir()
 }
 
 fn is_nonempty_real_dir(path: &Path) -> IoResult<bool> {
@@ -3145,7 +3146,7 @@ impl RestoreBatch {
         if let Some(w) = warm {
             self.diffs.insert(w.to_owned(), raw_diff.clone());
         }
-        let owed_paths: HashSet<String> = owed.into_iter().flatten().map(|(p, _)| p.clone()).collect();
+        let owed_paths: HashSet<_> = owed.into_iter().flatten().map(|(p, _)| p.clone()).collect();
         let scoped_floor = floor.filter(|f| f.global.is_none());
         let live_verified = eff.is_none() && floor.is_some();
         if (!raw_diff.is_empty() && scoped_floor.is_some()) || (live_verified && !self.dirty.is_empty()) {
@@ -3153,7 +3154,7 @@ impl RestoreBatch {
                 self.load(history, commit)?;
             }
         }
-        let diff: HashSet<String> = match scoped_floor {
+        let diff = match scoped_floor {
             Some(f) => {
                 let (old_l, new_l) = (warm.and_then(|w| self.listings.get(w)), head.and_then(|h| self.listings.get(h)));
                 raw_diff
@@ -3171,7 +3172,7 @@ impl RestoreBatch {
         // A live fork (`eff == None`) with `floor` verified committed regular files in `warm`'s
         // listing via `capture_obligations`: only those positively verified paths avoid bumping to
         // `fresh`, while uncommitted additions, symlinks, and owed paths remain `uncertain`.
-        let mut uncertain: HashSet<String> = HashSet::new();
+        let mut uncertain = HashSet::new();
         let warm_listing = warm.and_then(|w| self.listings.get(w));
         for p in &self.dirty {
             if live_verified && warm_listing.and_then(|l| l.get(p)).is_some_and(|&(_, is_link)| !is_link) {
@@ -3230,7 +3231,7 @@ impl RestoreBatch {
             }
         }
         // Each directory above a replayed input gets the latest P below it, never one of another subtree.
-        let mut dir_max: BTreeMap<String, SystemTime> = BTreeMap::new();
+        let mut dir_max = BTreeMap::new();
         for p in replayed {
             for d in ancestors(p) {
                 raise_time(&mut dir_max, d, self.replay[p]);
@@ -3241,7 +3242,7 @@ impl RestoreBatch {
         }
         bump_dirs(&root_dir, dir_max)?;
         // L, with every input fixed so far: each graph's adapter checks the links among them.
-        let mut relevant: HashSet<String> = uncertain.iter().chain(&diff).chain(self.bumped.keys()).cloned().collect();
+        let mut relevant: HashSet<_> = uncertain.iter().chain(&diff).chain(self.bumped.keys()).cloned().collect();
         let need_listings = !relevant.is_empty() || !raw_diff.is_empty();
         let (warm, head) = (warm.filter(|_| need_listings), head.filter(|_| need_listings));
         for commit in warm.iter().chain(&head) {
@@ -3257,13 +3258,13 @@ impl RestoreBatch {
         self.last_graph = Some((owed_paths, diff, raw_diff, mem_dirs.clone(), raw_mem_dirs));
         let is_source = |rel: &str| new.and_then(|l| l.get(rel)).is_some_and(|e| !e.1);
         // An uncertain path may be a directory whose entries changed: it and every directory above it.
-        let fixed_d: BTreeSet<String> = uncertain
+        let fixed_d: BTreeSet<_> = uncertain
             .iter()
             .flat_map(|p| std::iter::once(p.as_str()).chain(ancestors(p)))
             .chain(self.untracked.iter().flat_map(|p| ancestors(p)))
             .map(str::to_owned)
             .collect();
-        let bump_d: BTreeSet<String> = mem_dirs.into_iter().chain(fixed_d.iter().cloned()).collect();
+        let bump_d: BTreeSet<_> = mem_dirs.into_iter().chain(fixed_d.iter().cloned()).collect();
         let (targets, unbumpable, links) = bump_changed(&root_dir, root, &relevant, bump_d.iter().cloned(), fresh, is_source)?;
         for p in relevant.iter().chain(&targets) {
             self.bumped.insert(p.clone(), (!unbumpable.contains(p)).then_some(fresh));
@@ -3489,7 +3490,7 @@ impl RestoreBatch {
         let candidates: &[CleanFile] = match &self.clean {
             Some(clean) => clean,
             None => {
-                let mut seen: BTreeMap<&str, SystemTime> = BTreeMap::new();
+                let mut seen = BTreeMap::new();
                 for (rel, t) in &self.bumped {
                     if let Some(t) = t {
                         seen.insert(rel.as_str(), *t);
@@ -3716,13 +3717,13 @@ fn plan_git_workspace_mtimes(
         .map(|e| e.get(3..).map(str::to_owned))
         .collect::<Option<_>>()
         .ok_or_else(|| anyhow!(no_history()))?;
-    let excludes: Vec<String> = [Some(cache_norm.as_str()), displaced.map(|d| d.trim_end_matches('/'))]
+    let excludes: Vec<_> = [Some(cache_norm.as_str()), displaced.map(|d| d.trim_end_matches('/'))]
         .into_iter()
         .flatten()
         .chain(siblings.keys().map(String::as_str))
         .map(|p| format!(":(exclude,literal){p}"))
         .collect();
-    let args: Vec<&str> =
+    let args: Vec<_> =
         ["--others", "--exclude-standard", "-z", "--"].into_iter().chain(excludes.iter().map(String::as_str)).collect();
     let untracked = git(LocalGitSubcmd::LsFiles, &args)?.split_terminator('\0').map(str::to_owned).collect();
     let mut batch = RestoreBatch { head: Some(head.to_owned()), dirty, untracked, ..Default::default() };
@@ -3731,7 +3732,7 @@ fn plan_git_workspace_mtimes(
     }
     for (sib, cfg_adapter) in &siblings {
         let sib_path = root.join(sib);
-        if validate_rel(root, sib).is_err() || sib_path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+        if validate_rel(root, sib).is_err() || sib_path.is_symlink() {
             batch.live_floor = Some(0);
         } else {
             batch.preserve(cfg_adapter.as_deref(), &sib_path, None);
@@ -3846,7 +3847,7 @@ fn classify_sources(
         }
         Some(Some((rel.to_owned(), after.modified().ok()?, Some(pin))))
     };
-    let entries: Vec<(&String, &(GitOid, bool))> = listing.iter().filter(|(rel, _)| !changed.contains(*rel)).collect();
+    let entries: Vec<_> = listing.iter().filter(|(rel, _)| !changed.contains(*rel)).collect();
     let results: Vec<_> = entries.par_iter().map(|&(rel, &(oid, is_link))| (rel, check(rel, oid, is_link))).collect();
     let mut clean = vec![];
     for (rel, res) in results {
@@ -3857,7 +3858,7 @@ fn classify_sources(
             }
         }
     }
-    let dirs: BTreeSet<&str> = listing.keys().flat_map(|rel| ancestors(rel)).filter(|d| !d.is_empty()).collect();
+    let dirs: BTreeSet<_> = listing.keys().flat_map(|rel| ancestors(rel)).filter(|d| !d.is_empty()).collect();
     let clean_dirs = dirs
         .into_iter()
         .filter_map(|d| {
@@ -3887,7 +3888,7 @@ fn resolve_in_workspace_target(root: &RootDir, rel: &str) -> Result<Option<Strin
     {
         return Ok(None);
     }
-    let mut parts: Vec<String> = Path::new(rel)
+    let mut parts: Vec<_> = Path::new(rel)
         .parent()
         .into_iter()
         .flat_map(Path::components)
@@ -4077,7 +4078,7 @@ fn open_parent_dir(root: &RootDir, rel: &Path) -> IoResult<Option<(Option<OwnedF
         }
     }
     let Some(leaf) = parts.pop() else { return Ok(None) };
-    let mut owned_dir: Option<OwnedFd> = None;
+    let mut owned_dir = None;
     for parent in parts {
         let dir_fd = root.dir_fd(owned_dir.as_ref());
         // SAFETY: `dir_fd` is a valid directory fd and `parent` is a NUL-terminated single component.

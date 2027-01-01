@@ -442,7 +442,7 @@ pub(crate) fn dep_matches_unbumpable<'a>(
     if let Some(hit) = symlink_chain_hits(root, &joined, unbumpable) {
         return unbumpable.iter().find(|u| **u == hit).map(String::as_str).or_else(first);
     }
-    let mut parts: Vec<&str> = vec![];
+    let mut parts = vec![];
     let mut had_leading_parent = false;
     for seg in joined.split('/') {
         match seg {

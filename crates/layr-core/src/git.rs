@@ -8,6 +8,7 @@ use ErrorKind::*;
 use GitHashAlgo::*;
 use GitPushOutcome::*;
 use anyhow::{Context, Result, anyhow, bail};
+use layr_objects::fsutil::LstatExt;
 use layr_objects::{
     GitHashAlgo, GitObjKind, GitOid, ObjectPool,
     cost::{self, NetOp, net_op},
@@ -248,7 +249,7 @@ pub(crate) fn detect_git_hash_algo_from_config(git_dir: &Path) -> Result<GitHash
     let cfg_path = common.join("config");
     let raw = read_to_string(&cfg_path).with_context(|| format!("read Git config {}", cfg_path.display()))?;
     let mut algo = Sha1;
-    let mut unknown: Option<String> = None;
+    let mut unknown = None;
     let ok = crate::git_remotes::scan_simple_git_config(&raw, |sec, key, val| {
         if sec == "extensions" && key == "objectformat" {
             let Some(stripped) = val.and_then(crate::git_remotes::strip_git_cfg_val) else {
@@ -462,7 +463,7 @@ pub(crate) fn is_expected_detached_branch(dot_git_dir: &Path, branch_ref: &str) 
     if dot_git_dir.join("commondir").exists() {
         return read_to_string(dot_git_dir.join("layr-detached")).is_ok_and(|s| s == branch_ref);
     }
-    validate_strict_git_ref_name(branch_ref).is_err() || dot_git_dir.join(branch_ref).symlink_metadata().is_ok_and(|m| m.is_dir())
+    validate_strict_git_ref_name(branch_ref).is_err() || dot_git_dir.join(branch_ref).is_plain_dir()
 }
 
 /// Read `<dot_git_dir>/layr-index-synced`, failing closed on unreadable, zero, or malformed content.
@@ -525,7 +526,7 @@ fn update_branch_ref_cas(dot_git_dir: &Path, ref_name: &str, new_oid: &str, expe
     let mut cur = dot_git_dir.to_path_buf();
     for seg in ref_name.split('/') {
         cur.push(seg);
-        if cur.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+        if cur.is_symlink() {
             bail!("refusing to write ref '{ref_name}' through symlink '{}'", cur.display());
         }
     }
@@ -549,7 +550,7 @@ fn write_ref(dot_git_dir: &Path, ref_name: &str, oid_hex: &str, mirror: bool) ->
     }
     validate_git_ref_name(ref_name)?;
     let mut cur = dot_git_dir.to_path_buf();
-    let parts: Vec<&str> = ref_name.split('/').collect();
+    let parts: Vec<_> = ref_name.split('/').collect();
     for seg in &parts[..parts.len() - 1] {
         cur.push(seg);
         match opt_io(cur.symlink_metadata())? {
@@ -573,7 +574,7 @@ fn write_ref(dot_git_dir: &Path, ref_name: &str, oid_hex: &str, mirror: bool) ->
 }
 
 pub(crate) fn write_alternates_atomic(alt_path: &Path, body: &str) -> Result<()> {
-    if alt_path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+    if alt_path.is_symlink() {
         bail!("refusing to write through symlinked Git alternates '{}'", alt_path.display());
     }
     write_file_atomic(alt_path, body.as_bytes(), "alt", None, false)
@@ -655,7 +656,7 @@ pub(crate) fn sync_line_dot_git_cas(
     // symlinks and never touching a native `.git/refs/stash` file) so native `git stash` works
     // cleanly after upgrade.
     let stash_dir = dot_git_dir.join("refs/stash");
-    if stash_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+    if stash_dir.is_plain_dir() {
         let (mut stack, mut dirs) = (vec![stash_dir.clone()], vec![stash_dir]);
         while let Some(dir) = stack.pop() {
             for e in read_dir(&dir).into_iter().flatten().flatten() {
@@ -741,7 +742,7 @@ pub(crate) fn sync_index(
     let prev_synced_oid = prev_synced_res.as_ref().ok().and_then(|o| o.clone());
     let head_path = dot_git_dir.join("HEAD");
     let had_head_file = head_path.exists();
-    let index_exists = dot_git_dir.join("index").symlink_metadata().is_ok();
+    let index_exists = dot_git_dir.join("index").lstat_exists();
     if !had_head_file && (prev_synced_oid.is_some() || index_exists || prev_synced_res.is_err()) {
         bail!("refusing to overwrite Git state in {} while HEAD is missing", dot_git_dir.display());
     }
@@ -843,7 +844,7 @@ pub(crate) fn sync_index(
             && (prev_oid.as_deref() != Some(oid_hex.as_str())
                 || prev_synced_oid.as_deref() != Some(oid_hex.as_str())
                 || !index_exists);
-        let mut synced_index_sha: Option<GitOid> = None;
+        let mut synced_index_sha = None;
         if needs_index_sync {
             let hook = fsmonitor.filter(|_| line_dir != dot_git_dir);
             if !skip_read_tree
@@ -889,7 +890,7 @@ pub(crate) fn sync_index(
                         .with_context(|| format!("spawn git update-index --refresh in {}", line_dir.display()))?;
                     let code = ui_out.status.code();
                     let (stdout, stderr) = (lossy(&ui_out.stdout), lossy(&ui_out.stderr));
-                    let non_empty: Vec<&str> = stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                    let non_empty: Vec<_> = stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
                     let stderr_ok = stderr
                         .lines()
                         .map(str::trim)
@@ -1149,7 +1150,7 @@ pub(crate) fn push_ref(
     };
     let mut outcome = Updated { pushed_commits: usize::from(count_commits), pushed_objects };
     for line in porcelain.lines() {
-        let cols: Vec<&str> = line.split('\t').collect();
+        let cols: Vec<_> = line.split('\t').collect();
         if cols.len() >= 3 && cols[1].ends_with(remote_ref) {
             outcome = if cols[0] == "=" {
                 UpToDate
@@ -1212,7 +1213,7 @@ pub fn git_fetch_public_with_have(
     let _guard = TempDirGuard(tmp.clone());
 
     let mut seen = HashSet::new();
-    let valid_tips: Vec<GitOid> = known_tips
+    let valid_tips: Vec<_> = known_tips
         .iter()
         .copied()
         .filter(|oid| oid.algo() == algo && seen.insert(*oid))
@@ -1297,10 +1298,10 @@ fn import_git_dir_objects_inner(
     }
     let stdout = git_output_checked(&mut cmd, "git rev-list --objects")?;
 
-    let oids: Vec<GitOid> =
+    let oids: Vec<_> =
         lossy(&stdout).lines().filter_map(|line| line.split_whitespace().next()).map(parse_oid).collect::<Result<_>>()?;
     let mut seen = HashSet::with_capacity(oids.len());
-    let unique: Vec<GitOid> = oids.into_iter().filter(|oid| seen.insert(*oid)).collect();
+    let unique: Vec<_> = oids.into_iter().filter(|oid| seen.insert(*oid)).collect();
     // Packs this import reuses must survive GC until the caller records a ref to `tip`.
     let pin = Some(existing_pin.map_or_else(|| pool.import_pin(), Ok)?);
     if unique.is_empty() {
@@ -1318,10 +1319,10 @@ fn import_git_dir_objects_inner(
     let report = pool.import_git_objects_packed(&objects_dir, &missing, &clean)?;
     // Objects outside the objects directories (e.g. a promisor remote), and objects too large to
     // read in memory from a pack, still come from Git, as loose files.
-    let via_git: Vec<GitOid> = report.absent.into_iter().chain(report.large).collect();
+    let via_git: Vec<_> = report.absent.into_iter().chain(report.large).collect();
     let from_git = import_git_objects_batch(git_dir, pool, &via_git)?;
     require_imported(git_dir, pool, &via_git, &from_git)?;
-    let absent: HashSet<GitOid> = via_git.into_iter().collect();
+    let absent: HashSet<_> = via_git.into_iter().collect();
     let mut imported = from_git;
     imported.extend(missing.into_iter().filter(|oid| !absent.contains(oid)));
     Ok(GitImport { imported, clean_blobs: report.kept.into_iter().collect(), pin })
@@ -1331,7 +1332,7 @@ fn import_git_dir_objects_inner(
 /// neither this import nor another process stored means a damaged source repository, and
 /// history must not be imported without it.
 fn require_imported(git_dir: &Path, pool: &ObjectPool, wanted: &[GitOid], imported: &[GitOid]) -> Result<()> {
-    let got: HashSet<&GitOid> = imported.iter().collect();
+    let got: HashSet<_> = imported.iter().collect();
     let skipped: Vec<_> = wanted.iter().copied().filter(|oid| !got.contains(oid)).collect();
     if let Some(lost) = pool.missing_git_for_transfer(&skipped)?.into_iter().next() {
         bail!(
@@ -1439,7 +1440,7 @@ pub fn import_git_objects_batch(git_dir: &Path, pool: &ObjectPool, oids: &[GitOi
             if line.is_empty() {
                 continue;
             }
-            let parts: Vec<&str> = line.split_whitespace().collect();
+            let parts: Vec<_> = line.split_whitespace().collect();
             if parts.len() == 2 && parts[1] == "missing" {
                 continue;
             }

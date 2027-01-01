@@ -191,7 +191,7 @@ pub fn extract_semver(text: &str) -> Option<Semver> {
     text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';')).find_map(|raw_tok| {
         let tok = raw_tok.trim_start_matches('v').trim_end_matches(':');
         let core = tok.split(['-', '+']).next()?;
-        let parts: Vec<&str> = core.split('.').collect();
+        let parts: Vec<_> = core.split('.').collect();
         // Require MAJOR.MINOR and reject 4+ all-numeric dotted strings (e.g. IPv4 `1.2.3.4`).
         let [maj, min, rest @ ..] = parts.as_slice() else { return None };
         if rest.get(1).is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {

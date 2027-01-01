@@ -100,10 +100,10 @@ impl PackStore {
         let mut index = HashMap::new();
         let mut total_bytes = 0u64;
         let Ok(rd) = read_dir(&self.root) else { return };
-        let mut idx_files: Vec<PathBuf> =
+        let mut idx_files: Vec<_> =
             rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "idx")).collect();
         idx_files.sort();
-        let idx_names: Vec<String> =
+        let idx_names: Vec<_> =
             idx_files.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
         for idx_path in idx_files {
             let Some(stem) = idx_path.file_stem().and_then(|s| s.to_str()) else { continue };
@@ -154,7 +154,7 @@ impl PackStore {
         let cur = metadata(&self.root).ok().and_then(|m| m.modified().ok());
         let cur_names = match read_dir(&self.root) {
             Ok(rd) => {
-                let mut names: Vec<String> = rd
+                let mut names: Vec<_> = rd
                     .flatten()
                     .map(|e| e.path())
                     .filter(|p| p.extension().is_some_and(|x| x == "idx"))
@@ -274,7 +274,7 @@ impl PackStore {
         min_count: usize,
     ) -> Result<PackCompactReport> {
         self.refresh_if_changed();
-        let mut candidates: Vec<(ObjectId, PathBuf, u64)> = vec![];
+        let mut candidates = vec![];
         let mut total_cand_bytes = 0u64;
         {
             let st = self.read_state();
@@ -309,7 +309,7 @@ impl PackStore {
 
         let mut report = PackCompactReport::default();
         let mut cur_items: Vec<(ObjectId, Vec<u8>)> = vec![];
-        let mut cur_paths: Vec<PathBuf> = vec![];
+        let mut cur_paths = vec![];
         let mut cur_bytes = 0u64;
 
         let mut flush_pack = |items: &mut Vec<(ObjectId, Vec<u8>)>, paths: &mut Vec<PathBuf>, bytes: &mut u64| -> Result<()> {

@@ -503,7 +503,7 @@ enum EntryBase {
 /// twice. The caller verifies the object ID.
 fn read_packed(pack: &Arc<GitPack>, offset: u64, locate: LocateBase<'_>, limit: usize) -> Result<GitObject> {
     let mut deltas: Vec<(Arc<GitPack>, u64, Vec<u8>)> = vec![];
-    let mut seen: HashSet<(usize, u64)> = HashSet::new();
+    let mut seen = HashSet::new();
     let (mut cur, mut at, mut buffered) = (pack.clone(), offset, 0u64);
     let (kind, mut body) = loop {
         if deltas.len() > MAX_DELTA_CHAIN {

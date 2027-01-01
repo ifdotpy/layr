@@ -10,6 +10,7 @@ use crate::{
     stat_cache::StatEntry,
 };
 use anyhow::{Context, Result, bail};
+use layr_objects::fsutil::LstatExt;
 use layr_objects::{GitHashAlgo, GitOid, fsutil};
 use rusqlite::{Connection, OptionalExtension, Result as SqlResult, params};
 use serde::Deserialize;
@@ -58,11 +59,11 @@ pub fn resolve_line_git_dir(root: &Path) -> Result<PathBuf> {
 }
 
 fn is_plain_dir(p: &Path) -> bool {
-    p.symlink_metadata().is_ok_and(|m| m.is_dir())
+    p.is_plain_dir()
 }
 
 fn is_plain_file(p: &Path) -> bool {
-    p.symlink_metadata().is_ok_and(|m| m.is_file())
+    p.is_plain_file()
 }
 
 fn plain_dir(path: &Path) -> Result<()> {
@@ -136,13 +137,11 @@ impl Repo {
     /// `layr sys doctor` label. Open refuses the retired layout, see [`Self::require_common_git`].
     pub fn git_layout(home: &Path, project: &str) -> &'static str {
         let pdir = home.join("projects").join(project);
-        if pdir.join("common.git.migrating").symlink_metadata().is_ok()
-            || pdir.join("common.git.staging").symlink_metadata().is_ok()
-        {
+        if pdir.join("common.git.migrating").lstat_exists() || pdir.join("common.git.staging").lstat_exists() {
             return "incomplete Git migration (common.git.migrating present; finish with layr v2.23.0: `layr sys update --version v2.23.0 --target /tmp/layr-2.23.0 && /tmp/layr-2.23.0 sys migrate-git --apply && rm /tmp/layr-2.23.0`)";
         }
         if !Self::has_valid_common_git_dir(&pdir) {
-            if pdir.join("common.git").symlink_metadata().is_ok() {
+            if pdir.join("common.git").lstat_exists() {
                 return "incomplete common.git store (missing HEAD or worktrees; repair with layr v2.23.0: `layr sys update --version v2.23.0 --target /tmp/layr-2.23.0 && /tmp/layr-2.23.0 sys migrate-git --apply && rm /tmp/layr-2.23.0`)";
             }
             return "retired per-line .git mirrors (migrate with layr v2.23.0: `layr sys update --version v2.23.0 --target /tmp/layr-2.23.0 && /tmp/layr-2.23.0 sys migrate-git --apply && rm /tmp/layr-2.23.0`)";
@@ -255,7 +254,7 @@ impl Repo {
             [],
             |r| r.get(0),
         )?;
-        let has_ref: bool = !has_commit
+        let has_ref = !has_commit
             && tx.query_row(
                 "SELECT EXISTS(
                     SELECT 1 FROM refs r
@@ -695,7 +694,7 @@ impl Repo {
         let mut stmt = conn.prepare("SELECT ref_name, pending_oid FROM git_ref_state")?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
-            let name: String = r.get(0)?;
+            let name = r.get(0)?;
             match r.get::<_, Option<String>>(1)? {
                 None => {
                     native.insert(name);
@@ -744,7 +743,7 @@ impl Repo {
         detached_git: Vec<String>,
         allow_unhydrated: bool,
     ) -> Result<()> {
-        let detached: HashSet<&str> = detached_git.iter().map(String::as_str).collect();
+        let detached: HashSet<_> = detached_git.iter().map(String::as_str).collect();
         let pending = rec
             .removed_main
             .iter()
@@ -760,8 +759,8 @@ impl Repo {
         if main_old_oids.is_empty() {
             return;
         }
-        let names: Vec<&str> = main_old_oids.iter().map(|(n, _)| n.as_str()).collect();
-        let exp: HashMap<&str, &str> = main_old_oids.iter().map(|(n, o)| (n.as_str(), o.as_str())).collect();
+        let names: Vec<_> = main_old_oids.iter().map(|(n, _)| n.as_str()).collect();
+        let exp: HashMap<_, _> = main_old_oids.iter().map(|(n, o)| (n.as_str(), o.as_str())).collect();
         if let Err(e) = self.sync_common_refs_expect(&names, &[], &exp) {
             eprintln!("warning: {names:?} not published to common.git: {e:#}");
         }
@@ -826,7 +825,7 @@ impl Repo {
         } else {
             names.iter().map(|n| self.get_ref("main", n)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect()
         };
-        let mut eff_expected: HashMap<&str, &str> = expected_old.clone();
+        let mut eff_expected = expected_old.clone();
         for r in &raw_refs {
             if let Some(p) = pending.get(&r.name) {
                 eff_expected.insert(&r.name, p.as_str());
@@ -860,7 +859,7 @@ impl Repo {
                 co_skipped.push((n.to_owned(), exp.map(str::to_owned)));
             }
         };
-        let native_wt_refs: HashSet<&str> =
+        let native_wt_refs: HashSet<_> =
             linked_wt.iter().filter(|r| !layr_line_refs.contains(*r) && !native.contains(*r)).map(String::as_str).collect();
         let cur_git = if !eff_removed.is_empty() || !native_wt_refs.is_empty() || !checked_out.is_empty() {
             self.common_git_refs()?
@@ -922,7 +921,7 @@ impl Repo {
         out.deleted_in_git.extend(already_deleted);
         out.skipped.extend(co_skipped);
         let (mut cleared, mut reset_empty) = (vec![], vec![]);
-        let mis: HashSet<&str> = out.mismatched.iter().map(String::as_str).collect();
+        let mis: HashSet<_> = out.mismatched.iter().map(String::as_str).collect();
         let mut queue_pending = |n: &str, exp: &str| {
             if !pending.contains_key(n) && !mis.contains(n) {
                 added_pending.push((n.to_owned(), exp.to_owned()));
@@ -935,14 +934,14 @@ impl Repo {
                 cleared.push((m.clone(), p.clone()));
             }
         }
-        let skip: HashSet<&str> = out.skipped.iter().map(|(s, _)| s.as_str()).collect();
+        let skip: HashSet<_> = out.skipped.iter().map(|(s, _)| s.as_str()).collect();
         for (s, exp) in &out.skipped {
             if let Some(exp) = exp {
                 queue_pending(s, exp);
             }
         }
         if out.err.is_some() {
-            let del: HashSet<&str> = out.deleted_in_git.iter().map(String::as_str).collect();
+            let del: HashSet<_> = out.deleted_in_git.iter().map(String::as_str).collect();
             for d in &out.deleted_in_git {
                 if self.get_ref(MAIN_LAYER, d)?.is_none() {
                     if let Some(p) = pending.get(d) {
@@ -1136,8 +1135,7 @@ impl Repo {
         let has_oid = |snap: &Option<RefsSnap>, layer: &str, name: &str, oid: &str| {
             snap.as_ref().is_some_and(|s| s.refs.iter().any(|r| r.layer == layer && r.name == name && r.target_oid == oid))
         };
-        let remote_map: HashMap<(&str, &str), &RefRecord> =
-            remote.iter().map(|r| ((r.layer.as_str(), r.name.as_str()), r)).collect();
+        let remote_map: HashMap<_, _> = remote.iter().map(|r| ((r.layer.as_str(), r.name.as_str()), r)).collect();
         for (key, (prev_oid, last_seq, last_op_id)) in prev {
             let Some((layer, name)) = key.split_once('\0') else { continue };
             if !Self::is_reconcilable_branch_ref(layer, name) || Self::is_ref_owned_or_protected_tx(tx, layer, name)? {

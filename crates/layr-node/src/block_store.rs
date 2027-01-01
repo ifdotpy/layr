@@ -125,7 +125,7 @@ impl RemoteChunkFetcher {
             Self::S3(s3) => Ok(fetch_s3_frames(s3, ids).await),
             Self::PeerWithS3 { peer, s3 } => {
                 let mut got = fetch_peer_frames(peer, ids).await.unwrap_or_default();
-                let missing: Vec<ObjectId> = ids.iter().copied().filter(|id| !got.contains_key(id)).collect();
+                let missing: Vec<_> = ids.iter().copied().filter(|id| !got.contains_key(id)).collect();
                 got.extend(fetch_s3_frames(s3, &missing).await);
                 Ok(got)
             }
@@ -392,8 +392,8 @@ pub fn hotset_paths_action_key(cache_name: &str) -> String {
 
 /// Encode a path-based hot-set list into the compact `LHS2` binary format.
 pub fn encode_hotset_paths(paths: &[String]) -> Vec<u8> {
-    let mut seen: HashSet<&str> = HashSet::new();
-    let kept: Vec<&String> = paths
+    let mut seen = HashSet::new();
+    let kept: Vec<_> = paths
         .iter()
         .filter(|p| !p.is_empty() && p.len() <= u16::MAX as usize && seen.insert(p.as_str()))
         .take(HOTSET_MAX_PATHS)
@@ -469,7 +469,7 @@ pub fn map_chunks_to_hotset_paths(indices: &[u32], ranges: &[(String, u32, u32)]
 /// Resolve cross-tree `LHS2` hot relative paths into chunk indices for a new EROFS tree (exact
 /// path match first, falling back to canonical Cargo artifact stem when a crate hash changed).
 pub fn resolve_hotset_paths_to_chunks(paths: &[String], ranges: &[(String, u32, u32)]) -> Vec<u32> {
-    let mut exact: HashMap<&str, (u32, u32)> = HashMap::with_capacity(ranges.len());
+    let mut exact = HashMap::with_capacity(ranges.len());
     let mut by_stem: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
     for (p, first, last) in ranges {
         exact.insert(p.as_str(), (*first, *last));
@@ -1004,7 +1004,7 @@ impl ChunkedBlockDevice {
     /// pipelined `batch-get` RPC with parallel `rayon` zstd decompression.
     pub fn prefetch_metadata(&self) -> Result<usize> {
         let count = self.manifest.metadata_chunks.min(self.chunks.len());
-        let missing: Vec<ObjectId> =
+        let missing: Vec<_> =
             self.chunks[..count].iter().copied().filter(|id| !self.io.pool.has_blob(id) && !self.io.in_ram(id)).collect();
         let mut fetched = 0usize;
         for batch in missing.chunks(64) {
@@ -1031,7 +1031,7 @@ impl ChunkedBlockDevice {
     /// Returns the ordered list of learned hot-set chunk indices enqueued for prefetch.
     pub fn prefetch_hot_chunks(&self) -> Vec<usize> {
         let mut seen = HashSet::new();
-        let mut learned_indices: Vec<usize> = vec![];
+        let mut learned_indices = vec![];
         if let Some(ref rec) = self.hotset
             && let Ok(saved) = load_hotset_indices(&rec.path())
         {
@@ -1042,12 +1042,12 @@ impl ChunkedBlockDevice {
                 .collect();
         }
         self.stats.hotset_prefetched_chunks.fetch_add(learned_indices.len() as u64, Relaxed);
-        let mut learned_ids: Vec<ObjectId> = learned_indices.iter().map(|&idx| self.chunks[idx]).collect();
+        let mut learned_ids: Vec<_> = learned_indices.iter().map(|&idx| self.chunks[idx]).collect();
 
         // Complement / fall back to existing static Tier-0 + Tier-1 hot-data heuristics.
         let start = self.manifest.metadata_chunks.min(self.chunks.len());
         let end = self.manifest.hot_data_chunks.min(self.chunks.len());
-        let heuristic_ids: Vec<ObjectId> = (start..end).filter(|&i| seen.insert(i)).map(|i| self.chunks[i]).collect();
+        let heuristic_ids: Vec<_> = (start..end).filter(|&i| seen.insert(i)).map(|i| self.chunks[i]).collect();
 
         // Without a local hot set, ask the peer for the one the cluster already learned.
         let remote_hotset = self.hotset.clone().filter(|rec| learned_ids.is_empty() && rec.peer_sync.is_some());
@@ -1079,8 +1079,7 @@ impl ChunkedBlockDevice {
             }
 
             // 1. Warm learned hot-set chunks that already reside in local NVMe into RAM LRU.
-            let local_warm: Vec<ObjectId> =
-                learned_ids.iter().copied().filter(|oid| !io.in_ram(oid) && io.pool.has_blob(oid)).collect();
+            let local_warm: Vec<_> = learned_ids.iter().copied().filter(|oid| !io.in_ram(oid) && io.pool.has_blob(oid)).collect();
             if !local_warm.is_empty() {
                 let (pool, lru) = (io.pool.clone(), io.lru.clone());
                 let _ = spawn_blocking(move || {
@@ -1174,7 +1173,7 @@ impl CoalescedBatch {
 
 async fn run_coalescing_fetcher(mut rx: mpsc::UnboundedReceiver<FetchReq>, chunks: Arc<Vec<ObjectId>>, io: ChunkIo) {
     let sem = Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS));
-    let mut prev_tail_idx: Option<usize> = None;
+    let mut prev_tail_idx = None;
     let mut seq_window: usize = RANDOM_PREFETCH_NEIGHBORS;
 
     while let Some(first) = rx.recv().await {

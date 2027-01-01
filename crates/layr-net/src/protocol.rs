@@ -34,7 +34,7 @@ use hyper_util::{
 };
 use layr_core::{
     GlobalConfig, LayerRecord,
-    LayerVisibility::{self, *},
+    LayerVisibility::*,
     LocalPeerConfig, MAIN_LAYER, MirrorReconcile, PeerRecord, ProjectDb, RefRecord, Repo,
     SyncRefOutcome::*,
     db::{ATTACHMENT_SELECT_COLS, insert_attachment_ignore_tx},
@@ -387,14 +387,14 @@ pub fn read_project_meta_snapshot(
     include_caches: bool,
 ) -> Result<ProjectMetaSnapshot> {
     let all_layers = repo.list_layers()?;
-    let wildcard_layers: HashSet<String> = all_layers.iter().filter(|l| l.visibility != Git).map(|l| l.name.clone()).collect();
+    let wildcard_layers: HashSet<_> = all_layers.iter().filter(|l| l.visibility != Git).map(|l| l.name.clone()).collect();
     let layer_ok = |layer: &str| -> bool {
         match allowed_layers {
             None => true,
             Some(s) => s.contains(layer) || (s.contains("*") && (layer == MAIN_LAYER || wildcard_layers.contains(layer))),
         }
     };
-    let layers: Vec<LayerRecord> = all_layers.into_iter().filter(|l| layer_ok(&l.name)).collect();
+    let layers: Vec<_> = all_layers.into_iter().filter(|l| layer_ok(&l.name)).collect();
     let all_refs = repo.list_refs(None, None)?;
     let mut disallowed_ref_names = HashSet::new();
     let mut refs = vec![];
@@ -412,7 +412,7 @@ pub fn read_project_meta_snapshot(
     }
 
     let (commits, cache_entries, action_cache, changes, attachments) = repo.db.read(|conn| {
-        let commits: Vec<WireCommitRecord> = query_rows(
+        let commits = query_rows(
             conn,
             "SELECT oid, layer, change_id, parents_json, tree_id, on_base, author, message_blob, has_conflicts, conflict_paths_json, timestamp, raw_git
              FROM commits ORDER BY timestamp ASC, oid ASC",
@@ -451,7 +451,7 @@ pub fn read_project_meta_snapshot(
 
         // Action cache entries (`cc:*` / `dm:*`) are served on-demand via
         // `GET`/`PUT /v2/projects/{project}/action/{key}` rather than dumped into ProjectMetaSnapshot.
-        let changes: Vec<ChangeRecord> = query_rows(
+        let changes: Vec<_> = query_rows(
             conn,
             "SELECT id, change_id, target_ref, head_oid, source_head_oid, expected_target_oid, paths_json, title, description, status, author_peer, queued_at, created_at, updated_at, updated_ms, expect_ms
              FROM changes ORDER BY CASE WHEN COALESCE(queued_at, updated_at, created_at) < 1000000000000 THEN COALESCE(queued_at, updated_at, created_at) * 1000 ELSE COALESCE(queued_at, updated_at, created_at) END ASC, created_at ASC, id ASC",
@@ -595,9 +595,9 @@ pub(crate) fn filter_attachments_to_snapshot_with_known(
 ) {
     let allow_all = allowed_layers.is_none_or(|set| set.contains("*"));
     let layer_ok = |l: &str| allow_all || allowed_layers.is_some_and(|set| set.contains(l));
-    let commit_ids: HashSet<&str> = snap.commits.iter().map(|c| c.oid.as_str()).collect();
-    let ref_names: HashSet<&str> = snap.refs.iter().map(|r| r.name.as_str()).collect();
-    let change_ids: HashSet<&str> = snap.changes.iter().flat_map(|c| [c.id.as_str(), c.change_id.as_str()]).collect();
+    let commit_ids: HashSet<_> = snap.commits.iter().map(|c| c.oid.as_str()).collect();
+    let ref_names: HashSet<_> = snap.refs.iter().map(|r| r.name.as_str()).collect();
+    let change_ids: HashSet<_> = snap.changes.iter().flat_map(|c| [c.id.as_str(), c.change_id.as_str()]).collect();
     snap.attachments.retain(|att| match att.target_kind.as_str() {
         "commit" => commit_ids.contains(att.target_id.as_str()) || known_commits.is_some_and(|k| k.contains(&att.target_id)),
         "change" => change_ids.contains(att.target_id.as_str()) && layer_ok("main"),
@@ -759,10 +759,9 @@ pub(crate) fn apply_project_meta_reconcile(
     }
 
     let existing_layers = repo.list_layers().map_err(internal_err)?;
-    let mut layer_vis: BTreeMap<String, LayerVisibility> =
-        existing_layers.iter().map(|l| (l.name.clone(), l.visibility.clone())).collect();
+    let mut layer_vis: BTreeMap<_, _> = existing_layers.iter().map(|l| (l.name.clone(), l.visibility.clone())).collect();
     let trusted_peers = crate::peer::load_merged_peers(repo);
-    let existing_by_name: BTreeMap<String, LayerRecord> = existing_layers.iter().map(|l| (l.name.clone(), l.clone())).collect();
+    let existing_by_name: BTreeMap<_, _> = existing_layers.iter().map(|l| (l.name.clone(), l.clone())).collect();
     let local_peer_id = repo.global_cfg.peer.id.clone();
     let local_box_sec = repo.global_cfg.peer.box_secret_bytes().ok();
     let active_keys = repo.layer_keys().unwrap_or_default();
@@ -791,7 +790,7 @@ pub(crate) fn apply_project_meta_reconcile(
             || ex_owner
             || (ex_unsigned && tp.caps.iter().any(|c| c == "write"))
     };
-    let mut sanitized_layers: Vec<(LayerRecord, bool)> = Vec::with_capacity(req.layers.len());
+    let mut sanitized_layers = Vec::with_capacity(req.layers.len());
     let mut candidate_layers = existing_layers.clone();
     let mut seen_req_layers = HashSet::new();
     let mut routing_changed = false;
@@ -812,8 +811,8 @@ pub(crate) fn apply_project_meta_reconcile(
                 })
             });
         let mut kept_wks = Vec::with_capacity(layer.wrapped_keys.len());
-        let mut clamp_paths: Vec<String> = vec![];
-        let mut heal_legacy_kid: Option<String> = None;
+        let mut clamp_paths = vec![];
+        let mut heal_legacy_kid = None;
         let bad_sig = |spid: &str| bad_req(format!("layer '{}' signature verification failed for peer '{spid}'", layer.name));
         for mut wk in layer.wrapped_keys.drain(..) {
             let mut wk_trusted_sig = false;
@@ -949,7 +948,7 @@ pub(crate) fn apply_project_meta_reconcile(
             })
             .unwrap_or(0);
         let sig_paths = if layer.paths.is_empty() { &ex.paths } else { &layer.paths };
-        let mut verified_wks: Vec<WrappedLayerKey> = layer
+        let mut verified_wks: Vec<_> = layer
             .wrapped_keys
             .iter()
             .filter(|wk| {
@@ -1109,7 +1108,7 @@ pub(crate) fn apply_project_meta_reconcile(
 
         // Changes: validate target_ref, sanitize timestamps, and merge via the single CRDT join.
         let now_s = now_unix();
-        let mut ordered_changes: Vec<ChangeRecord> = Vec::with_capacity(req.changes.len());
+        let mut ordered_changes = Vec::with_capacity(req.changes.len());
         for ch in &req.changes {
             validate_git_ref_name(&ch.target_ref)?;
             ordered_changes.push(sanitize_wire_change(ch.clone(), now_s));
@@ -1200,7 +1199,7 @@ pub(crate) fn apply_project_meta_reconcile(
                     bail!("protected ref '{}' refuses commit '{}' with unresolved conflicts", r.name, r.target_oid);
                 }
                 if peer_opt.is_some() && existing != Some(r.target_oid.as_str()) {
-                    let checks: Vec<String> = from_str(&checks_json).unwrap_or_default();
+                    let checks: Vec<_> = from_str(&checks_json).unwrap_or_default();
                     if !checks.is_empty() {
                         let trusted_cfg = repo.load_effective_config_at_commit_conn(tx, existing)?;
                         let missing = Repo::missing_required_checks_conn(tx, &checks, &trusted_cfg, &r.target_oid)?;
@@ -1337,7 +1336,7 @@ async fn render_prometheus_metrics(state: &ServerState) -> String {
     let (pool_blobs, pool_bytes) = m.pool_stats(state.pool.clone()).await;
     let count = |counter: &AtomicU64| counter.load(Relaxed);
     let projects_dir = state.home.join("projects");
-    let project_stats: Vec<(String, ProjectActionCacheCounters)> = spawn_blocking(move || {
+    let project_stats = spawn_blocking(move || {
         let mut items = vec![];
         for entry in fs::read_dir(&projects_dir).into_iter().flatten().flatten() {
             let p = entry.path();
@@ -1826,7 +1825,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
 
     // 6. /v2/projects/{project}/{meta|push|run} and /v2/projects/{project}/action/{key}
     if let Some(rest) = path.strip_prefix("/v2/projects/") {
-        let parts: Vec<&str> = rest.split('/').collect();
+        let parts: Vec<_> = rest.split('/').collect();
         if parts.first().is_some_and(|p| Repo::validate_open_project_name(p).is_err()) {
             return Err(bad_req("invalid project name"));
         }
@@ -1908,7 +1907,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
                         created_at: now,
                         last_used_at: now,
                     };
-                    let pin_ids: Vec<_> = repo
+                    let pin_ids = repo
                         .db
                         .write(|tx| {
                             upsert_action_cache(tx, &row)?;
@@ -1940,8 +1939,8 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
                     let peer = auth("read")?;
                     let repo = open_existing_repo(project)?;
                     let include_caches = query.get("include_caches").is_none_or(|v| v != "0" && v != "false");
-                    let req_layers: BTreeSet<&str> = csv_param(&query, "layers").collect();
-                    let effective: BTreeSet<String> = repo
+                    let req_layers: BTreeSet<_> = csv_param(&query, "layers").collect();
+                    let effective: BTreeSet<_> = repo
                         .list_layers()
                         .map_err(internal_err)?
                         .into_iter()
@@ -1952,7 +1951,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
                         })
                         .collect();
                     let mut snap = read_project_meta_snapshot(&repo, Some(&effective), include_caches).map_err(internal_err)?;
-                    let have: Vec<String> = csv_param(&query, "have").take(negotiate::MAX_HAVE_OIDS).map(str::to_owned).collect();
+                    let have: Vec<_> = csv_param(&query, "have").take(negotiate::MAX_HAVE_OIDS).map(str::to_owned).collect();
                     let since_ts = if have.is_empty() { query.get("since_ts").and_then(|v| v.parse::<i64>().ok()) } else { None };
                     if let Some(ts) = since_ts {
                         snap.commits.retain(|c| c.timestamp >= ts);
@@ -2120,7 +2119,7 @@ impl PeerClient {
         let auth = sign_request(&self.local_peer, method.as_str(), path_and_query, &body)?;
         let url = format!("{}{path_and_query}", self.base_url);
         let bearer = self.bearer_token.as_ref().map(|t| format!("Bearer {t}"));
-        let mut hdrs: Vec<(&str, &str)> = Vec::with_capacity(5 + extra_headers.len());
+        let mut hdrs = Vec::with_capacity(5 + extra_headers.len());
         hdrs.extend([(HEADER_PEER, auth.peer_id.as_str()), (HEADER_TS, auth.ts.as_str()), (HEADER_SIG, auth.sig.as_str())]);
         if let Some(ref b) = bearer {
             hdrs.push(("authorization", b.as_str()));

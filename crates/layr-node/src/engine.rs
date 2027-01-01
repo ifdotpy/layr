@@ -191,7 +191,7 @@ impl NodeImageEngine {
         }
         let blobs_root = self.pool.root().join("blobs");
         let Ok(buckets) = read_dir(&blobs_root) else { return current_bytes };
-        let mut files: Vec<(std::time::SystemTime, u64, ObjectId, PathBuf)> = vec![];
+        let mut files = vec![];
         for b in buckets.flatten() {
             let Ok(rd) = read_dir(b.path()) else { continue };
             for f in rd.flatten() {
@@ -255,7 +255,7 @@ impl NodeImageEngine {
     }
 
     pub(crate) fn ensure_blobs_batch_local(&self, ids: &[ObjectId], fetcher: &RemoteChunkFetcher) -> Result<()> {
-        let missing: Vec<ObjectId> = ids.iter().copied().filter(|id| !self.pool.has_blob(id)).collect();
+        let missing: Vec<_> = ids.iter().copied().filter(|id| !self.pool.has_blob(id)).collect();
         for batch in missing.chunks(64) {
             let frames = fetcher.fetch_batch_with_tier(&self.rt, batch)?;
             for id in batch {
@@ -502,10 +502,10 @@ impl NodeImageEngine {
 
     /// Evict least-recently-used RO EROFS mounts not referenced by any active lease holder.
     pub fn evict_idle_ro_mounts(&self, keep_idle: usize) {
-        let active_keys: HashSet<String> = self.ro_leases.lock().unwrap().keys().cloned().collect();
+        let active_keys: HashSet<_> = self.ro_leases.lock().unwrap().keys().cloned().collect();
         let evicted: Vec<Arc<SharedRoMount>> = {
             let mut ro_map = self.ro_mounts.lock().unwrap();
-            let mut idle: Vec<(u64, String)> = ro_map
+            let mut idle: Vec<_> = ro_map
                 .iter()
                 .filter(|(k, _)| !active_keys.contains(*k))
                 .map(|(k, v)| (v.last_used_seq.load(Relaxed), k.clone()))

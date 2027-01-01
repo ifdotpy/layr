@@ -62,9 +62,9 @@ fn plan_reachable_entries(
     leased_trees: &HashSet<String>,
     recent_cutoff: Option<i64>,
 ) -> Result<DbReachPlan> {
-    let mut root_commits: BTreeSet<String> = BTreeSet::new();
-    let mut rollback_heads: BTreeSet<String> = BTreeSet::new();
-    let mut active_storage_keys: HashSet<String> = HashSet::new();
+    let mut root_commits = BTreeSet::new();
+    let mut rollback_heads = BTreeSet::new();
+    let mut active_storage_keys = HashSet::new();
     let mut active_lines = 0usize;
 
     {
@@ -121,9 +121,9 @@ fn plan_reachable_entries(
     let rows = query_cache_entries(conn, "", [])?;
     let (ac_count, ac_bytes) = action_cache_totals(conn)?;
 
-    let mut groups: BTreeSet<(String, String, String, String)> = BTreeSet::new();
-    let mut kept_keys: HashSet<EntryKey> = HashSet::new();
-    let mut leased_candidates: Vec<(EntryKey, String)> = vec![];
+    let mut groups = BTreeSet::new();
+    let mut kept_keys = HashSet::new();
+    let mut leased_candidates = vec![];
     for r in &rows {
         groups.insert((r.cache_name.clone(), r.os.clone(), r.arch.clone(), raw_toolchain(&r.toolchain).to_owned()));
         let recent = recent_cutoff.is_some_and(|cut| r.last_used_at >= cut || r.created_at >= cut);
@@ -145,7 +145,7 @@ fn plan_reachable_entries(
     }
 
     // Trees that only a lease keeps.
-    let leased_only: BTreeSet<String> =
+    let leased_only: BTreeSet<_> =
         leased_candidates.into_iter().filter_map(|(key, tree)| kept_keys.insert(key).then_some(tree)).collect();
 
     let mut report = ReachableGcReport {
@@ -240,7 +240,7 @@ fn sweep_orphan_work_slots(
 impl CacheManager {
     /// Prune `.work-slots/<storage_key>` directories belonging to closed/deleted lines.
     pub fn sweep_orphan_work_slots(repo: &Repo, dry_run: bool) -> Result<usize> {
-        let active: HashSet<String> =
+        let active: HashSet<_> =
             repo.list_lines_with_archived()?.into_iter().flat_map(|l| [l.storage_key().to_owned(), l.name]).collect();
         let mut skipped = vec![];
         Ok(sweep_orphan_work_slots(repo, &active, dry_run, false, &mut skipped)?.0)

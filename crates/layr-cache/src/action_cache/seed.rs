@@ -330,7 +330,7 @@ fn classify_entry(entry: &CompDbEntry, canon_dirs: &HashMap<&str, PathBuf>) -> O
 /// Seed `layr-cc` action cache (`cc:` + `dm:`) from compilation database entries without recompiling.
 pub fn seed_compdb(pool: &ObjectPool, db: &ProjectDb, entries: &[CompDbEntry], opts: &SeedOptions) -> Result<SeedReport> {
     let started = Instant::now();
-    let mut canon_dirs: HashMap<&str, PathBuf> = HashMap::new();
+    let mut canon_dirs = HashMap::new();
     for entry in entries {
         canon_dirs.entry(entry.directory.as_str()).or_insert_with(|| {
             let raw = PathBuf::from(&entry.directory);
@@ -339,7 +339,7 @@ pub fn seed_compdb(pool: &ObjectPool, db: &ProjectDb, entries: &[CompDbEntry], o
     }
 
     let run_pipeline = || -> Vec<EntryOutcome> {
-        let mut work: Vec<WorkItem> = entries.par_iter().filter_map(|e| classify_entry(e, &canon_dirs)).collect();
+        let mut work: Vec<_> = entries.par_iter().filter_map(|e| classify_entry(e, &canon_dirs)).collect();
         if let Some(lim) = opts.limit {
             let (mut built, mut keep) = (0usize, 0usize);
             for item in &work {
@@ -353,7 +353,7 @@ pub fn seed_compdb(pool: &ObjectPool, db: &ProjectDb, entries: &[CompDbEntry], o
             }
             work.truncate(keep);
         }
-        let mut ninja_deps: HashMap<PathBuf, NinjaDepsMap> = HashMap::new();
+        let mut ninja_deps = HashMap::new();
         for item in &work {
             if let Compile { dir, .. } = item {
                 ninja_deps.entry(dir.clone()).or_insert_with(|| NinjaDepsMap::load(dir));
@@ -607,10 +607,10 @@ mod tests {
         assert_eq!(toks[3], "-Werror=#pragma");
         assert_eq!(toks[4], "-fmodule-name=//base:base");
         assert_eq!(strip_compiler_wrappers(&toks)[0], "../../bin/clang++");
-        let layr_cc: Vec<String> =
+        let layr_cc: Vec<_> =
             ["/usr/local/bin/layr-cc", "clang++", "-c", "a.cc", "-o", "a.o"].into_iter().map(String::from).collect();
         assert_eq!(strip_compiler_wrappers(&layr_cc)[0], "clang++");
-        let layr_sub: Vec<String> =
+        let layr_sub: Vec<_> =
             ["layr", "cache", "cc", "--", "clang++", "-c", "a.cc", "-o", "a.o"].into_iter().map(String::from).collect();
         assert_eq!(strip_compiler_wrappers(&layr_sub)[0], "clang++");
         assert!(split_shell_command(r#"clang++ "unterminated"#).is_none());
@@ -698,7 +698,7 @@ mod tests {
         let mut ctx = ActionExecCtx { cwd: fs::canonicalize(&build).unwrap(), ..ActionExecCtx::from_current_process() };
         let orig_path = ctx.env.get("PATH").cloned().unwrap_or_else(|| "/usr/bin:/bin".into());
         ctx.env.insert("PATH".into(), format!("/mutated/path/dir:{orig_path}"));
-        let argv: Vec<String> =
+        let argv: Vec<_> =
             ["clang++", "-MMD", "-MF", "a.o.d", "-O2", "-c", "a.cc", "-o", "a.o"].into_iter().map(String::from).collect();
         ActionCache::zero_stats(&repo.db).unwrap();
         match ActionCache::lookup_in_ctx(&repo.pool, &repo.db, &argv, &ctx, None).unwrap() {

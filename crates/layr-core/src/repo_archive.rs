@@ -21,6 +21,7 @@ use crate::{
     repo::{Repo, same_fs_dev},
 };
 use anyhow::{Context, Result, anyhow, bail};
+use layr_objects::fsutil::LstatExt;
 use layr_objects::fsutil::{lstat_opt, opt_io};
 use rusqlite::{
     Connection, OptionalExtension, Result as SqlResult, params,
@@ -132,7 +133,7 @@ fn mount_points() -> Result<Vec<PathBuf>> {
             if n < 0 {
                 bail!("cannot read the mount table: {}", std::io::Error::last_os_error());
             }
-            let mut buf: Vec<libc::statfs> = vec![std::mem::zeroed(); n as usize + 16];
+            let mut buf = vec![std::mem::zeroed(); n as usize + 16];
             let bytes = (buf.len() * std::mem::size_of::<libc::statfs>()) as libc::c_int;
             let n = libc::getfsstat(buf.as_mut_ptr(), bytes, libc::MNT_NOWAIT);
             if n < 0 {
@@ -166,7 +167,7 @@ impl Repo {
     /// Every column of `lines` for `name`, by column name (unknown future columns included).
     fn raw_line_row_tx(tx: &Connection, name: &str) -> Result<Option<Row>> {
         let mut stmt = tx.prepare("SELECT * FROM lines WHERE name = ?1")?;
-        let cols: Vec<String> = stmt.column_names().map(str::to_owned).collect();
+        let cols: Vec<_> = stmt.column_names().map(str::to_owned).collect();
         let mut rows = stmt.query(params![name])?;
         let Some(r) = rows.next()? else { return Ok(None) };
         let mut map = Row::new();
@@ -188,11 +189,10 @@ impl Repo {
             if req_str(&row, "name")? != name {
                 bail!("row name does not match");
             }
-            let layer_heads: BTreeMap<String, String> =
-                from_str(&req_str(&row, "layer_heads_json")?).context("layer_heads_json")?;
+            let layer_heads: BTreeMap<_, _> = from_str(&req_str(&row, "layer_heads_json")?).context("layer_heads_json")?;
             let pending_heads: Option<BTreeMap<String, String>> =
                 opt_str(&row, "pending_from_heads_json")?.map(|s| from_str(&s).context("pending_from_heads_json")).transpose()?;
-            let dirty: Vec<String> = from_str(&req_str(&row, "dirty_paths_json")?).context("dirty_paths_json")?;
+            let dirty: Vec<_> = from_str(&req_str(&row, "dirty_paths_json")?).context("dirty_paths_json")?;
             let storage_id = opt_str(&row, "storage_id")?;
             if storage_id.as_deref().is_some_and(|s| !single_component(s)) {
                 bail!("storage_id is not one path component");
@@ -249,7 +249,7 @@ impl Repo {
 
     pub(crate) fn read_archive(project_dir: &Path, conn: &Connection) -> Result<Vec<ArchivedLine>> {
         let mut stmt = conn.prepare(&format!("SELECT {} FROM archived_lines ORDER BY name", Self::ARCHIVED_COLS))?;
-        let rows: Vec<ArchivedRow> = stmt.query_map([], |r| r.try_into())?.collect::<SqlResult<_>>()?;
+        let rows: Vec<_> = stmt.query_map([], |r| r.try_into())?.collect::<SqlResult<_>>()?;
         rows.into_iter().map(|row| Self::decode_archived(project_dir, row)).collect()
     }
 
@@ -305,7 +305,7 @@ impl Repo {
         for oid in line.layer_heads.values() {
             at = at.max(self.get_commit(oid)?.with_context(|| format!("head commit {oid} is missing"))?.timestamp);
         }
-        let root = Path::new(&line.path);
+        let root = line.root();
         let layers = self.effective_layers_for_line(root)?;
         let scan = self.scan_workspace(line, &layers, None, None, false, false)?;
         let dirty = scan.dirty.len();
@@ -377,7 +377,7 @@ impl Repo {
             bail!("{} is not a plain Layr Git mirror", dg.display());
         }
         let head = dg.join("HEAD");
-        if !head.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        if !head.is_plain_file() {
             bail!("{} is not a plain file", head.display());
         }
         let root = dir.canonicalize()?;
@@ -486,7 +486,7 @@ impl Repo {
         };
         let archive_rel = Path::new(ARCHIVE_DIR).join(&leaf);
         let target = archive_root.join(&leaf);
-        if target.symlink_metadata().is_ok() {
+        if target.lstat_exists() {
             bail!("{} already exists", target.display());
         }
         let archived_at = now_unix();
@@ -495,7 +495,7 @@ impl Repo {
         let barrier = self.pool.lock_gc_shared()?;
         self.db.write(|tx| {
             let row = Self::raw_line_row_tx(tx, name)?.context("line vanished")?;
-            let heads: BTreeMap<String, String> = from_str(&req_str(&row, "layer_heads_json")?)?;
+            let heads: BTreeMap<_, _> = from_str(&req_str(&row, "layer_heads_json")?)?;
             if heads != line.layer_heads || req_int(&row, "write_activity_gen")? != line.write_activity_gen { bail!("input_changed: line moved"); }
             if opt_str(&row, "pending_from_heads_json")?.is_some() { bail!("input_changed: a workspace update is pending"); }
             if req_str(&row, "mount_kind")? != "native" || req_int(&row, "is_attached")? != 0 { bail!("input_changed: line is no longer a managed native line"); }
@@ -546,14 +546,14 @@ impl Repo {
             row.insert("path".into(), p.into());
             row.insert("is_attached".into(), 0.into());
         }
-        let live_cols: HashSet<String> = tx
+        let live_cols: HashSet<_> = tx
             .prepare("SELECT name FROM pragma_table_info('lines')")?
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<SqlResult<_>>()?;
         if let Some(c) = row.keys().find(|c| !live_cols.contains(*c)) {
             bail!("archived row has column '{c}' that table lines no longer has");
         }
-        let cols: Vec<&String> = row.keys().collect();
+        let cols: Vec<_> = row.keys().collect();
         let sql = format!(
             "INSERT INTO lines({}) VALUES({})",
             cols.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", "),

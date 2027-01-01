@@ -615,7 +615,7 @@ pub fn sync_pull_git_layers(
         repo.repair_pending_workspace_unlocked(line_name)?;
         if let Some(mut line) = repo.get_line(line_name)? {
             let old_heads = line.layer_heads.clone();
-            let mut applied: Vec<(String, String)> = vec![];
+            let mut applied = vec![];
             for (lname, oid) in &report.synced {
                 let can_ff = match line.layer_heads.get(lname).map(String::as_str) {
                     None => true,
@@ -637,7 +637,7 @@ pub fn sync_pull_git_layers(
                         params![line.name],
                         |r| r.get(0),
                     )?;
-                    let mut cur: BTreeMap<String, String> = from_str(&cur_json).unwrap_or_default();
+                    let mut cur: BTreeMap<_, _> = from_str(&cur_json).unwrap_or_default();
                     for (lname, oid) in &applied { cur.insert(lname.clone(), oid.clone()); }
                     tx.execute(
                         "UPDATE lines SET layer_heads_json = ?1, pending_from_heads_json = COALESCE(pending_from_heads_json, ?2), write_activity_gen = write_activity_gen + 1 WHERE name = ?3",
@@ -741,7 +741,7 @@ fn read_push_snapshot(
         hold_line_refs(&mut snapshot, held_lines);
     }
     prune_unreachable_push_commits(repo, &mut snapshot, extra_roots);
-    let keep_commits: HashSet<&str> = snapshot.commits.iter().map(|c| c.oid.as_str()).collect();
+    let keep_commits: HashSet<_> = snapshot.commits.iter().map(|c| c.oid.as_str()).collect();
     snapshot.attachments.retain(|a| a.target_kind != "commit" || keep_commits.contains(a.target_id.as_str()));
     Ok(snapshot)
 }
@@ -786,7 +786,7 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
                     }
                 }
             }
-            let mut filtered: BTreeSet<String> = policy.layers.iter().filter(|l| l.as_str() != MAIN_LAYER).cloned().collect();
+            let mut filtered: BTreeSet<_> = policy.layers.iter().filter(|l| l.as_str() != MAIN_LAYER).cloned().collect();
             for l in repo.list_layers()? {
                 if l.name != MAIN_LAYER || l.visibility.is_encrypted() {
                     filtered.insert(l.name);
@@ -833,7 +833,7 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
             let _cur_lock = matches!(transport, S3 { .. }).then(|| repo.lock_sync_cursors()).transpose()?;
             let allowed_layers = compute_allowed_layers(&policy, explicit_layers);
             let mut snapshot = read_push_snapshot(repo, &allowed_layers, include_caches, held_lines, extra_roots, commits_only)?;
-            let mut pushed_ref_oids: BTreeMap<String, String> =
+            let mut pushed_ref_oids: BTreeMap<_, _> =
                 main_head_ref(&snapshot).map(|r| (r.name.clone(), r.target_oid.clone())).into_iter().collect();
             let (objects, synced_commits, synced_refs, synced_caches) = match &transport {
                 RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
@@ -848,7 +848,7 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
                         }
                     }
                     // Negotiate common history + protocol version (x-layr-proto: 2.2) in 1 compressed GET /meta.
-                    let mut meta_layers: Vec<String> = allowed_layers.iter().cloned().collect();
+                    let mut meta_layers: Vec<_> = allowed_layers.iter().cloned().collect();
                     if expected_resolved.is_some() && !meta_layers.iter().any(|l| l == MAIN_LAYER || l == "*") {
                         meta_layers.push(MAIN_LAYER.to_string());
                     }
@@ -872,7 +872,7 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
                     if !common.is_empty()
                         && let Some(ref remote_meta) = existing
                     {
-                        let mut seen: HashSet<String> = common.iter().cloned().collect();
+                        let mut seen: HashSet<_> = common.iter().cloned().collect();
                         for r in &remote_meta.refs {
                             if seen.insert(r.target_oid.clone()) {
                                 common.push(r.target_oid.clone());
@@ -887,7 +887,7 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
                             }
                         }
                     }
-                    let remote_refs: HashSet<(&str, &str)> = existing
+                    let remote_refs: HashSet<_> = existing
                         .as_ref()
                         .filter(|m| !m.common.is_empty())
                         .into_iter()
@@ -1116,7 +1116,7 @@ fn sync_pull_inner(
         }
         Peer { .. } | LayrCloud { .. } | S3 { .. } => {
             let allowed_layers = compute_allowed_layers(&policy, None);
-            let layers_vec: Vec<String> = allowed_layers.iter().cloned().collect();
+            let layers_vec: Vec<_> = allowed_layers.iter().cloned().collect();
             let backend = ObjectBackend::connect(&transport, cfg.peer, policy.auth_token.clone())?;
             let caches_mode = if eager_cache_blobs {
                 "eager"
@@ -1152,7 +1152,7 @@ fn sync_pull_inner(
                 MetaFetch::NotModified => return Ok((NotModified, label)),
                 MetaFetch::Changed { snapshot, etag } => (snapshot, etag),
             };
-            let snap_layers: HashSet<&str> = snap.layers.iter().map(|l| l.name.as_str()).collect();
+            let snap_layers: HashSet<_> = snap.layers.iter().map(|l| l.name.as_str()).collect();
             let matched = layer_matcher(&snap, &allowed_layers);
             let in_scope =
                 |k: &str| k.split_once('\0').is_some_and(|(l, _)| matched(l) && (l == MAIN_LAYER || snap_layers.contains(l)));
@@ -1370,8 +1370,7 @@ fn snapshot_to_push_req(snap: ProjectMetaSnapshot) -> ProjectPushRequest {
 }
 
 fn snapshot_layer_vis(repo: &Repo, snap: &ProjectMetaSnapshot) -> BTreeMap<String, LayerVisibility> {
-    let mut vis: BTreeMap<String, LayerVisibility> =
-        repo.list_layers().unwrap_or_default().into_iter().map(|l| (l.name, l.visibility)).collect();
+    let mut vis: BTreeMap<_, _> = repo.list_layers().unwrap_or_default().into_iter().map(|l| (l.name, l.visibility)).collect();
     for l in &snap.layers {
         vis.entry(l.name.clone()).or_insert_with(|| l.visibility.clone());
     }
@@ -1466,8 +1465,7 @@ fn filtered_local_layers(repo: &Repo, allowed_layers: &BTreeSet<String>) -> Resu
 
 fn layer_matcher<'a>(snap: &'a ProjectMetaSnapshot, allowed: &'a BTreeSet<String>) -> impl Fn(&str) -> bool + 'a {
     let allow_all = allowed.contains("*");
-    let wild: HashSet<&str> =
-        snap.layers.iter().filter(|l| l.visibility != LayerVisibility::Git).map(|l| l.name.as_str()).collect();
+    let wild: HashSet<_> = snap.layers.iter().filter(|l| l.visibility != LayerVisibility::Git).map(|l| l.name.as_str()).collect();
     move |l: &str| allowed.contains(l) || (allow_all && (l == MAIN_LAYER || wild.contains(l)))
 }
 
@@ -1555,12 +1553,11 @@ fn apply_pulled_snapshot(
         repo.configure_git_hash_algo(incoming_algo)
             .with_context(|| format!("configure Git {incoming_algo} on {transport_label} pull from '{remote_name}'"))?;
     }
-    let keys_before: BTreeMap<String, String> =
-        repo.layer_keys().unwrap_or_default().into_iter().map(|(l, k)| (l, k.key_id())).collect();
+    let keys_before: BTreeMap<_, _> = repo.layer_keys().unwrap_or_default().into_iter().map(|(l, k)| (l, k.key_id())).collect();
     let layer_only = ProjectPushRequest { layers: filtered_snap.layers.clone(), ..Default::default() };
     apply_project_meta_checked(repo, &layer_only, None, &format!("pull from {remote_name}"))
         .map_err(|e| anyhow!("apply layers on {transport_label} pull: {}", e.message))?;
-    let newly_unlocked: HashSet<String> = repo
+    let newly_unlocked: HashSet<_> = repo
         .layer_keys()
         .unwrap_or_default()
         .into_iter()
@@ -1601,14 +1598,14 @@ fn apply_pulled_snapshot(
 }
 
 pub fn compute_allowed_layers(policy: &RemotePolicyConfig, explicit: Option<&[String]>) -> BTreeSet<String> {
-    let allowed: BTreeSet<String> = if policy.layers.is_empty() {
+    let allowed: BTreeSet<_> = if policy.layers.is_empty() {
         ["main".to_string()].into_iter().collect()
     } else {
         policy.layers.iter().cloned().collect()
     };
     match explicit {
         Some(req) => {
-            let req_set: BTreeSet<String> = req.iter().cloned().collect();
+            let req_set: BTreeSet<_> = req.iter().cloned().collect();
             if allowed.contains("*") { req_set } else { allowed.intersection(&req_set).cloned().collect() }
         }
         None => allowed,
@@ -1634,7 +1631,7 @@ fn filter_snapshot_by_layers(
         common: snap.common.clone(),
         git_hash_algo: snap.git_hash_algo.clone(),
     };
-    let disallowed_ref_names: HashSet<String> = snap.refs.iter().filter(|r| !ok(&r.layer)).map(|r| r.name.clone()).collect();
+    let disallowed_ref_names: HashSet<_> = snap.refs.iter().filter(|r| !ok(&r.layer)).map(|r| r.name.clone()).collect();
     filter_attachments_to_snapshot_with_known(&mut filtered, Some(allowed), &disallowed_ref_names, known_commits);
     filtered
 }
@@ -1656,20 +1653,20 @@ pub(crate) fn prepare_push_snapshot(
         return Ok(());
     };
     let (local_keys, my_id) = (repo.layer_keys().unwrap_or_default(), repo.global_cfg.peer.id.as_str());
-    let mut existing_oids: HashSet<&str> = existing.map_or_default(|e| e.commits.iter().map(|c| c.oid.as_str()).collect());
+    let mut existing_oids: HashSet<_> = existing.map_or_default(|e| e.commits.iter().map(|c| c.oid.as_str()).collect());
     if let Some(ex) = existing
         && !ex.common.is_empty()
     {
-        let roots: HashSet<&str> = ex.common.iter().map(String::as_str).collect();
+        let roots: HashSet<_> = ex.common.iter().map(String::as_str).collect();
         existing_oids.extend(negotiate::commit_ancestry(&snapshot.commits, &roots));
     }
-    let mut omit_layers: HashSet<String> = HashSet::new();
+    let mut omit_layers = HashSet::new();
     for l in &snapshot.layers {
         if !l.visibility.is_encrypted() {
             continue;
         }
         let rem_l = existing.and_then(|e| e.layers.iter().find(|r| r.name == l.name));
-        let new_commits: Vec<&WireCommitRecord> =
+        let new_commits: Vec<_> =
             snapshot.commits.iter().filter(|c| c.layer == l.name && !existing_oids.contains(c.oid.as_str())).collect();
         let local_key = local_keys.get(&l.name);
         let required_key = match rem_l {

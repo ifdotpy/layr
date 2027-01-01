@@ -106,8 +106,8 @@ pub fn debug_freeze_with_managed(
     let t0 = Instant::now();
     let cfg = GlobalConfig::load_or_init(layr_home)?;
 
-    let mut overlay_tree_id: Option<String> = None;
-    let mut capture_tree_id: Option<String> = None;
+    let mut overlay_tree_id = None;
+    let mut capture_tree_id = None;
     let mut total_bytes: u64 = 0;
     let mut file_count: u64 = 0;
 

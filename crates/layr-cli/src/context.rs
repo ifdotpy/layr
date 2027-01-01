@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use layr_core::{GlobalConfig, LineRecord, MAIN_LAYER, ProjectDb, Repo, layr_home, layr_home_env};
+use layr_objects::fsutil::LstatExt;
 use serde::Serialize;
 use std::{
     env,
@@ -38,7 +39,7 @@ pub(crate) fn clip_chars(s: &str, max: usize) -> String {
 
 /// The first `max` names, then the number left out: `a, b, c, +4 more`.
 pub fn preview<S: AsRef<str>>(names: &[S], max: usize) -> String {
-    let shown: Vec<&str> = names.iter().take(max).map(AsRef::as_ref).collect();
+    let shown: Vec<_> = names.iter().take(max).map(AsRef::as_ref).collect();
     let more = names.len() - shown.len();
     if more > 0 { format!("{}, +{more} more", shown.join(", ")) } else { shown.join(", ") }
 }
@@ -307,7 +308,7 @@ fn candidate_names(home: &Path, canon_cwd: &Path) -> Vec<String> {
     if let Some(name) = project_folder_holding(home, canon_cwd) {
         return vec![name];
     }
-    let mut names: Vec<String> = read_dir(home.join("projects"))
+    let mut names: Vec<_> = read_dir(home.join("projects"))
         .map(|entries| entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
         .unwrap_or_default();
     names.sort();
@@ -333,7 +334,7 @@ fn candidate_projects(home: &Path, canon_cwd: &Path) -> Vec<String> {
 /// without opening every project. It is only a hint: the caller still finds the line in that
 /// project's own table. A native line's `.git` is a folder and gives no hint.
 fn git_link_project(home: &Path, canon_cwd: &Path) -> Option<String> {
-    let dot_git = canon_cwd.ancestors().map(|d| d.join(".git")).find(|g| g.symlink_metadata().is_ok())?;
+    let dot_git = canon_cwd.ancestors().map(|d| d.join(".git")).find(|g| g.lstat_exists())?;
     let target = fs::read_link(dot_git).ok()?;
     let projects_dir = home.join("projects");
     let canon_projects = canon_or(&projects_dir);
@@ -350,9 +351,8 @@ fn git_link_project(home: &Path, canon_cwd: &Path) -> Option<String> {
 /// line instead of a `realpath`, which on a LayrFS mount is a round trip per path component.
 fn best_line(home: &Path, projects: &[String], canon_cwd: &Path) -> Option<(usize, String, String, PathBuf)> {
     use std::os::unix::fs::MetadataExt;
-    let ancestors: Vec<(&Path, u64, u64)> =
-        canon_cwd.ancestors().filter_map(|a| metadata(a).ok().map(|m| (a, m.dev(), m.ino()))).collect();
-    let mut best: Option<(usize, String, String, PathBuf)> = None;
+    let ancestors: Vec<_> = canon_cwd.ancestors().filter_map(|a| metadata(a).ok().map(|m| (a, m.dev(), m.ino()))).collect();
+    let mut best = None;
     for pname in projects {
         let Some(lines) = list_resolved_lines_readonly(home, pname) else { continue };
         for (lname, lpath) in lines {
@@ -393,7 +393,7 @@ fn detect_from_cwd(home: &Path, cwd: &Path) -> Option<(String, Option<String>)> 
             if has_nested_project_db(&canon_proj, &canon_cwd) {
                 return None;
             }
-            let comps: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+            let comps: Vec<_> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
             return match comps.first().map(String::as_str) {
                 None | Some("runs" | "caches") => Some((proj, None)),
                 Some("lines") => match comps.get(1) {
@@ -435,7 +435,7 @@ fn infer_home_from_cwd(
     }
     let is_git_checkout = |a: &Path| {
         let g = a.join(".git");
-        g.symlink_metadata().is_ok_and(|m| !m.is_dir() || g.join("HEAD").symlink_metadata().is_ok())
+        g.symlink_metadata().is_ok_and(|m| !m.is_dir() || g.join("HEAD").lstat_exists())
     };
     let mut checked_default_lines = false;
     for p_dir in canon_cwd.ancestors() {

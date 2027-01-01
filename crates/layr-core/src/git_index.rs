@@ -204,7 +204,7 @@ fn encode_ewah(bits: &[usize]) -> Vec<u8> {
     for &b in bits {
         dense[b / 64] |= 1u64 << (b % 64);
     }
-    let mut words: Vec<u64> = vec![];
+    let mut words = vec![];
     let mut last_rlw = 0u32;
     let mut i = 0usize;
     while i < dense.len() {
@@ -612,7 +612,7 @@ fn can_write_index(dot_git_dir: &Path, work_tree: &Path) -> bool {
     let has_info_attrs = git_remotes::attributes_file_has_rules(&common.join("info/attributes"));
     !git_remotes::inspect_git_index_config(dot_git_dir).1
         && !has_info_attrs
-        && !dot_git_dir.join("index").symlink_metadata().is_ok_and(|m| m.is_symlink())
+        && !dot_git_dir.join("index").is_symlink()
         && dot_git_dir.join("index.lock").symlink_metadata().is_err()
         && (work_tree == dot_git_dir || (work_tree.is_dir() && !work_tree.join(".gitattributes").exists()))
         && !dot_git_dir.join("info/sparse-checkout").exists()

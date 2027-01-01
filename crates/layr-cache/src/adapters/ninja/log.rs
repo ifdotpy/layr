@@ -46,7 +46,7 @@ pub(crate) fn bound_by_ninja_log(
         Some("# ninja log v6" | "# ninja log v7") => Duration::from_nanos,
         _ => bail!(bad("unknown Ninja log format")),
     };
-    let mut latest_by_out: HashMap<&str, Duration> = HashMap::new();
+    let mut latest_by_out = HashMap::new();
     let mut max_at = Duration::ZERO;
     for line in text.lines().skip(1) {
         let mut f = line.split('\t');

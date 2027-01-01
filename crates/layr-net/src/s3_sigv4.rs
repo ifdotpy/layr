@@ -121,7 +121,7 @@ impl SigV4S3Client {
         let now = Timestamp::now();
         let (amz_date, date_stamp, payload_hash) =
             (now.strftime("%Y%m%dT%H%M%SZ").to_string(), now.strftime("%Y%m%d").to_string(), sha256_hex(body));
-        let mut hdrs: Vec<(String, String)> = vec![
+        let mut hdrs: Vec<_> = vec![
             ("host".into(), host),
             ("x-amz-content-sha256".into(), payload_hash.clone()),
             ("x-amz-date".into(), amz_date.clone()),
@@ -134,7 +134,7 @@ impl SigV4S3Client {
         }
         hdrs.sort_by(|a, b| a.0.cmp(&b.0));
         let canonical_headers: String = hdrs.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
-        let signed_headers: String = hdrs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(";");
+        let signed_headers = hdrs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(";");
         let canonical_request =
             format!("{}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}", method.as_str());
         let scope = format!("{date_stamp}/{region}/s3/aws4_request");
@@ -146,7 +146,7 @@ impl SigV4S3Client {
             "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={sig}",
             self.creds.access_key_id
         );
-        let mut req_hdrs: Vec<(&str, &str)> = vec![
+        let mut req_hdrs = vec![
             ("x-amz-content-sha256", payload_hash.as_str()),
             ("x-amz-date", amz_date.as_str()),
             ("authorization", authorization.as_str()),
@@ -346,7 +346,7 @@ pub(crate) fn merge_meta_snapshots_checked(
     if base.git_hash_algo.is_none() {
         base.git_hash_algo = incoming.git_hash_algo.clone();
     }
-    let mut commit_oids: HashSet<String> = base.commits.iter().map(|c| c.oid.clone()).collect();
+    let mut commit_oids: HashSet<_> = base.commits.iter().map(|c| c.oid.clone()).collect();
     for c in &incoming.commits {
         if commit_oids.insert(c.oid.clone()) {
             base.commits.push(c.clone());
@@ -423,7 +423,7 @@ pub(crate) fn merge_meta_snapshots_checked(
             base.changes.push(inc);
         }
     }
-    let mut att_ids: HashSet<String> = base.attachments.iter().map(|a| a.id.clone()).collect();
+    let mut att_ids: HashSet<_> = base.attachments.iter().map(|a| a.id.clone()).collect();
     for a in &incoming.attachments {
         if att_ids.insert(a.id.clone()) {
             base.attachments.push(a.clone());
@@ -465,8 +465,7 @@ pub(crate) fn prune_meta_snapshot_caches(meta: &mut ProjectMetaSnapshot, max_kee
             None => uncertain = true,
         }
     }
-    let enc_layers: HashSet<String> =
-        meta.layers.iter().filter(|l| l.visibility.is_encrypted()).map(|l| l.name.clone()).collect();
+    let enc_layers: HashSet<_> = meta.layers.iter().filter(|l| l.visibility.is_encrypted()).map(|l| l.name.clone()).collect();
     meta.cache_entries = kept_entries;
     if !uncertain {
         meta.commits.retain(|c| keep_oids.contains(&c.oid) || enc_layers.contains(&c.layer));

@@ -794,7 +794,7 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
 
     let (args, response_files) = ResponseFiles::expand(args, cwd).ok_or_else(|| vec!["unsupported response file".into()])?;
     let is_clang = is_clang_driver(compiler);
-    let mut obstacles: Vec<String> = vec![];
+    let mut obstacles = vec![];
     let mut push_obstacle = |reason: String| {
         if !obstacles.contains(&reason) {
             obstacles.push(reason);
@@ -806,15 +806,15 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
     let mut has_sys_header_deps = false;
     let mut direct_allowed = true;
     let (mut g_record, mut f_record) = (false, false);
-    let mut output_spelling: Option<String> = None;
-    let mut dep_file: Option<PathBuf> = None;
+    let mut output_spelling = None;
+    let mut dep_file = None;
     let mut has_md = false;
-    let mut dep_flags: Vec<String> = vec![];
-    let mut dep_target_flags: Vec<String> = vec![];
+    let mut dep_flags = vec![];
+    let mut dep_target_flags = vec![];
     let mut input_file = None;
-    let mut canonical_args: Vec<String> = vec![];
-    let mut preprocess_args: Vec<String> = vec![];
-    let mut content_paths: Vec<String> = vec![];
+    let mut canonical_args = vec![];
+    let mut preprocess_args = vec![];
+    let mut content_paths = vec![];
     let mut plugin_args: Vec<(String, String, Vec<(usize, String)>)> = vec![];
     let mut ac_cfg = None;
 
@@ -1505,7 +1505,7 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
         remember(canon, &digest);
         let lock = PROFILE_DIGESTS_LOCK.get_or_init(|| Mutex::new(()));
         if let Ok(_guard) = lock.lock() {
-            let mut map: BTreeMap<String, CachedFileDigest> = read_json_file(&cache_path);
+            let mut map: HashMap<_, _> = read_json_file(&cache_path);
             map.insert(path_key, CachedFileDigest { key: stat_key, blake3: digest.clone(), version_output: None });
             write_json_file(&cache_path, &map, "prof");
         }

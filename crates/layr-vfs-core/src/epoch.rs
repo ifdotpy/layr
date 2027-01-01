@@ -223,7 +223,7 @@ impl EpochManager {
             .get(&target_epoch)
             .cloned()
             .ok_or_else(|| VfsError::InvalidInput(format!("unknown epoch {target_epoch}")))?;
-        let stale: Vec<u64> = self.snapshots.keys().copied().filter(|&e| e > target_epoch).collect();
+        let stale: Vec<_> = self.snapshots.keys().copied().filter(|&e| e > target_epoch).collect();
         for e in stale {
             self.snapshots.remove(&e);
             self.frozen_epochs.remove(&e);
@@ -291,7 +291,7 @@ impl EpochManager {
 
     /// List all frozen checkpoints + the current active epoch.
     pub fn list_epochs(&self) -> Vec<EpochInfo> {
-        let mut out: Vec<EpochInfo> = self
+        let mut out: Vec<_> = self
             .snapshots
             .values()
             .map(|s| EpochInfo { epoch_id: s.epoch_id, label: s.label.clone(), created_at: s.created_at, frozen: true })

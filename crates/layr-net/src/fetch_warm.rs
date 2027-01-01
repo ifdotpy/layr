@@ -65,8 +65,7 @@ pub fn stream_fetch_and_warm_cache(
     if !rev.status.success() {
         bail!("git rev-list HEAD failed: {}", lossy(&rev.stderr).trim());
     }
-    let ancestors: Vec<String> =
-        lossy(&rev.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+    let ancestors: Vec<_> = lossy(&rev.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
     let head_oid = ancestors.first().cloned().context("git rev-list HEAD returned no commits")?;
 
     let cfg = GlobalConfig::load_or_init(home)?;

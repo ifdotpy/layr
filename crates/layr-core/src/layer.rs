@@ -65,7 +65,7 @@ pub struct LayerRouter {
 
 impl LayerRouter {
     pub fn from_layers(layers: &[LayerRecord]) -> Result<Self> {
-        let mut ordered: Vec<&LayerRecord> = layers.iter().filter(|l| l.name != MAIN_LAYER).collect();
+        let mut ordered: Vec<_> = layers.iter().filter(|l| l.name != MAIN_LAYER).collect();
         // Deterministic v2.6.4-compatible order across all peers: encrypted layers take priority
         // over `git` layers, ordered alphabetically by layer name.
         ordered.sort_by(|a, b| b.visibility.is_encrypted().cmp(&a.visibility.is_encrypted()).then_with(|| a.name.cmp(&b.name)));
@@ -188,7 +188,7 @@ impl Repo {
             let _ = fs::set_permissions(&keys_dir, fs::Permissions::from_mode(0o700));
         }
         let history_path = keys_dir.join(format!("{layer_name}.history.json"));
-        let mut history: Vec<String> = if history_path.is_file() {
+        let mut history = if history_path.is_file() {
             let raw = read_to_string(&history_path)?;
             from_str(&raw).map_err(|e| anyhow!("corrupt key history file '{}': {e}", history_path.display()))?
         } else {
@@ -224,7 +224,7 @@ impl Repo {
         let mut out = BTreeMap::new();
         for layer in self.list_layers()?.into_iter().filter(|l| l.visibility.is_encrypted()) {
             let ak = active.get(&layer.name);
-            let ks: Vec<LayerKey> = ak
+            let ks: Vec<_> = ak
                 .cloned()
                 .into_iter()
                 .chain(self.layer_key_history(&layer.name).into_iter().filter(|k| ak != Some(k)))
@@ -290,7 +290,7 @@ impl Repo {
                 );
             }
             let same_kid = ex_key_id.is_some() && ex_key_id == layer.key_id;
-            let merged_keys: Vec<WrappedLayerKey> = if allow_key_update && replace_all_keys && !layer.wrapped_keys.is_empty() {
+            let merged_keys: Vec<_> = if allow_key_update && replace_all_keys && !layer.wrapped_keys.is_empty() {
                 layer.wrapped_keys.clone()
             } else {
                 let mut cur: Vec<WrappedLayerKey> = from_str(&ex_wk_json).unwrap_or_default();
@@ -318,7 +318,7 @@ impl Repo {
                 }
                 cur
             };
-            let ex_paths: Vec<String> = from_str(&ex_paths_json).unwrap_or_default();
+            let ex_paths: Vec<_> = from_str(&ex_paths_json).unwrap_or_default();
             let paths = if (ex_paths.is_empty() || allow_widen_paths) && strictly_widens_paths(&layer.paths, &ex_paths) {
                 &layer.paths
             } else {
@@ -547,7 +547,7 @@ impl Repo {
         };
         let mut cfg = match oid {
             Some(ref o) => {
-                let is_lazy: bool = conn
+                let is_lazy = conn
                     .query_row("SELECT mount_kind = 'lazy' FROM lines WHERE name = 'main'", [], |r| r.get(0))
                     .optional()?
                     .unwrap_or(false);
@@ -707,8 +707,7 @@ impl Repo {
     ) -> Result<Vec<LayerSyncOp>> {
         let old_layers = self.committed_layers_at_mode_conn(conn, old_main_head, true)?;
         let old_router = LayerRouter::from_layers(&old_layers)?;
-        let enc_names: HashSet<&str> =
-            old_layers.iter().filter(|l| l.visibility.is_encrypted()).map(|l| l.name.as_str()).collect();
+        let enc_names: HashSet<_> = old_layers.iter().filter(|l| l.visibility.is_encrypted()).map(|l| l.name.as_str()).collect();
         if !enc_names.is_empty() {
             let main_ref_oid = Self::ref_state_conn(conn, MAIN_LAYER, MAIN_REF)?.map(|(o, _)| o);
             let mut old_anc = HashSet::new();
@@ -897,7 +896,7 @@ impl Repo {
                     else {
                         continue;
                     };
-                    let mut merged: Vec<String> = from_str(&cur_json).unwrap_or_default();
+                    let mut merged: Vec<_> = from_str(&cur_json).unwrap_or_default();
                     let orig_len = merged.len();
                     push_unique(&mut merged, paths.iter().cloned());
                     if merged.len() > orig_len {
@@ -968,7 +967,7 @@ impl Repo {
         let (before_lp, after_lp) = (Self::parse_op_layer_paths(before_json), Self::parse_op_layer_paths(after_json));
         let mut post_router = None;
         if before_lp != after_lp {
-            let mut post_layers: Vec<LayerRecord> = self
+            let mut post_layers: Vec<_> = self
                 .list_layers()?
                 .into_iter()
                 .filter(|l| !(l.visibility == Git && after_lp.contains_key(&l.name) && !before_lp.contains_key(&l.name)))
@@ -1005,7 +1004,7 @@ impl Repo {
                 continue;
             }
             let pre_ls = self.committed_layers_at_mode(pre_m, true)?;
-            let shrunk: HashSet<String> = cur_ls
+            let shrunk: HashSet<_> = cur_ls
                 .iter()
                 .filter(|c| {
                     c.visibility.is_encrypted()
@@ -1153,7 +1152,7 @@ impl Repo {
                 let Some(c) = self.get_commit(oid)? else {
                     continue;
                 };
-                let paths: Vec<String> = if l.visibility.is_git_backed() || c.tree_id.len() == 40 {
+                let paths: Vec<_> = if l.visibility.is_git_backed() || c.tree_id.len() == 40 {
                     self.read_git_tree_entries(&GitOid::from_hex(&c.tree_id)?)?.into_keys().collect()
                 } else {
                     let tid = ObjectId::from_hex(&c.tree_id)?;
@@ -1241,7 +1240,7 @@ fn expand_top_braces(pat: &str) -> Option<Vec<String>> {
     if [pre, inner, post].iter().any(|s| s.contains(['{', '[', '\\'])) {
         return None;
     }
-    let alts: Vec<&str> = inner.split(',').collect();
+    let alts: Vec<_> = inner.split(',').collect();
     (alts.len() <= 16).then(|| alts.into_iter().map(|a| format!("{pre}{a}{post}")).collect())
 }
 

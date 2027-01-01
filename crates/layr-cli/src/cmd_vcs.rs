@@ -29,6 +29,7 @@ use layr_core::{
     *,
 };
 use layr_net::{decode_box_public, find_peer_in_home, get_peer, grant_caps, open_home_peers_db};
+use layr_objects::fsutil::LstatExt;
 use layr_objects::{GitObjKind, fsutil::write_file_atomic, reflink_file};
 use layr_run::{GateCaches, Job, RunSpec};
 use layr_vfs_core::{JournalOp, MetadataJournal, WritePolicy, overlap::fsmonitor_position};
@@ -251,7 +252,7 @@ pub(crate) fn resolve_cli_repo_path(ctx: &CliCtx, repo: &Repo, line_name: &str, 
     }
     let slash_norm = |p: &Path| normalize_repo_path(&layr_core::path_to_repo_rel(p));
     if let Ok(Some(line)) = repo.get_line(line_name) {
-        let line_root = Path::new(&line.path);
+        let line_root = line.root();
         let (canon_root, canon_cwd) = (canon_or(line_root), canon_or(&ctx.cwd));
         let cwd_rel_opt = canon_cwd.strip_prefix(&canon_root).ok().filter(|r| !r.as_os_str().is_empty());
 
@@ -285,8 +286,7 @@ pub(crate) fn resolve_cli_repo_path(ctx: &CliCtx, repo: &Repo, line_name: &str, 
             // bare paths resolve against `ctx.cwd` when they don't exist at the repo root.
             let explicit_rel = raw.starts_with("./") || raw.starts_with(".\\");
             let candidate = cwd_rel.join(p);
-            let (exists_cwd, exists_root) =
-                (line_root.join(&candidate).symlink_metadata().is_ok(), line_root.join(p).symlink_metadata().is_ok());
+            let (exists_cwd, exists_root) = (line_root.join(&candidate).lstat_exists(), line_root.join(p).lstat_exists());
             let deleted_in_cwd = !exists_cwd
                 && !exists_root
                 && slash_norm(&candidate).ok().is_some_and(|norm| {
@@ -1182,7 +1182,7 @@ pub(crate) fn execute_land(
     if queue {
         let check_queue_range = |target_ref_name: &str, head_oid: &str| -> Result<()> {
             let target_oid = repo.get_ref(MAIN_LAYER, target_ref_name)?.map(|r| r.target_oid);
-            let bases: Vec<&str> = target_oid.iter().map(String::as_str).collect();
+            let bases: Vec<_> = target_oid.iter().map(String::as_str).collect();
             if let Some(bad) = repo.first_conflicted_in_range(&bases, head_oid)? {
                 bail!(
                     "cannot queue into '{target_ref_name}' — commit {} in the landed range has unresolved conflicts; rewrite/squash or rebase cleanly first",
@@ -1641,7 +1641,7 @@ pub(crate) fn require_ctx_line(ctx: &CliCtx, repo: &Repo, what: &str) -> Result<
     match &ctx.line {
         Some(name) => {
             let line = repo.require_line(name)?;
-            if ctx.explicit_line.is_none() && !path_is_within(&ctx.cwd, Path::new(&line.path)) {
+            if ctx.explicit_line.is_none() && !path_is_within(&ctx.cwd, line.root()) {
                 bail!("{what}, and {} is not inside line '{name}'; cd into a line folder or pass -l <line>", ctx.cwd.display());
             }
             Ok(())
@@ -1690,7 +1690,7 @@ pub(crate) fn undo_with_fuse_sync(
             clear.extend(repo.committed_changed_paths(&l.layer_heads, prev, &[]));
             clear.sort();
             clear.dedup();
-            let _ = host_try_switch_base(&ctx.home, &repo.project, &l.name, Some(now_unix()), l.layer_heads, false, clear);
+            let _ = host_try_switch_base(&ctx.home, &repo.project, &l.name, None, l.layer_heads, false, clear);
         }
     }
     let warning = reason.and_then(|reason| {
@@ -2065,7 +2065,7 @@ fn refuse_close_if_cwd_inside_record(repo: &Repo, guard_cwd: Option<&Path>, lr: 
     if let Some(orig) = guard_cwd
         && lr.name != MAIN_LAYER
         && !(lr.is_attached && lr.mount_kind != "fuse")
-        && path_is_within(orig, Path::new(&lr.path))
+        && path_is_within(orig, lr.root())
     {
         bail!(
             "refusing to close line '{}' while your shell's cwd is inside it (that would orphan cwd).\nRun:\n  cd {} && layr close {}",
@@ -2158,7 +2158,7 @@ pub fn cmd_close_merged(ctx: &CliCtx, guard_cwd: Option<&Path>) -> Result<()> {
             Err(e) => skipped.push((l.name, format!("{e:#}"))),
         }
     }
-    let skipped_json: Vec<Value> = skipped.iter().map(|(n, why)| json!({ "name": n, "reason": why })).collect();
+    let skipped_json: Vec<_> = skipped.iter().map(|(n, why)| json!({ "name": n, "reason": why })).collect();
     ctx.emit_or(&json!({ "closed": closed, "skipped": skipped_json }), || {
         for n in &closed {
             println!("Deleted merged line '{n}'");
@@ -2218,10 +2218,10 @@ fn create_live_line(
     owned.0.push(git.clone());
     let exe = env::current_exe().context("locate the layr binary for core.fsmonitor")?;
     let hook = live_fsmonitor_hook(&exe, &repo.home, &repo.project, &line.name)?;
-    let cache_existed = repo.project_dir.join("caches").join(&line.name).symlink_metadata().is_ok();
+    let cache_existed = repo.project_dir.join("caches").join(&line.name).lstat_exists();
     let mut warm = prepare_fuse_caches(repo, &line.name, &mount, head, now_unix(), mounts, source)?;
     let mut managed_links = mem::take(&mut warm.managed_links);
-    let cache_links: Vec<&str> = managed_links.keys().map(String::as_str).collect();
+    let cache_links: Vec<_> = managed_links.keys().map(String::as_str).collect();
     sync_git_info_exclude(&git, &cache_links)?;
     managed_links.insert(".git".into(), git.to_string_lossy().into_owned());
     let mut req = MountLineRequest {
@@ -2292,7 +2292,7 @@ fn create_live_line(
             .map(|(_, p)| p)
             .context("the LayrFS host did not list the line's writes, or does not track files open for writing")
     };
-    match mark_index_fsmonitor_valid(Path::new(&line.path), &git, &hook, written) {
+    match mark_index_fsmonitor_valid(line.root(), &git, &hook, written) {
         Ok(None) => {}
         Ok(Some(why)) => eprintln!("warning: Git will check every file of '{}' once: {why}", line.name),
         Err(e) => bail!(
@@ -2465,7 +2465,7 @@ pub(crate) fn execute_checkpoint_save(ctx: &CliCtx, message: Option<String>) -> 
     }
     let tree_dir = ckpt_root.join(format!("e_{next_epoch}")).join("tree");
     create_dir_all(&tree_dir)?;
-    let (root, mut deleted_paths) = (Path::new(&line.path), vec![]);
+    let (root, mut deleted_paths) = (line.root(), vec![]);
     for entry in repo.workspace_changes_unlocked(&line)?.values().flatten() {
         if entry.kind == Deleted {
             if root.join(&entry.path).symlink_metadata().is_err() {
@@ -2534,7 +2534,7 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, repo: &Repo, epoch: Opti
     let line = repo.require_line(&line_name)?;
     check_native_view(repo, &line)?;
     let (all_ckpts, damaged) = load_cli_checkpoints_checked(&ckpt_root);
-    let list: Vec<CliCheckpointMeta> = all_ckpts.into_iter().filter(|m| !m.live_vfs).collect();
+    let list: Vec<_> = all_ckpts.into_iter().filter(|m| !m.live_vfs).collect();
     let target = match epoch {
         Some(e) => e,
         None => {
@@ -2566,7 +2566,7 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, repo: &Repo, epoch: Opti
         bail!("checkpoint epoch {target} data directory is missing: {}", src_dir.display());
     }
     let target_heads = meta.base_heads.as_ref().unwrap_or(&line.layer_heads);
-    let root = Path::new(&line.path);
+    let root = line.root();
     let (changes, pre_activity) = repo.workspace_changes_readonly(&line)?;
     let (mut added_paths, mut dirty_tracked) = (vec![], vec![]);
     for (layer, entries) in changes {
@@ -2637,7 +2637,7 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, repo: &Repo, epoch: Opti
         Repo::note_workspace_write_tx(tx, &line_name)
     })?;
     let remove_p = |p: &Path| {
-        if p.symlink_metadata().is_ok() {
+        if p.lstat_exists() {
             let _ = remove_file(p);
             Repo::prune_empty_parents(root, p);
         }

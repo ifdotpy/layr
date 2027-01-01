@@ -173,7 +173,7 @@ mod linux_nbd {
         let blksize: u64 = 4096;
         let blocks = total_bytes.div_ceil(blksize).max(1);
 
-        let mut chosen: Option<(PathBuf, fs::File)> = None;
+        let mut chosen = None;
         for idx in 0..64 {
             let sys_size = format!("/sys/block/nbd{idx}/size");
             let dev_path = PathBuf::from(format!("/dev/nbd{idx}"));

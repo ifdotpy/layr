@@ -981,7 +981,7 @@ impl FuseHub {
 
     /// Return deterministically sorted names of all currently mounted lines.
     pub fn list_mounted(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.mounted.read().unwrap().keys().cloned().collect();
+        let mut names: Vec<_> = self.mounted.read().unwrap().keys().cloned().collect();
         names.sort();
         names
     }

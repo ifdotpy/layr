@@ -161,7 +161,7 @@ impl TreeCache {
         let dir_id = |rel: &str| ObjectId::hash_tagged(b"layr-vdir", format!("{root_id}:{rel}").as_bytes());
         let mut dirs: BTreeMap<String, BTreeMap<String, TreeEntry>> = BTreeMap::from([(String::new(), BTreeMap::new())]);
         for (full, mut te) in tree.entries {
-            let parts: Vec<&str> = full.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+            let parts: Vec<_> = full.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
             let Some((&leaf, parents)) = parts.split_last() else {
                 continue;
             };
@@ -272,7 +272,7 @@ impl TreeCache {
                 Err(actual) => cur = actual,
             }
         }
-        let missing: Vec<GitOid> = {
+        let missing = {
             let mut pending = unpoison(self.prefetch_pending.lock());
             let mut out = vec![];
             for oid in oids {

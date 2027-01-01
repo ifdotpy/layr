@@ -8,20 +8,20 @@ use layr_objects::{
     fsutil::unpoison,
 };
 use rusqlite::{
-    Connection, ErrorCode, OpenFlags, Params, Result as SqlResult, Row, Transaction, TransactionBehavior,
+    Connection, ErrorCode, OpenFlags, Params, Result as SqlResult, Row, Transaction, TransactionBehavior, backup::Backup,
     config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, params,
 };
 use std::{
     env::temp_dir,
     fmt,
-    fs::{self, File, canonicalize, metadata, symlink_metadata},
-    io::ErrorKind,
+    fs::{DirBuilder, File, OpenOptions, canonicalize, create_dir_all, metadata, remove_dir_all, symlink_metadata},
+    io::{ErrorKind::*, Seek, SeekFrom::Start, Write, copy},
     path::{Path, PathBuf},
-    process,
+    process::id,
     result::Result as StdResult,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -450,9 +450,7 @@ fn has_nonempty_sidecar(path: &Path, suffix: &str) -> bool {
 }
 
 fn missing_sidecar(path: &Path, suffix: &str) -> bool {
-    sidecar_path_for(path, suffix)
-        .symlink_metadata()
-        .is_err_and(|e| matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory))
+    sidecar_path_for(path, suffix).symlink_metadata().is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory))
 }
 
 fn check_no_rollback_journal(path: &Path) -> StdResult<(), Option<bool>> {
@@ -583,46 +581,60 @@ impl ProjectDb {
         Self::probe_connection(&real, false).with_context(|| format!("open sqlite read-only {}", path.display()))
     }
 
-    fn probe_main_immutable_layr(path: &Path) -> Option<(i64, i32, bool)> {
-        let mut conn = Connection::open_with_flags(ro_uri(path, "immutable=1"), RO_URI_FLAGS).ok()?;
-        attach_cost_trace(&mut conn);
-        let _ = conn.busy_timeout(Duration::from_millis(50));
-        let (cols, ver) = Self::layr_cols_and_version(&conn).ok()?;
-        let has_tables = if cols == 0 && ver == 0 { has_user_tables(&conn).ok()? } else { true };
-        Some((cols, ver, has_tables))
-    }
-
-    /// True if `path` has a missing `-shm` alongside a nonempty WAL containing Layr's schema
-    /// (either already checkpointed into the main file, or uncheckpointed inside `-wal` when the
-    /// main file still has zero user tables). Never opens the original SQLite DB RW or creates sidecars.
+    /// True if `path` has a missing `-shm` alongside a nonempty WAL whose committed state matches
+    /// Layr's 12-column schema. Never opens the original SQLite DB RW or raw-opens `path`.
     fn is_unrecovered_layr_wal(path: &Path) -> bool {
-        match Self::probe_main_immutable_layr(path) {
-            Some((12, _, _)) => true,
-            Some((0, 0, false)) => matches!(Self::probe_uncheckpointed_wal_layr(path), Some((12, _))),
-            _ => false,
-        }
+        matches!(Self::probe_uncheckpointed_wal_layr(path), Some((12, _)))
     }
 
-    /// Validate an uncheckpointed WAL-only database by recovering a private temporary copy so the
-    /// original path never receives `-shm` or any mutation on rejection.
+    /// Validate a WAL-backed database with missing `-shm` by copying the main DB through SQLite's
+    /// own `immutable=1` backup API (never raw-opening `path`, so process-wide POSIX `fcntl` locks
+    /// on other connections stay intact) and streaming `-wal` into a private `0700` temp directory.
     fn probe_uncheckpointed_wal_layr(path: &Path) -> Option<(i64, i32)> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let wal = sidecar_path_for(path, "-wal");
-        let (m_main, m_wal) = (symlink_metadata(path).ok()?, symlink_metadata(&wal).ok()?);
-        if !m_main.is_file() || !m_wal.is_file() || m_main.len() > 1024 * 1024 || !(1..=16 * 1024 * 1024).contains(&m_wal.len()) {
+        if !symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() >= 16)
+            || !symlink_metadata(&wal).is_ok_and(|m| m.is_file() && m.len() > 0)
+        {
             return None;
         }
-        let tmp = temp_dir().join(format!("layr-wal-probe-{}-{}", process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-        fs::create_dir(&tmp).ok()?;
+        let mut src = Connection::open_with_flags(ro_uri(path, "immutable=1"), RO_URI_FLAGS).ok()?;
+        attach_cost_trace(&mut src);
+        let _ = src.busy_timeout(Duration::from_millis(50));
+        let tmp = temp_dir().join(format!("layr-wal-probe-{}-{}", id(), SEQ.fetch_add(1, Relaxed)));
+        let mut db_dir = DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut db_dir, 0o700);
+        db_dir.create(&tmp).ok()?;
+        let new_0600 = |p: &Path| {
+            let mut o = OpenOptions::new();
+            o.create_new(true).write(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+            o.open(p)
+        };
         let res = (|| {
             let dst = tmp.join("db.sqlite");
-            fs::copy(path, &dst).ok()?;
-            fs::copy(&wal, sidecar_path_for(&dst, "-wal")).ok()?;
-            let conn = Connection::open_with_flags(&dst, RW_EXISTING_FLAGS).ok()?;
+            drop(new_0600(&dst).ok()?);
+            {
+                let mut dc = Connection::open_with_flags(&dst, RW_EXISTING_FLAGS).ok()?;
+                Backup::new(&src, &mut dc).ok()?.run_to_completion(256, Duration::ZERO, None).ok()?;
+            }
+            drop(src);
+            {
+                let mut f = OpenOptions::new().write(true).open(&dst).ok()?;
+                if f.metadata().ok()?.len() >= 100 {
+                    f.seek(Start(18)).ok()?;
+                    f.write_all(&[2, 2]).ok()?;
+                }
+            }
+            copy(&mut File::open(&wal).ok()?, &mut new_0600(&sidecar_path_for(&dst, "-wal")).ok()?).ok()?;
+            let mut conn = Connection::open_with_flags(&dst, RW_EXISTING_FLAGS).ok()?;
+            attach_cost_trace(&mut conn);
             let _ = conn.busy_timeout(Duration::from_millis(50));
-            Self::layr_cols_and_version(&conn).ok()
+            Self::layr_schema_info(&conn).ok().map(|(c, v, _)| (c, v))
         })();
-        let _ = fs::remove_dir_all(&tmp);
+        let _ = remove_dir_all(&tmp);
         res
     }
 
@@ -632,7 +644,7 @@ impl ProjectDb {
             return Self::open_existing(&path);
         }
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            create_dir_all(parent)?;
         }
         let db = Self::with_path(path);
         db.init_schema()?;
@@ -651,26 +663,16 @@ impl ProjectDb {
         }
     }
 
-    fn layr_cols(conn: &Connection) -> SqlResult<i64> {
-        conn.query_row(
-            "SELECT \
-             (SELECT COUNT(*) FROM pragma_table_info('layers') WHERE name IN ('name','visibility','wrapped_keys_json','paths_json')) \
-             + (SELECT COUNT(*) FROM pragma_table_info('lines') WHERE name IN ('name','path','layer_heads_json','change_id')) \
-             + (SELECT COUNT(*) FROM pragma_table_info('commits') WHERE name IN ('oid','layer','tree_id','message_blob'))",
-            [],
-            |r| r.get(0),
-        )
-    }
-
-    fn layr_cols_and_version(conn: &Connection) -> SqlResult<(i64, i32)> {
+    fn layr_schema_info(conn: &Connection) -> SqlResult<(i64, i32, i32)> {
         conn.query_row(
             "SELECT \
              (SELECT COUNT(*) FROM pragma_table_info('layers') WHERE name IN ('name','visibility','wrapped_keys_json','paths_json')) \
              + (SELECT COUNT(*) FROM pragma_table_info('lines') WHERE name IN ('name','path','layer_heads_json','change_id')) \
              + (SELECT COUNT(*) FROM pragma_table_info('commits') WHERE name IN ('oid','layer','tree_id','message_blob')), \
-             (SELECT user_version FROM pragma_user_version)",
+             (SELECT user_version FROM pragma_user_version), \
+             (SELECT schema_version FROM pragma_schema_version)",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
     }
 
@@ -678,41 +680,27 @@ impl ProjectDb {
         match symlink_metadata(path) {
             Ok(m) if m.is_file() && m.len() >= 16 => Ok(()),
             Ok(_) => Err(Some(false)),
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Err(Some(false)),
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Err(Some(false)),
             Err(_) => Err(None),
         }
     }
 
-    fn open_layr_probe_with(path: &Path, with_meta: bool) -> StdResult<(Connection, i32, i32), Option<bool>> {
-        check_no_rollback_journal(path)?;
-        Self::check_project_file(path)?;
+    fn open_layr_probe_with(path: &Path, timeout: Duration) -> StdResult<(Connection, i32, i32), (Option<bool>, bool)> {
+        check_no_rollback_journal(path).map_err(|v| (v, false))?;
+        Self::check_project_file(path).map_err(|v| (v, false))?;
         let inspect = |conn: &Connection| -> SqlResult<(i64, i32, i32)> {
-            conn.busy_timeout(BUSY_TIMEOUT)?;
-            if !with_meta {
-                let cols = Self::layr_cols(conn)?;
-                return Ok((cols, if cols == 12 { 0 } else { schema_version(conn)? }, 0));
-            }
-            // Read column count, user_version, and schema_version from one atomic SQLite snapshot.
-            conn.query_row(
-                "SELECT \
-                 (SELECT COUNT(*) FROM pragma_table_info('layers') WHERE name IN ('name','visibility','wrapped_keys_json','paths_json')) \
-                 + (SELECT COUNT(*) FROM pragma_table_info('lines') WHERE name IN ('name','path','layer_heads_json','change_id')) \
-                 + (SELECT COUNT(*) FROM pragma_table_info('commits') WHERE name IN ('oid','layer','tree_id','message_blob')), \
-                 (SELECT user_version FROM pragma_user_version), \
-                 (SELECT schema_version FROM pragma_schema_version)",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
+            conn.busy_timeout(timeout)?;
+            Self::layr_schema_info(conn)
         };
         // Open through SQLite directly without a raw `fs::File::open` on valid databases so we
         // never release process-wide POSIX `fcntl` locks held by another SQLite connection.
         // If `readonly_shm=1` hits `CannotOpen` on a 0-byte WAL, read `immutable=1` and then run a
         // post-check lock probe so any concurrent exclusive lock held across the read fails closed.
         let wal_empty = || sidecar_path_for(path, "-wal").symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 0);
-        let mut conn = Self::probe_connection(path, false).ok_or(None)?;
+        let mut conn = Self::probe_connection(path, false).ok_or((None, false))?;
         let mut checked = inspect(&conn);
         if checked.as_ref().is_err_and(|e| e.sqlite_error_code() == Some(ErrorCode::CannotOpen)) && wal_empty() {
-            let imm = Self::probe_connection(path, true).ok_or(None)?;
+            let imm = Self::probe_connection(path, true).ok_or((None, false))?;
             checked = inspect(&imm);
             if checked.is_ok() {
                 // Reuse the already-open `readonly_shm=1` handle for the post-check lock probe
@@ -721,38 +709,38 @@ impl ProjectDb {
                 let unlocked =
                     wal_empty() && (post.is_ok() || post.is_err_and(|e| e.sqlite_error_code() == Some(ErrorCode::CannotOpen)));
                 if !unlocked {
-                    return Err(None);
+                    return Err((None, false));
                 }
                 conn = imm;
             }
         }
         match checked {
             Ok((12, ver, sver)) => Ok((conn, ver, sver)),
-            Ok((_, ver, _)) if ver > CURRENT_SCHEMA_VERSION => Err(None),
-            Ok(_) => Err(Some(false)),
+            Ok((_, ver, _)) if ver > CURRENT_SCHEMA_VERSION => Err((None, false)),
+            Ok(_) => Err((Some(false), false)),
             Err(e) if e.sqlite_error_code() == Some(ErrorCode::NotADatabase) => {
                 use std::io::Read;
                 drop(conn);
                 let mut hdr = [0u8; 16];
                 match File::open(path).and_then(|mut f| f.read_exact(&mut hdr)) {
-                    Ok(()) if &hdr == b"SQLite format 3\0" => Err(None),
-                    Ok(()) => Err(Some(false)),
-                    Err(ioe) if ioe.kind() == ErrorKind::UnexpectedEof => Err(Some(false)),
-                    Err(_) => Err(None),
+                    Ok(()) if &hdr == b"SQLite format 3\0" => Err((None, false)),
+                    Ok(()) => Err((Some(false), false)),
+                    Err(ioe) if ioe.kind() == UnexpectedEof => Err((Some(false), false)),
+                    Err(_) => Err((None, false)),
                 }
             }
-            Err(_) => Err(None),
+            Err(e) => Err((None, e.sqlite_error_code() == Some(ErrorCode::CannotOpen))),
         }
     }
 
     pub(crate) fn open_layr_probe_versioned(path: &Path) -> StdResult<(Connection, i32), Option<bool>> {
-        Self::open_layr_probe_with(path, true).map(|(c, v, _)| (c, v))
+        Self::open_layr_probe_with(path, BUSY_TIMEOUT).map(|(c, v, _)| (c, v)).map_err(|(v, _)| v)
     }
 
     /// [`Self::probe_layr_project_db`] that keeps the read-only probe connection of a Layr
     /// project DB, so a caller that reads next needs no second open. `Err` carries the verdict.
     pub fn open_layr_probe(path: &Path) -> StdResult<Connection, Option<bool>> {
-        Self::open_layr_probe_with(path, false).map(|(c, _, _)| c)
+        Self::open_layr_probe_with(path, BUSY_TIMEOUT).map(|(c, _, _)| c).map_err(|(v, _)| v)
     }
 
     /// Short read-only inspection of meta.sqlite. Never initialize or migrate a project.
@@ -765,7 +753,7 @@ impl ProjectDb {
         // Discovery and dry runs must leave no `-shm` files. Only after SQLite has checked the
         // lock and failed to open `-shm` may we read a checkpointed DB with an empty WAL directly.
         let mode = match sidecar_path_for(path, "-wal").symlink_metadata() {
-            Err(e) if e.kind() == ErrorKind::NotFound => "immutable=1",
+            Err(e) if e.kind() == NotFound => "immutable=1",
             Ok(m) if after_cantopen && m.is_file() && m.len() == 0 => "immutable=1",
             _ => "readonly_shm=1",
         };
@@ -792,8 +780,9 @@ impl ProjectDb {
     ) -> Result<Self> {
         let deadline = Instant::now() + BUSY_TIMEOUT;
         for attempt in 0..5 {
+            let rem = deadline.saturating_duration_since(Instant::now());
             let (probe_id, probe_dir) = (file_identity(path), parent_dir_identity(path));
-            match Self::open_layr_probe_with(path, true) {
+            match Self::open_layr_probe_with(path, rem) {
                 Ok((probe, ver, sver)) => {
                     drop(probe);
                     if ver < CURRENT_SCHEMA_VERSION {
@@ -803,30 +792,27 @@ impl ProjectDb {
                     let verified = probe_id
                         .filter(|id| file_identity(path) == Some(*id) && parent_dir_identity(path) == probe_dir)
                         .map(|id| (id, sver));
-                    return Self::open_existing_inner(path, sweep_what, Some(&probe_err), verified);
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    return Self::open_existing_inner(path, sweep_what, Some(&probe_err), verified, left);
                 }
-                Err(None) if sweep_what.is_none() && check_no_rollback_journal(path).is_ok() => {
-                    if has_nonempty_sidecar(path, "-wal") && missing_sidecar(path, "-shm") {
-                        let probed = match Self::probe_main_immutable_layr(path) {
-                            Some((0, 0, false)) => Self::probe_uncheckpointed_wal_layr(path),
-                            Some((c, v, _)) => Some((c, v)),
-                            None => None,
-                        };
-                        return match probed {
+                Err((None, cantopen)) if cantopen && check_no_rollback_journal(path).is_ok() => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(probe_err(None));
+                    }
+                    if sweep_what.is_none() && has_nonempty_sidecar(path, "-wal") && missing_sidecar(path, "-shm") {
+                        return match Self::probe_uncheckpointed_wal_layr(path) {
                             Some((12, v)) if v < CURRENT_SCHEMA_VERSION => Err(Self::legacy_schema_err(path, v)),
-                            Some((12, _)) => Self::open_existing_inner(path, None, Some(&probe_err), None),
+                            Some((12, _)) => Self::open_existing_inner(path, None, Some(&probe_err), None, left),
                             _ => Err(probe_err(None)),
                         };
                     }
-                    if attempt < 4
-                        && Instant::now() < deadline
-                        && (missing_sidecar(path, "-wal") || !missing_sidecar(path, "-shm"))
-                    {
+                    if attempt < 4 && (missing_sidecar(path, "-wal") || !missing_sidecar(path, "-shm")) {
                         continue;
                     }
                     return Err(probe_err(None));
                 }
-                Err(v) => return Err(probe_err(v)),
+                Err((v, _)) => return Err(probe_err(v)),
             }
         }
         Err(probe_err(None))
@@ -837,7 +823,7 @@ impl ProjectDb {
     /// Disables close-time WAL checkpointing before reading `user_version` so rejected legacy
     /// databases (including those with an uncheckpointed WAL) are never mutated or checkpointed.
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_existing_inner(path.as_ref(), None, None, None)
+        Self::open_existing_inner(path.as_ref(), None, None, None, BUSY_TIMEOUT)
     }
 
     fn open_existing_inner(
@@ -845,6 +831,7 @@ impl ProjectDb {
         sweep_what: Option<&str>,
         probe_err: Option<&dyn Fn(Option<bool>) -> Error>,
         verified: Option<((u64, u64), i32)>,
+        timeout: Duration,
     ) -> Result<Self> {
         if let Some(err) = probe_err {
             check_no_rollback_journal(path).map_err(err)?;
@@ -867,7 +854,7 @@ impl ProjectDb {
             bail!("sqlite database {} moved while opening", path.display());
         }
         attach_cost_trace(&mut conn);
-        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.busy_timeout(timeout)?;
         let same_inode = file.zip(verified).filter(|(f, (vid, _))| f == vid).map(|(_, (_, sver))| sver);
         let ver = if let Some(err) = probe_err {
             let schema_unchanged = same_inode
@@ -875,8 +862,8 @@ impl ProjectDb {
             if schema_unchanged {
                 schema_version(&conn).with_context(|| format!("read schema version of {}", path.display()))?
             } else {
-                let (cols, v) =
-                    Self::layr_cols_and_version(&conn).with_context(|| format!("read schema version of {}", path.display()))?;
+                let (cols, v, _) =
+                    Self::layr_schema_info(&conn).with_context(|| format!("read schema version of {}", path.display()))?;
                 if cols != 12 {
                     return Err(err(if v > CURRENT_SCHEMA_VERSION { None } else { Some(false) }));
                 }
@@ -906,7 +893,9 @@ impl ProjectDb {
         } else {
             conn.pragma_update(None, "synchronous", "NORMAL")?;
             conn.pragma_update(None, "foreign_keys", "ON")?;
-            let _ = conn.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
+            if sweep_what.is_none() {
+                let _ = conn.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
+            }
             if let Some(file) = file {
                 *db.lock_shared() = Some(SharedConn { conn, file });
             }
@@ -952,7 +941,6 @@ impl ProjectDb {
                 let _ = conn.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
                 self.check_sweep_pin(Some(&conn))?;
                 configure_conn(&mut conn, BUSY_TIMEOUT, true)?;
-                let _ = conn.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
                 match before {
                     Some(file) if file_identity(&self.path) == Some(file) => SharedConn { conn, file },
                     #[cfg(unix)]
@@ -1890,7 +1878,7 @@ mod tests {
             let _ = c.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
         }
         let _ = std::fs::remove_file(sidecar_path_for(&unckpt_path, "-shm"));
-        assert_eq!(ProjectDb::probe_main_immutable_layr(&unckpt_path), Some((0, 0, false)));
+        assert_eq!(ProjectDb::probe_uncheckpointed_wal_layr(&unckpt_path), Some((12, CURRENT_SCHEMA_VERSION)));
         let unckpt_db = ProjectDb::open_existing_project(&unckpt_path, None, probe_err).unwrap();
         let seen: i64 = unckpt_db
             .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM layer_pins WHERE path_glob = 'wal-schema'", [], |r| r.get(0))?))
@@ -1936,12 +1924,13 @@ mod tests {
         let dg_path = dir.join("downgrade.sqlite");
         drop(ProjectDb::open(&dg_path).unwrap());
         let dg_id = file_identity(&dg_path).unwrap();
-        let (_, _, dg_sver) = ProjectDb::open_layr_probe_with(&dg_path, true).unwrap();
+        let (_, _, dg_sver) = ProjectDb::open_layr_probe_with(&dg_path, BUSY_TIMEOUT).unwrap();
         {
             let c = Connection::open(&dg_path).unwrap();
             c.execute_batch("PRAGMA user_version = 22;").unwrap();
         }
-        let dg_err = ProjectDb::open_existing_inner(&dg_path, None, Some(&probe_err), Some((dg_id, dg_sver))).unwrap_err();
+        let dg_err =
+            ProjectDb::open_existing_inner(&dg_path, None, Some(&probe_err), Some((dg_id, dg_sver)), BUSY_TIMEOUT).unwrap_err();
         assert!(ProjectDb::is_legacy_schema_err(&dg_err), "same-inode v23->v22 must fail: {dg_err:#}");
 
         // 5. Legacy Layr DB with uncheckpointed WAL returns LegacySchemaError without checkpointing WAL.
@@ -2086,6 +2075,91 @@ mod tests {
             let _ = std::fs::remove_file(&shm);
             std::fs::write(&wal, b"").unwrap();
             assert_eq!(ProjectDb::probe_layr_project_db(&ep), None, "exclusive lock must fail closed");
+            locker.execute_batch("ROLLBACK; PRAGMA locking_mode=NORMAL;").unwrap();
+        }
+
+        // 11. Rejected v24 and v22 sweeps keep their uncheckpointed WAL intact on drop.
+        for (lbl, target_ver) in [("sweep-v24-wal", CURRENT_SCHEMA_VERSION + 1), ("sweep-v22-wal", CURRENT_SCHEMA_VERSION - 1)] {
+            let sp = dir.join(format!("{lbl}.sqlite"));
+            let d = ProjectDb::open(&sp).unwrap();
+            d.write(|tx| {
+                tx.execute(
+                    "INSERT INTO cache_entries(commit_oid, cache_name, os, arch, toolchain, tree_id, baseline_mtime, bytes, created_at, last_used_at, format)
+                     VALUES ('c1','build','linux','x86_64','tc','aa',1,100,1,1,'tree')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            drop(d);
+            let sweep = ProjectDb::open_existing_project(&sp, Some("gc"), probe_err).unwrap();
+            {
+                let c = Connection::open(&sp).unwrap();
+                let _ = c.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
+                c.execute_batch(&format!("PRAGMA wal_autocheckpoint=0; PRAGMA user_version = {target_ver};")).unwrap();
+            }
+            let wal = sidecar_path_for(&sp, "-wal");
+            let wal_before = std::fs::read(&wal).unwrap();
+            assert!(!wal_before.is_empty());
+            assert!(sweep.prune_cache_entries(None).is_err());
+            drop(sweep);
+            assert_eq!(std::fs::read(&wal).unwrap(), wal_before, "{lbl}: drop must not checkpoint WAL");
+        }
+
+        // 12. Valid checkpointed main DB whose uncheckpointed WAL dropped core tables (missing -shm)
+        //     fails closed without spawning original -shm, and meters DbOpens during isolated WAL probe.
+        {
+            let dp = dir.join("dropped-in-wal.sqlite");
+            drop(ProjectDb::open(&dp).unwrap());
+            {
+                let c = Connection::open(&dp).unwrap();
+                let _ = c.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
+                c.execute_batch("PRAGMA wal_autocheckpoint=0; DROP TABLE layers; DROP TABLE lines; DROP TABLE commits;").unwrap();
+            }
+            let _ = std::fs::remove_file(sidecar_path_for(&dp, "-shm"));
+            cost::enable();
+            let before = cost::snapshot().get(Cost::DbOpens);
+            assert!(ProjectDb::open_existing_project(&dp, None, probe_err).is_err());
+            assert!(cost::snapshot().get(Cost::DbOpens) > before, "isolated WAL probe must meter DbOpens");
+            assert!(missing_sidecar(&dp, "-shm"), "WAL-dropped foreign DB must not create original -shm");
+        }
+
+        // 13. Valid >17 MiB uncheckpointed WAL-only DB with missing -shm recovers cleanly.
+        {
+            let bp = dir.join("big-wal.sqlite");
+            {
+                let c = Connection::open(&bp).unwrap();
+                let _ = c.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
+                c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;").unwrap();
+                c.execute_batch(SCHEMA).unwrap();
+                c.execute_batch("PRAGMA user_version = 23;").unwrap();
+                let blob = "x".repeat(1_000_000);
+                for i in 0..18 {
+                    c.execute(
+                        "INSERT INTO layer_pins(layer, path_glob, pinned_at) VALUES('main', ?1, ?2)",
+                        params![format!("p{i}-{blob}"), i],
+                    )
+                    .unwrap();
+                }
+            }
+            let _ = std::fs::remove_file(sidecar_path_for(&bp, "-shm"));
+            assert!(std::fs::metadata(sidecar_path_for(&bp, "-wal")).unwrap().len() > 17 * 1024 * 1024);
+            let recovered = ProjectDb::open_existing_project(&bp, None, probe_err).unwrap();
+            let cnt: i64 = recovered.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM layer_pins", [], |r| r.get(0))?)).unwrap();
+            assert_eq!(cnt, 18);
+        }
+
+        // 14. Exclusive lock with nonempty WAL + missing -shm stays within the 5s deadline (never 10s).
+        {
+            let lp = dir.join("locked-wal.sqlite");
+            drop(ProjectDb::open(&lp).unwrap());
+            let locker = Connection::open(&lp).unwrap();
+            locker.execute_batch("PRAGMA wal_autocheckpoint=0; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; INSERT INTO layer_pins(layer, path_glob, pinned_at) VALUES('main', 'lk', 1);").unwrap();
+            let _ = std::fs::remove_file(sidecar_path_for(&lp, "-shm"));
+            let t0 = Instant::now();
+            assert!(ProjectDb::open_existing_project(&lp, None, probe_err).is_err());
+            let elapsed = t0.elapsed();
+            assert!(elapsed < Duration::from_secs(7), "locked missing-SHM open exceeded 5s deadline: {elapsed:?}");
             locker.execute_batch("ROLLBACK; PRAGMA locking_mode=NORMAL;").unwrap();
         }
 

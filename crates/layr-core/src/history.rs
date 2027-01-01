@@ -136,7 +136,7 @@ impl CommitGraph {
         main_id: usize,
         max_steps: usize,
     ) -> Result<Option<(usize, usize, Vec<Arc<str>>)>> {
-        let mut chain_idx: HashMap<usize, usize> = HashMap::from([(main_id, 0)]);
+        let mut chain_idx = HashMap::from([(main_id, 0)]);
         let (mut chain_tail, mut chain_can_extend) = (main_id, true);
         let extend_once = |g: &mut Self,
                            stmt: &mut Statement,
@@ -172,7 +172,7 @@ impl CommitGraph {
                     break;
                 }
                 head_only.push(id);
-                let parents: Vec<usize> = self.parents(stmt, id)?.to_vec();
+                let parents = self.parents(stmt, id)?.to_vec();
                 if parents.is_empty() {
                     unresolved = true;
                     break;
@@ -221,7 +221,7 @@ impl CommitGraph {
             }
             marks[id] |= bit;
             order.push(id);
-            let parents: Vec<usize> = self.parents(stmt, id)?.to_vec();
+            let parents = self.parents(stmt, id)?.to_vec();
             queue.extend(parents);
         }
         Ok(order)
@@ -623,7 +623,7 @@ impl Repo {
             return Ok(head);
         }
 
-        let mut remote_ref: Option<(String, String)> = None;
+        let mut remote_ref = None;
         let (resolved, is_known_commit) = self.db.read(|conn| {
             let mut refs = conn.prepare("SELECT target_oid FROM refs WHERE layer=?1 AND name=?2")?;
             for candidate in [
@@ -638,8 +638,7 @@ impl Repo {
                     if layer == MAIN_LAYER && candidate.starts_with("refs/remotes/") {
                         remote_ref = Some((candidate, oid.clone()));
                     }
-                    let in_commits: bool =
-                        conn.query_row("SELECT EXISTS(SELECT 1 FROM commits WHERE oid=?1)", [&oid], |r| r.get(0))?;
+                    let in_commits = conn.query_row("SELECT EXISTS(SELECT 1 FROM commits WHERE oid=?1)", [&oid], |r| r.get(0))?;
                     return Ok((Some(oid), in_commits));
                 }
             }
@@ -958,7 +957,7 @@ impl Repo {
             parents.push(self.get_commit(p)?.ok_or_else(|| anyhow!("missing parent commit '{p}'"))?);
         }
         if commit.tree_id.len() == 40 || self.layer_uses_git_objects(&commit.layer) {
-            let ptrees: Vec<String> = parents.iter().map(|p| p.tree_id.clone()).collect();
+            let ptrees: Vec<_> = parents.iter().map(|p| p.tree_id.clone()).collect();
             return self.git_commit_matches_pickaxe(
                 &commit.tree_id,
                 &ptrees,
@@ -1117,7 +1116,7 @@ impl Repo {
                     })
                     .optional()?
                 {
-                    let ps: Vec<String> =
+                    let ps: Vec<_> =
                         from_str(&pj).with_context(|| format!("malformed parents_json on commit {expected_oid}"))?;
                     return Ok(Step { oid: expected_oid.into(), layer: l, parent: ps.into_iter().next(), tree_id: tid, author: au });
                 }
@@ -1381,7 +1380,7 @@ impl Repo {
                 let dirty = if line.mount_kind == "fuse" { live(&line.name) } else { None };
                 let root = Path::new(&line.path);
                 let mut probe = WorkspaceProbe::default();
-                let mut hits: Vec<(&str, WhoElseSource)> = vec![];
+                let mut hits = vec![];
                 for (layer, files) in &st.changes_by_layer {
                     for file in files {
                         let path = file.path.as_str();

@@ -446,7 +446,7 @@ pub(crate) fn inspect_git_index_config(dg: &Path) -> (bool, bool, bool) {
     #[cfg(unix)]
     let system_attrs = Some(Path::new("/etc/gitattributes"));
     #[cfg(not(unix))]
-    let system_attrs: Option<&Path> = None;
+    let system_attrs = None;
     inspect_git_index_config_with(
         &base,
         &common.join("config"),
@@ -577,7 +577,7 @@ pub fn sync_git_info_exclude<S: AsRef<str>>(dot_git_dir: &Path, paths: &[S]) -> 
         return Ok(());
     }
     let info = dot_git_dir.join("info");
-    if info.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+    if info.is_symlink() {
         bail!("refusing to write through symlinked Git info dir '{}'", info.display());
     }
     let path = info.join("exclude");

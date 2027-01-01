@@ -22,9 +22,10 @@ use crate::{
     types::{FileAttr, FileType, FileType::*, ROOT_INO},
 };
 use layr_objects::{GitOid, LayerKey, ObjectId};
+use std::mem::take;
 use std::{
     collections::{BTreeMap, HashSet},
-    fmt, mem,
+    fmt,
     sync::atomic::Ordering::{AcqRel, Acquire, Release},
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64},
     sync::{Arc, Mutex, MutexGuard, RwLock},
@@ -90,6 +91,17 @@ pub struct InodeState {
     pub is_managed_link: bool,
     /// Present iff `Inode::kind == FileType::Directory`.
     pub dir: Option<DirState>,
+}
+
+impl InodeState {
+    #[inline]
+    pub(crate) fn dir_ref(&self) -> crate::VfsResult<&DirState> {
+        self.dir.as_ref().ok_or(crate::VfsError::NotDir)
+    }
+    #[inline]
+    pub(crate) fn dir_mut(&mut self) -> crate::VfsResult<&mut DirState> {
+        self.dir.as_mut().ok_or(crate::VfsError::NotDir)
+    }
 }
 
 /// Single virtual inode with lock-free hot-path attributes and per-inode mutex.
@@ -179,6 +191,42 @@ impl Inode {
     #[inline]
     pub fn get_mtime(&self) -> (i64, u32) {
         *self.mtime.lock().unwrap()
+    }
+    #[inline]
+    pub(crate) fn is_upper(&self) -> bool {
+        self.in_upper.load(Acquire)
+    }
+    #[inline]
+    pub(crate) fn set_upper(&self, v: bool) {
+        self.in_upper.store(v, Release);
+    }
+    #[inline]
+    pub(crate) fn explicit_mtime(&self) -> bool {
+        self.has_explicit_mtime.load(Acquire)
+    }
+    #[inline]
+    pub(crate) fn set_explicit_mtime(&self, v: bool) {
+        self.has_explicit_mtime.store(v, Release);
+    }
+    #[inline]
+    pub(crate) fn is_snapped(&self) -> bool {
+        self.snapped_mtime.load(Acquire)
+    }
+    #[inline]
+    pub(crate) fn set_snapped(&self, v: bool) {
+        self.snapped_mtime.store(v, Release);
+    }
+    #[inline]
+    pub(crate) fn writers(&self) -> u32 {
+        self.writable_opens.load(Acquire)
+    }
+    #[inline]
+    pub(crate) fn get_mode(&self) -> u32 {
+        self.mode.load(Acquire)
+    }
+    #[inline]
+    pub(crate) fn get_size(&self) -> u64 {
+        self.size.load(Acquire)
     }
 
     #[inline]
@@ -395,7 +443,7 @@ impl InodeSlab {
     pub fn bump_all_generations(&self) {
         self.restart_ctime();
         let mut g = self.inner.write().unwrap();
-        let recycled = mem::take(&mut g.upper_free_list);
+        let recycled = take(&mut g.upper_free_list);
         g.free_list.extend(recycled);
         g.min_generation = g.min_generation.saturating_add(1).max(1);
         let floor = g.min_generation;
@@ -451,7 +499,7 @@ impl InodeSlab {
         if ino == ROOT_INO {
             return Some(String::new());
         }
-        let mut parts: Vec<String> = Vec::with_capacity(8);
+        let mut parts = Vec::with_capacity(8);
         self.walk_to_root(ino, |node| {
             let st = node.lock_state();
             if node.ino != ROOT_INO {
@@ -503,7 +551,7 @@ impl InodeSlab {
                 if prev_parent != 0 {
                     st.detached_parent_ino = prev_parent;
                 }
-                st.dir.as_mut().map_or_default(|dir| mem::take(&mut dir.children))
+                st.dir.as_mut().map_or_default(|dir| take(&mut dir.children))
             };
             node.parent_ino.store(0, Release);
             if node.kind != Directory {

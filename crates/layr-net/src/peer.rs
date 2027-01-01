@@ -53,13 +53,13 @@ pub fn validate_peer_record(peer: &PeerRecord) -> Result<()> {
 pub fn register_peer(db: &ProjectDb, peer: &PeerRecord) -> Result<()> {
     validate_peer_record(peer)?;
     let existing = get_peer(db, &peer.peer_id)?;
-    let mut caps: BTreeSet<String> = existing.map_or_default(|p| p.caps.into_iter().collect());
+    let mut caps: BTreeSet<_> = existing.map_or_default(|p| p.caps.into_iter().collect());
     for c in &peer.caps {
         if !c.trim().is_empty() {
             caps.insert(c.trim().to_string());
         }
     }
-    let merged_caps: Vec<String> = caps.into_iter().collect();
+    let merged_caps: Vec<_> = caps.into_iter().collect();
     let caps_json = to_string(&merged_caps)?;
     let added_at = if peer.added_at > 0 { peer.added_at } else { now_unix() };
 
@@ -184,9 +184,9 @@ fn mutate_peer_caps(db: &ProjectDb, peer_id: &str, mut transform: impl FnMut(&mu
 
 /// Add declarative capabilities (`read`, `write`, `admin`, `run`, `layer:<name>`) to a peer.
 pub fn grant_caps(db: &ProjectDb, peer_id: &str, caps: &[String]) -> Result<PeerRecord> {
-    let add: Vec<&str> = caps.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let add: Vec<_> = caps.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
     mutate_peer_caps(db, peer_id, |cur| {
-        let mut set: BTreeSet<String> = std::mem::take(cur).into_iter().collect();
+        let mut set: BTreeSet<_> = std::mem::take(cur).into_iter().collect();
         for c in &add {
             set.insert((*c).to_string());
         }
@@ -197,7 +197,7 @@ pub fn grant_caps(db: &ProjectDb, peer_id: &str, caps: &[String]) -> Result<Peer
 /// Revoke capabilities from a peer. Returns the peer's remaining capabilities.
 /// Fails if the peer is not found in `db`. When called on `peers.sqlite`, propagates to all projects.
 pub fn revoke_caps(db: &ProjectDb, peer_id: &str, caps_to_remove: &[String]) -> Result<Vec<String>> {
-    let revoke: BTreeSet<&str> = caps_to_remove.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let revoke: BTreeSet<_> = caps_to_remove.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
     let should_remove = |c: &str| {
         revoke.contains(c)
             || c.strip_prefix("layer:")
@@ -263,7 +263,7 @@ pub fn rotate_private_layer_key(repo: &Repo, layer_name: &str) -> Result<LayerKe
         Ok(wk)
     };
     let mut new_wrapped_keys = vec![sign_wk(wrap_layer_key(&new_key, layer_name, &local_peer_id, &my_box_pub)?)?];
-    let mut authorized_set: BTreeSet<String> = BTreeSet::new();
+    let mut authorized_set = BTreeSet::new();
     for peer in load_merged_peers(repo).into_values() {
         if peer.peer_id != local_peer_id && has_layer_cap_for_project(&peer, &repo.project, layer_name) {
             let peer_box_pub = decode_box_public(&peer.pub_box)?;
@@ -271,7 +271,7 @@ pub fn rotate_private_layer_key(repo: &Repo, layer_name: &str) -> Result<LayerKe
             authorized_set.insert(peer.peer_id);
         }
     }
-    let revoked_peers: Vec<String> = layer_rec
+    let revoked_peers: Vec<_> = layer_rec
         .wrapped_keys
         .iter()
         .filter(|wk| wk.peer_id != local_peer_id && !authorized_set.contains(&wk.peer_id))

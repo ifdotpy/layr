@@ -509,7 +509,7 @@ mod tests {
         fs::write(&f, "AAAA\n").unwrap();
         let meta = fs::metadata(&f).unwrap();
         let stale = layr_objects::git_hash(GitObjKind::Blob, b"BBBB\n");
-        let map: HashMap<String, StatEntry> = [("a.txt".to_owned(), StatEntry::from_meta(&meta, stale.to_hex()))].into();
+        let map: HashMap<_, _> = [("a.txt".to_owned(), StatEntry::from_meta(&meta, stale.to_hex()))].into();
         let real = layr_objects::git_hash(GitObjKind::Blob, b"AAAA\n");
 
         // A fence at or before the file's ctime: the matching entry is ignored and nothing is stored.

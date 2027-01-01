@@ -11,6 +11,7 @@ use crate::{
 use GitObjKind::*;
 use WriteActivity::*;
 use anyhow::{Result, bail};
+use layr_objects::fsutil::LstatExt;
 use layr_objects::{
     Tree,
     fsutil::{lossy, lstat_opt, opt_io},
@@ -35,11 +36,11 @@ use std::{
 };
 
 fn is_plain_dir(p: &Path) -> bool {
-    p.symlink_metadata().is_ok_and(|m| m.is_dir())
+    p.is_plain_dir()
 }
 
 fn is_plain_file(p: &Path) -> bool {
-    p.symlink_metadata().is_ok_and(|m| m.is_file())
+    p.is_plain_file()
 }
 
 fn is_stopped(stop: Option<&AtomicBool>) -> bool {
@@ -384,7 +385,7 @@ impl Repo {
         if candidates.is_empty() {
             return Ok(report);
         }
-        let storage_keys: HashSet<String> =
+        let storage_keys: HashSet<_> =
             self.list_lines_with_archived()?.into_iter().flat_map(|l| [l.storage_key().to_owned(), l.name]).collect();
         let referenced = self.referenced_cache_scopes(dry_run)?;
         let runs = canon_proj.join("runs");
@@ -497,8 +498,8 @@ impl Repo {
                 (complete_blob_mark, complete_git_mark) = (false, false);
                 return Ok(());
             }
-            let mut roots: Vec<(String, String)> = vec![];
-            let mut git_layers: HashSet<String> = HashSet::from([MAIN_LAYER.to_string()]);
+            let mut roots = vec![];
+            let mut git_layers = HashSet::from([MAIN_LAYER.to_string()]);
             each_row(conn, "SELECT name, visibility FROM layers", |r| {
                 let (name, vis): (String, String) = r.try_into()?;
                 if crate::LayerVisibility::from_str(&vis).is_git_backed() {
@@ -510,7 +511,7 @@ impl Repo {
                 roots.push(r.try_into()?);
                 Ok(())
             })?;
-            let mut line_paths: Vec<PathBuf> = vec![];
+            let mut line_paths = vec![];
             let mut archived_paths: Vec<Vec<PathBuf>> = vec![];
             each_row(
                 conn,
@@ -563,7 +564,7 @@ impl Repo {
             if !collect_checkpoint_roots(&self.project_dir.join("checkpoints"), &mut roots) {
                 (complete_blob_mark, complete_git_mark) = (false, false);
             }
-            let mut git_root_trees: HashSet<GitOid> = HashSet::new();
+            let mut git_root_trees = HashSet::new();
             let mut mark_input = |(tree, heads): (String, LayerHeads)| -> Result<()> {
                 git_root_trees.insert(parse_oid(&tree)?);
                 roots.extend(heads);
@@ -1007,8 +1008,8 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
     let mut complete = true;
     let mut visited = HashSet::new();
     #[cfg(unix)]
-    let mut visited_ino: HashMap<(u64, u64), PathBuf> = HashMap::new();
-    let mut stack: Vec<(PathBuf, bool, bool)> = vec![(root.to_path_buf(), false, true)];
+    let mut visited_ino = HashMap::new();
+    let mut stack = vec![(root.to_path_buf(), false, true)];
     while let Some((dir, inside_project, is_root)) = stack.pop() {
         let rd = match opt_io(read_dir(&dir)) {
             Ok(Some(r)) => r,
@@ -1292,9 +1293,9 @@ fn native_git_roots_already_marked(
             .is_some_and(|dec| !dec.has_obj_ext && dec.entries.iter().all(|e| e.is_gitlink() || live_git.contains(&e.oid))),
         _ => false,
     };
-    if dg.join("reftable").symlink_metadata().is_ok()
-        || dg.join("info/grafts").symlink_metadata().is_ok()
-        || (!is_common && (dg.join("worktrees").symlink_metadata().is_ok() || dg.join("commondir").symlink_metadata().is_ok()))
+    if dg.join("reftable").lstat_exists()
+        || dg.join("info/grafts").lstat_exists()
+        || (!is_common && (dg.join("worktrees").lstat_exists() || dg.join("commondir").lstat_exists()))
         || !logs_ok(&dg.join("logs"))
         || !head_ok(dg)
         || !index_ok(dg)
@@ -1338,9 +1339,9 @@ fn mark_native_git_roots(
     visited_git_commits: &HashSet<GitOid>,
 ) -> bool {
     let mut complete = true;
-    let mut git_dirs: Vec<PathBuf> = line_paths.iter().map(|lp| lp.join(".git")).collect();
+    let mut git_dirs: Vec<_> = line_paths.iter().map(|lp| lp.join(".git")).collect();
     for group in archived_paths {
-        let found: Vec<PathBuf> = group.iter().map(|p| p.join(".git")).filter(|g| g.symlink_metadata().is_ok()).collect();
+        let found: Vec<_> = group.iter().map(|p| p.join(".git")).filter(|g| g.lstat_exists()).collect();
         if found.is_empty()
             || found.iter().any(|g| resolve_line_git_dir(g.parent().unwrap()).map_or(true, |d| !d.join("HEAD").is_file()))
         {
@@ -1467,7 +1468,7 @@ fn collect_git_tree_oids_parallel(
 ) -> bool {
     use rayon::prelude::*;
     out.extend(roots);
-    let mut frontier: Vec<GitOid> = roots.iter().copied().filter(|id| visited_trees.insert(*id)).collect();
+    let mut frontier: Vec<_> = roots.iter().copied().filter(|id| visited_trees.insert(*id)).collect();
     let mut batch = vec![];
     let mut complete = true;
     while !frontier.is_empty() {
@@ -1894,7 +1895,7 @@ fn gc_keeps_import_pack_whose_index_entry_for_a_live_object_is_damaged() {
     Repo::init(&home, "pa").unwrap().import_from_git_dir(&src, "HEAD").unwrap();
     let pc = Repo::init(&home, "pc").unwrap();
     let line = pc.get_line("main").unwrap().unwrap();
-    fs::write(Path::new(&line.path).join("x.txt"), "a 7\n").unwrap();
+    fs::write(line.root().join("x.txt"), "a 7\n").unwrap();
     pc.commit("main", crate::CommitOptions { message: "reuse one packed blob".into(), ..Default::default() }).unwrap();
     let blob = layr_objects::git_hash(Blob, b"a 7\n");
     assert!(!pc.pool.git_path(&blob).try_exists().unwrap(), "commit should reuse the pack without a loose copy");
@@ -1902,7 +1903,7 @@ fn gc_keeps_import_pack_whose_index_entry_for_a_live_object_is_damaged() {
     fs::remove_dir_all(home.join("projects/pa")).unwrap();
     // No native `.git` references (only the database walk marks the blob live), so the
     // pack's own index decides. A native `git rev-list` would fail on the damage and stop GC.
-    remove_file(Path::new(&line.path).join(".git")).unwrap();
+    remove_file(line.root().join(".git")).unwrap();
     let _ = remove_file(pc.common_git().join("refs/heads/main"));
     let _ = fs::remove_dir_all(pc.common_git().join("worktrees"));
     fs::create_dir_all(pc.common_git().join("worktrees")).unwrap();
@@ -2144,7 +2145,7 @@ fn trash_sweep_and_safe_remove_invariants() {
     assert!(!runs.join(".run-old.cancel").exists());
     assert!(!runs.join(".run-old.result").exists());
     #[cfg(unix)]
-    assert!(runs.join("run-sym").symlink_metadata().is_ok());
+    assert!(runs.join("run-sym").lstat_exists());
 
     let _ = fs::remove_dir_all(&home);
 }
@@ -2582,7 +2583,7 @@ fn gc_sweeps_dead_sha256_objects_and_packs_and_keeps_deleted_git_layer_history()
             (o, Blob, b)
         })
         .collect();
-    let batch_refs: Vec<(GitOid, GitObjKind, &[u8])> = dead_bodies.iter().map(|(o, k, b)| (*o, *k, b.as_slice())).collect();
+    let batch_refs: Vec<_> = dead_bodies.iter().map(|(o, k, b)| (*o, *k, b.as_slice())).collect();
     repo.pool.put_git_objects_batch(&batch_refs).unwrap();
     let pack_dir = repo.pool.git_objects_dir_for(layr_objects::GitHashAlgo::Sha256).join("pack");
     let packs_before: Vec<_> =

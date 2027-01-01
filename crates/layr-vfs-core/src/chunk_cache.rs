@@ -81,7 +81,7 @@ impl<K: Eq + Hash + Clone, V> StampedLru<K, V> {
 
     /// Remove every entry whose key matches `pred`, returning the removed values.
     pub fn remove_where(&mut self, mut pred: impl FnMut(&K) -> bool) -> Vec<V> {
-        let keys: Vec<K> = self.map.keys().filter(|k| pred(k)).cloned().collect();
+        let keys: Vec<_> = self.map.keys().filter(|k| pred(k)).cloned().collect();
         let removed = keys.iter().filter_map(|k| self.map.remove(k).map(|(v, _)| v)).collect();
         self.compact_if_needed();
         removed

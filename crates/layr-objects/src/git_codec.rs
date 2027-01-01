@@ -221,7 +221,7 @@ pub fn git_tree_cmp(a: &GitTreeEntry, b: &GitTreeEntry) -> Ordering {
 }
 
 pub fn encode_git_tree(entries: &[GitTreeEntry]) -> Vec<u8> {
-    let mut sorted: Vec<GitTreeEntry> = entries.to_vec();
+    let mut sorted = entries.to_vec();
     sorted.sort_by(git_tree_cmp);
     let mut out = vec![];
     for e in sorted {

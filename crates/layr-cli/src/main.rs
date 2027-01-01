@@ -974,7 +974,7 @@ fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
     if bin_name != "layr-cc" && bin_name != "layr2-cc" {
         return None;
     }
-    let raw_args: Vec<std::ffi::OsString> = args.collect();
+    let raw_args: Vec<_> = args.collect();
     let Some(compiler_args) = raw_args.iter().map(|a| a.to_str().map(str::to_owned)).collect::<Option<Vec<String>>>() else {
         // Non-UTF-8 arguments cannot go through the text cache protocol; run unchanged without lossy mangling.
         return Some(passthrough(&raw_args, 1));

@@ -279,7 +279,7 @@ pub struct NodeHealthResponse {
 /// 2. `extra_lowers` (explicit extra lower layers, in order)
 /// 3. `base_lower` (warm `main` `target-erofs` base) — lowest priority
 pub fn build_overlay_lowerdirs(base_lower: &Path, from_state_dir: Option<&Path>, extra_lowers: &[PathBuf]) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::with_capacity(extra_lowers.len() + 2);
+    let mut out = Vec::with_capacity(extra_lowers.len() + 2);
     let mut push_unique = |p: &Path| {
         if !out.iter().any(|existing| existing == p) {
             out.push(p.to_path_buf());
@@ -715,11 +715,10 @@ impl DaemonState {
         let extra_lower_paths =
             req.extra_lower_trees.iter().rev().map(|h| add_ro(ObjectId::from_hex(h)?)).collect::<Result<Vec<_>>>()?;
         devices.push(base_ro.device.clone());
-        let lower_dirs: Vec<String> =
-            build_overlay_lowerdirs(&base_ro.mount_point, from_state_dir.as_deref(), &extra_lower_paths)
-                .into_iter()
-                .map(|p| p.to_string_lossy().to_string())
-                .collect();
+        let lower_dirs: Vec<_> = build_overlay_lowerdirs(&base_ro.mount_point, from_state_dir.as_deref(), &extra_lower_paths)
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
 
         let (upper_dir, work_dir) = (pod_dir.join("upper"), pod_dir.join("work"));
         fs::create_dir_all(&upper_dir)?;
@@ -797,8 +796,8 @@ impl DaemonState {
         if req.push_to_peer
             && let Some(u) = req.remote_url.as_deref().or(self.cfg.peer_url.as_deref())
         {
-            let client = peer_client_from_url(&self.cfg.layr_home, u)?
-                .ok_or_else(|| anyhow!("freeze push requires a peer:// or layr:// remote"))?;
+            let client =
+                peer_client_from_url(&self.cfg.layr_home, u)?.context("freeze push requires a peer:// or layr:// remote")?;
             chunks_pushed = push_tree_closure_to_peer(&self.engine.pool, client, rep.tree_id, Some(&self.engine.rt))?;
         }
         Ok(FreezeResponse {
@@ -953,7 +952,7 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
         cfg.drain_timeout_secs,
     );
 
-    let mut drain_deadline: Option<Instant> = None;
+    let mut drain_deadline = None;
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
@@ -992,7 +991,7 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
     for task in background_tasks {
         task.abort();
     }
-    let pod_ids: Vec<String> = state.pod_mounts.lock().unwrap().keys().cloned().collect();
+    let pod_ids: Vec<_> = state.pod_mounts.lock().unwrap().keys().cloned().collect();
     for pid in pod_ids {
         let _ = state.handle_unmount(&pid);
     }

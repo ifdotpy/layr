@@ -171,7 +171,7 @@ impl<'a> WatchCtx<'a> {
 
 fn lex_norm_str(s: &str) -> String {
     let abs = s.starts_with('/');
-    let mut parts: Vec<&str> = vec![];
+    let mut parts = vec![];
     for seg in s.split('/') {
         match seg {
             "" | "." => {}
@@ -256,7 +256,7 @@ fn in_skipped_repo_dir(p: &Path, canon_root: &Path, wctx: &WatchCtx<'_>) -> bool
 
 fn ext_dir_has_manifest_or_overflow(targets: &HashSet<PathBuf>, budget: &mut usize) -> bool {
     let mut visited = HashSet::new();
-    let mut stack: Vec<PathBuf> = targets.iter().cloned().collect();
+    let mut stack: Vec<_> = targets.iter().cloned().collect();
     while let Some(dir) = stack.pop() {
         if !visited.insert(dir.clone()) {
             continue;
@@ -302,7 +302,7 @@ impl RepoInventory {
         let mut inv = Self { pkgs: HashMap::new(), ambiguous: HashSet::new(), clean: true };
         let mut manifests: Vec<(PathBuf, Option<String>, bool)> = vec![];
         let (mut in_repo_link_targets, mut ext_link_targets) = (HashSet::new(), HashSet::new());
-        let mut glob_anchors: Vec<(PathBuf, bool)> = vec![];
+        let mut glob_anchors = vec![];
         let (mut skipped_dirs, mut dir_links): (Vec<PathBuf>, Vec<PathBuf>) = (vec![], vec![]);
         let (mut ext_queue, mut ext_seen) = (VecDeque::new(), HashSet::new());
 
@@ -528,7 +528,7 @@ impl RepoInventory {
         if inv.clean && !manifests.is_empty() {
             match read_regular_toml(&ws_base.join("Cargo.lock")) {
                 Ok(Some(v)) => {
-                    let mut counts: HashMap<String, (usize, bool)> = HashMap::new();
+                    let mut counts = HashMap::new();
                     for pkg in v.get("package").and_then(TomlValue::as_array).into_iter().flatten() {
                         if let Some(name) = pkg.get("name").and_then(TomlValue::as_str) {
                             let e = counts.entry(name.to_owned()).or_insert((0, false));
@@ -591,7 +591,7 @@ pub(super) fn collect_cargo_unit_roots(
     let mut unit_dep_files: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
     let mut unit_pkg_rels: HashMap<PathBuf, (String, Vec<String>, HashSet<String>)> = HashMap::new();
     let mut hash_to_unit: HashMap<(String, String), Option<PathBuf>> = HashMap::new();
-    let mut run_bs_units: Vec<(PathBuf, String, PathBuf)> = vec![];
+    let mut run_bs_units = vec![];
     for (path, kind) in work {
         let fname = file_name_str(path);
         match kind {
@@ -660,14 +660,14 @@ pub(super) fn collect_cargo_unit_roots(
         }
     }
 
-    let mut inv: Option<RepoInventory> = None;
+    let mut inv = None;
     let mut is_unique_pkg = |pkg: &str, canon_r: &Path| {
         let inv = inv.get_or_insert_with(|| RepoInventory::scan(canon_root, &ws_base, wctx, cache_dir));
         inv.clean && !inv.ambiguous.contains(pkg) && inv.pkgs.get(pkg).is_some_and(|rs| rs.len() == 1 && rs[0] == canon_r)
     };
     let mut manifest_names: HashMap<PathBuf, Result<Option<String>, ()>> = HashMap::new();
     let mut anc_manifests: HashMap<PathBuf, Result<Option<(PathBuf, bool, String)>, ()>> = HashMap::new();
-    let mut unit_roots: HashMap<PathBuf, PkgRoot> = HashMap::new();
+    let mut unit_roots = HashMap::new();
     let mut manifest_name = |canon_d: &Path| -> Result<Option<String>, ()> {
         manifest_names
             .entry(canon_d.to_path_buf())
@@ -696,7 +696,7 @@ pub(super) fn collect_cargo_unit_roots(
             continue;
         }
         let dep_toks = &dep_toks;
-        let clean_rels: Vec<String> = pkg_rels
+        let clean_rels: Vec<_> = pkg_rels
             .iter()
             .filter(|r| !r.is_empty() && !Path::new(r).is_absolute() && !has_parent_component(Path::new(r)))
             .map(|r| norm_slashes(r).into_owned())
@@ -715,7 +715,7 @@ pub(super) fn collect_cargo_unit_roots(
                             return None;
                         }
                         let mut cur = tp.parent();
-                        let mut found: Option<(PathBuf, bool)> = None;
+                        let mut found = None;
                         for _ in 0..MAX_ANCESTOR_DEPTH {
                             let Some(anc) = cur else { break };
                             let entry = anc_manifests.entry(anc.to_path_buf()).or_insert_with(|| {
@@ -766,7 +766,7 @@ pub(super) fn collect_cargo_unit_roots(
             continue;
         }
 
-        let mut tok_set: HashSet<(u8, String)> = HashSet::with_capacity(dep_toks.len());
+        let mut tok_set = HashSet::with_capacity(dep_toks.len());
         for tok in dep_toks {
             let norm = norm_slashes(tok);
             if !non_pkg.is_empty() {
@@ -1285,7 +1285,7 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
         if matches!(kind, Ignored | StaleBuildCache) {
             continue;
         }
-        if *kind == Entry && !path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+        if *kind == Entry && !path.is_symlink() {
             continue;
         }
         if let Some(s) = entry_stamp(path) {

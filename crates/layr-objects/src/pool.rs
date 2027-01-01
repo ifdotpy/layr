@@ -19,6 +19,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, to_vec};
+use std::fs::Permissions;
+use std::str::from_utf8;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
@@ -267,7 +269,7 @@ fn verify_chunk_part(manifest: &ChunkManifest, idx: usize, cid: &ObjectId, part:
     {
         bail!("chunk {cid} length mismatch: manifest={expected}, actual={}", part.len());
     }
-    let next = so_far.checked_add(part.len() as u64).ok_or_else(|| anyhow!("chunked blob size overflow"))?;
+    let next = so_far.checked_add(part.len() as u64).context("chunked blob size overflow")?;
     if next > manifest.total_len {
         bail!("chunked blob exceeds declared total_len {} at chunk {cid}", manifest.total_len);
     }
@@ -766,7 +768,7 @@ impl ObjectPool {
         }
         #[cfg(unix)]
         if private && (metadata(path)?.permissions().mode() & 0o777) != 0o600 {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+            fs::set_permissions(path, Permissions::from_mode(0o600))?;
         }
         Ok(deduped(true))
     }
@@ -808,7 +810,7 @@ impl ObjectPool {
             let mut f = opts.open(&tmp)?;
             #[cfg(unix)]
             if private {
-                f.set_permissions(fs::Permissions::from_mode(0o600))?;
+                f.set_permissions(Permissions::from_mode(0o600))?;
             }
             f.write_all(bytes)?;
         }
@@ -828,7 +830,7 @@ impl ObjectPool {
     /// Compute the exact content-addressed `ObjectId` that `put_blob(data)` produces without writing to disk.
     pub fn blob_object_id(data: &[u8]) -> Result<ObjectId> {
         if data.len() > CHUNK_THRESHOLD {
-            let chunks: Vec<ObjectId> = data.chunks(CHUNK_SIZE).map(|c| ObjectId::hash_tagged(b"RAW1", c)).collect();
+            let chunks: Vec<_> = data.chunks(CHUNK_SIZE).map(|c| ObjectId::hash_tagged(b"RAW1", c)).collect();
             return Ok(ObjectId::hash_tagged(
                 b"CHK1",
                 &to_vec(&ChunkManifest { total_len: data.len() as u64, chunks, chunk_lens: vec![] })?,
@@ -878,7 +880,7 @@ impl ObjectPool {
                 }
                 let mut cur = 0u64;
                 for (cid, &len) in m.chunks.iter().zip(&m.chunk_lens) {
-                    let end = cur.checked_add(u64::from(len)).ok_or_else(|| anyhow!("chunk offset overflow"))?;
+                    let end = cur.checked_add(u64::from(len)).context("chunk offset overflow")?;
                     if pos < end {
                         let data = self.get_blob_depth(cid, false, 1)?;
                         if data.len() != len as usize {
@@ -1019,7 +1021,7 @@ impl ObjectPool {
             return Ok(());
         };
         let mut seen = HashSet::with_capacity(ids.len());
-        let missing: Vec<ObjectId> = ids.iter().copied().filter(|id| seen.insert(*id) && !self.has_blob(id)).collect();
+        let missing: Vec<_> = ids.iter().copied().filter(|id| seen.insert(*id) && !self.has_blob(id)).collect();
         if missing.is_empty() {
             return Ok(());
         }
@@ -1187,7 +1189,7 @@ impl ObjectPool {
                     let mut hdr = [0u8; 64];
                     if dec.decompress(&zbuf[..n], &mut hdr, flate2::FlushDecompress::None).is_ok()
                         && let Some(nul) = hdr[..dec.total_out() as usize].iter().position(|&b| b == 0)
-                        && let Ok(s) = str::from_utf8(&hdr[..nul])
+                        && let Ok(s) = from_utf8(&hdr[..nul])
                         && let Some((kind_str, len_str)) = s.split_once(' ')
                         && GitObjKind::from_str(kind_str).is_ok()
                         && !len_str.is_empty()
@@ -1517,7 +1519,7 @@ impl ObjectPool {
         // Hard links of one inode share one read in a quiescent ingest: each file names the file it
         // reuses. A link whose stat changed during the scan (or synthetic (0,0) ids) is read on its own.
         let mut first = HashMap::new();
-        let source: Vec<usize> = all_files
+        let source: Vec<_> = all_files
             .iter()
             .enumerate()
             .map(|(i, pf)| {
@@ -1549,8 +1551,8 @@ impl ObjectPool {
                 let len = bytes.len() as u64;
                 let oid = if bytes.len() > CHUNK_THRESHOLD {
                     let slices = fastcdc_chunks(&bytes);
-                    let chunks: Vec<ObjectId> = slices.iter().map(|s| self.put_raw_chunk(s)).collect::<Result<_>>()?;
-                    let lens: Vec<u32> = slices.iter().map(|s| s.len() as u32).collect();
+                    let chunks: Vec<_> = slices.iter().map(|s| self.put_raw_chunk(s)).collect::<Result<_>>()?;
+                    let lens: Vec<_> = slices.iter().map(|s| s.len() as u32).collect();
                     self.put_chunked_manifest_with_lens(len, chunks, lens)?
                 } else {
                     self.put_blob(&bytes)?
@@ -1558,8 +1560,7 @@ impl ObjectPool {
                 Ok(Some((oid, len)))
             })
             .collect::<Result<Vec<_>>>()?;
-        let file_results: Vec<(ObjectId, u64)> =
-            source.iter().map(|&p| read[p].context("missing hard link source")).collect::<Result<_>>()?;
+        let file_results: Vec<_> = source.iter().map(|&p| read[p].context("missing hard link source")).collect::<Result<_>>()?;
 
         save_stat_index(&idx_path, &all_files, &file_results);
 
@@ -1667,7 +1668,7 @@ impl ObjectPool {
                     {
                         bail!("chunk {cid} length mismatch: manifest={expected}, actual={part_len}");
                     }
-                    acc = acc.checked_add(part_len as u64).ok_or_else(|| anyhow!("chunked blob size overflow"))?;
+                    acc = acc.checked_add(part_len as u64).context("chunked blob size overflow")?;
                     if acc > m.total_len {
                         bail!("chunked blob exceeds declared total_len {} at chunk {cid}", m.total_len);
                     }
@@ -1764,7 +1765,7 @@ impl ObjectPool {
     ) -> Option<(HashSet<ObjectId>, HashSet<ObjectId>)> {
         let mut all = live_blobs.clone();
         // Packed blobs are immutable verified RAW1 leaves; loose roots are always inspected on disk.
-        let mut frontier: Vec<ObjectId> = live_blobs.iter().copied().filter(|id| !packed_raw.contains(id)).collect();
+        let mut frontier: Vec<_> = live_blobs.iter().copied().filter(|id| !packed_raw.contains(id)).collect();
         let mut newly_raw = HashSet::new();
         while !frontier.is_empty() {
             let batch: Result<Vec<_>> = frontier.par_iter().map(|id| Ok((*id, self.inspect_loose_blob_chunks(id)?))).collect();
@@ -1888,14 +1889,14 @@ impl ObjectPool {
                     &|id| expanded.contains(id) && !packed_raw.contains(id),
                 )
             {
-                let mut valid_on_disk: HashSet<ObjectId> = valid_vec.into_iter().collect();
+                let mut valid_on_disk: HashSet<_> = valid_vec.into_iter().collect();
                 valid_on_disk.extend(packed_raw.iter().copied());
                 if expanded.iter().all(|id| valid_on_disk.contains(id)) {
                     plan.scanned_objects += sc;
                     plan.kept_bytes += kp;
                     plan.dead_blobs = dead_blobs;
                     plan.expanded_live_blobs = Some(expanded);
-                    let mut updated: HashSet<ObjectId> =
+                    let mut updated: HashSet<_> =
                         known_raw.iter().copied().filter(|id| valid_on_disk.contains(id) && !packed_raw.contains(id)).collect();
                     let before = updated.len();
                     updated.extend(newly_raw.into_iter().filter(|id| valid_on_disk.contains(id) && !packed_raw.contains(id)));
@@ -1920,7 +1921,7 @@ impl ObjectPool {
                         let total = 2 + rest_len;
                         hex_buf[..2].copy_from_slice(pfx.as_bytes());
                         hex_buf[2..total].copy_from_slice(name.as_bytes());
-                        std::str::from_utf8(&hex_buf[..total]).ok().and_then(|s| GitOid::from_hex(s).ok())
+                        from_utf8(&hex_buf[..total]).ok().and_then(|s| GitOid::from_hex(s).ok())
                     },
                     &|oid| live_git.contains(oid),
                 ) {
@@ -2342,7 +2343,7 @@ pub fn materialize_cache_tree(
     };
     let finish_dest = |(_, mode, mtime): &Dest, f: fs::File| -> Result<()> {
         #[cfg(unix)]
-        let _ = f.set_permissions(fs::Permissions::from_mode(if *mode != 0 { *mode & 0o777 } else { 0o644 }));
+        let _ = f.set_permissions(Permissions::from_mode(if *mode != 0 { *mode & 0o777 } else { 0o644 }));
         if let Some(t) = mtime {
             crate::fsutil::set_mtime(&f, *t)?;
         }
@@ -2366,6 +2367,27 @@ pub fn materialize_cache_tree(
         Ok(())
     };
 
+    let stream_manifest = |m: &ChunkManifest,
+                           label: &str,
+                           id: ObjectId,
+                           load: &mut dyn FnMut(&[ObjectId]) -> Result<HashMap<ObjectId, Vec<u8>>>,
+                           sink: &mut dyn FnMut(&[u8]) -> Result<()>|
+     -> Result<()> {
+        let mut acc = 0u64;
+        for (base, chunk_slice) in m.chunks.chunks(CHUNK_WAVE_MAX).enumerate() {
+            let cf = load(chunk_slice)?;
+            for (off, c) in chunk_slice.iter().enumerate() {
+                let part = raw_chunk(c, &cf)?;
+                acc = verify_chunk_part(m, base * CHUNK_WAVE_MAX + off, c, &part, acc)?;
+                sink(&part)?;
+            }
+        }
+        if acc != m.total_len {
+            bail!("{label} {id} length mismatch: manifest={}, actual={acc}", m.total_len);
+        }
+        Ok(())
+    };
+
     let (mut dirs, mut symlinks, mut by_id, mut wave) =
         (vec![], vec![], HashMap::<ObjectId, Vec<Dest>>::new(), vec![(*tree_id, dst.to_path_buf())]);
     while !wave.is_empty() {
@@ -2375,18 +2397,11 @@ pub fn materialize_cache_tree(
             let raw = match decode_and_verify_blob_frame(&tid, frames.get(&tid).ok_or_else(|| anyhow!("missing {tid}"))?)? {
                 Raw(b) => b,
                 Chunked(m) => {
-                    let (mut buf, mut acc) = (Vec::with_capacity((m.total_len as usize).min(4 << 20)), 0u64);
-                    for (base, chunk_slice) in m.chunks.chunks(CHUNK_WAVE_MAX).enumerate() {
-                        let cf = load_frames(chunk_slice)?;
-                        for (off, c) in chunk_slice.iter().enumerate() {
-                            let part = raw_chunk(c, &cf)?;
-                            acc = verify_chunk_part(&m, base * CHUNK_WAVE_MAX + off, c, &part, acc)?;
-                            buf.extend_from_slice(&part);
-                        }
-                    }
-                    if acc != m.total_len {
-                        bail!("tree {tid} length mismatch: manifest={}, actual={acc}", m.total_len);
-                    }
+                    let mut buf = Vec::with_capacity((m.total_len as usize).min(4 << 20));
+                    stream_manifest(&m, "tree", tid, &mut load_frames, &mut |part| {
+                        buf.extend_from_slice(part);
+                        Ok(())
+                    })?;
                     buf
                 }
             };
@@ -2447,19 +2462,9 @@ pub fn materialize_cache_tree(
                 let (fid, m) = &chunked[i];
                 let ds = &by_id[fid];
                 write_dests(ds, &mut |files| {
-                    let mut acc = 0u64;
-                    for (base, chunk_slice) in m.chunks.chunks(CHUNK_WAVE_MAX).enumerate() {
-                        let cf = load_frames(chunk_slice)?;
-                        for (off, c) in chunk_slice.iter().enumerate() {
-                            let part = raw_chunk(c, &cf)?;
-                            acc = verify_chunk_part(m, base * CHUNK_WAVE_MAX + off, c, &part, acc)?;
-                            files.iter_mut().try_for_each(|f| f.write_all(&part))?;
-                        }
-                    }
-                    if acc != m.total_len {
-                        bail!("chunked file {fid} length mismatch: manifest={}, actual={acc}", m.total_len);
-                    }
-                    Ok(())
+                    stream_manifest(m, "chunked file", *fid, &mut load_frames, &mut |part| {
+                        files.iter_mut().try_for_each(|f| Ok(f.write_all(part)?))
+                    })
                 })?;
                 written.fetch_add(m.total_len * ds.len() as u64, Relaxed);
                 i += 1;

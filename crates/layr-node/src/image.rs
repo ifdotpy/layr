@@ -79,7 +79,7 @@ pub fn compose_and_publish_image(layr_home: &Path, pool: &ObjectPool, spec: &Ima
 
     // If a single directory is provided, compile EROFS directly with zero temp copy!
     let temp_stage: Option<PathBuf>;
-    let root_dir: PathBuf = if spec.layers.len() == 1 && spec.layers[0].is_dir() {
+    let root_dir = if spec.layers.len() == 1 && spec.layers[0].is_dir() {
         temp_stage = None;
         spec.layers[0].clone()
     } else {
@@ -211,7 +211,7 @@ pub fn build_layr_oci_artifacts(
     let config_bytes = to_vec(&config_obj)?;
     let config_digest = sha256_digest(&config_bytes);
 
-    let mut annos: BTreeMap<&str, String> = BTreeMap::from([
+    let mut annos: BTreeMap<_, _> = BTreeMap::from([
         (ANNO_LAYR_TREE_ID, tree_id.into()),
         (ANNO_LAYR_PROJECT, spec.project.clone()),
         (ANNO_LAYR_TOTAL_BYTES, total_bytes.to_string()),
@@ -300,7 +300,7 @@ fn resolve_oci_auth_header(host: &str, explicit_token: Option<&str>) -> Result<O
     }
     // Auto-fetch ECR auth token if host matches `<acct>.dkr.ecr.<region>.amazonaws.com`
     if host.contains(".dkr.ecr.") && host.ends_with(".amazonaws.com") {
-        let parts: Vec<&str> = host.split('.').collect();
+        let parts: Vec<_> = host.split('.').collect();
         if parts.len() >= 6 {
             let region = parts[3];
             let out = run_aws(&["ecr", "get-login-password", "--region", region], &[]);

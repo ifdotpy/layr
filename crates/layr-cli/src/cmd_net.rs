@@ -17,6 +17,7 @@ use layr_core::{
     *,
 };
 use layr_net::*;
+use layr_objects::fsutil::LstatExt;
 use layr_objects::{GitOid, ObjectPool};
 use layr_run::build_remote_run_handler;
 use lifecycle::{Lease, clear_owned_state, exec_in_place, owner_alive, retire_when_idle, state_matches, stop as stop_daemon};
@@ -1381,7 +1382,7 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
     if let Ok(rd) = fs::read_dir(&proj_root) {
         for e in rd.flatten() {
             let p = e.path();
-            if ["meta.sqlite", "common.git", "common.git.migrating"].iter().any(|f| p.join(f).symlink_metadata().is_ok()) {
+            if ["meta.sqlite", "common.git", "common.git.migrating"].iter().any(|f| p.join(f).lstat_exists()) {
                 project_set.insert(e.file_name().to_string_lossy().into_owned());
             }
         }
@@ -1402,7 +1403,7 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
             } else if ver > CURRENT_SCHEMA_VERSION {
                 warnings.push(format!("project '{project}': newer SQLite schema v{ver} (> v{CURRENT_SCHEMA_VERSION}); upgrade layr before running sweep/GC"));
             }
-        } else if db_path.symlink_metadata().is_ok() {
+        } else if db_path.lstat_exists() {
             warnings.push(format!(
                 "project '{project}': unreadable meta.sqlite ({}) — blocks pool GC and overlap checks",
                 db_path.display()

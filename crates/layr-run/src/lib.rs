@@ -766,7 +766,7 @@ fn run_local(
     // Directory-only ignore rules miss symlinks. Scope literal exclusions to this run's Git dir.
     let run_git_dir =
         if host.is_some() { repo.project_dir.join("git").join(format!("{run_id}.git")) } else { run_root.join(".git") };
-    let cache_paths: Vec<&str> = materialized_caches.iter().map(|(_, d, _, _)| d.path.as_str()).collect();
+    let cache_paths: Vec<_> = materialized_caches.iter().map(|(_, d, _, _)| d.path.as_str()).collect();
     sync_git_info_exclude(&run_git_dir, &cache_paths)?;
 
     let may_publish = spec.save_caches && (publish || (spec.preview.is_some() && gate.is_some()));

@@ -508,10 +508,10 @@ pub(crate) fn collect_push_objects(
     let (pool, mut blobs, mut git) = (&repo.pool, BTreeMap::new(), BTreeSet::new());
     let keys = repo.all_layer_keys().unwrap_or_default();
     let gl = git_backed_layers(snap.layers.iter().chain(&repo.list_layers().unwrap_or_default()));
-    let c_roots: HashSet<&str> = common.iter().map(String::as_str).collect();
+    let c_roots: HashSet<_> = common.iter().map(String::as_str).collect();
     let c_anc = if c_roots.is_empty() { HashSet::new() } else { commit_ancestry(&snap.commits, &c_roots) };
     let mut skipped = c_anc.len() * 2;
-    let trees: HashMap<&str, GitOid> = snap
+    let trees: HashMap<_, _> = snap
         .commits
         .iter()
         .filter(|c| is_git_commit(c, &gl))
@@ -956,7 +956,7 @@ impl ObjectPull {
                 }
             }
         }
-        let mut blobs: HashMap<GitOid, (String, usize)> = HashMap::new();
+        let mut blobs = HashMap::new();
         while !twave.is_empty() {
             self.ensure_git(twave.iter().map(|(o, ..)| *o).collect()).await?;
             for (tid, bases, pfx, hi) in mem::take(&mut twave) {
@@ -1014,7 +1014,7 @@ pub(crate) fn pull_missing_objects_parallel(
             .filter(|(_, layer, _)| newly_unlocked_layers.contains(layer))
             .collect()
     };
-    let ptrees: HashMap<String, GitOid> = if hydrated {
+    let ptrees: HashMap<_, _> = if hydrated {
         repo.db
             .read(|c| {
                 Ok(c.prepare(

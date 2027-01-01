@@ -98,6 +98,26 @@ pub fn lstat_opt(path: &Path) -> IoResult<Option<Metadata>> {
     opt_io(fs::symlink_metadata(path))
 }
 
+pub trait LstatExt {
+    fn is_plain_dir(&self) -> bool;
+    fn is_plain_file(&self) -> bool;
+    fn lstat_exists(&self) -> bool;
+}
+impl LstatExt for Path {
+    #[inline]
+    fn is_plain_dir(&self) -> bool {
+        self.symlink_metadata().is_ok_and(|m| m.is_dir())
+    }
+    #[inline]
+    fn is_plain_file(&self) -> bool {
+        self.symlink_metadata().is_ok_and(|m| m.is_file())
+    }
+    #[inline]
+    fn lstat_exists(&self) -> bool {
+        self.symlink_metadata().is_ok()
+    }
+}
+
 /// Open `path` without following symlinks (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix),
 /// optionally writable or requiring a directory (`O_DIRECTORY`).
 pub fn open_nofollow(path: &Path, writable: bool, dir: bool) -> IoResult<File> {

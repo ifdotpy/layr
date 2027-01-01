@@ -78,7 +78,7 @@ impl SnapshotterState {
     }
 
     fn build_mounts(&self, store: &SnapshotMetaStore, rec: &SnapshotRecord) -> Vec<PbMount> {
-        let mut lowers: Vec<String> = vec![];
+        let mut lowers = vec![];
         lowers.extend(rec.layr_ro_dir.clone());
         let mut cur_parent = &rec.parent;
         while !cur_parent.is_empty()
@@ -115,8 +115,8 @@ impl SnapshotterState {
         kind: i32,
     ) -> Result<Vec<PbMount>> {
         // Check if this layer carries a Layr EROFS remote snapshot annotation!
-        let mut layr_ro_dir: Option<String> = None;
-        let mut layr_tree_id: Option<String> = None;
+        let mut layr_ro_dir = None;
+        let mut layr_tree_id = None;
         if let Some(tree_id) = labels.get(ANNO_LAYR_TREE_ID).cloned() {
             let ro_req = RoLeaseRequest {
                 holder_id: format!("snap:{key}"),

@@ -72,10 +72,10 @@ pub fn assign_cookies(entries: Vec<DirEntry>) -> VfsResult<Vec<DirEntry>> {
 
 /// `assign_cookies` with the hash given, so tests can build real collisions.
 fn assign_cookies_by(entries: Vec<DirEntry>, hash: impl Fn(&str) -> u64) -> VfsResult<Vec<DirEntry>> {
-    let mut keyed: Vec<(u64, DirEntry)> = entries.into_iter().map(|e| (hash(&e.name) & ((1u64 << HASH_BITS) - 1), e)).collect();
+    let mut keyed: Vec<_> = entries.into_iter().map(|e| (hash(&e.name) & ((1u64 << HASH_BITS) - 1), e)).collect();
     keyed.sort_unstable_by(|(ha, a), (hb, b)| ha.cmp(hb).then_with(|| a.name.cmp(&b.name)));
     let mut out = Vec::with_capacity(keyed.len());
-    let mut prev: Option<u64> = None;
+    let mut prev = None;
     let mut rank = 0u64;
     for (h, mut e) in keyed {
         rank = if prev == Some(h) { rank + 1 } else { 0 };

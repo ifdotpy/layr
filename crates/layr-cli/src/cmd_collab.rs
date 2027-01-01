@@ -729,7 +729,7 @@ pub(crate) fn warm_line_mode(
     lowered_out: Option<&mut HashMap<String, (layr_objects::fsutil::FileStatKey, layr_objects::fsutil::FileStatKey, u32)>>,
 ) -> Result<CacheOutcomes> {
     let cache_existed = !explicit && repo.project_dir.join("caches").join(&line.name).symlink_metadata().is_ok();
-    let root = Path::new(&line.path);
+    let root = line.root();
     let config = repo.load_effective_config(Some(root))?;
     let mut outcomes = BTreeMap::new();
     let mut batch = if fresh_checkout && source.is_none() {
@@ -836,7 +836,7 @@ pub fn cmd_cache_warm(ctx: &CliCtx, name: Option<String>) -> Result<()> {
     if let Some(n) = &name
         && n != "all"
     {
-        let cfg = repo.load_effective_config(Some(Path::new(&line.path)))?;
+        let cfg = repo.load_effective_config(Some(line.root()))?;
         if !cfg.caches.contains_key(n) {
             bail!("no cache named '{n}' declared in layr.toml");
         }
