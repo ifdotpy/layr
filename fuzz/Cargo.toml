@@ -1,0 +1,38 @@
+[package]
+name = "layr-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+http = "1"
+libfuzzer-sys = "0.4"
+serde_json = "1"
+layr-cache = { path = "../crates/layr-cache" }
+layr-core = { path = "../crates/layr-core" }
+layr-net = { path = "../crates/layr-net" }
+layr-objects = { path = "../crates/layr-objects" }
+
+[[bin]]
+name = "config_and_refs"
+path = "fuzz_targets/config_and_refs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tree_and_wire"
+path = "fuzz_targets/tree_and_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cache_origin_meta"
+path = "fuzz_targets/cache_origin_meta.rs"
+test = false
+doc = false
+bench = false

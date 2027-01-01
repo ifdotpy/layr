@@ -7,8 +7,12 @@ use layr_objects::fsutil::{FileStatKey, lstat_opt, opt_io, write_file_atomic};
 use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process;
+use std::str;
+use toml::{Table, Value, from_str};
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 
 /// Global machine configuration at `~/.layr/config.toml` (ADR-0002, ADR-0008).
@@ -162,7 +166,7 @@ pub struct CacheLimits {
 }
 
 /// Move `[caches.<name>]` tables without `path` out of `tbl`.
-pub fn take_cache_limits(tbl: &mut toml::Table) -> Result<BTreeMap<String, CacheLimits>> {
+pub fn take_cache_limits(tbl: &mut Table) -> Result<BTreeMap<String, CacheLimits>> {
     let mut out = BTreeMap::new();
     let Some(caches) = tbl.get_mut("caches").and_then(|v| v.as_table_mut()) else { return Ok(out) };
     let partial: Vec<String> =
@@ -375,15 +379,12 @@ pub fn verify_peer_signature(pub_sign_b64: &str, msg: &[u8], sig_b64: &str) -> R
 
 /// Explicit Layr home override from `$LAYR_HOME` or `$LAYR2_HOME`, if non-empty.
 pub fn layr_home_env() -> Option<PathBuf> {
-    ["LAYR_HOME", "LAYR2_HOME"]
-        .into_iter()
-        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
-        .map(PathBuf::from)
+    ["LAYR_HOME", "LAYR2_HOME"].into_iter().find_map(|k| env::var(k).ok().filter(|v| !v.trim().is_empty())).map(PathBuf::from)
 }
 
 /// Resolve Layr home directory (`$LAYR_HOME`, `$LAYR2_HOME`, or `~/.layr`).
 pub fn layr_home() -> PathBuf {
-    layr_home_env().unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string())).join(".layr"))
+    layr_home_env().unwrap_or_else(|| PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/tmp".to_string())).join(".layr"))
 }
 
 impl GlobalConfig {
@@ -392,7 +393,7 @@ impl GlobalConfig {
         let path = home.join("config.toml");
         if path.is_file() {
             let text = fs::read_to_string(&path)?;
-            return toml::from_str(&text).with_context(|| format!("parse {}", path.display()));
+            return from_str(&text).with_context(|| format!("parse {}", path.display()));
         }
         let host = hostname_fallback();
         let cfg = Self {
@@ -413,7 +414,7 @@ impl GlobalConfig {
         // Both Git values come from one `git config` run, made only if a value is needed.
         let git = std::cell::OnceCell::new();
         let pick = |env_key: &str, cfg_val: &str, git_key: &str, peer_val: &str| -> String {
-            let env_val = std::env::var(env_key).unwrap_or_default();
+            let env_val = env::var(env_key).unwrap_or_default();
             if !env_val.trim().is_empty() {
                 return env_val.trim().to_string();
             }
@@ -439,8 +440,8 @@ impl GlobalConfig {
 
 impl RepoConfig {
     pub fn parse(text: &str) -> Result<Self> {
-        let raw_tbl: toml::Table = toml::from_str(text)?;
-        let mut cfg: Self = toml::from_str(text)?;
+        let raw_tbl: Table = from_str(text)?;
+        let mut cfg: Self = from_str(text)?;
         for (name, decl) in &mut cfg.layers {
             decl.paths_set = raw_tbl
                 .get("layers")
@@ -497,7 +498,7 @@ impl RepoConfig {
 
     /// Parse a project-local `layr.toml`, which may set limits for tracked caches.
     pub fn parse_project_local(text: &str) -> Result<Self> {
-        let mut tbl: toml::Table = toml::from_str(text)?;
+        let mut tbl: Table = from_str(text)?;
         let limits = take_cache_limits(&mut tbl)?;
         let mut cfg = Self::parse(&toml::to_string(&tbl)?)?;
         cfg.cache_limits = limits;
@@ -534,7 +535,7 @@ impl RepoConfig {
             }
             let val = fs::read_to_string(path)
                 .ok()
-                .and_then(|s| toml::from_str::<ActionCacheOnly>(&s).ok())
+                .and_then(|s| from_str::<ActionCacheOnly>(&s).ok())
                 .map(|c| c.action_cache)
                 .unwrap_or_default();
             if trusted && let Some(s) = stat {
@@ -556,13 +557,13 @@ impl RepoConfig {
     }
 
     /// Render as a TOML table, with `cache_limits` back under `[caches]`.
-    pub fn to_table(&self) -> Result<toml::Table> {
-        let mut tbl: toml::Table = toml::from_str(&toml::to_string_pretty(self)?)?;
+    pub fn to_table(&self) -> Result<Table> {
+        let mut tbl: Table = from_str(&toml::to_string_pretty(self)?)?;
         if !self.cache_limits.is_empty() {
-            let caches = tbl.entry("caches").or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            let caches = tbl.entry("caches").or_insert_with(|| Value::Table(Table::new()));
             let caches = caches.as_table_mut().context("[caches] is not a table")?;
             for (name, limits) in &self.cache_limits {
-                caches.entry(name.clone()).or_insert(toml::Value::try_from(limits)?);
+                caches.entry(name.clone()).or_insert(Value::try_from(limits)?);
             }
         }
         Ok(tbl)
@@ -572,6 +573,42 @@ impl RepoConfig {
         let target = Self::resolve_layr_toml(line_root)?.unwrap_or_else(|| line_root.join("layr.toml"));
         fs::write(target, toml::to_string_pretty(&self.to_table()?)?)?;
         Ok(())
+    }
+
+    /// Insert or update `[layers.<name>]` in `<line_root>/layr.toml` while preserving unknown
+    /// tables (e.g. `[probe.*]`) and existing layer keys, returning `(path, previous_bytes)` for rollback.
+    pub fn insert_layer_preserving(line_root: &Path, name: &str, decl: &LayerDecl) -> Result<(PathBuf, Option<Vec<u8>>)> {
+        let target = Self::resolve_layr_toml(line_root)?.unwrap_or_else(|| line_root.join("layr.toml"));
+        let prev = opt_io(fs::read(&target))?;
+        let mut root: Table = match &prev {
+            Some(b) => {
+                let s = str::from_utf8(b)?;
+                Self::parse(s).with_context(|| format!("parse {}", line_root.join("layr.toml").display()))?;
+                from_str(s)?
+            }
+            None => Table::new(),
+        };
+        let entry = root
+            .entry("layers")
+            .or_insert_with(|| Value::Table(Table::new()))
+            .as_table_mut()
+            .context("[layers] in layr.toml is not a table")?
+            .entry(name.to_string())
+            .or_insert_with(|| Value::Table(Table::new()))
+            .as_table_mut()
+            .with_context(|| format!("[layers.{name}] in layr.toml is not a table"))?;
+        for (k, v) in Value::try_from(decl)?.as_table().into_iter().flatten() {
+            if k != "auto_snap" || v.as_bool() == Some(true) {
+                entry.insert(k.clone(), v.clone());
+            }
+        }
+        if decl.paths_set && decl.paths.is_empty() {
+            entry.insert("paths".into(), Value::Array(vec![]));
+        }
+        let rendered = toml::to_string_pretty(&root)?;
+        Self::parse(&rendered)?;
+        write_file_atomic(&target, rendered.as_bytes(), "layr.toml", None, false)?;
+        Ok((target, prev))
     }
 }
 
@@ -584,8 +621,8 @@ fn git_global_identity() -> BTreeMap<String, String> {
     }
     let out = crate::git::clean_git_cmd()
         .args(["config", "--global", "-z", "--get-regexp", r"^user\.(name|email)$"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdin(process::Stdio::null())
+        .stderr(process::Stdio::null())
         .output();
     let mut found = BTreeMap::new();
     let Ok(out) = out else { return found };
@@ -639,7 +676,7 @@ fn try_git_global_identity_fast() -> Option<BTreeMap<String, String>> {
 }
 
 fn hostname_fallback() -> String {
-    if let Ok(h) = std::env::var("HOSTNAME")
+    if let Ok(h) = env::var("HOSTNAME")
         && !h.trim().is_empty()
     {
         return h;
@@ -651,11 +688,49 @@ fn hostname_fallback() -> String {
         let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
         if rc == 0
             && let Some((head, _)) = buf.split_once(|&b| b == 0)
-            && let Ok(s) = std::str::from_utf8(head)
+            && let Ok(s) = str::from_utf8(head)
             && !s.is_empty()
         {
             return s.split('.').next().unwrap_or(s).to_string();
         }
     }
     "workstation".to_string()
+}
+
+#[cfg(test)]
+mod preserving_edit_tests {
+    use super::*;
+
+    #[test]
+    fn insert_layer_preserving_keeps_unknown_tables_and_known_sections() {
+        let dir = env::temp_dir().join(format!("layr-cfg-preserve-{}-{}", process::id(), uuid::Uuid::now_v7().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("layr.toml"), "[checks.fast]\ncommand = \"true\"\n\n[probe.surface]\ncmd = \"python3 probe.py\"\n")
+            .unwrap();
+        let decl = LayerDecl { visibility: "private".into(), paths: vec!["secrets/**".into()], ..Default::default() };
+        let (path, prev) = RepoConfig::insert_layer_preserving(&dir, "sec", &decl).unwrap();
+        assert!(prev.is_some());
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("[probe.surface]"), "unknown [probe.*] table must survive:\n{raw}");
+        assert!(raw.contains("python3 probe.py"), "unknown table values must survive:\n{raw}");
+        let parsed = RepoConfig::load(&dir).unwrap();
+        assert!(parsed.checks.contains_key("fast"));
+        assert_eq!(parsed.layers["sec"].paths, vec!["secrets/**"]);
+
+        // Updating an existing [layers.<name>] preserves unset remote, auto_snap, and extra keys.
+        fs::write(
+            dir.join("layr.toml"),
+            "[layers.gitl]\nvisibility = \"git\"\nremote = \"git@example.com:org/gitl.git\"\nauto_snap = true\nowner = \"team-a\"\n",
+        )
+        .unwrap();
+        let upd = LayerDecl { visibility: "git".into(), paths: vec!["gitl/**".into()], ..Default::default() };
+        let (path2, _) = RepoConfig::insert_layer_preserving(&dir, "gitl", &upd).unwrap();
+        let raw2 = fs::read_to_string(&path2).unwrap();
+        assert!(raw2.contains("owner = \"team-a\""), "extra layer key must survive:\n{raw2}");
+        let parsed2 = RepoConfig::load(&dir).unwrap();
+        assert_eq!(parsed2.layers["gitl"].remote.as_deref(), Some("git@example.com:org/gitl.git"));
+        assert!(parsed2.layers["gitl"].auto_snap);
+        assert_eq!(parsed2.layers["gitl"].paths, vec!["gitl/**"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

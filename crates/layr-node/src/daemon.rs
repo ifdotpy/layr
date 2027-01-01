@@ -4,7 +4,11 @@
 //!
 //! Shares a single `NodeImageEngine` with the optional in-process `containerd` snapshotter.
 
-use crate::block_store::{BlockBackend, ChunkedBlockDevice, CowBlockDevice, RemoteChunkFetcher, peer_client_from_url};
+use crate::block_store::{
+    BlockBackend, ChunkedBlockDevice, CowBlockDevice, RemoteChunkFetcher, peer_client_from_url, push_tree_closure_to_peer,
+};
+use crate::client::{DEFAULT_CACHE_NAME, DEFAULT_NODE_SOCKET};
+use crate::debug::DebugSnapshotManifest;
 use crate::engine::{
     AttachedBlockDevice, MAX_IDLE_RO_MOUNTS, NodeImageEngine, RoLeaseRequest, RoReleaseRequest, mount_fs, umount_lazy,
 };
@@ -13,6 +17,7 @@ use crate::erofs::{
     build_erofs_tree_to_pool_filtered, extract_erofs_bytes,
 };
 use crate::ublk::{BlockBackendMode, resolve_block_backend};
+use Ordering::*;
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
@@ -25,22 +30,25 @@ use layr_net::{RemoteTransport, S3Store};
 use layr_objects::{ObjectId, ObjectPool, Tree};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{fs, process};
 use tokio::net::{TcpListener, UnixListener};
 
 pub use layr_net::PROMETHEUS_CONTENT_TYPE;
+use layr_objects::fsutil::{LocalTool, local_tool_cmd};
+use serde_json::json;
+use tokio::{select, spawn};
 
 fn default_drain_timeout_secs() -> u64 {
     30
 }
 fn default_max_ro_trees() -> usize {
-    crate::engine::MAX_IDLE_RO_MOUNTS
+    MAX_IDLE_RO_MOUNTS
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -82,7 +90,7 @@ pub struct NodeDaemonConfig {
 impl Default for NodeDaemonConfig {
     fn default() -> Self {
         Self {
-            socket_path: PathBuf::from(crate::client::DEFAULT_NODE_SOCKET),
+            socket_path: PathBuf::from(DEFAULT_NODE_SOCKET),
             data_root: PathBuf::from("/var/lib/layr/node"),
             mount_root: PathBuf::from("/run/layr/mounts"),
             layr_home: PathBuf::from("/var/lib/layr"),
@@ -146,8 +154,8 @@ impl Default for MountRequest {
             pod_id: String::new(),
             tree_id: None,
             cache_name: None,
-            ancestors: Vec::new(),
-            extra_lower_trees: Vec::new(),
+            ancestors: vec![],
+            extra_lower_trees: vec![],
             from_state: None,
             remote_url: None,
             s3_url: None,
@@ -370,10 +378,10 @@ impl DaemonState {
         self.pod_mounts.lock().unwrap().len()
     }
     pub fn is_draining(&self) -> bool {
-        self.draining.load(Ordering::Acquire)
+        self.draining.load(Acquire)
     }
     pub fn begin_drain(&self) {
-        self.draining.store(true, Ordering::Release);
+        self.draining.store(true, Release);
     }
 
     pub fn render_prometheus_metrics(&self) -> String {
@@ -403,7 +411,7 @@ impl DaemonState {
         if let Some(ref tid) = req.tree_id {
             return Ok((ObjectId::from_hex(tid)?, 0, None));
         }
-        let cache_name = req.cache_name.as_deref().unwrap_or(crate::client::DEFAULT_CACHE_NAME);
+        let cache_name = req.cache_name.as_deref().unwrap_or(DEFAULT_CACHE_NAME);
         let peer_url = req.remote_url.as_deref().or(self.cfg.peer_url.as_deref());
         let s3_url = req.s3_url.as_deref().or(self.cfg.s3_prefix.as_deref());
 
@@ -523,7 +531,7 @@ impl DaemonState {
         let raw = self.engine.pool.get_blob(&state_oid)?;
         let target_tree_id = if Tree::decode(&raw).is_ok() {
             state_oid
-        } else if let Ok(snap) = serde_json::from_slice::<crate::debug::DebugSnapshotManifest>(&raw) {
+        } else if let Ok(snap) = serde_json::from_slice::<DebugSnapshotManifest>(&raw) {
             let hex = snap
                 .body
                 .overlay_tree_id
@@ -550,8 +558,8 @@ impl DaemonState {
         }
         fs::create_dir_all(&states_root)?;
         let (clean_id, target_tree_id, fetcher) = self.resolve_from_state_target(clean_id, peer_url, s3_url)?;
-        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let staging_dir = states_root.join(format!(".tmp-{clean_id}-{}-{nonce}", std::process::id()));
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let staging_dir = states_root.join(format!(".tmp-{clean_id}-{}-{nonce}", process::id()));
         fs::create_dir_all(&staging_dir)?;
         if let Err(err) = self.materialize_tree_to_dir(target_tree_id, &fetcher, &staging_dir) {
             let _ = fs::remove_dir_all(&staging_dir);
@@ -637,7 +645,7 @@ impl DaemonState {
             }
         };
 
-        let base_cache = req.cache_name.as_deref().or(Some(crate::client::DEFAULT_CACHE_NAME));
+        let base_cache = req.cache_name.as_deref().or(Some(DEFAULT_CACHE_NAME));
         if req.mode == "erofs-ro" {
             let (ro, ro_hit, prefetched) = ensure_ro(tree_id, base_cache)?;
             return Ok(finish_mount(
@@ -671,7 +679,7 @@ impl DaemonState {
                 None,
                 pod_dir,
                 vec![base_dev],
-                Vec::new(),
+                vec![],
                 Some(block_dev),
                 &manifest,
                 false,
@@ -680,7 +688,7 @@ impl DaemonState {
         }
 
         let (base_ro, ro_hit, mut prefetched) = ensure_ro(tree_id, base_cache)?;
-        let (mut devices, mut ro_keys) = (Vec::new(), vec![tree_id.to_hex()]);
+        let (mut devices, mut ro_keys) = (vec![], vec![tree_id.to_hex()]);
         let mut add_ro = |id: ObjectId| -> Result<PathBuf> {
             let (ro, _, pf) = ensure_ro(id, None)?;
             prefetched += pf;
@@ -798,12 +806,12 @@ impl DaemonState {
     fn push_erofs_tree_to_peer(&self, peer_url: &str, tree_id: ObjectId) -> Result<usize> {
         let client = peer_client_from_url(&self.cfg.layr_home, peer_url)?
             .ok_or_else(|| anyhow!("freeze push requires a peer:// or layr:// remote"))?;
-        crate::block_store::push_tree_closure_to_peer(&self.engine.pool, client, tree_id, Some(&self.engine.rt))
+        push_tree_closure_to_peer(&self.engine.pool, client, tree_id, Some(&self.engine.rt))
     }
 
     pub fn handle_health(&self) -> NodeHealthResponse {
         let (draining, s) = (self.is_draining(), &self.engine.stats);
-        let g = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+        let g = |a: &AtomicU64| a.load(Relaxed);
         NodeHealthResponse {
             status: if draining { "draining" } else { "ok" }.into(),
             version: env!("CARGO_PKG_VERSION").into(),
@@ -842,7 +850,7 @@ impl DaemonState {
                 merged_path: ro_path,
                 upper_path: None,
                 pod_dir: PathBuf::new(),
-                devices: Vec::new(),
+                devices: vec![],
                 ro_keys: vec!["deadbeef".into()],
                 cow_dev: None,
             },
@@ -858,10 +866,10 @@ impl DaemonState {
 pub async fn spawn_metrics_server(addr: &str, state: Arc<DaemonState>) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let tcp = TcpListener::bind(addr).await.with_context(|| format!("bind NodeDaemon metrics TCP listener on {addr}"))?;
     let local_addr = tcp.local_addr()?;
-    let handle = tokio::spawn(async move {
+    let handle = spawn(async move {
         while let Ok((stream, _)) = tcp.accept().await {
             let st = state.clone();
-            tokio::spawn(async move {
+            spawn(async move {
                 let io = TokioIo::new(stream);
                 let svc = service_fn(move |req| handle_metrics_http(req, st.clone()));
                 let _ = http1::Builder::new().serve_connection(io, svc).await;
@@ -885,18 +893,17 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
 
     #[cfg(target_os = "linux")]
     {
-        let _ = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Modprobe).arg("erofs").status();
-        let _ = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Modprobe).arg("overlay").status();
+        let _ = local_tool_cmd(LocalTool::Modprobe).arg("erofs").status();
+        let _ = local_tool_cmd(LocalTool::Modprobe).arg("overlay").status();
         if matches!(cfg.block_backend, BlockBackendMode::Auto | BlockBackendMode::Ublk) {
-            let _ =
-                layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Modprobe).args(["-q", "ublk_drv"]).status();
+            let _ = local_tool_cmd(LocalTool::Modprobe).args(["-q", "ublk_drv"]).status();
         }
         let _ = crate::nbd::ensure_nbd_module();
     }
 
     let state = Arc::new(DaemonState::new(cfg.clone(), tokio::runtime::Handle::current())?);
 
-    let mut background_tasks = Vec::new();
+    let mut background_tasks = vec![];
     if let Some(ref addr) = cfg.metrics_listen {
         let (bound, handle) = spawn_metrics_server(addr, state.clone()).await?;
         eprintln!("Layr v2 NodeDaemon metrics listening on http://{bound}/metrics");
@@ -911,7 +918,7 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
             default_peer: cfg.peer_url.clone(),
         };
         let eng = state.engine().clone();
-        background_tasks.push(tokio::spawn(async move {
+        background_tasks.push(spawn(async move {
             if let Err(e) = crate::snapshotter::run_snapshotter_server_with_engine(snap_cfg, Some(eng)).await {
                 eprintln!("Layr in-process snapshotter exited with error: {e:#}");
             }
@@ -919,7 +926,7 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
     }
 
     let disk_stats_state = state.clone();
-    background_tasks.push(tokio::spawn(async move {
+    background_tasks.push(spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -946,7 +953,7 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
     tokio::pin!(shutdown);
 
     let spawn_conn = |stream, st: Arc<DaemonState>| {
-        tokio::spawn(async move {
+        spawn(async move {
             let svc = service_fn(move |req| handle_http(req, st.clone()));
             let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
         });
@@ -957,13 +964,13 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
             if state.active_mounts() == 0 || Instant::now() >= deadline {
                 break;
             }
-            tokio::select! {
+            select! {
                 accept_res = listener.accept() => if let Ok((stream, _)) = accept_res { spawn_conn(stream, state.clone()); },
                 _ = tokio::time::sleep(Duration::from_millis(200)) => {}
             }
             continue;
         }
-        tokio::select! {
+        select! {
             accept_res = listener.accept() => spawn_conn(accept_res?.0, state.clone()),
             _ = &mut shutdown => {
                 state.begin_drain();
@@ -1001,7 +1008,7 @@ fn json_ok<T: Serialize>(val: &T) -> Result<HttpReply> {
 }
 
 fn json_err(code: StatusCode, msg: &str) -> Result<HttpReply> {
-    json_resp(code, &serde_json::json!({ "error": msg }))
+    json_resp(code, &json!({ "error": msg }))
 }
 
 async fn read_json_body<T: serde::de::DeserializeOwned>(req: Request<Incoming>) -> Result<T> {
@@ -1049,7 +1056,7 @@ async fn handle_http_inner(req: Request<Incoming>, state: Arc<DaemonState>) -> R
             let eng = state.engine().clone();
             let released =
                 run_blocking("ro-release", move || Ok(eng.release_ro_lease(&rreq.holder_id, rreq.tree_id.as_deref()))).await?;
-            json_ok(&serde_json::json!({ "ok": true, "released": released }))
+            json_ok(&json!({ "ok": true, "released": released }))
         }
         (Method::POST, "/v1/mount") => {
             if state.is_draining() {
@@ -1063,7 +1070,7 @@ async fn handle_http_inner(req: Request<Incoming>, state: Arc<DaemonState>) -> R
             let ureq: UnmountRequest = read_json_body(req).await?;
             let st = state.clone();
             let removed = run_blocking("unmount", move || st.handle_unmount(&ureq.pod_id)).await?;
-            json_ok(&serde_json::json!({ "ok": true, "unmounted": removed }))
+            json_ok(&json!({ "ok": true, "unmounted": removed }))
         }
         (Method::POST, "/v1/freeze") => {
             let freq: FreezeRequest = read_json_body(req).await?;
@@ -1076,11 +1083,7 @@ async fn handle_http_inner(req: Request<Incoming>, state: Arc<DaemonState>) -> R
 
 fn build_http_resp(reply: Result<HttpReply>) -> Response<Full<Bytes>> {
     let (code, content_type, body) = reply.unwrap_or_else(|err| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "application/json",
-            serde_json::json!({ "error": format!("{err:#}") }).to_string().into_bytes(),
-        )
+        (StatusCode::INTERNAL_SERVER_ERROR, "application/json", json!({ "error": format!("{err:#}") }).to_string().into_bytes())
     });
     Response::builder().status(code).header("content-type", content_type).body(Full::new(Bytes::from(body))).unwrap()
 }
@@ -1137,7 +1140,7 @@ async fn shutdown_signal() {
         let _ = tokio::signal::ctrl_c().await;
         return;
     };
-    tokio::select! {
+    select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = sigterm.recv() => {}
     }

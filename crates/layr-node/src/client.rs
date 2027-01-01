@@ -9,6 +9,7 @@ use crate::engine::{RoLeaseRequest, RoLeaseResponse, RoReleaseRequest};
 use anyhow::{Context, Result, bail};
 use layr_objects::fsutil::http1_exchange;
 use serde::{Serialize, de::DeserializeOwned};
+use serde_json::from_slice;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
@@ -32,7 +33,7 @@ fn ok_body(path: &str, (code, resp): (u16, Vec<u8>)) -> Result<Vec<u8>> {
 }
 
 fn node_get<T: DeserializeOwned>(socket_path: &Path, path: &str) -> Result<T> {
-    Ok(serde_json::from_slice(&ok_body(path, unix_http_raw(socket_path, "GET", path, None)?)?)?)
+    Ok(from_slice(&ok_body(path, unix_http_raw(socket_path, "GET", path, None)?)?)?)
 }
 
 fn node_post(socket_path: &Path, path: &str, req: &impl Serialize) -> Result<Vec<u8>> {
@@ -47,7 +48,7 @@ pub fn node_leases(socket_path: &Path) -> Result<Vec<MountLeaseInfo>> {
 }
 
 pub fn node_mount(socket_path: &Path, req: &MountRequest) -> Result<MountResponse> {
-    Ok(serde_json::from_slice(&node_post(socket_path, "/v1/mount", req)?)?)
+    Ok(from_slice(&node_post(socket_path, "/v1/mount", req)?)?)
 }
 
 pub fn node_unmount(socket_path: &Path, pod_id: &str) -> Result<()> {
@@ -55,7 +56,7 @@ pub fn node_unmount(socket_path: &Path, pod_id: &str) -> Result<()> {
 }
 
 pub fn node_freeze(socket_path: &Path, req: &FreezeRequest) -> Result<FreezeResponse> {
-    Ok(serde_json::from_slice(&node_post(socket_path, "/v1/freeze", req)?)?)
+    Ok(from_slice(&node_post(socket_path, "/v1/freeze", req)?)?)
 }
 
 pub fn node_lease_info(socket_path: &Path, req: &LeaseQueryRequest) -> Result<Option<MountLeaseInfo>> {
@@ -64,11 +65,11 @@ pub fn node_lease_info(socket_path: &Path, req: &LeaseQueryRequest) -> Result<Op
     if reply.0 == 404 {
         return Ok(None);
     }
-    Ok(Some(serde_json::from_slice(&ok_body(path, reply)?)?))
+    Ok(Some(from_slice(&ok_body(path, reply)?)?))
 }
 
 pub fn node_ro_acquire(socket_path: &Path, req: &RoLeaseRequest) -> Result<RoLeaseResponse> {
-    Ok(serde_json::from_slice(&node_post(socket_path, "/v1/ro-acquire", req)?)?)
+    Ok(from_slice(&node_post(socket_path, "/v1/ro-acquire", req)?)?)
 }
 
 pub fn node_ro_release(socket_path: &Path, req: &RoReleaseRequest) -> Result<()> {

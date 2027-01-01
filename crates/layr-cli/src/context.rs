@@ -199,13 +199,17 @@ impl CliCtx {
         self.project_for_workspace(workspace).unwrap_or_else(|_| fallback.to_owned())
     }
 
-    pub fn open_repo_with_cascade(home: &Path, project: &str) -> Result<Repo> {
-        let mut repo = Repo::open(home, project)?;
-        if let Ok(cascade) = layr_net::ReadThroughCascade::from_repo(&repo)
+    pub fn attach_cascade(repo: &mut Repo) {
+        if let Ok(cascade) = layr_net::ReadThroughCascade::from_repo(repo)
             && !cascade.is_empty()
         {
-            repo.pool = repo.pool.with_fetcher(std::sync::Arc::new(cascade));
+            repo.pool = repo.pool.clone().with_fetcher(std::sync::Arc::new(cascade));
         }
+    }
+
+    pub fn open_repo_with_cascade(home: &Path, project: &str) -> Result<Repo> {
+        let mut repo = Repo::open(home, project)?;
+        Self::attach_cascade(&mut repo);
         Ok(repo)
     }
 
@@ -266,7 +270,7 @@ fn list_resolved_lines_readonly(home: &Path, project: &str) -> Option<Vec<(Strin
     let (project_dir, conn) = Repo::open_project_db_readonly(&abs_home, project).ok()?;
     let rows: Vec<(String, String, Option<String>, bool)> =
         if let Ok(mut stmt) = conn.prepare("SELECT name, path, storage_id, is_attached FROM lines") {
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0))).ok()?.flatten().collect()
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).ok()?.flatten().collect()
         } else {
             let mut stmt = conn.prepare("SELECT name, path FROM lines").ok()?;
             stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, None, false))).ok()?.flatten().collect()

@@ -13,13 +13,13 @@ pub trait RevsetContext {
     fn conflict_commits(&self) -> Result<Vec<String>>;
     fn mine_commits(&self) -> Result<Vec<String>>;
     fn author_commits(&self, _pattern: &str) -> Result<Vec<String>> {
-        Ok(Vec::new())
+        Ok(vec![])
     }
     fn grep_commits(&self, _pattern: &str) -> Result<Vec<String>> {
-        Ok(Vec::new())
+        Ok(vec![])
     }
     fn file_commits(&self, _prefix: &str) -> Result<Vec<String>> {
-        Ok(Vec::new())
+        Ok(vec![])
     }
 }
 
@@ -85,7 +85,7 @@ pub fn eval_revset(ctx: &dyn RevsetContext, expr: &str) -> Result<Vec<String>> {
         return ctx.file_commits(unquote(inner));
     }
     if s == "root()" {
-        let mut roots = Vec::new();
+        let mut roots = vec![];
         for c in ctx.all_commits()? {
             if ctx.parents(&c)?.is_empty() {
                 roots.push(c);
@@ -128,7 +128,7 @@ fn unquote(inner: &str) -> &str {
 
 fn step_first_parent(ctx: &dyn RevsetContext, mut cur: Vec<String>, steps: usize) -> Result<Vec<String>> {
     for _ in 0..steps {
-        let mut next = Vec::new();
+        let mut next = vec![];
         for c in cur {
             if let Some(p) = ctx.parents(&c)?.into_iter().next() {
                 next.push(p);
@@ -146,7 +146,7 @@ fn collect_ancestors(
     stop_at: Option<&HashSet<String>>,
 ) -> Result<Vec<String>> {
     let mut visited = HashSet::new();
-    let mut order = Vec::new();
+    let mut order = vec![];
     let mut q: VecDeque<(String, usize)> = VecDeque::new();
     for r in roots {
         if stop_at.is_some_and(|s| s.contains(r)) {

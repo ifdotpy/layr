@@ -5,6 +5,7 @@
 //! immutable 128 MiB packs) while remaining 100% backwards-compatible with loose `objects/blobs/`
 //! files and lock-free concurrent readers (`pread` on cached open `Arc<File>` descriptors).
 
+use crate::fsutil::unpoison;
 use crate::id::ObjectId;
 use crate::pool::MIN_BLOB_FRAME_LEN;
 use anyhow::{Context, Result, bail};
@@ -95,7 +96,7 @@ impl PackStore {
 
     pub fn reload(&self) {
         let dir_mtime = fs::metadata(&self.root).ok().and_then(|m| m.modified().ok());
-        let mut packs = Vec::new();
+        let mut packs = vec![];
         let mut index = HashMap::new();
         let mut total_bytes = 0u64;
         let Ok(rd) = fs::read_dir(&self.root) else { return };
@@ -143,11 +144,11 @@ impl PackStore {
             });
             total_bytes += pack_len;
         }
-        *self.state.write().unwrap_or_else(|e| e.into_inner()) = PackState { dir_mtime, idx_names, packs, index, total_bytes };
+        *unpoison(self.state.write()) = PackState { dir_mtime, idx_names, packs, index, total_bytes };
     }
 
     fn read_state(&self) -> std::sync::RwLockReadGuard<'_, PackState> {
-        self.state.read().unwrap_or_else(|e| e.into_inner())
+        unpoison(self.state.read())
     }
 
     pub fn refresh_if_changed(&self) -> bool {
@@ -274,7 +275,7 @@ impl PackStore {
         min_count: usize,
     ) -> Result<PackCompactReport> {
         self.refresh_if_changed();
-        let mut candidates: Vec<(ObjectId, PathBuf, u64)> = Vec::new();
+        let mut candidates: Vec<(ObjectId, PathBuf, u64)> = vec![];
         let mut total_cand_bytes = 0u64;
         {
             let st = self.read_state();
@@ -308,8 +309,8 @@ impl PackStore {
         }
 
         let mut report = PackCompactReport::default();
-        let mut cur_items: Vec<(ObjectId, Vec<u8>)> = Vec::new();
-        let mut cur_paths: Vec<PathBuf> = Vec::new();
+        let mut cur_items: Vec<(ObjectId, Vec<u8>)> = vec![];
+        let mut cur_paths: Vec<PathBuf> = vec![];
         let mut cur_bytes = 0u64;
 
         let mut flush_pack = |items: &mut Vec<(ObjectId, Vec<u8>)>, paths: &mut Vec<PathBuf>, bytes: &mut u64| -> Result<()> {
@@ -331,7 +332,7 @@ impl PackStore {
             if f.read_exact(&mut magic).is_err() || &magic != b"RAW1" {
                 continue;
             }
-            let mut frame = Vec::new();
+            let mut frame = vec![];
             frame.extend_from_slice(&magic);
             if f.read_to_end(&mut frame).is_err() || (frame.len() as u64) < MIN_BLOB_FRAME_LEN {
                 continue;
@@ -360,11 +361,11 @@ impl PackStore {
         let threshold = cutoff.checked_sub(grace);
         let st = self.read_state();
         let mut report = PackGcReport::default();
-        let mut candidates = Vec::new();
+        let mut candidates = vec![];
         for p in &st.packs {
             let mtime = fs::metadata(self.root.join(format!("{}.pack", p.name))).and_then(|m| m.modified()).unwrap_or(p.mtime);
             let old_enough = threshold.is_some_and(|t| mtime < t);
-            let (mut surviving, mut dead_ids, mut dead_b) = (Vec::new(), Vec::new(), 0u64);
+            let (mut surviving, mut dead_ids, mut dead_b) = (vec![], vec![], 0u64);
             for &(id, off, len) in &p.entries {
                 if live_blobs.contains(&id) {
                     surviving.push((id, off, len));

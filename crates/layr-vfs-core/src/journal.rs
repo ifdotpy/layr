@@ -161,7 +161,7 @@ impl MetadataJournal {
 
         let raw = opt_io(fs::read(&path))?.unwrap_or_default();
         let (ops, mut offset) = if raw.is_empty() {
-            (Vec::new(), 0)
+            (vec![], 0)
         } else if let Some(body) = raw.strip_prefix(JOURNAL_MAGIC) {
             let (ops, valid, stop) = decode_frames(body);
             if let FrameStop::Corrupt(reason) = stop {
@@ -170,7 +170,7 @@ impl MetadataJournal {
             (ops, (JOURNAL_MAGIC.len() + valid) as u64)
         } else if raw.len() < JOURNAL_MAGIC.len() && JOURNAL_MAGIC.starts_with(&raw) {
             // Crash during the initial header write before any frames existed.
-            (Vec::new(), 0)
+            (vec![], 0)
         } else {
             return Err(preserve_corrupt_journal(&path, &raw, "corrupt journal header"));
         };
@@ -217,7 +217,7 @@ impl MetadataJournal {
     pub fn read_complete_ops(path: &Path) -> Result<Vec<JournalOp>> {
         let raw = fs::read(path)?;
         if raw.is_empty() {
-            return Ok(Vec::new());
+            return Ok(vec![]);
         }
         let Some(body) = raw.strip_prefix(JOURNAL_MAGIC) else {
             return Err(VfsError::Io(format!("corrupt journal header in {}", path.display())));
@@ -335,7 +335,7 @@ fn preserve_corrupt_journal(path: &Path, raw: &[u8], reason: &str) -> VfsError {
 /// Decode the valid frames at the start of `buf`, the byte length of that prefix,
 /// and why decoding stopped (clean EOF, crash-truncated tail, or corruption).
 fn decode_frames(buf: &[u8]) -> (Vec<JournalOp>, usize, FrameStop) {
-    let mut ops = Vec::new();
+    let mut ops = vec![];
     let mut rest = buf;
     let mut valid = 0;
     while !rest.is_empty() {

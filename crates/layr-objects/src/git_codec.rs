@@ -1,10 +1,14 @@
+use crate::cost::{Cost, add};
 use crate::id::{GitHashAlgo, GitOid};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use std::cmp::Ordering;
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::{Cursor, Read, Write};
+use std::path::Path;
+use std::{iter, mem, str};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GitObjKind {
@@ -90,9 +94,9 @@ impl GitHasher {
 
 /// Compute canonical Git object ID (`"<kind> <len>\0<body>"`) using `algo`.
 pub fn git_hash_with(algo: GitHashAlgo, kind: GitObjKind, body: &[u8]) -> GitOid {
-    crate::cost::add(crate::cost::Cost::ObjectBytesHashed, body.len() as u64);
+    add(Cost::ObjectBytesHashed, body.len() as u64);
     let mut hdr = [0u8; 32];
-    let mut cur = std::io::Cursor::new(&mut hdr[..]);
+    let mut cur = Cursor::new(&mut hdr[..]);
     let _ = write!(cur, "{} {}\0", kind.as_str(), body.len());
     let n = cur.position() as usize;
     let mut hasher = GitHasher::new(algo);
@@ -104,8 +108,8 @@ pub fn git_hash_with(algo: GitHashAlgo, kind: GitObjKind, body: &[u8]) -> GitOid
 /// Encode a canonical loose Git object (zlib-compressed `"<kind> <len>\0<body>"`), hashing with `algo`.
 pub fn encode_loose_git_with(algo: GitHashAlgo, kind: GitObjKind, body: &[u8]) -> Result<(GitOid, Vec<u8>)> {
     let oid = git_hash_with(algo, kind, body);
-    crate::cost::add(crate::cost::Cost::ObjectBytesTranscoded, body.len() as u64);
-    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    add(Cost::ObjectBytesTranscoded, body.len() as u64);
+    let mut enc = ZlibEncoder::new(vec![], Compression::fast());
     let header = format!("{} {}\0", kind.as_str(), body.len());
     enc.write_all(header.as_bytes())?;
     enc.write_all(body)?;
@@ -114,15 +118,15 @@ pub fn encode_loose_git_with(algo: GitHashAlgo, kind: GitObjKind, body: &[u8]) -
 
 /// Decode a canonical loose Git object, verifying header length, compressed stream completeness, and `algo` digest.
 pub fn decode_loose_git_with(algo: GitHashAlgo, compressed: &[u8]) -> Result<(GitObjKind, GitOid, Vec<u8>)> {
-    let mut raw = Vec::new();
+    let mut raw = vec![];
     let mut dec = ZlibDecoder::new(compressed);
     dec.read_to_end(&mut raw)?;
     if dec.total_in() as usize != compressed.len() {
         bail!("trailing bytes after zlib stream in git object");
     }
-    let (header_bytes, body) = raw.split_once(|&b| b == 0).ok_or_else(|| anyhow!("missing NUL in git object"))?;
+    let (header_bytes, body) = raw.split_once(|&b| b == 0).context("missing NUL in git object")?;
     let nul = header_bytes.len();
-    let header = std::str::from_utf8(header_bytes)?;
+    let header = str::from_utf8(header_bytes)?;
     let (kind_str, len_str) = header.split_once(' ').ok_or_else(|| anyhow!("malformed git object header '{header}'"))?;
     let kind = GitObjKind::from_str(kind_str)?;
     if len_str.is_empty() || (len_str.len() > 1 && len_str.starts_with('0')) || !len_str.bytes().all(|b| b.is_ascii_digit()) {
@@ -133,19 +137,19 @@ pub fn decode_loose_git_with(algo: GitHashAlgo, compressed: &[u8]) -> Result<(Gi
     if actual_len != expected_len {
         bail!("git object length mismatch: header={expected_len}, actual={actual_len}");
     }
-    crate::cost::add(crate::cost::Cost::ObjectBytesTranscoded, actual_len as u64);
-    crate::cost::add(crate::cost::Cost::ObjectBytesHashed, raw.len() as u64);
+    add(Cost::ObjectBytesTranscoded, actual_len as u64);
+    add(Cost::ObjectBytesHashed, raw.len() as u64);
     let oid = git_digest(algo, &raw);
     raw.drain(..=nul);
     Ok((kind, oid, raw))
 }
 
 /// Stream a regular file in 64 KiB chunks to compute its canonical Git blob ID using `algo`.
-pub fn hash_git_blob_file_with(algo: GitHashAlgo, path: &std::path::Path, expected_len: u64) -> Result<(GitOid, u64)> {
+pub fn hash_git_blob_file_with(algo: GitHashAlgo, path: &Path, expected_len: u64) -> Result<(GitOid, u64)> {
     let mut len = expected_len;
     let mut buf = [0u8; 64 * 1024];
     for attempt in 0..3 {
-        let mut f = std::fs::File::open(path)?;
+        let mut f = File::open(path)?;
         if attempt > 0 {
             len = f.metadata()?.len();
         }
@@ -214,7 +218,7 @@ pub fn git_tree_cmp(a: &GitTreeEntry, b: &GitTreeEntry) -> Ordering {
 pub fn encode_git_tree(entries: &[GitTreeEntry]) -> Vec<u8> {
     let mut sorted: Vec<GitTreeEntry> = entries.to_vec();
     sorted.sort_by(git_tree_cmp);
-    let mut out = Vec::new();
+    let mut out = vec![];
     for e in sorted {
         out.extend_from_slice(e.mode_string().as_bytes());
         out.push(b' ');
@@ -228,20 +232,19 @@ pub fn encode_git_tree(entries: &[GitTreeEntry]) -> Vec<u8> {
 /// Parse raw Git tree entries with explicit hash algorithm (`20` bytes for SHA-1, `32` for SHA-256).
 pub fn git_tree_entries_with(algo: GitHashAlgo, mut raw: &[u8]) -> impl Iterator<Item = Result<(&[u8], GitOid, u32)>> {
     let oid_len = algo.byte_len();
-    std::iter::from_fn(move || {
+    iter::from_fn(move || {
         if raw.is_empty() {
             return None;
         }
-        let entry = std::mem::take(&mut raw);
+        let entry = mem::take(&mut raw);
         Some((|| {
-            let (mode_bytes, rest) =
-                entry.split_once(|&b| b == b' ').ok_or_else(|| anyhow!("malformed git tree: missing space"))?;
-            let mode = u32::from_str_radix(std::str::from_utf8(mode_bytes)?, 8)?;
-            let (name, after_nul) = rest.split_once(|&b| b == 0).ok_or_else(|| anyhow!("malformed git tree: missing NUL"))?;
+            let (mode_bytes, rest) = entry.split_once(|&b| b == b' ').context("malformed git tree: missing space")?;
+            let mode = u32::from_str_radix(str::from_utf8(mode_bytes)?, 8)?;
+            let (name, after_nul) = rest.split_once(|&b| b == 0).context("malformed git tree: missing NUL")?;
             if matches!(name, b"" | b"." | b"..") || name.eq_ignore_ascii_case(b".git") || name.contains(&b'/') {
                 bail!("malformed git tree: unsafe entry name");
             }
-            let (oid, tail) = after_nul.split_at_checked(oid_len).ok_or_else(|| anyhow!("truncated git tree entry oid"))?;
+            let (oid, tail) = after_nul.split_at_checked(oid_len).context("truncated git tree entry oid")?;
             raw = tail;
             Ok((name, GitOid::from_slice(oid)?, mode))
         })())
@@ -252,7 +255,7 @@ pub fn decode_git_tree_with(algo: GitHashAlgo, raw: &[u8]) -> Result<Vec<GitTree
     git_tree_entries_with(algo, raw)
         .map(|entry| {
             let (name, oid, mode) = entry?;
-            Ok(GitTreeEntry { mode, name: std::str::from_utf8(name)?.to_owned(), oid })
+            Ok(GitTreeEntry { mode, name: str::from_utf8(name)?.to_owned(), oid })
         })
         .collect()
 }
@@ -302,19 +305,19 @@ pub fn encode_git_commit(c: &GitCommitData) -> Vec<u8> {
 /// Decode metadata for the index. The original bytes, including signatures, committer and
 /// encoding, remain the sole source of the imported object's identity.
 pub fn decode_git_commit(raw: &[u8]) -> Result<GitCommitData> {
-    let end = raw.windows(2).position(|w| w == b"\n\n").ok_or_else(|| anyhow!("malformed git commit: missing blank line"))?;
+    let end = raw.windows(2).position(|w| w == b"\n\n").context("malformed git commit: missing blank line")?;
     let mut tree = None;
-    let mut parents = Vec::new();
+    let mut parents = vec![];
     let mut author = &b""[..];
     let mut latin1 = false;
     let mut change_id = None;
     for line in raw[..end].split(|&b| b == b'\n') {
         if let Some(id) = line.strip_prefix(b"tree ") {
             if tree.is_none() {
-                tree = Some(GitOid::from_hex(std::str::from_utf8(id)?)?);
+                tree = Some(GitOid::from_hex(str::from_utf8(id)?)?);
             }
         } else if let Some(id) = line.strip_prefix(b"parent ") {
-            parents.push(GitOid::from_hex(std::str::from_utf8(id)?)?);
+            parents.push(GitOid::from_hex(str::from_utf8(id)?)?);
         } else if let Some(value) = line.strip_prefix(b"author ") {
             author = value;
         } else if let Some(value) = line.strip_prefix(b"encoding ") {
@@ -336,7 +339,7 @@ pub fn decode_git_commit(raw: &[u8]) -> Result<GitCommitData> {
         .unwrap_or(("Layr", "layr@local", ""));
     let mut time = time.split_ascii_whitespace();
     Ok(GitCommitData {
-        tree: tree.ok_or_else(|| anyhow!("git commit missing tree header"))?,
+        tree: tree.context("git commit missing tree header")?,
         parents,
         author_name: name.to_owned(),
         author_email: email.to_owned(),
@@ -356,18 +359,15 @@ pub fn decode_git_tag(raw: &[u8]) -> Result<(GitOid, GitObjKind)> {
             if object.is_some() {
                 bail!("malformed git tag: duplicate object header");
             }
-            object = Some(GitOid::from_hex(std::str::from_utf8(id)?)?);
+            object = Some(GitOid::from_hex(str::from_utf8(id)?)?);
         } else if let Some(ty) = line.strip_prefix(b"type ") {
             if kind.is_some() {
                 bail!("malformed git tag: duplicate type header");
             }
-            kind = Some(GitObjKind::from_str(std::str::from_utf8(ty)?)?);
+            kind = Some(GitObjKind::from_str(str::from_utf8(ty)?)?);
         }
     }
-    Ok((
-        object.ok_or_else(|| anyhow!("git tag missing object header"))?,
-        kind.ok_or_else(|| anyhow!("git tag missing type header"))?,
-    ))
+    Ok((object.context("git tag missing object header")?, kind.context("git tag missing type header")?))
 }
 
 #[test]

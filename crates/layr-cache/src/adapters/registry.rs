@@ -114,7 +114,7 @@ pub fn resolve_alias(lower_name: &str) -> Option<(&'static str, &'static str)> {
 
 /// Return declared supported binary format versions (e.g. `.ninja_deps` `[3, 4]`) for an adapter.
 pub fn format_versions(adapter_id: &str) -> &'static [u32] {
-    builtin_manifests().get(adapter_id).map(|m| m.format_versions.as_slice()).unwrap_or(&[])
+    builtin_manifests().get(adapter_id).map_or(&[], |m| m.format_versions.as_slice())
 }
 
 /// Return `(prefix, dir)` pairs from `repo_root` through every ancestor directory of `cache_rel_path`.
@@ -154,10 +154,10 @@ fn resolve_gate_targets(
     cache_rel_path: Option<&Path>,
 ) -> Result<Vec<(&'static VersionGate, Vec<PathBuf>)>> {
     let Some(manifest) = builtin_manifests().get(adapter_id).filter(|m| m.ops.iter().any(|g| g.op == op)) else {
-        return Ok(Vec::new());
+        return Ok(vec![]);
     };
-    let program = manifest.program_aliases.get(canonical_alias).map(String::as_str).unwrap_or(canonical_alias);
-    let mut dirs = Vec::new();
+    let program = manifest.program_aliases.get(canonical_alias).map_or(canonical_alias, String::as_str);
+    let mut dirs = vec![];
     if let Some(root) = workspace_root {
         let cr = fs::canonicalize(root).with_context(|| format!("canonicalize workspace root {}", root.display()))?;
         dirs.push(deepest_workspace_dir(&cr, &cache_ancestor_dirs(root, cache_rel_path)?));

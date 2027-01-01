@@ -4,6 +4,8 @@ use crate::config::{LocalPeerConfig, RepoConfig};
 use crate::model::{FileChangeKind, LayerRecord, LayerVisibility, LineRecord, now_unix};
 use crate::repo::{MAIN_REF, Repo, push_unique};
 use crate::short_oid;
+use CommittedToml::*;
+use LayerSyncOp::*;
 use anyhow::{Result, anyhow, bail};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use layr_objects::{
@@ -62,8 +64,8 @@ impl LayerRouter {
         // Deterministic v2.6.4-compatible order across all peers: encrypted layers take priority
         // over `git` layers, ordered alphabetically by layer name.
         ordered.sort_by(|a, b| b.visibility.is_encrypted().cmp(&a.visibility.is_encrypted()).then_with(|| a.name.cmp(&b.name)));
-        let mut rules = Vec::new();
-        let mut raw_prefixes = Vec::new();
+        let mut rules = vec![];
+        let mut raw_prefixes = vec![];
         for layer in ordered {
             let mut builder = GlobSetBuilder::new();
             for pat in &layer.paths {
@@ -185,7 +187,7 @@ impl Repo {
             let raw = fs::read_to_string(&history_path)?;
             from_str(&raw).map_err(|e| anyhow!("corrupt key history file '{}': {e}", history_path.display()))?
         } else {
-            Vec::new()
+            vec![]
         };
         let key_b64 = key.to_base64();
         if !history.iter().any(|k| k == &key_b64) {
@@ -198,10 +200,10 @@ impl Repo {
     /// Load archived historical keys for `layer_name` from `<project>/keys/<layer>.history.json` (newest first).
     pub fn layer_key_history(&self, layer_name: &str) -> Vec<LayerKey> {
         if validate_non_main_layer_name(layer_name).is_err() {
-            return Vec::new();
+            return vec![];
         }
         let Ok(raw) = fs::read_to_string(self.project_dir.join("keys").join(format!("{layer_name}.history.json"))) else {
-            return Vec::new();
+            return vec![];
         };
         from_str::<Vec<String>>(&raw)
             .unwrap_or_default()
@@ -422,7 +424,7 @@ impl Repo {
             }
             if comp == ".." {
                 if tree_stack.len() <= 1 {
-                    return Ok(CommittedToml::Absent);
+                    return Ok(Absent);
                 }
                 tree_stack.pop();
                 continue;
@@ -434,25 +436,25 @@ impl Repo {
             }
             let Some((oid, mode)) = layr_objects::find_git_tree_entry_with(cur_tree.algo(), &raw, &comp)? else {
                 return Ok(if !followed_link {
-                    CommittedToml::Absent
+                    Absent
                 } else {
-                    CommittedToml::Malformed(format!("dangling committed layr.toml symlink component '{comp}' at {short}"))
+                    Malformed(format!("dangling committed layr.toml symlink component '{comp}' at {short}"))
                 });
             };
             if mode == 0o120000 {
                 followed_link = true;
                 if hops.next().is_none() {
-                    return Ok(CommittedToml::Malformed(format!("committed layr.toml symlink loop at {short}")));
+                    return Ok(Malformed(format!("committed layr.toml symlink loop at {short}")));
                 }
                 let (bkind, link_bytes) = self.pool.get_git_object(&oid)?;
                 if bkind != GitObjKind::Blob {
                     bail!("expected git blob for layr.toml symlink at {short}");
                 }
                 let Ok(target) = std::str::from_utf8(&link_bytes) else {
-                    return Ok(CommittedToml::Malformed(format!("committed layr.toml symlink at {short} is not valid UTF-8")));
+                    return Ok(Malformed(format!("committed layr.toml symlink at {short} is not valid UTF-8")));
                 };
                 if target.starts_with('/') || target.is_empty() {
-                    return Ok(CommittedToml::Absent);
+                    return Ok(Absent);
                 }
                 if target.ends_with('/') {
                     remaining.push_front(".".to_string());
@@ -465,17 +467,15 @@ impl Repo {
                 continue;
             }
             if remaining.is_empty() {
-                return Ok(if mode == 0o040000 || mode == 0o160000 { CommittedToml::Absent } else { CommittedToml::Blob(oid) });
+                return Ok(if mode == 0o040000 || mode == 0o160000 { Absent } else { Blob(oid) });
             }
             if mode == 0o040000 {
                 tree_stack.push(oid);
             } else {
-                return Ok(CommittedToml::Malformed(format!(
-                    "non-directory committed layr.toml symlink component '{comp}' at {short}"
-                )));
+                return Ok(Malformed(format!("non-directory committed layr.toml symlink component '{comp}' at {short}")));
             }
         }
-        Ok(CommittedToml::Absent)
+        Ok(Absent)
     }
 
     /// Load ONLY tracked `layr.toml` inside `commit_oid` (no project-local merge). Missing Git objects
@@ -498,10 +498,10 @@ impl Repo {
             },
         };
         let blob_oid = match self.resolve_committed_layr_toml(&tree_oid, commit_oid)? {
-            CommittedToml::Absent => return Ok(Some(RepoConfig::default())),
-            CommittedToml::Malformed(_) if tolerate_parse_err => return Ok(None),
-            CommittedToml::Malformed(msg) => bail!("{msg}"),
-            CommittedToml::Blob(oid) => oid,
+            Absent => return Ok(Some(RepoConfig::default())),
+            Malformed(_) if tolerate_parse_err => return Ok(None),
+            Malformed(msg) => bail!("{msg}"),
+            Blob(oid) => oid,
         };
         let (bkind, bytes) = self.pool.get_git_object(&blob_oid)?;
         if bkind != GitObjKind::Blob {
@@ -759,7 +759,7 @@ impl Repo {
             self.verify_layer_routing_preserved(&old_layers, &new_layers)?;
         }
         if !sync_global || (!changed && new_layers.len() <= 1) {
-            return Ok(Vec::new());
+            return Ok(vec![]);
         }
         let (db_layers, local_cfg) = (Self::list_layers_conn(conn)?, self.load_project_local_config()?);
         Ok(new_layers
@@ -773,14 +773,14 @@ impl Repo {
                         Some(d) => d.paths != nl.paths || (local_remote.is_some() && d.remote_url != local_remote),
                         None => insert_new_git,
                     };
-                    should_sync.then(|| LayerSyncOp::UpsertGit {
+                    should_sync.then(|| UpsertGit {
                         name: nl.name,
                         paths: nl.paths,
                         insert_remote: local_remote.clone(),
                         local_remote,
                     })
                 } else if nl.visibility.is_encrypted() && db_l.is_some_and(|d| !nl.paths.iter().all(|p| d.paths.contains(p))) {
-                    Some(LayerSyncOp::UpdateEncryptedPaths { name: nl.name, vis: nl.visibility, paths: nl.paths })
+                    Some(UpdateEncryptedPaths { name: nl.name, vis: nl.visibility, paths: nl.paths })
                 } else {
                     None
                 }
@@ -815,7 +815,7 @@ impl Repo {
         }
         let mut candidate = existing_layers.clone();
         let mut routing_changed = false;
-        let mut ops = Vec::new();
+        let mut ops = vec![];
         for (name, decl) in &cfg.layers {
             if name == MAIN_LAYER {
                 continue;
@@ -853,9 +853,9 @@ impl Repo {
                 if vis == LayerVisibility::Git
                     && (paths_updated || !in_db || (local_remote.is_some() && ex.remote_url != local_remote))
                 {
-                    ops.push(LayerSyncOp::UpsertGit { name: name.clone(), paths: ex.paths.clone(), insert_remote, local_remote });
+                    ops.push(UpsertGit { name: name.clone(), paths: ex.paths.clone(), insert_remote, local_remote });
                 } else if vis.is_encrypted() && in_db && paths_updated {
-                    ops.push(LayerSyncOp::UpdateEncryptedPaths { name: name.clone(), vis, paths: ex.paths.clone() });
+                    ops.push(UpdateEncryptedPaths { name: name.clone(), vis, paths: ex.paths.clone() });
                 }
             } else if let Some(vis) = resolve_decl_vis(&decl.visibility, None)
                 && (vis == LayerVisibility::Git || !decl.paths.is_empty())
@@ -864,12 +864,7 @@ impl Repo {
                 candidate.push(synthetic_layer(name.clone(), vis.clone(), decl.paths.clone(), rem));
                 routing_changed = true;
                 if vis == LayerVisibility::Git {
-                    ops.push(LayerSyncOp::UpsertGit {
-                        name: name.clone(),
-                        paths: decl.paths.clone(),
-                        insert_remote,
-                        local_remote,
-                    });
+                    ops.push(UpsertGit { name: name.clone(), paths: decl.paths.clone(), insert_remote, local_remote });
                 }
             }
         }
@@ -886,7 +881,7 @@ impl Repo {
         let now = now_unix();
         for op in ops {
             match op {
-                LayerSyncOp::UpsertGit { name, paths, insert_remote, local_remote } => {
+                UpsertGit { name, paths, insert_remote, local_remote } => {
                     tx.execute(
                         "INSERT INTO layers(name, visibility, key_id, wrapped_keys_json, paths_json, remote_url, created_at)
                          VALUES(?1, 'git', NULL, '[]', ?2, ?3, ?4)
@@ -896,7 +891,7 @@ impl Repo {
                         params![name, to_string(paths)?, insert_remote, now, local_remote],
                     )?;
                 }
-                LayerSyncOp::UpdateEncryptedPaths { name, vis, paths } => {
+                UpdateEncryptedPaths { name, vis, paths } => {
                     let Some(cur_json): Option<String> = tx
                         .query_row(
                             "SELECT paths_json FROM layers WHERE name = ?1 AND visibility = ?2",
@@ -1195,7 +1190,7 @@ impl Repo {
 }
 
 fn synthetic_layer(name: String, visibility: LayerVisibility, paths: Vec<String>, remote_url: Option<String>) -> LayerRecord {
-    LayerRecord { name, visibility, key_id: None, wrapped_keys: Vec::new(), paths, remote_url, created_at: 0 }
+    LayerRecord { name, visibility, key_id: None, wrapped_keys: vec![], paths, remote_url, created_at: 0 }
 }
 
 fn vis_change_err(name: &str, from: &LayerVisibility, to: &LayerVisibility) -> anyhow::Error {

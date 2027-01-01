@@ -304,7 +304,7 @@ impl EpochManager {
     /// Stage a fresh epoch without deleting old epoch directories yet, returning old paths to
     /// remove ONLY AFTER the compacted journal is durably published.
     pub fn reset_all(&mut self) -> VfsResult<Vec<PathBuf>> {
-        let mut obsolete = Vec::new();
+        let mut obsolete = vec![];
         if self.epochs_dir.is_dir() {
             for entry in fs::read_dir(&self.epochs_dir)? {
                 obsolete.push(entry?.path());

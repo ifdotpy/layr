@@ -3,22 +3,22 @@ use layr_objects::{GitObjKind, git_hash};
 
 fn tmp_ws(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("layr-mtime-{tag}-{}-{}", std::process::id(), rand::random::<u32>()));
-    let _ = fs::remove_dir_all(&p);
-    fs::create_dir_all(&p).unwrap();
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).unwrap();
     p
 }
 
 fn tracked(root: &Path, rel: &str, bytes: &[u8]) -> (String, GitOid) {
     let p = root.join(rel);
     if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent).unwrap();
+        std::fs::create_dir_all(parent).unwrap();
     }
-    fs::write(&p, bytes).unwrap();
+    std::fs::write(&p, bytes).unwrap();
     (rel.to_owned(), git_hash(GitObjKind::Blob, bytes))
 }
 
 fn set_mtime(root: &Path, rel: &str, t: SystemTime) {
-    fs::File::options().write(true).open(root.join(rel)).unwrap().set_modified(t).unwrap();
+    std::fs::File::options().write(true).open(root.join(rel)).unwrap().set_modified(t).unwrap();
 }
 
 /// Plan one graph of revision `w`, whose files are `blobs`, with `changed` dirty, as the Git provider
@@ -39,7 +39,7 @@ fn changed_link_bumps_tracked_target_and_never_backdates_it() {
     let a = tracked(&root, "runtime/ui/attar-host/native-sink.js", b"export const x = 1;\n");
     let b = tracked(&root, "src/lib.rs", b"pub fn ok() {}\n");
     let link = root.join("ports/etcher/port/ui/attar-host/native-sink.js");
-    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink("../../../../../runtime/ui/attar-host/native-sink.js", &link).unwrap();
 
     let baseline = layr_core::now_unix() - 60;
@@ -54,7 +54,7 @@ fn changed_link_bumps_tracked_target_and_never_backdates_it() {
     assert!(root.join(&a.0).metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64));
     assert_eq!(root.join(&b.0).metadata().unwrap().modified().unwrap(), old);
     assert_eq!(link.symlink_metadata().unwrap().modified().unwrap(), link_lstat_before);
-    let _ = fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
@@ -66,7 +66,7 @@ fn dangling_changed_link_fails_closed() {
     let baseline = layr_core::now_unix() - 60;
     let changed = HashSet::from(["dangling.js".to_owned()]);
     assert_eq!(plan(&root, baseline, Vec::new(), changed), vec!["dangling.js"]);
-    let _ = fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
@@ -75,7 +75,7 @@ fn external_directory_output_and_loop_links_fail_closed() {
     let root = tmp_ws("fail-closed");
     let outside = tmp_ws("outside");
     let ext_file = outside.join("secret.txt");
-    fs::write(&ext_file, b"ext").unwrap();
+    std::fs::write(&ext_file, b"ext").unwrap();
     let baseline = layr_core::now_unix() - 60;
     let old = UNIX_EPOCH + Duration::from_secs((baseline - 10) as u64);
     set_mtime(&outside, "secret.txt", old);
@@ -92,15 +92,15 @@ fn external_directory_output_and_loop_links_fail_closed() {
     assert_eq!(ext_file.metadata().unwrap().modified().unwrap(), old);
 
     // 2. Directory target (even if the directory path itself appears in `changed`)
-    fs::create_dir_all(root.join("dir_target")).unwrap();
+    std::fs::create_dir_all(root.join("dir_target")).unwrap();
     std::os::unix::fs::symlink("dir_target", root.join("dir_link")).unwrap();
     let tracked_dir = ("dir_target".to_owned(), git_hash(GitObjKind::Blob, b"former-file"));
     check_unbumpable(vec![tracked_dir], &["dir_link", "dir_target"], "dir_link");
 
     // 3. Untracked output file target (never modified via link)
-    fs::create_dir_all(root.join("out")).unwrap();
+    std::fs::create_dir_all(root.join("out")).unwrap();
     let out_file = root.join("out/result");
-    fs::write(&out_file, b"cached").unwrap();
+    std::fs::write(&out_file, b"cached").unwrap();
     set_mtime(&root, "out/result", old);
     std::os::unix::fs::symlink("out/result", root.join("out_link")).unwrap();
     check_unbumpable(Vec::new(), &["out_link"], "out_link");
@@ -120,7 +120,7 @@ fn external_directory_output_and_loop_links_fail_closed() {
     // 6-9. Chained, non-canonical `dir/..`, and trailing-slash links stay unbumpable without touching `src.rs`
     let real_src = tracked(&root, "src.rs", b"pub fn a() {}\n");
     set_mtime(&root, &real_src.0, old);
-    fs::create_dir_all(root.join("out/b")).unwrap();
+    std::fs::create_dir_all(root.join("out/b")).unwrap();
     std::os::unix::fs::symlink("../../src.rs", root.join("out/b/redirect")).unwrap();
     for (name, target) in [
         ("chain_link", "out/b/redirect"),
@@ -136,8 +136,8 @@ fn external_directory_output_and_loop_links_fail_closed() {
         );
     }
 
-    let _ = fs::remove_dir_all(&root);
-    let _ = fs::remove_dir_all(&outside);
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&outside);
 }
 
 #[cfg(unix)]
@@ -161,7 +161,7 @@ fn unix_literal_backslash_target_is_not_normalized_to_slash() {
         root.join(&literal.0).metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64)
     );
     assert_eq!(root.join(&nested.0).metadata().unwrap().modified().unwrap(), old);
-    let _ = fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -170,7 +170,7 @@ fn missing_git_history_fails_closed() {
     let baseline = layr_core::now_unix() - 60;
     let err = sync_workspace_source_mtimes_from_git(&root, "out", None, "w", "w", baseline, None, |_, _| Ok(())).unwrap_err();
     assert!(err.is::<crate::adapters::MtimeUnavailable>(), "expected MtimeUnavailable when history is absent, got: {err:#}");
-    let _ = fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
@@ -186,8 +186,8 @@ fn read_only_inputs_take_timestamps() {
     let old = UNIX_EPOCH + Duration::from_secs((baseline - 10) as u64);
     set_mtime(&root, &clean.0, old);
     set_mtime(&root, &dirty.0, old);
-    fs::set_permissions(&clean_path, fs::Permissions::from_mode(0o444)).unwrap();
-    fs::set_permissions(&dirty_path, fs::Permissions::from_mode(0o444)).unwrap();
+    std::fs::set_permissions(&clean_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::fs::set_permissions(&dirty_path, std::fs::Permissions::from_mode(0o444)).unwrap();
 
     let mut changed = HashSet::new();
     changed.insert(dirty.0.clone());
@@ -195,9 +195,9 @@ fn read_only_inputs_take_timestamps() {
     assert!(dirty_path.metadata().unwrap().modified().unwrap() >= UNIX_EPOCH + Duration::from_secs((baseline + 2) as u64));
     assert_eq!(clean_path.metadata().unwrap().modified().unwrap(), old);
 
-    let _ = fs::set_permissions(&clean_path, fs::Permissions::from_mode(0o644));
-    let _ = fs::set_permissions(&dirty_path, fs::Permissions::from_mode(0o644));
-    let _ = fs::remove_dir_all(&root);
+    let _ = std::fs::set_permissions(&clean_path, std::fs::Permissions::from_mode(0o644));
+    let _ = std::fs::set_permissions(&dirty_path, std::fs::Permissions::from_mode(0o644));
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -254,17 +254,18 @@ fn only_changed_directory_entries_bump_their_directory() {
     }
     let dirs = ["", "src", "keep", "new", "new/sub", "moved"];
     for d in dirs {
-        fs::File::open(root.join(d)).unwrap().set_modified(old).unwrap();
+        std::fs::File::open(root.join(d)).unwrap().set_modified(old).unwrap();
     }
     let mut batch = RestoreBatch { head: Some("h".into()), ..Default::default() };
     batch.listings.insert("h".into(), listing(&head));
     batch.listings.insert("w".into(), warm);
     batch.diffs.insert("w".into(), ["src/a", "gone/g", "new/sub/x", "old/r", "moved/r"].map(String::from).into());
     batch.prepare(History::Git(&root), &root, Some("w"), Some(baseline), None).unwrap();
-    let bumped: Vec<&str> = dirs.into_iter().filter(|d| fs::metadata(root.join(d)).unwrap().modified().unwrap() > old).collect();
+    let bumped: Vec<&str> =
+        dirs.into_iter().filter(|d| std::fs::metadata(root.join(d)).unwrap().modified().unwrap() > old).collect();
     assert_eq!(bumped, ["", "new", "new/sub", "moved"]);
-    assert!(fs::metadata(root.join("src/a")).unwrap().modified().unwrap() > old);
-    let _ = fs::remove_dir_all(&root);
+    assert!(std::fs::metadata(root.join("src/a")).unwrap().modified().unwrap() > old);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Eviction removes an unpacked tree only while no row references it, checked under the write lock
@@ -274,8 +275,8 @@ fn unpacked_tree_of_a_saved_row_survives_eviction_cleanup() {
     let dir = tmp_ws("evict-recheck");
     let repo = Repo::init(dir.join("home"), "demo").unwrap();
     let src = dir.join("src");
-    fs::create_dir_all(&src).unwrap();
-    fs::write(src.join("f"), "x").unwrap();
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("f"), "x").unwrap();
     let rec = CacheManager::save_seed(&repo, &format!("{:040x}", 1), "c", &src, "none", &PlatformKey::current("test")).unwrap();
     let tree = rec.tree_id.to_hex();
     let unpacked = ensure_unpacked_tree(&repo, &rec.tree_id).unwrap();
@@ -288,9 +289,9 @@ fn unpacked_tree_of_a_saved_row_survives_eviction_cleanup() {
         })
         .unwrap();
     assert!(remove_unpacked_if_unused(&repo, &tree).unwrap());
-    let left: Vec<_> = fs::read_dir(unpacked.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    let left: Vec<_> = std::fs::read_dir(unpacked.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert!(!unpacked.exists() && left.is_empty(), "{left:?}");
-    let _ = fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Two partial exact graphs carrying different replay times for the same input converge to the
@@ -310,8 +311,8 @@ fn two_partial_exact_graphs_share_final_replay_time() {
             set_mtime(&root, "input", UNIX_EPOCH + Duration::new(orig.0 as u64, orig.1));
             let listing: Listing = [(input.0.clone(), (input.1, false))].into();
             let (d1, d2) = (root.join("g1"), root.join("g2"));
-            fs::create_dir_all(&d1).unwrap();
-            fs::create_dir_all(&d2).unwrap();
+            std::fs::create_dir_all(&d1).unwrap();
+            std::fs::create_dir_all(&d2).unwrap();
             let platform = PlatformKey::current("ninja-1.13.2");
             let make = |dir: &Path, path: &str, stamp: Stamp| {
                 let mut m = CacheOriginMeta::verified("head", "ninja", &platform, Path::new(path));
@@ -331,8 +332,8 @@ fn two_partial_exact_graphs_share_final_replay_time() {
             batch.listings.insert("head".into(), listing);
             if protected {
                 let sib = root.join("sib");
-                fs::create_dir_all(&sib).unwrap();
-                fs::write(sib.join("out"), "old").unwrap();
+                std::fs::create_dir_all(&sib).unwrap();
+                std::fs::write(sib.join("out"), "old").unwrap();
                 set_mtime(&root, "sib/out", UNIX_EPOCH + Duration::from_secs((now - 30) as u64));
                 batch.preserve(Some("ninja"), &sib, Some(now - 30));
             }
@@ -344,9 +345,9 @@ fn two_partial_exact_graphs_share_final_replay_time() {
             let mut reports = [pair[0].2.clone(), pair[1].2.clone()];
             batch.finish(&root, &mut reports).unwrap();
             let expected = if protected { orig } else { p2 };
-            let on_disk = stamp_of(fs::metadata(root.join("input")).unwrap().modified().unwrap());
+            let on_disk = stamp_of(std::fs::metadata(root.join("input")).unwrap().modified().unwrap());
             assert_eq!(on_disk, expected, "protected={protected} rev={rev}");
-            let _ = fs::remove_dir_all(&root);
+            let _ = std::fs::remove_dir_all(&root);
         }
     }
 }
@@ -368,8 +369,8 @@ fn restore_finish_verifies_regular_file_type_and_mixed_bump_replay_readback() {
         set_mtime(&root, "input", UNIX_EPOCH + Duration::from_secs((now - 20) as u64));
         let listing: Listing = [(input.0.clone(), (input.1, false))].into();
         let (d1, d2) = (root.join("g1"), root.join("g2"));
-        fs::create_dir_all(&d1).unwrap();
-        fs::create_dir_all(&d2).unwrap();
+        std::fs::create_dir_all(&d1).unwrap();
+        std::fs::create_dir_all(&d2).unwrap();
         let make = |dir: &Path, path: &str, stamp: Stamp| {
             let mut m = CacheOriginMeta::verified("head", "ninja", &platform, Path::new(path));
             m.obligations.as_mut().unwrap().insert("input".into(), stamp);
@@ -391,8 +392,8 @@ fn restore_finish_verifies_regular_file_type_and_mixed_bump_replay_readback() {
             batch.restored_graph("head", baseline, Some(baseline));
             batch.include(decl, rep).unwrap();
         }
-        fs::remove_file(root.join("input")).unwrap();
-        fs::create_dir(root.join("input")).unwrap();
+        std::fs::remove_file(root.join("input")).unwrap();
+        std::fs::create_dir(root.join("input")).unwrap();
         let mut reports = [pair[0].2.clone(), pair[1].2.clone()];
         batch.finish(&root, &mut reports).unwrap();
         let settled = reports[0].origin.as_ref().and_then(|o| o.settled_at);
@@ -407,7 +408,7 @@ fn restore_finish_verifies_regular_file_type_and_mixed_bump_replay_readback() {
         )
         .unwrap();
         assert_eq!(captured.get("input"), Some(&(0, 0)), "rev={rev}");
-        let _ = fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     // 2. Shared ancestor + partial exact input under future clock skew (with preserved sibling) or
@@ -422,8 +423,8 @@ fn restore_finish_verifies_regular_file_type_and_mixed_bump_replay_readback() {
                 set_mtime(&root, "input", UNIX_EPOCH + Duration::new((now + 60) as u64, 444_000_000));
             }
             let (d_anc, d_par) = (root.join("anc"), root.join("par"));
-            fs::create_dir_all(&d_anc).unwrap();
-            fs::create_dir_all(&d_par).unwrap();
+            std::fs::create_dir_all(&d_anc).unwrap();
+            std::fs::create_dir_all(&d_par).unwrap();
             let m_anc = CacheOriginMeta::verified("old", "ninja", &platform, Path::new("anc"));
             m_anc.save(&d_anc).unwrap();
             let mut m_par = CacheOriginMeta::verified("head", "ninja", &platform, Path::new("par"));
@@ -460,8 +461,8 @@ fn restore_finish_verifies_regular_file_type_and_mixed_bump_replay_readback() {
             batch.diffs.insert("head".into(), HashSet::new());
             if mode == "skew" {
                 let sib = root.join("sib");
-                fs::create_dir_all(&sib).unwrap();
-                fs::write(sib.join("out"), "old").unwrap();
+                std::fs::create_dir_all(&sib).unwrap();
+                std::fs::write(sib.join("out"), "old").unwrap();
                 batch.preserve(Some("ninja"), &sib, Some(now - 30));
             }
             for (decl, commit, meta, rep) in &mut items {
@@ -476,7 +477,7 @@ fn restore_finish_verifies_regular_file_type_and_mixed_bump_replay_readback() {
             }
             let mut reports = [items[0].3.clone(), items[1].3.clone()];
             batch.finish(&root, &mut reports).unwrap();
-            let on_disk = stamp_of(fs::metadata(root.join("input")).unwrap().modified().unwrap());
+            let on_disk = stamp_of(std::fs::metadata(root.join("input")).unwrap().modified().unwrap());
             let settled = reports[0].origin.as_ref().and_then(|o| o.settled_at);
             let captured = crate::inputs::capture_obligations(
                 &root,
@@ -489,7 +490,7 @@ fn restore_finish_verifies_regular_file_type_and_mixed_bump_replay_readback() {
             )
             .unwrap();
             assert_eq!(captured.get("input"), Some(&on_disk), "mode={mode} rev={rev}");
-            let _ = fs::remove_dir_all(&root);
+            let _ = std::fs::remove_dir_all(&root);
         }
     }
 }
@@ -500,16 +501,16 @@ fn is_node_overlay_mount_accepts_daemon_pods_layout_and_rejects_arbitrary_dirs()
     let pods_dir = base.join("mounts/pods/run-123-warm-backend");
     let merged_dir = base.join("pod-legacy/merged");
     let evil_dir = base.join("outside/target");
-    fs::create_dir_all(&pods_dir).unwrap();
-    fs::create_dir_all(&merged_dir).unwrap();
-    fs::create_dir_all(base.join("pod-legacy/upper")).unwrap();
-    fs::create_dir_all(base.join("pod-legacy/work")).unwrap();
-    fs::create_dir_all(&evil_dir).unwrap();
+    std::fs::create_dir_all(&pods_dir).unwrap();
+    std::fs::create_dir_all(&merged_dir).unwrap();
+    std::fs::create_dir_all(base.join("pod-legacy/upper")).unwrap();
+    std::fs::create_dir_all(base.join("pod-legacy/work")).unwrap();
+    std::fs::create_dir_all(&evil_dir).unwrap();
 
     assert!(CacheManager::is_node_overlay_mount(&pods_dir));
     assert!(CacheManager::is_node_overlay_mount(&merged_dir));
     assert!(!CacheManager::is_node_overlay_mount(&evil_dir));
-    let _ = fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -519,7 +520,7 @@ fn history_git_rejects_dash_prefixed_revisions() {
     assert!(h.listing("--output=/tmp/evil").is_err());
     assert!(h.diff("--output=/tmp/evil", "HEAD").is_err());
     assert!(h.diff("HEAD", "--output=/tmp/evil").is_err());
-    let _ = fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
@@ -530,14 +531,14 @@ fn multi_cache_restore_preserves_dir_mtimes_and_rejects_future_outputs() {
     let repo = Repo::init(&home, "demo").unwrap();
     let main_line = repo.get_line("main").unwrap().unwrap();
     let main_root = PathBuf::from(&main_line.path);
-    fs::write(
+    std::fs::write(
         main_root.join("layr.toml"),
         "[caches.cargo]\npath = \"target\"\nadapter = \"cargo\"\n[caches.cargo_osr]\npath = \"osr/target\"\nadapter = \"cargo\"\n",
     ).unwrap();
-    fs::create_dir_all(main_root.join("src")).unwrap();
-    fs::create_dir_all(main_root.join("osr/src")).unwrap();
-    fs::write(main_root.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
-    fs::write(main_root.join("osr/src/lib.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+    std::fs::create_dir_all(main_root.join("src")).unwrap();
+    std::fs::create_dir_all(main_root.join("osr/src")).unwrap();
+    std::fs::write(main_root.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+    std::fs::write(main_root.join("osr/src/lib.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
     let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
 
     let past = SystemTime::now() - Duration::from_secs(60);
@@ -545,18 +546,18 @@ fn multi_cache_restore_preserves_dir_mtimes_and_rejects_future_outputs() {
         let dir = main_root.join(rel_cache);
         let debug = dir.join("debug");
         let out_dir = debug.join("build/pkg-0123456789abcdef/out");
-        fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
         let art = debug.join("libpkg.rlib");
-        fs::write(&art, b"rlib").unwrap();
-        fs::File::options().write(true).open(&art).unwrap().set_modified(past).unwrap();
+        std::fs::write(&art, b"rlib").unwrap();
+        std::fs::File::options().write(true).open(&art).unwrap().set_modified(past).unwrap();
         if with_stale_cmake {
             let cm = out_dir.join("CMakeCache.txt");
-            fs::write(&cm, format!("CMAKE_HOME_DIRECTORY:INTERNAL={}\n", main_root.display())).unwrap();
-            fs::File::options().write(true).open(&cm).unwrap().set_modified(past).unwrap();
+            std::fs::write(&cm, format!("CMAKE_HOME_DIRECTORY:INTERNAL={}\n", main_root.display())).unwrap();
+            std::fs::File::options().write(true).open(&cm).unwrap().set_modified(past).unwrap();
         }
         // Set directory mtimes deepest-first to `past`.
         for d in [&out_dir, out_dir.parent().unwrap(), debug.join("build").as_path(), &debug] {
-            fs::File::open(d).unwrap().set_modified(past).unwrap();
+            std::fs::File::open(d).unwrap().set_modified(past).unwrap();
         }
         dir
     };
@@ -588,16 +589,23 @@ fn multi_cache_restore_preserves_dir_mtimes_and_rejects_future_outputs() {
         !r2.native_dir.join("debug/build/pkg-0123456789abcdef/out/CMakeCache.txt").exists(),
         "stale CMakeCache.txt should be removed"
     );
-    assert_eq!(fs::metadata(r2.native_dir.join("debug")).unwrap().modified().unwrap(), past, "debug dir mtime must be preserved");
-    assert!(fs::metadata(forked_root.join("src")).unwrap().modified().unwrap() < past, "clean workspace subdir must be lowered");
+    assert_eq!(
+        std::fs::metadata(r2.native_dir.join("debug")).unwrap().modified().unwrap(),
+        past,
+        "debug dir mtime must be preserved"
+    );
+    assert!(
+        std::fs::metadata(forked_root.join("src")).unwrap().modified().unwrap() < past,
+        "clean workspace subdir must be lowered"
+    );
 
     // Genuine future-dated cached output file must still fail closed (`ahead of the local clock`
     // during relocation, and `not older than this machine's clock` in `settle_restored_outputs`).
     let future = SystemTime::now() + Duration::from_secs(120);
     let fut_file = t2.join("debug/future.rlib");
-    fs::write(&fut_file, b"future").unwrap();
-    fs::File::options().write(true).open(&fut_file).unwrap().set_modified(future).unwrap();
-    fs::write(main_root.join("osr/src/lib.rs"), "pub fn b() -> i32 { 3 }\n").unwrap();
+    std::fs::write(&fut_file, b"future").unwrap();
+    std::fs::File::options().write(true).open(&fut_file).unwrap().set_modified(future).unwrap();
+    std::fs::write(main_root.join("osr/src/lib.rs"), "pub fn b() -> i32 { 3 }\n").unwrap();
     let c2 = repo.commit("main", CommitOptions { message: "c2".into(), ..Default::default() }).unwrap()[0].oid.clone();
     CacheManager::save_seed(&repo, &c2, "cargo_osr", &t2, "cargo", &platform).unwrap();
 
@@ -616,7 +624,7 @@ fn multi_cache_restore_preserves_dir_mtimes_and_rejects_future_outputs() {
         settle_err.to_string().contains("is not older than this machine's clock"),
         "settle_restored_outputs must still reject output >= fresh: {settle_err}"
     );
-    let _ = fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[cfg(unix)]
@@ -625,21 +633,21 @@ fn set_dir_mtime_maps_symlinked_ancestor_invalid_input_to_ok_without_aborting_re
     let root = tmp_ws("dir-mtime-sym-anc");
     let outside = tmp_ws("dir-mtime-outside");
     let ext_sub = outside.join("sub");
-    fs::create_dir_all(&ext_sub).unwrap();
+    std::fs::create_dir_all(&ext_sub).unwrap();
     let now = layr_core::now_unix();
     let expected = UNIX_EPOCH + Duration::from_secs((now - 10) as u64);
     let target = UNIX_EPOCH + Duration::from_secs((now - 60) as u64);
-    fs::File::open(&ext_sub).unwrap().set_modified(expected).unwrap();
+    std::fs::File::open(&ext_sub).unwrap().set_modified(expected).unwrap();
     std::os::unix::fs::symlink(&outside, root.join("anc")).unwrap();
 
     // Direct call on symlinked ancestor must map InvalidInput to Ok(()) and leave external dir untouched.
     let rd = RootDir::open(&root).unwrap();
     set_dir_mtime(&rd, Path::new("anc/sub"), target, expected).unwrap();
-    assert_eq!(fs::metadata(&ext_sub).unwrap().modified().unwrap(), expected);
+    assert_eq!(std::fs::metadata(&ext_sub).unwrap().modified().unwrap(), expected);
 
     // RestoreBatch::finish with a symlinked ancestor in clean_dirs must still complete and save stamps.
     let cache_dir = root.join("g1");
-    fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
     let platform = PlatformKey::current("ninja-1.13.2");
     let meta = CacheOriginMeta::verified("head", "ninja", &platform, Path::new("g1"));
     let mut rep = MaterializeReport::empty("line", "g1", cache_dir.clone(), cache_dir.clone());
@@ -653,8 +661,8 @@ fn set_dir_mtime_maps_symlinked_ancestor_invalid_input_to_ok_without_aborting_re
     let mut reports = [rep];
     batch.finish(&root, &mut reports).unwrap();
     assert!(CacheOriginMeta::load(&cache_dir).unwrap().is_some(), "restore must save stamps");
-    assert_eq!(fs::metadata(&ext_sub).unwrap().modified().unwrap(), expected);
+    assert_eq!(std::fs::metadata(&ext_sub).unwrap().modified().unwrap(), expected);
 
-    let _ = fs::remove_dir_all(&root);
-    let _ = fs::remove_dir_all(&outside);
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&outside);
 }

@@ -1,14 +1,26 @@
 //! Single source of truth for local filesystem magic constants and `ctime` trust probes.
 
+use ErrorKind::*;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use std::ffi::OsStr;
-use std::fs::{File, Metadata};
-use std::io::Write;
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::ffi::{CStr, CString, OsStr, OsString};
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::os::{
+    fd::FromRawFd,
+    unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawFd,
+    },
+};
+use std::path::{Component, Path};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{LockResult, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Lowercase hex SHA-256 digest (shared SSOT across S3 SigV4 and release verification).
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -65,29 +77,33 @@ pub const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
 pub const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
 pub const ZFS_SUPER_MAGIC: i64 = 0x2FC1_2FC1;
 
+/// Recover a mutex or rwlock guard even after a panic poisoned the lock.
+pub fn unpoison<T>(res: LockResult<T>) -> T {
+    res.unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Map `ErrorKind::NotFound` to `Ok(None)`, preserving all other I/O errors (fail-closed).
-pub fn opt_io<T>(res: std::io::Result<T>) -> std::io::Result<Option<T>> {
+pub fn opt_io<T>(res: io::Result<T>) -> io::Result<Option<T>> {
     match res {
         Ok(v) => Ok(Some(v)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
 
 /// `symlink_metadata` returning `Ok(None)` when absent and propagating all other I/O errors.
-pub fn lstat_opt(path: &Path) -> std::io::Result<Option<Metadata>> {
-    opt_io(std::fs::symlink_metadata(path))
+pub fn lstat_opt(path: &Path) -> io::Result<Option<Metadata>> {
+    opt_io(fs::symlink_metadata(path))
 }
 
 /// Open `path` without following symlinks (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix),
 /// optionally writable or requiring a directory (`O_DIRECTORY`).
-pub fn open_nofollow(path: &Path, write: bool, dir: bool) -> std::io::Result<File> {
-    let mut opts = std::fs::OpenOptions::new();
+pub fn open_nofollow(path: &Path, write: bool, dir: bool) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
     opts.read(true);
     if write {
         opts.write(true);
     }
-    use std::os::unix::fs::OpenOptionsExt;
     opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | if dir { libc::O_DIRECTORY } else { 0 });
     opts.open(path)
 }
@@ -100,7 +116,7 @@ fn statfs_trusted_ctime(st: &libc::statfs) -> bool {
 
 #[cfg(target_os = "macos")]
 fn statfs_trusted_ctime(st: &libc::statfs) -> bool {
-    let name = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) }.to_string_lossy().to_ascii_lowercase();
+    let name = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) }.to_string_lossy().to_ascii_lowercase();
     matches!(name.as_str(), "apfs" | "hfs")
 }
 
@@ -116,14 +132,12 @@ pub enum StatAt<'a> {
 /// tmpfs). A descriptor is asked directly, so the answer is about the opened object.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn has_trusted_ctime(at: StatAt<'_>) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::io::AsRawFd;
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: the descriptor is open, the path is NUL-terminated and `st` is writable POD memory.
     let rc = match at {
         StatAt::File(file) => unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) },
         StatAt::Path(path) => {
-            let Some(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()).ok() else { return false };
+            let Some(cpath) = CString::new(path.as_os_str().as_bytes()).ok() else { return false };
             unsafe { libc::statfs(cpath.as_ptr(), &mut st) }
         }
     };
@@ -147,7 +161,7 @@ fn touch_atime_marker(file: &File) -> Option<FileStatKey> {
         #[cfg(target_os = "macos")]
         file.set_permissions(meta.permissions()).ok()?;
         #[cfg(not(target_os = "macos"))]
-        file.set_times(std::fs::FileTimes::new().set_accessed(meta.accessed().ok()?)).ok()?;
+        file.set_times(fs::FileTimes::new().set_accessed(meta.accessed().ok()?)).ok()?;
     }
     let marker = FileStatKey::of(&file.metadata().ok()?);
     (marker.ctime_secs > 0).then_some(marker)
@@ -185,7 +199,7 @@ pub fn advance_clock_marker(path: &Path) -> Option<(i64, u32)> {
         if cur > start {
             return Some(cur);
         }
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(1));
     }
     Some(start)
 }
@@ -199,7 +213,7 @@ pub fn linux_kernel_at_least(min_major: u32, min_minor: u32) -> bool {
         return false;
     }
     // SAFETY: `uts.release` is NUL-terminated by `uname(2)`.
-    let rel = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) }.to_string_lossy();
+    let rel = unsafe { CStr::from_ptr(uts.release.as_ptr()) }.to_string_lossy();
     let mut parts = rel.split(|c: char| !c.is_ascii_digit()).filter_map(|p| p.parse::<u32>().ok());
     matches!((parts.next(), parts.next()), (Some(maj), Some(min)) if (maj, min) >= (min_major, min_minor))
 }
@@ -207,34 +221,33 @@ pub fn linux_kernel_at_least(min_major: u32, min_minor: u32) -> bool {
 /// Set the `mtime` of `file` and check the filesystem kept exactly that time. A later output time
 /// can hide an input edit from a build tool, and an earlier one can reorder outputs built within
 /// one second (Ninja `restat`), so a filesystem with coarser times fails the restore.
-pub fn set_mtime(file: &File, time: SystemTime) -> std::io::Result<()> {
+pub fn set_mtime(file: &File, time: SystemTime) -> io::Result<()> {
     file.set_modified(time)?;
     if file.metadata()?.modified()? != time {
-        return Err(std::io::Error::other("the filesystem did not keep the exact modification time"));
+        return Err(io::Error::other("the filesystem did not keep the exact modification time"));
     }
     Ok(())
 }
 
 /// Set the `mtime` of the symlink `path` itself, never of its target. With `exact`, check the
 /// filesystem kept exactly that time.
-pub fn set_link_mtime(path: &Path, time: SystemTime) -> std::io::Result<()> {
+pub fn set_link_mtime(path: &Path, time: SystemTime) -> io::Result<()> {
     set_link_mtime_inner(path, time, true)
 }
 
-pub(crate) fn set_link_mtime_inner(path: &Path, time: SystemTime, exact: bool) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
+pub(crate) fn set_link_mtime_inner(path: &Path, time: SystemTime, exact: bool) -> io::Result<()> {
     let (secs, nsec) = time_parts(time);
-    let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let cpath = CString::new(path.as_os_str().as_bytes())?;
     let times = [
         libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
         libc::timespec { tv_sec: secs as libc::time_t, tv_nsec: nsec as libc::c_long },
     ];
     // SAFETY: the path is NUL-terminated and `times` holds two initialized values.
     if unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-        return Err(std::io::Error::last_os_error());
+        return Err(io::Error::last_os_error());
     }
     if exact && path.symlink_metadata()?.modified()? != time {
-        return Err(std::io::Error::other("the filesystem did not keep the exact link time"));
+        return Err(io::Error::other("the filesystem did not keep the exact link time"));
     }
     Ok(())
 }
@@ -269,7 +282,6 @@ pub struct FileStatKey {
 
 impl FileStatKey {
     pub fn of(meta: &Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt;
         let (mtime_secs, mtime_nanos) = meta.modified().map_or((0, 0), time_parts);
         Self {
             dev: meta.dev(),
@@ -314,21 +326,19 @@ impl FileStatKey {
 #[cfg(unix)]
 pub struct DirCursor {
     root: File,
-    stack: Vec<(std::ffi::OsString, File)>,
+    stack: Vec<(OsString, File)>,
 }
 
 #[cfg(unix)]
 impl DirCursor {
     pub fn open(root: &Path) -> Option<Self> {
-        open_nofollow(root, false, true).ok().map(|root| Self { root, stack: Vec::new() })
+        open_nofollow(root, false, true).ok().map(|root| Self { root, stack: vec![] })
     }
 
     /// Open `name` in the deepest open directory.
-    fn open_child(&self, name: &std::ffi::OsStr, kind: libc::c_int) -> Option<File> {
-        use std::os::fd::{AsRawFd, FromRawFd};
-        use std::os::unix::ffi::OsStrExt;
+    fn open_child(&self, name: &OsStr, kind: libc::c_int) -> Option<File> {
         let parent = self.stack.last().map_or(&self.root, |(_, f)| f);
-        let c = std::ffi::CString::new(name.as_bytes()).ok()?;
+        let c = CString::new(name.as_bytes()).ok()?;
         // SAFETY: `parent` is open and `c` is NUL-terminated; a non-negative result is a new descriptor.
         let fd =
             unsafe { libc::openat(parent.as_raw_fd(), c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | kind) };
@@ -336,10 +346,10 @@ impl DirCursor {
     }
 
     pub fn open_file(&mut self, rel: &str) -> Option<File> {
-        let mut comps = Vec::new();
+        let mut comps = vec![];
         for c in Path::new(rel).components() {
             match c {
-                std::path::Component::Normal(s) => comps.push(s),
+                Component::Normal(s) => comps.push(s),
                 _ => return None,
             }
         }
@@ -354,17 +364,26 @@ impl DirCursor {
     }
 }
 
+/// Decode raw bytes as UTF-8, replacing invalid sequences with U+FFFD.
+pub fn lossy(b: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(b)
+}
+
+/// Lossily convert a path or OS string to an owned UTF-8 `String`.
+pub fn os_lossy(s: impl AsRef<std::ffi::OsStr>) -> String {
+    s.as_ref().to_string_lossy().into_owned()
+}
+
 /// Atomically write `bytes` to `path` via a short, destination-length-independent sibling temp
 /// file (`create_new` + random nonce + `rename`), retrying on rare `AlreadyExists` collisions.
 pub fn write_file_atomic(path: &Path, bytes: &[u8], tag: &str, mode: Option<u32>, sync: bool) -> Result<()> {
     const MAX_TEMP_ATTEMPTS: usize = 8;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).with_context(|| format!("create parent dir {}", parent.display()))?;
+    fs::create_dir_all(parent).with_context(|| format!("create parent dir {}", parent.display()))?;
     let pid = std::process::id();
-    let mut opts = std::fs::OpenOptions::new();
+    let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
     if let Some(m) = mode {
-        use std::os::unix::fs::OpenOptionsExt;
         opts.mode(m);
     }
     let mut attempt = 0;
@@ -373,14 +392,14 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8], tag: &str, mode: Option<u32>
         let cand = parent.join(format!(".layr-{tag}.tmp.{pid}.{:016x}", rand::random::<u64>()));
         match opts.open(&cand) {
             Ok(f) => break (cand, f),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < MAX_TEMP_ATTEMPTS => continue,
+            Err(e) if e.kind() == AlreadyExists && attempt < MAX_TEMP_ATTEMPTS => continue,
             Err(e) => return Err(e).with_context(|| format!("create temp {}", cand.display())),
         }
     };
     let res = file.write_all(bytes).and_then(|()| if sync { file.sync_all() } else { Ok(()) });
     drop(file);
-    if let Err(e) = res.and_then(|()| std::fs::rename(&tmp, path)) {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = res.and_then(|()| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("write {} via {}", path.display(), tmp.display()));
     }
     Ok(())
@@ -391,8 +410,7 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8], tag: &str, mode: Option<u32>
 /// (returning `None` if it escapes above root). When false, only normal UTF-8 components
 /// are permitted. Always rejects root/prefix components, NUL bytes, and empty results.
 pub fn normalize_rel_path(path: &Path, allow_parent_pop: bool) -> Option<String> {
-    use std::path::Component;
-    let mut parts = Vec::new();
+    let mut parts = vec![];
     for comp in path.components() {
         match comp {
             Component::Normal(s) => {
@@ -446,10 +464,10 @@ fn percent_decode_with(s: &str, plus_as_space: bool) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    lossy(&out).into_owned()
 }
 
-pub fn parse_query(query: &str) -> std::collections::BTreeMap<String, String> {
+pub fn parse_query(query: &str) -> BTreeMap<String, String> {
     query
         .split('&')
         .filter_map(|pair| pair.split_once('='))
@@ -457,7 +475,7 @@ pub fn parse_query(query: &str) -> std::collections::BTreeMap<String, String> {
         .collect()
 }
 
-pub fn parse_query_form(query: &str) -> std::collections::BTreeMap<String, String> {
+pub fn parse_query_form(query: &str) -> BTreeMap<String, String> {
     query
         .split('&')
         .filter(|p| !p.is_empty())
@@ -470,15 +488,15 @@ pub fn parse_query_form(query: &str) -> std::collections::BTreeMap<String, Strin
 
 /// Blocking HTTP/1.1 JSON request/response exchange over any local `Read + Write` stream.
 /// When `verify_content_length` is true, requires a matching `Content-Length` header.
-pub fn http1_exchange<S: std::io::Read + std::io::Write>(
+pub fn http1_exchange<S: Read + Write>(
     stream: &mut S,
     method: &str,
     path_and_query: &str,
     auth_bearer: Option<&str>,
     payload: &[u8],
     verify_content_length: bool,
-) -> std::io::Result<(u16, Vec<u8>)> {
-    let auth = auth_bearer.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+) -> io::Result<(u16, Vec<u8>)> {
+    let auth = auth_bearer.map_or_default(|t| format!("Authorization: Bearer {t}\r\n"));
     let mut head = format!(
         "{method} {path_and_query} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
@@ -493,41 +511,35 @@ pub fn http1_exchange<S: std::io::Read + std::io::Write>(
     // A server may answer and close before it reads the body, like the node daemon's draining 503.
     // Its answer stays readable and carries the reason; the write error stands only without one.
     let sent = match stream.write_all(&head).and_then(|()| stream.write_all(rest)).and_then(|()| stream.flush()) {
-        Err(e)
-            if !matches!(
-                e.kind(),
-                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::NotConnected
-            ) =>
-        {
+        Err(e) if !matches!(e.kind(), BrokenPipe | ConnectionReset | NotConnected) => {
             return Err(e);
         }
         sent => sent,
     };
-    let mut raw = Vec::new();
+    let mut raw = vec![];
     // Closing with an unread body also resets the read. The answer then counts if `Content-Length` shows it is whole.
     let read = stream.read_to_end(&mut raw);
     let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         sent.and(read)?;
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed HTTP response"));
+        return Err(io::Error::new(InvalidData, "malformed HTTP response"));
     };
-    let hdr = String::from_utf8_lossy(&raw[..pos]);
+    let hdr = lossy(&raw[..pos]);
     let code: u16 = hdr
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing HTTP status code"))?;
+        .ok_or_else(|| io::Error::new(InvalidData, "missing HTTP status code"))?;
     let body = &raw[pos + 4..];
     let declared_len: Option<usize> = hdr.lines().skip(1).find_map(|l| {
         let (k, v) = l.split_once(':')?;
         k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
     });
     if verify_content_length || read.is_err() || declared_len.is_some() {
-        let expected =
-            declared_len.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing Content-Length"))?;
+        let expected = declared_len.ok_or_else(|| io::Error::new(InvalidData, "missing Content-Length"))?;
         if body.len() != expected {
             read?;
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated HTTP body"));
+            return Err(io::Error::new(UnexpectedEof, "truncated HTTP body"));
         }
     }
     Ok((code, body.to_vec()))

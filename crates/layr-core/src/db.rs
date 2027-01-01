@@ -2,21 +2,25 @@
 //! Enforces the Millisecond-Transaction Invariant (ADR-0002): transactions hold locks
 //! ONLY for pure metadata reads/writes, never across filesystem scans, builds, or network I/O.
 
-use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags, Transaction, params};
+use anyhow::{Context, Result, bail};
+use layr_objects::cost::{self, Cost};
+use layr_objects::fsutil::unpoison;
+use rusqlite::{Connection, ErrorCode, OpenFlags, Params, Result as SqlResult, Row, Transaction, TransactionBehavior, params};
+use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::result::Result as StdResult;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 fn attach_cost_trace(conn: &mut Connection) {
-    layr_objects::cost::inc(layr_objects::cost::Cost::DbOpens);
-    if layr_objects::cost::is_enabled() {
+    cost::inc(Cost::DbOpens);
+    if cost::is_enabled() {
         let _ = conn.trace_v2(
             rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
             Some(|_: rusqlite::trace::TraceEvent<'_>| {
-                layr_objects::cost::inc(layr_objects::cost::Cost::SqlStatements);
+                cost::inc(Cost::SqlStatements);
             }),
         );
     }
@@ -51,8 +55,8 @@ struct SharedConn {
     file: (u64, u64),
 }
 
-impl std::fmt::Debug for ProjectDb {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for ProjectDb {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProjectDb").field("path", &self.path).finish()
     }
 }
@@ -124,7 +128,7 @@ impl WarmCacheAttach {
             let rows = stmt.query_map(params![commit, self.cache_name, self.os, self.arch, self.toolchain, sibling], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?;
-            rows.collect::<rusqlite::Result<_>>()?
+            rows.collect::<SqlResult<_>>()?
         };
         let mut max_used = used;
         let mut winner: Option<&(String, i64, i64)> = None;
@@ -326,6 +330,11 @@ CREATE TABLE IF NOT EXISTS layer_pins (
     pinned_at INTEGER NOT NULL,
     PRIMARY KEY(layer, path_glob)
 );
+
+CREATE TABLE IF NOT EXISTS git_ref_state (
+    ref_name TEXT PRIMARY KEY,
+    pending_oid TEXT
+);
 "#;
 
 const STAT_CACHE_DDL: &str = "CREATE TABLE IF NOT EXISTS stat_cache (
@@ -383,8 +392,8 @@ END;
 #[derive(Debug)]
 pub struct LegacySchemaError(String);
 
-impl std::fmt::Display for LegacySchemaError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for LegacySchemaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
@@ -400,11 +409,11 @@ fn has_nonempty_wal(path: &Path) -> bool {
     wal_path_for(path).symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
-fn schema_version(conn: &Connection) -> rusqlite::Result<i32> {
+fn schema_version(conn: &Connection) -> SqlResult<i32> {
     conn.pragma_query_value(None, "user_version", |r| r.get(0))
 }
 
-fn has_user_tables(conn: &Connection) -> rusqlite::Result<bool> {
+fn has_user_tables(conn: &Connection) -> SqlResult<bool> {
     conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%')", [], |r| {
         r.get(0)
     })
@@ -494,11 +503,11 @@ impl ProjectDb {
 
     /// [`Self::probe_layr_project_db`] that keeps the read-only probe connection of a Layr
     /// project DB, so a caller that reads next needs no second open. `Err` carries the verdict.
-    pub fn open_layr_probe(path: &Path) -> std::result::Result<Connection, Option<bool>> {
+    pub fn open_layr_probe(path: &Path) -> StdResult<Connection, Option<bool>> {
         Self::inspect_project(path, false)
     }
 
-    pub(crate) fn inspect_project(path: &Path, recover: bool) -> std::result::Result<Connection, Option<bool>> {
+    pub(crate) fn inspect_project(path: &Path, recover: bool) -> StdResult<Connection, Option<bool>> {
         use std::io::Read;
         match fs::metadata(path) {
             Ok(m) if m.is_file() && m.len() < 16 => return Err(Some(false)),
@@ -520,19 +529,28 @@ impl ProjectDb {
         };
         // Open through SQLite directly without a raw `fs::File::open` on valid databases so we
         // never release process-wide POSIX `fcntl` locks held by another SQLite connection.
+        // If `readonly_shm=1` hits `CannotOpen` on a 0-byte WAL, read `immutable=1` and then run a
+        // post-check lock probe so any concurrent exclusive lock held across the read fails closed.
+        let wal_empty = || wal_path_for(path).symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 0);
         let mut conn = Self::probe_connection(path, false, recover).ok_or(None)?;
         let mut columns = inspect(&conn);
-        // An exclusive writer can checkpoint and remove -shm while this
-        // read-only probe waits for it. Reopen once against the new WAL state.
-        if columns.as_ref().is_err_and(|e| e.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen)) {
+        if columns.as_ref().is_err_and(|e| e.sqlite_error_code() == Some(ErrorCode::CannotOpen)) && wal_empty() {
             drop(conn);
             conn = Self::probe_connection(path, true, recover).ok_or(None)?;
             columns = inspect(&conn);
+            if columns.is_ok() {
+                let post = Self::probe_connection(path, false, false).map(|c| inspect(&c));
+                let unlocked = wal_empty()
+                    && post.is_some_and(|r| r.is_ok() || r.is_err_and(|e| e.sqlite_error_code() == Some(ErrorCode::CannotOpen)));
+                if !unlocked {
+                    return Err(None);
+                }
+            }
         }
         match columns {
             Ok(12) => Ok(conn),
             Ok(_) => Err(Some(false)),
-            Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase) => {
+            Err(e) if e.sqlite_error_code() == Some(ErrorCode::NotADatabase) => {
                 // Distinguish plain non-SQLite files (`Some(false)`) from a corrupted SQLite header (`None`).
                 drop(conn);
                 let Ok(mut f) = fs::File::open(path) else {
@@ -590,7 +608,7 @@ impl ProjectDb {
             && m.len() > 0
             && m.len() < 512
         {
-            anyhow::bail!("corrupt or truncated sqlite database {}", path.display());
+            bail!("corrupt or truncated sqlite database {}", path.display());
         }
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let before = file_identity(&path);
@@ -628,7 +646,7 @@ impl ProjectDb {
     }
 
     fn lock_shared(&self) -> MutexGuard<'_, Option<SharedConn>> {
-        self.shared.lock().unwrap_or_else(|e| e.into_inner())
+        unpoison(self.shared.lock())
     }
 
     /// Run `f` on this handle's shared connection, taken out of the slot so no lock is held
@@ -663,7 +681,7 @@ impl ProjectDb {
     /// For sweepers scoped to one project: refuse before any row or folder changes.
     pub fn ensure_schema_not_newer(&self, what: &str) -> Result<()> {
         if self.schema_is_newer_than_binary()? {
-            anyhow::bail!("{} was written by a newer Layr; upgrade Layr before running {what}", self.path.display());
+            bail!("{} was written by a newer Layr; upgrade Layr before running {what}", self.path.display());
         }
         Ok(())
     }
@@ -745,7 +763,7 @@ impl ProjectDb {
                     .query_map(params![cursor.0, cursor.1, cursor.2], |r| {
                         Ok((r.get(0)?, r.get::<_, i64>(1)?.max(0) as u64, r.get(2)?, r.get(3)?, r.get(4)?))
                     })?
-                    .collect::<std::result::Result<_, _>>()?;
+                    .collect::<StdResult<_, _>>()?;
                 if batch.is_empty() {
                     break;
                 }
@@ -829,7 +847,7 @@ impl ProjectDb {
             .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
             .with_context(|| format!("enable WAL journal_mode on {}", self.path.display()))?;
         if !mode.eq_ignore_ascii_case("wal") {
-            anyhow::bail!("failed to enable SQLite WAL journal_mode on {} (got '{mode}')", self.path.display());
+            bail!("failed to enable SQLite WAL journal_mode on {} (got '{mode}')", self.path.display());
         }
         drop(conn);
         // Serialize fresh schema creation and check both user_version and sqlite_master inside
@@ -867,26 +885,16 @@ impl ProjectDb {
     }
 
     /// Query a vector of mapped rows in one short read connection.
-    pub fn query_vec<T, P: rusqlite::Params>(
-        &self,
-        sql: &str,
-        params: P,
-        map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
-    ) -> Result<Vec<T>> {
+    pub fn query_vec<T, P: Params>(&self, sql: &str, params: P, map: impl FnMut(&Row<'_>) -> SqlResult<T>) -> Result<Vec<T>> {
         self.read(|conn| {
             let mut stmt = conn.prepare(sql)?;
             let rows = stmt.query_map(params, map)?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            Ok(rows.collect::<SqlResult<Vec<_>>>()?)
         })
     }
 
     /// Query an optional single mapped row in one short read connection.
-    pub fn query_opt<T, P: rusqlite::Params>(
-        &self,
-        sql: &str,
-        params: P,
-        map: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
-    ) -> Result<Option<T>> {
+    pub fn query_opt<T, P: Params>(&self, sql: &str, params: P, map: impl FnOnce(&Row<'_>) -> SqlResult<T>) -> Result<Option<T>> {
         self.read(|conn| {
             let mut stmt = conn.prepare(sql)?;
             let mut rows = stmt.query(params)?;
@@ -905,7 +913,7 @@ impl ProjectDb {
                 )
                 .into());
             }
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute("DELETE FROM action_cache WHERE 0", [])?;
             tx.rollback()?;
             Ok(())
@@ -924,9 +932,9 @@ impl ProjectDb {
     }
 
     fn write_inner<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>, checkpoint: bool) -> Result<T> {
-        layr_objects::cost::inc(layr_objects::cost::Cost::SqlWriteTxns);
+        cost::inc(Cost::SqlWriteTxns);
         self.with_conn(|conn| {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let out = f(&tx)?;
             tx.commit()?;
             // Closing the last connection used to fold the WAL into `meta.sqlite` after every

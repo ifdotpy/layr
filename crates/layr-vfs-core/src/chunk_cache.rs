@@ -6,6 +6,7 @@
 //!
 //! Never holds its mutex across disk I/O, decompression, decryption, or buffer drops.
 
+use Ordering::*;
 use layr_objects::{GitOid, LayerKey, ObjectId};
 use std::borrow::Borrow;
 use std::collections::{HashMap, VecDeque};
@@ -96,7 +97,7 @@ impl<K: Eq + Hash + Clone, V> StampedLru<K, V> {
 
     /// Evict LRU entries until `self.len() <= max_len`, returning all evicted values.
     pub fn evict_to_len(&mut self, max_len: usize) -> Vec<V> {
-        let mut evicted = Vec::new();
+        let mut evicted = vec![];
         while self.map.len() > max_len {
             let Some((_, v)) = self.pop_lru() else { break };
             evicted.push(v);
@@ -202,15 +203,15 @@ impl ChunkCache {
     }
     #[inline]
     pub fn hits(&self) -> u64 {
-        self.hits.load(Ordering::Relaxed)
+        self.hits.load(Relaxed)
     }
     #[inline]
     pub fn misses(&self) -> u64 {
-        self.misses.load(Ordering::Relaxed)
+        self.misses.load(Relaxed)
     }
     #[inline]
     pub fn evictions(&self) -> u64 {
-        self.evictions.load(Ordering::Relaxed)
+        self.evictions.load(Relaxed)
     }
 
     /// Whether `key` is cached, without counting a hit or promoting it.
@@ -221,14 +222,14 @@ impl ChunkCache {
     /// Look up `key` in the cache, promoting it to MRU on hit.
     pub fn get(&self, key: &ChunkCacheKey) -> Option<Arc<Vec<u8>>> {
         if self.max_bytes == 0 {
-            self.misses.fetch_add(1, Ordering::Relaxed);
+            self.misses.fetch_add(1, Relaxed);
             return None;
         }
         let hit = self.inner.lock().unwrap().lru.touch(key).cloned();
         if hit.is_some() {
-            self.hits.fetch_add(1, Ordering::Relaxed);
+            self.hits.fetch_add(1, Relaxed);
         } else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
+            self.misses.fetch_add(1, Relaxed);
         }
         hit
     }
@@ -243,7 +244,7 @@ impl ChunkCache {
         }
 
         // Collect evicted buffers and drop them OUTSIDE the mutex.
-        let mut evicted: Vec<Arc<Vec<u8>>> = Vec::new();
+        let mut evicted: Vec<Arc<Vec<u8>>> = vec![];
         {
             let mut g = self.inner.lock().unwrap();
             if let Some(old) = g.lru.insert(key, data) {
@@ -255,10 +256,10 @@ impl ChunkCache {
                 let Some((_, removed)) = g.lru.pop_lru() else { break };
                 g.used_bytes = g.used_bytes.saturating_sub(removed.len());
                 evicted.push(removed);
-                self.evictions.fetch_add(1, Ordering::Relaxed);
+                self.evictions.fetch_add(1, Relaxed);
             }
             g.lru.compact_if_needed();
-            self.bytes_used.store(g.used_bytes, Ordering::Relaxed);
+            self.bytes_used.store(g.used_bytes, Relaxed);
         }
         drop(evicted);
     }

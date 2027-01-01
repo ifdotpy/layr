@@ -1,20 +1,24 @@
 //! Thin OS reflink acceleration helper (`clonefile` on macOS, `FICLONE` on Linux,
 //! graceful copy fallback). Host filesystems are NEVER a storage format (ADR-0002).
 
+use crate::cost::{Cost, add, inc};
+use crate::fsutil;
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
-use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::fs::{self, File, create_dir, create_dir_all, metadata, read_dir, remove_dir_all, remove_file};
+use std::io::{self, ErrorKind};
+use std::path::{Component, Path, PathBuf, absolute};
+use std::time::SystemTime;
 
 #[cfg(target_os = "macos")]
-fn try_clonefile(src: &Path, dst: &Path) -> std::io::Result<bool> {
+fn try_clonefile(src: &Path, dst: &Path) -> io::Result<bool> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let (Ok(csrc), Ok(cdst)) = (CString::new(src.as_os_str().as_bytes()), CString::new(dst.as_os_str().as_bytes())) else {
         return Ok(false);
     };
     // SAFETY: null-terminated C paths, flags=0.
-    if unsafe { libc::clonefile(csrc.as_ptr(), cdst.as_ptr(), 0) } == 0 { Ok(true) } else { Err(std::io::Error::last_os_error()) }
+    if unsafe { libc::clonefile(csrc.as_ptr(), cdst.as_ptr(), 0) } == 0 { Ok(true) } else { Err(io::Error::last_os_error()) }
 }
 
 /// Clone a single file using OS copy-on-write reflink when available, falling back to copy.
@@ -28,9 +32,9 @@ pub fn reflink_file_exact(src: &Path, dst: &Path) -> Result<()> {
     reflink_file_mode(src, dst, true)
 }
 
-fn apply_file_mtime(file: &fs::File, dst: &Path, time: std::time::SystemTime, exact: bool) -> Result<()> {
+fn apply_file_mtime(file: &File, dst: &Path, time: SystemTime, exact: bool) -> Result<()> {
     if exact {
-        crate::fsutil::set_mtime(file, time).with_context(|| format!("set mtime of {}", dst.display()))
+        fsutil::set_mtime(file, time).with_context(|| format!("set mtime of {}", dst.display()))
     } else {
         let _ = file.set_modified(time);
         Ok(())
@@ -39,7 +43,7 @@ fn apply_file_mtime(file: &fs::File, dst: &Path, time: std::time::SystemTime, ex
 
 /// Clone extents from open `src` fd into open `dst` fd via Linux `FICLONE`.
 /// Returns `Ok(true)` on success, or `Ok(false)` when unsupported on this filesystem.
-pub fn try_ficlone_fd(src: &fs::File, dst: &fs::File) -> std::io::Result<bool> {
+pub fn try_ficlone_fd(src: &File, dst: &File) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::AsRawFd;
@@ -48,7 +52,7 @@ pub fn try_ficlone_fd(src: &fs::File, dst: &fs::File) -> std::io::Result<bool> {
         if unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) } == 0 {
             return Ok(true);
         }
-        let err = std::io::Error::last_os_error();
+        let err = io::Error::last_os_error();
         if matches!(
             err.raw_os_error(),
             Some(
@@ -75,36 +79,36 @@ pub fn try_ficlone_fd(src: &fs::File, dst: &fs::File) -> std::io::Result<bool> {
 
 fn reflink_file_mode(src: &Path, dst: &Path, exact: bool) -> Result<()> {
     if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
+        create_dir_all(parent)?;
     }
     if dst.exists() || dst.symlink_metadata().is_ok() {
-        let _ = fs::remove_file(dst);
+        let _ = remove_file(dst);
     }
 
     #[cfg(target_os = "macos")]
     if matches!(try_clonefile(src, dst), Ok(true)) {
-        crate::cost::inc(crate::cost::Cost::ReflinkFiles);
+        inc(Cost::ReflinkFiles);
         return Ok(());
     }
 
     #[cfg(target_os = "linux")]
-    if let (Ok(s), Ok(d)) = (fs::File::open(src), fs::File::create(dst)) {
+    if let (Ok(s), Ok(d)) = (File::open(src), File::create(dst)) {
         if matches!(try_ficlone_fd(&s, &d), Ok(true)) {
             let meta = s.metadata()?;
             apply_file_mtime(&d, dst, meta.modified()?, exact)?;
             let _ = fs::set_permissions(dst, meta.permissions());
-            crate::cost::inc(crate::cost::Cost::ReflinkFiles);
+            inc(Cost::ReflinkFiles);
             return Ok(());
         }
         drop(d);
-        let _ = fs::remove_file(dst);
+        let _ = remove_file(dst);
     }
 
-    let src_meta = fs::metadata(src)?;
+    let src_meta = metadata(src)?;
     let copied = fs::copy(src, dst).with_context(|| format!("copy {} -> {}", src.display(), dst.display()))?;
-    crate::cost::inc(crate::cost::Cost::CopyFallbackFiles);
-    crate::cost::add(crate::cost::Cost::CopyFallbackBytes, copied);
-    let f = fs::File::open(dst).or_else(|_| fs::OpenOptions::new().write(true).open(dst))?;
+    inc(Cost::CopyFallbackFiles);
+    add(Cost::CopyFallbackBytes, copied);
+    let f = File::open(dst).or_else(|_| fs::OpenOptions::new().write(true).open(dst))?;
     apply_file_mtime(&f, dst, src_meta.modified()?, exact)
 }
 
@@ -123,16 +127,16 @@ pub fn reflink_dir_no_replace(src: &Path, dst: &Path) -> Result<()> {
 
 fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool, keep_times: bool) -> Result<()> {
     if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
+        create_dir_all(parent)?;
     }
     if dst.symlink_metadata().is_ok() {
         if !replace_existing {
-            anyhow::bail!("destination '{}' already exists", dst.display());
+            bail!("destination '{}' already exists", dst.display());
         }
         if dst.is_dir() && !dst.symlink_metadata()?.file_type().is_symlink() {
-            fs::remove_dir_all(dst)?;
+            remove_dir_all(dst)?;
         } else {
-            fs::remove_file(dst)?;
+            remove_file(dst)?;
         }
     }
 
@@ -143,11 +147,11 @@ fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool, keep_times:
                 remove_dir_tree_best_effort(dst);
                 return Err(err);
             }
-            crate::cost::inc(crate::cost::Cost::ReflinkDirs);
+            inc(Cost::ReflinkDirs);
             return Ok(());
         }
         Err(e) if !replace_existing && e.raw_os_error() == Some(libc::EEXIST) => {
-            anyhow::bail!("destination '{}' already exists", dst.display());
+            bail!("destination '{}' already exists", dst.display());
         }
         _ => {}
     }
@@ -160,8 +164,8 @@ fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool, keep_times:
 /// directory mtimes deepest-first from `src` onto `dst`.
 #[cfg(target_os = "macos")]
 fn restore_cloned_dir_times(src: &Path, dst: &Path) -> Result<()> {
-    fn walk(src: &Path, dst: &Path, dirs: &mut Vec<(PathBuf, std::time::SystemTime)>) -> Result<()> {
-        for entry in fs::read_dir(src)? {
+    fn walk(src: &Path, dst: &Path, dirs: &mut Vec<(PathBuf, SystemTime)>) -> Result<()> {
+        for entry in read_dir(src)? {
             let entry = entry?;
             if entry.file_type()?.is_dir() {
                 let sp = entry.path();
@@ -172,11 +176,11 @@ fn restore_cloned_dir_times(src: &Path, dst: &Path) -> Result<()> {
         }
         Ok(())
     }
-    let mut dirs = Vec::new();
+    let mut dirs = vec![];
     walk(src, dst, &mut dirs)?;
-    dirs.push((dst.to_path_buf(), fs::metadata(src)?.modified()?));
+    dirs.push((dst.to_path_buf(), metadata(src)?.modified()?));
     for (dir, time) in dirs {
-        let f = crate::fsutil::open_nofollow(&dir, false, true).with_context(|| format!("open cloned dir {}", dir.display()))?;
+        let f = fsutil::open_nofollow(&dir, false, true).with_context(|| format!("open cloned dir {}", dir.display()))?;
         if !f.metadata()?.is_dir() {
             bail!("expected cloned directory at {}", dir.display());
         }
@@ -197,11 +201,11 @@ pub fn make_tree_removable(root: &Path) {
             use std::os::unix::fs::PermissionsExt;
             let mode = m.permissions().mode();
             if mode & 0o700 != 0o700
-                && let Ok(f) = crate::fsutil::open_nofollow(&d, false, true)
+                && let Ok(f) = fsutil::open_nofollow(&d, false, true)
             {
                 let _ = f.set_permissions(fs::Permissions::from_mode(mode | 0o700));
             }
-            if let Ok(rd) = fs::read_dir(&d) {
+            if let Ok(rd) = read_dir(&d) {
                 stack.extend(rd.flatten().map(|e| e.path()));
             }
         }
@@ -213,7 +217,7 @@ pub fn make_tree_removable(root: &Path) {
                 let _ = fs::set_permissions(&d, perms);
             }
             if m.is_dir()
-                && let Ok(rd) = fs::read_dir(&d)
+                && let Ok(rd) = read_dir(&d)
             {
                 stack.extend(rd.flatten().map(|e| e.path()));
             }
@@ -222,15 +226,15 @@ pub fn make_tree_removable(root: &Path) {
 }
 
 fn remove_dir_tree_best_effort(dst: &Path) {
-    if fs::remove_dir_all(dst).is_ok() {
+    if remove_dir_all(dst).is_ok() {
         return;
     }
     make_tree_removable(dst);
-    let _ = fs::remove_dir_all(dst);
+    let _ = remove_dir_all(dst);
 }
 
 fn create_tree<T>(dst: &Path, fill: impl FnOnce() -> Result<T>) -> Result<T> {
-    fs::create_dir(dst)?;
+    create_dir(dst)?;
     let result = fill();
     if result.is_err() {
         remove_dir_tree_best_effort(dst);
@@ -262,9 +266,9 @@ pub fn populate_workspace(
     workspace: Option<(&Path, &Path)>,
     skip_git: bool,
 ) -> Result<Vec<(PathBuf, PathBuf)>> {
-    let src = std::path::absolute(src)?;
-    let dst = std::path::absolute(dst)?;
-    let caches = std::path::absolute(caches)?;
+    let src = absolute(src)?;
+    let dst = absolute(dst)?;
+    let caches = absolute(caches)?;
     let canonical = caches.parent().context("missing project directory")?.canonicalize()?.join("caches");
     if caches.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
         bail!("unsafe project cache root {}", caches.display());
@@ -313,7 +317,7 @@ struct CopyRoot {
 
 impl CopyRoot {
     fn new(src: &Path, dst: &Path) -> Result<Self> {
-        Ok(Self { raw: std::path::absolute(src)?, physical: src.canonicalize()?, dst: std::path::absolute(dst)? })
+        Ok(Self { raw: absolute(src)?, physical: src.canonicalize()?, dst: absolute(dst)? })
     }
 }
 
@@ -324,7 +328,7 @@ impl CopyPlan {
         self.files.par_iter().try_for_each(|(sp, dp)| reflink_file_mode(sp, dp, exact))?;
         for (dir, meta) in &self.dirs {
             if self.keep_times && (!self.skip_root_mtime || dir != dst) {
-                apply_file_mtime(&fs::File::open(dir)?, dir, meta.modified()?, exact)?;
+                apply_file_mtime(&File::open(dir)?, dir, meta.modified()?, exact)?;
             }
             let _ = fs::set_permissions(dir, meta.permissions());
         }
@@ -332,7 +336,7 @@ impl CopyPlan {
     }
 
     fn collect(&mut self, src: &Path, dst: &Path) -> Result<()> {
-        for entry in fs::read_dir(src)? {
+        for entry in read_dir(src)? {
             let entry = entry?;
             if self.skip_git && self.roots.last().is_some_and(|r| src == r.raw) && entry.file_name().eq_ignore_ascii_case(".git")
             {
@@ -349,10 +353,10 @@ impl CopyPlan {
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(target, &dp)?;
                 if self.keep_times {
-                    crate::fsutil::set_link_mtime_inner(&dp, entry.metadata()?.modified()?, self.exact_times)?;
+                    fsutil::set_link_mtime_inner(&dp, entry.metadata()?.modified()?, self.exact_times)?;
                 }
             } else if kind.is_dir() {
-                fs::create_dir(&dp)?;
+                create_dir(&dp)?;
                 self.collect(&sp, &dp)?;
             } else if kind.is_file() {
                 self.files.push((sp, dp));
@@ -400,12 +404,12 @@ impl CopyPlan {
             source.push(part);
             match source.symlink_metadata() {
                 Ok(m) if m.is_symlink() => bail!("unsafe symlink in cache target {}", source.display()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(e) if e.kind() == ErrorKind::NotFound => {
                     // Relative pnpm links can resolve only in the logical workspace.
                     if self.roots.len() > 1 && target.is_relative() {
                         return Ok(false);
                     }
-                    fs::create_dir(dst)?;
+                    create_dir(dst)?;
                     return Ok(true);
                 }
                 Err(e) => return Err(e.into()),
@@ -415,7 +419,7 @@ impl CopyPlan {
         if source.is_file() {
             self.files.push((source, dst.into()));
         } else {
-            fs::create_dir(dst)?;
+            create_dir(dst)?;
             self.roots.push(CopyRoot { raw: raw.join(rel), physical: source.clone(), dst: dst.into() });
             self.collect(&source, dst)?;
             self.roots.pop();
@@ -434,9 +438,9 @@ mod macos_reflink_tests {
     fn restore_cloned_dir_times_uses_nofollow_and_rejects_symlink_dst() {
         let base = std::env::temp_dir().join(format!("layr-reflink-nofollow-{}", rand::random::<u64>()));
         let (src, dst, outside) = (base.join("src"), base.join("dst"), base.join("outside"));
-        fs::create_dir_all(src.join("sub")).unwrap();
-        fs::create_dir_all(&dst).unwrap();
-        fs::create_dir_all(&outside).unwrap();
+        create_dir_all(src.join("sub")).unwrap();
+        create_dir_all(&dst).unwrap();
+        create_dir_all(&outside).unwrap();
         let src_time = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
         let ext_time = UNIX_EPOCH + Duration::from_secs(1_650_000_000);
         fs::File::open(src.join("sub")).unwrap().set_modified(src_time).unwrap();
@@ -446,15 +450,15 @@ mod macos_reflink_tests {
         // Symlink in destination must be rejected without modifying the external target's mtime.
         std::os::unix::fs::symlink(&outside, dst.join("sub")).unwrap();
         assert!(restore_cloned_dir_times(&src, &dst).is_err());
-        assert_eq!(fs::metadata(&outside).unwrap().modified().unwrap(), ext_time);
+        assert_eq!(metadata(&outside).unwrap().modified().unwrap(), ext_time);
 
         // Regular directory destination succeeds and restores exact source directory mtimes.
-        fs::remove_file(dst.join("sub")).unwrap();
-        fs::create_dir(dst.join("sub")).unwrap();
+        remove_file(dst.join("sub")).unwrap();
+        create_dir(dst.join("sub")).unwrap();
         restore_cloned_dir_times(&src, &dst).unwrap();
-        assert_eq!(fs::metadata(dst.join("sub")).unwrap().modified().unwrap(), src_time);
-        assert_eq!(fs::metadata(&dst).unwrap().modified().unwrap(), src_time);
+        assert_eq!(metadata(dst.join("sub")).unwrap().modified().unwrap(), src_time);
+        assert_eq!(metadata(&dst).unwrap().modified().unwrap(), src_time);
 
-        let _ = fs::remove_dir_all(&base);
+        let _ = remove_dir_all(&base);
     }
 }

@@ -16,6 +16,7 @@ use layr_core::{GlobalConfig, now_unix, verify_peer_signature};
 use layr_net::PeerClient;
 use layr_objects::{ObjectId, ObjectPool, Tree};
 use serde::{Deserialize, Serialize};
+use serde_json::{to_vec, to_vec_pretty};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -163,14 +164,14 @@ pub fn debug_freeze_with_managed(
         file_count,
         created_at: now_unix(),
     };
-    let signature = cfg.peer.sign_bytes(&serde_json::to_vec(&body)?)?;
+    let signature = cfg.peer.sign_bytes(&to_vec(&body)?)?;
     let manifest = DebugSnapshotManifest {
         body,
         signer_peer_id: cfg.peer.id.clone(),
         signer_pub_b64: cfg.peer.sign_public_b64.clone(),
         signature,
     };
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+    let manifest_bytes = to_vec_pretty(&manifest)?;
     let state_oid = pool.put_blob(&manifest_bytes)?;
     let state_id = state_oid.to_hex();
 
@@ -228,12 +229,12 @@ pub fn debug_restore(
     };
 
     let manifest: DebugSnapshotManifest = serde_json::from_slice(&manifest_bytes).context("decode DebugSnapshotManifest JSON")?;
-    if !verify_peer_signature(&manifest.signer_pub_b64, &serde_json::to_vec(&manifest.body)?, &manifest.signature)? {
+    if !verify_peer_signature(&manifest.signer_pub_b64, &to_vec(&manifest.body)?, &manifest.signature)? {
         bail!("Ed25519 signature verification FAILED for debug snapshot {state_id}");
     }
 
     fs::create_dir_all(out_dir)?;
-    fs::write(out_dir.join("DEBUG_META.json"), serde_json::to_vec_pretty(&manifest)?)?;
+    fs::write(out_dir.join("DEBUG_META.json"), to_vec_pretty(&manifest)?)?;
 
     let (mut mounted_path, mut extracted_files) = (None, 0u64);
     if let Some(tree_hex) = manifest.body.overlay_tree_id.as_deref().or(manifest.body.capture_tree_id.as_deref()) {

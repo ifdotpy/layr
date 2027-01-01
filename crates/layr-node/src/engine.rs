@@ -8,6 +8,8 @@ use crate::block_store::{BlockBackend, ChunkLru, ChunkStats, ChunkedBlockDevice,
 use crate::erofs::{BlockImageKind, BlockImageManifest, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_EXT4, IMAGE_ENTRY_MANIFEST};
 use crate::nbd::NbdServer;
 use crate::ublk::{BlockBackendMode, UblkServer, is_ublk_fallback_error, resolve_block_backend};
+use EntryKind::*;
+use Ordering::*;
 use anyhow::{Context, Result, anyhow, bail};
 use layr_net::PeerClient;
 use layr_objects::{EntryKind, ObjectId, ObjectPool, Tree, decode_and_verify_blob_frame};
@@ -161,7 +163,7 @@ impl NodeImageEngine {
         self.ro_leases.lock().unwrap().values().map(HashSet::len).sum()
     }
     pub fn nvme_pool_bytes(&self) -> u64 {
-        self.nvme_pool_bytes.load(Ordering::Relaxed)
+        self.nvme_pool_bytes.load(Relaxed)
     }
 
     pub fn refresh_nvme_pool_bytes(&self) {
@@ -169,7 +171,7 @@ impl NodeImageEngine {
             if self.max_nvme_bytes > 0 && bytes > self.max_nvme_bytes {
                 bytes = self.evict_nvme_to_cap(bytes);
             }
-            self.nvme_pool_bytes.store(bytes, Ordering::Relaxed);
+            self.nvme_pool_bytes.store(bytes, Relaxed);
         }
     }
 
@@ -182,7 +184,7 @@ impl NodeImageEngine {
         }
         let blobs_root = self.pool.root().join("blobs");
         let Ok(buckets) = fs::read_dir(&blobs_root) else { return current_bytes };
-        let mut files: Vec<(std::time::SystemTime, u64, ObjectId, PathBuf)> = Vec::new();
+        let mut files: Vec<(std::time::SystemTime, u64, ObjectId, PathBuf)> = vec![];
         for b in buckets.flatten() {
             let Ok(rd) = fs::read_dir(b.path()) else { continue };
             for f in rd.flatten() {
@@ -261,29 +263,29 @@ impl NodeImageEngine {
 
     pub(crate) fn ensure_tree_closure_local(&self, tree_id: ObjectId, fetcher: &RemoteChunkFetcher) -> Result<()> {
         let tree = self.load_tree(tree_id, fetcher)?;
-        let mut needed_blobs = Vec::new();
+        let mut needed_blobs = vec![];
         for entry in tree.entries.values() {
             match entry.kind {
-                EntryKind::Dir => {
+                Dir => {
                     if let Some(sub) = entry.object_id {
                         self.ensure_tree_closure_local(sub, fetcher)?;
                     }
                 }
-                EntryKind::File | EntryKind::Executable | EntryKind::Conflict => {
+                File | Executable | Conflict => {
                     if let Some(oid) = entry.object_id
                         && !self.pool.has_blob(&oid)
                     {
                         needed_blobs.push(oid);
                     }
                 }
-                EntryKind::Symlink => {}
+                Symlink => {}
             }
         }
         self.ensure_blobs_batch_local(&needed_blobs, fetcher)?;
 
-        let mut needed_chunks = Vec::new();
+        let mut needed_chunks = vec![];
         for entry in tree.entries.values() {
-            if matches!(entry.kind, EntryKind::File | EntryKind::Executable | EntryKind::Conflict)
+            if matches!(entry.kind, File | Executable | Conflict)
                 && let Some(oid) = entry.object_id
                 && let Ok(cm) = self.pool.get_chunk_manifest(&oid)
             {
@@ -380,7 +382,7 @@ impl NodeImageEngine {
     fn touch_ro_mount(&self, key: &str) -> Option<Arc<SharedRoMount>> {
         let mounts = self.ro_mounts.lock().unwrap();
         let existing = mounts.get(key)?.clone();
-        existing.last_used_seq.store(self.ro_use_seq.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+        existing.last_used_seq.store(self.ro_use_seq.fetch_add(1, Relaxed), Relaxed);
         Some(existing)
     }
 
@@ -432,7 +434,7 @@ impl NodeImageEngine {
             mount_point,
             manifest,
             device: dev,
-            last_used_seq: AtomicU64::new(self.ro_use_seq.fetch_add(1, Ordering::Relaxed)),
+            last_used_seq: AtomicU64::new(self.ro_use_seq.fetch_add(1, Relaxed)),
             _block_dev: block_dev,
         });
         let entry = self.ro_mounts.lock().unwrap().entry(key.clone()).or_insert_with(|| shared.clone()).clone();
@@ -499,7 +501,7 @@ impl NodeImageEngine {
             let mut idle: Vec<(u64, String)> = ro_map
                 .iter()
                 .filter(|(k, _)| !active_keys.contains(*k))
-                .map(|(k, v)| (v.last_used_seq.load(Ordering::Relaxed), k.clone()))
+                .map(|(k, v)| (v.last_used_seq.load(Relaxed), k.clone()))
                 .collect();
             if idle.len() <= keep_idle {
                 return;

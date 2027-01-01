@@ -10,6 +10,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::Backend;
+use layr_objects::fsutil::lossy;
+use serde_json::from_str;
 
 /// Isolated temporary workspace with dedicated `HOME`, `LAYR_HOME`, `LAYR_ROOT`,
 /// and `bin/` for shell shims. Scrubs hostile inherited env vars (`LAYR_*`, `GIT_*`,
@@ -165,7 +167,7 @@ impl Sandbox {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        self.build_cmd(program, cwd, Vec::new(), args, None)
+        self.build_cmd(program, cwd, vec![], args, None)
     }
 }
 
@@ -266,8 +268,8 @@ impl Cmd {
             label: self.label,
             status_code: output.status.code(),
             success: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            stdout: lossy(&output.stdout).into_owned(),
+            stderr: lossy(&output.stderr).into_owned(),
         })
     }
 
@@ -302,7 +304,7 @@ impl Cmd {
         let out_res = self.run();
         let report_res = fs::read_to_string(&cost_path)
             .with_context(|| format!("read cost report {}", cost_path.display()))
-            .and_then(|s| serde_json::from_str::<layr_objects::cost::CostReport>(&s).map_err(Into::into));
+            .and_then(|s| from_str::<layr_objects::cost::CostReport>(&s).map_err(Into::into));
         let _ = fs::remove_file(&cost_path);
         let (out, report) = (out_res?, report_res?);
         let audit_ok =
@@ -381,7 +383,7 @@ impl Outcome {
     }
 
     pub fn json_value(&self) -> Result<Value> {
-        serde_json::from_str(&self.stdout).with_context(|| format!("parse JSON:\n{}", self.stdout))
+        from_str(&self.stdout).with_context(|| format!("parse JSON:\n{}", self.stdout))
     }
 
     pub fn json_canonical<T: DeserializeOwned + Serialize>(&self) -> Result<T> {
@@ -395,7 +397,7 @@ impl Outcome {
 /// (exact match against `T`'s `Serialize` representation, including `skip_serializing_if`
 /// and `#[serde(default)]` fields).
 pub fn parse_canonical_json<T: DeserializeOwned + Serialize>(raw: &str) -> Result<T> {
-    let raw_val: Value = serde_json::from_str(raw).with_context(|| format!("invalid JSON payload:\n{raw}"))?;
+    let raw_val: Value = from_str(raw).with_context(|| format!("invalid JSON payload:\n{raw}"))?;
     let typed: T = serde_json::from_value(raw_val.clone())
         .with_context(|| format!("JSON does not match DTO {}:\n{raw}", std::any::type_name::<T>()))?;
     let roundtrip = serde_json::to_value(&typed)?;

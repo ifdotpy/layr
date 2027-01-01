@@ -3,6 +3,7 @@
 use layr_api::ConflictHunk;
 use serde::{Deserialize, Serialize};
 use similar::TextDiff;
+use std::{fmt, str};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeOutcome {
@@ -52,10 +53,9 @@ fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], union: bool) -> (MergeOut
         return clean(theirs);
     }
 
-    let (Ok(b_str), Ok(o_str), Ok(t_str)) = (std::str::from_utf8(base), std::str::from_utf8(ours), std::str::from_utf8(theirs))
-    else {
+    let (Ok(b_str), Ok(o_str), Ok(t_str)) = (str::from_utf8(base), str::from_utf8(ours), str::from_utf8(theirs)) else {
         // Binary conflict: keep ours with a conflict flag
-        let mut marker = Vec::new();
+        let mut marker = vec![];
         marker.extend_from_slice(b"<<<<<<< ours (binary)\n");
         marker.extend_from_slice(ours);
         marker.extend_from_slice(b"\n=======\n");
@@ -76,7 +76,7 @@ fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], union: bool) -> (MergeOut
     let ours_hunks = line_edits(&base_lines, &ours_lines);
     let theirs_hunks = line_edits(&base_lines, &theirs_lines);
 
-    let mut out: Vec<&str> = Vec::new();
+    let mut out: Vec<&str> = vec![];
     let mut has_conflicts = false;
     let mut base_pos = 0usize;
     let push_break = |out: &mut Vec<&str>| {
@@ -154,11 +154,11 @@ fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], union: bool) -> (MergeOut
 /// Extract compact structured conflict hunks (±2 context lines) from a merged file containing
 /// Layr/Git diff3 conflict markers. Returns an empty vec for binary or conflict-free content.
 pub fn extract_conflict_hunks(path: &str, bytes: &[u8]) -> Vec<ConflictHunk> {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return Vec::new();
+    let Ok(text) = str::from_utf8(bytes) else {
+        return vec![];
     };
     let lines: Vec<&str> = text.lines().collect();
-    let mut hunks = Vec::new();
+    let mut hunks = vec![];
     let cap_line =
         |s: &str| -> String { if s.len() <= 400 { s.to_string() } else { format!("{}…", &s[..s.floor_char_boundary(400)]) } };
     let mut iter = lines.iter().copied().enumerate();
@@ -167,7 +167,7 @@ pub fn extract_conflict_hunks(path: &str, bytes: &[u8]) -> Vec<ConflictHunk> {
             continue;
         }
         let before: Vec<String> = lines[start_idx.saturating_sub(2)..start_idx].iter().map(|s| cap_line(s)).collect();
-        let (mut secs, mut sec, mut end_idx) = ([Vec::new(), Vec::new(), Vec::new()], 0usize, None);
+        let (mut secs, mut sec, mut end_idx) = ([vec![], vec![], vec![]], 0usize, None);
         for (idx, l) in iter.by_ref() {
             if l.starts_with("||||||| ") {
                 sec = 1;
@@ -232,7 +232,7 @@ fn line_edits<'s, 'l>(base: &[&str], side: &'s [&'l str]) -> Vec<Hunk<'s, 'l>> {
 }
 
 fn apply_hunks_in_span<'l>(base: &[&'l str], start: usize, end: usize, hunks: &[&Hunk<'_, 'l>]) -> Vec<&'l str> {
-    let mut out = Vec::new();
+    let mut out = vec![];
     let mut cur = start;
     for h in hunks {
         emit_hunk(base, h, &mut cur, &mut out);
@@ -288,7 +288,7 @@ impl Diff {
         if self.skip_ranges && self.skip_stat && self.selection.is_some_and(|n| n <= self.count) {
             return;
         }
-        use std::fmt::Write;
+        use fmt::Write;
         let escaped;
         let name = if path.chars().any(char::is_control) {
             escaped = format!("{path:?}");
@@ -300,7 +300,7 @@ impl Diff {
         if !self.skip_ranges {
             self.ranges.push_str(name);
         }
-        let mut emit = |range: &dyn std::fmt::Display, patch: &dyn std::fmt::Display, binary: bool| {
+        let mut emit = |range: &dyn fmt::Display, patch: &dyn fmt::Display, binary: bool| {
             self.count += 1;
             if !self.skip_ranges {
                 write!(self.ranges, " {}{range}", self.count).unwrap();
@@ -314,13 +314,13 @@ impl Diff {
             }
         };
         if same_bytes || (am != bm && am != 0 && bm != 0) {
-            let mode = |m| std::fmt::from_fn(move |f| if m == 0 { f.write_str("absent") } else { write!(f, "{m:06o}") });
+            let mode = |m| fmt::from_fn(move |f| if m == 0 { f.write_str("absent") } else { write!(f, "{m:06o}") });
             emit(&":mode", &format_args!("# mode {} -> {}\n", mode(am), mode(bm)), false);
         }
         let (mut adds, mut dels) = (0, 0);
         let mut binary = false;
         if !same_bytes {
-            if let (Ok(x), Ok(y)) = (std::str::from_utf8(&a), std::str::from_utf8(&b))
+            if let (Ok(x), Ok(y)) = (str::from_utf8(&a), str::from_utf8(&b))
                 && !x.contains('\0')
                 && !y.contains('\0')
             {

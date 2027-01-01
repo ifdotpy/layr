@@ -2,24 +2,29 @@
 //! A replacement publishes its VFS endpoint first and waits for that owner
 //! to finish serving its remaining lines. At most one replacement may wait.
 use super::*;
-use fs::TryLockError;
+use crate::context::open_lock_file;
+use layr_objects::fsutil::user_exec_cmd;
+#[cfg(target_os = "macos")]
+use layr_objects::fsutil::{LocalTool, local_tool_cmd};
 use std::ffi::OsString;
-use std::io::Write;
+use std::fs::{File, TryLockError};
+use std::io::{self, Write};
+use std::mem;
 use std::process::{self, Stdio};
 use std::thread;
 
 const OWNER: &str = "host.lock";
 const NEXT: &str = "host.next.lock";
 
-fn open_lock(home: &Path, name: &str) -> Result<fs::File> {
-    Ok(crate::context::open_lock_file(&home.join(name))?)
+fn open_lock(home: &Path, name: &str) -> Result<File> {
+    Ok(open_lock_file(&home.join(name))?)
 }
 
-fn is_locked(file: &fs::File) -> bool {
+fn is_locked(file: &File) -> bool {
     matches!(file.try_lock(), Err(TryLockError::WouldBlock))
 }
 
-fn holds_lock(home: &Path, name: &str, file: &fs::File, pid: u32) -> Result<bool> {
+fn holds_lock(home: &Path, name: &str, file: &File, pid: u32) -> Result<bool> {
     Ok(is_locked(file) && fs::read_to_string(home.join(name))? == pid.to_string())
 }
 
@@ -27,15 +32,15 @@ pub(super) fn state_matches(home: &Path, st: &HostStateFile) -> bool {
     load_host_state(home).is_some_and(|s| s.pid == st.pid && s.control_addr == st.control_addr)
 }
 
-fn mark_owner(mut file: &fs::File) -> Result<()> {
+fn mark_owner(mut file: &File) -> Result<()> {
     file.set_len(0)?;
     write!(file, "{}", process::id())?;
     Ok(())
 }
 
 pub(super) struct Lease {
-    owner: fs::File,
-    waiting: Option<fs::File>,
+    owner: File,
+    waiting: Option<File>,
     pub previous: Option<Box<HostStateFile>>,
 }
 
@@ -119,7 +124,7 @@ fn verified_host(home: &Path) -> Result<HostStateFile> {
 }
 
 /// Keep serving live lines if discovery or locking temporarily fails.
-pub(super) async fn retire_when_idle(state: &VfsHostState, lease: &Lease) -> fs::File {
+pub(super) async fn retire_when_idle(state: &VfsHostState, lease: &Lease) -> File {
     loop {
         sleep(Duration::from_millis(250)).await;
         match check_handoff(state, lease) {
@@ -133,7 +138,7 @@ pub(super) async fn retire_when_idle(state: &VfsHostState, lease: &Lease) -> fs:
     }
 }
 
-fn check_handoff(state: &VfsHostState, lease: &Lease) -> Result<Option<fs::File>> {
+fn check_handoff(state: &VfsHostState, lease: &Lease) -> Result<Option<File>> {
     let Some(st) = load_host_state(&state.home) else {
         return Ok(None);
     };
@@ -172,7 +177,7 @@ fn check_handoff(state: &VfsHostState, lease: &Lease) -> Result<Option<fs::File>
 
 fn process_exists(pid: u32) -> bool {
     (2..=i32::MAX as u32).contains(&pid)
-        && (unsafe { libc::kill(pid as i32, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+        && (unsafe { libc::kill(pid as i32, 0) } == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
 }
 
 pub(super) fn clear_owned_state(home: &Path) {
@@ -203,7 +208,7 @@ pub(super) fn stop(home: &Path, st: &HostStateFile) -> Result<()> {
         bail!("daemon changed before shutdown, leaving it untouched");
     }
     if unsafe { libc::kill(st.pid as i32, libc::SIGTERM) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(io::Error::last_os_error().into());
     }
 
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -225,7 +230,7 @@ pub(super) fn stop(home: &Path, st: &HostStateFile) -> Result<()> {
 
 pub fn restart(ctx: &CliCtx) -> Result<()> {
     let st = verified_host(&ctx.home)?;
-    let mut command = layr_objects::fsutil::user_exec_cmd(env::current_exe()?);
+    let mut command = user_exec_cmd(env::current_exe()?);
     command
         .current_dir(&ctx.home)
         .arg("--home")
@@ -269,7 +274,7 @@ pub fn restart(ctx: &CliCtx) -> Result<()> {
 pub(super) fn restart_args(args: &[OsString]) -> Vec<OsString> {
     let (mut out, mut skip_next) = (Vec::with_capacity(args.len()), false);
     for arg in args {
-        if std::mem::take(&mut skip_next) {
+        if mem::take(&mut skip_next) {
             continue;
         }
         if arg.to_str() == Some("--replace-pid") {
@@ -350,29 +355,18 @@ fn same_executable(a: &Path, b: &Path) -> bool {
 
 #[cfg(target_os = "macos")]
 fn launchctl_print(uid: u32, label: &str) -> Option<String> {
-    let out = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Launchctl)
-        .args(["print", &format!("gui/{uid}/{label}")])
-        .output()
-        .ok()?;
+    let out = local_tool_cmd(LocalTool::Launchctl).args(["print", &format!("gui/{uid}/{label}")]).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(target_os = "macos")]
 fn launchctl_reload(uid: u32, label: &str, plist: &Path) -> bool {
-    let _ = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Launchctl)
-        .args(["bootout", &format!("gui/{uid}/{label}")])
-        .status();
+    let _ = local_tool_cmd(LocalTool::Launchctl).args(["bootout", &format!("gui/{uid}/{label}")]).status();
     let domain = format!("gui/{uid}");
     let mut bootstrapped = false;
     for _ in 0..5 {
         thread::sleep(Duration::from_millis(250));
-        if layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Launchctl)
-            .arg("bootstrap")
-            .arg(&domain)
-            .arg(plist)
-            .status()
-            .is_ok_and(|s| s.success())
-        {
+        if local_tool_cmd(LocalTool::Launchctl).arg("bootstrap").arg(&domain).arg(plist).status().is_ok_and(|s| s.success()) {
             bootstrapped = true;
             break;
         }
@@ -408,11 +402,7 @@ pub(crate) fn heal_macos_launch_agents_after_update(default_home: &Path, exe_pat
         if plist.extension().and_then(|e| e.to_str()) != Some("plist") {
             continue;
         }
-        let Ok(out) = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Plutil)
-            .args(["-convert", "json", "-o", "-"])
-            .arg(&plist)
-            .output()
-        else {
+        let Ok(out) = local_tool_cmd(LocalTool::Plutil).args(["-convert", "json", "-o", "-"]).arg(&plist).output() else {
             continue;
         };
         if !out.status.success() {
@@ -490,7 +480,7 @@ pub(super) fn exec_in_place(exe: &Path) -> Result<()> {
     }
     use std::os::unix::process::CommandExt;
     let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
-    Err(layr_objects::fsutil::user_exec_cmd(exe).args(restart_args(&raw_args)).exec())
+    Err(user_exec_cmd(exe).args(restart_args(&raw_args)).exec())
         .with_context(|| format!("re-execing updated layr binary {}", exe.display()))
 }
 

@@ -149,7 +149,7 @@ pub(crate) fn ensure_listing_complete(
     if unseen.is_empty() {
         return Ok(());
     }
-    let mut present = Vec::new();
+    let mut present = vec![];
     walk_workspace_paths(root, unseen, filter, router, &mut |rel, _, _, _| {
         if unseen.contains(&rel) {
             present.push(rel);

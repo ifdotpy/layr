@@ -71,7 +71,7 @@ pub fn build_sandboxed_command(
 /// Default host directories containing credentials/secrets that a sandboxed agent must never read.
 #[cfg(target_os = "macos")]
 fn default_sensitive_paths(layr_home: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
+    let mut out = vec![];
     if let Ok(home) = std::env::var("HOME") {
         let h = PathBuf::from(home);
         for rel in [".ssh", ".aws", ".gnupg", ".config/layr-secrets", ".kube", ".netrc", ".npmrc"] {

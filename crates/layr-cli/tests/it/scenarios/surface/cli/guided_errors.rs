@@ -34,13 +34,17 @@ fn fork_refuses_list_words_and_options_without_a_name() {
         &["--s3", "s3://b"],
         &["--workspace", "."],
         &["--extra-lower", "x"],
-        &["--remote", "r"],
         &["--skip-git-mtime-sync"],
-        &["--mount-crash"],
+        &["--mode", "native"],
     ] {
+        refused(&[&["fork"], opts].concat(), "require --pod-id");
+        refused(&[&["fork", "--list"], opts].concat(), "--list cannot be combined");
+    }
+    for opts in [&["--remote", "r"][..], &["--mount-crash"]] {
         refused(&[&["fork"], opts].concat(), "require --pod-id or --from crash:<id>");
         refused(&[&["fork", "--list"], opts].concat(), "--list cannot be combined");
     }
+    refused(&["fork", "feat", "--pod-id", "p"], "cannot be combined with local workspace options");
     for opts in [["--from-line", "main"], ["--pod-id", "p"]] {
         refused(&[&["fork", "--list"], &opts[..]].concat(), "--list cannot be combined");
     }

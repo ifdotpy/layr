@@ -59,7 +59,7 @@ impl CacheAdapter for NodeAdapter {
         //    (pnpm workspace links such as `node_modules/demo -> ../packages/demo`) resolve from
         //    the workspace path, not from the native cache dir, so they become absolute links to
         //    the destination workspace's own package.
-        let mut symlinks = Vec::new();
+        let mut symlinks = vec![];
         collect_symlinks(&ctx.cache_dir, &mut symlinks)?;
         let logical_root = ctx.new_root.join(&ctx.cache_rel_path);
         // `Some(was_relative)` for each rewritten link.
@@ -125,7 +125,7 @@ impl CacheAdapter for NodeAdapter {
             checked_files: symlinks.len(),
             baseline_mtime: Some(ctx.baseline_mtime),
             notes: vec!["node_modules symlinks and lockfile verified".to_string()],
-            warnings: Vec::new(),
+            warnings: vec![],
         })
     }
 }

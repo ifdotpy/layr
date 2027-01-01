@@ -9,6 +9,7 @@ use layr_core::{GlobalConfig, LocalPeerConfig, PeerRecord, ProjectDb, Repo, now_
 use layr_objects::{LayerKey, decode_b64_array, wrap_layer_key};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
+use serde_json::to_string;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -49,14 +50,14 @@ pub fn validate_peer_record(peer: &PeerRecord) -> Result<()> {
 pub fn register_peer(db: &ProjectDb, peer: &PeerRecord) -> Result<()> {
     validate_peer_record(peer)?;
     let existing = get_peer(db, &peer.peer_id)?;
-    let mut caps: BTreeSet<String> = existing.map(|p| p.caps.into_iter().collect()).unwrap_or_default();
+    let mut caps: BTreeSet<String> = existing.map_or_default(|p| p.caps.into_iter().collect());
     for c in &peer.caps {
         if !c.trim().is_empty() {
             caps.insert(c.trim().to_string());
         }
     }
     let merged_caps: Vec<String> = caps.into_iter().collect();
-    let caps_json = serde_json::to_string(&merged_caps)?;
+    let caps_json = to_string(&merged_caps)?;
     let added_at = if peer.added_at > 0 { peer.added_at } else { now_unix() };
 
     db.write(|tx| {
@@ -144,7 +145,7 @@ fn propagate_if_home_peers_db(db: &ProjectDb, f: impl FnMut(ProjectDb) -> Result
 }
 
 fn update_peer_caps_in_db(db: &ProjectDb, peer_id: &str, caps: &[String]) -> Result<()> {
-    let caps_json = serde_json::to_string(caps)?;
+    let caps_json = to_string(caps)?;
     db.write(|tx| {
         tx.execute("UPDATE peers SET caps_json = ?1 WHERE peer_id = ?2", params![caps_json, peer_id])?;
         Ok(())
@@ -276,7 +277,7 @@ pub fn rotate_private_layer_key(repo: &Repo, layer_name: &str) -> Result<LayerKe
         .into_iter()
         .collect();
     let (history_path, archived_key_count) = repo.archive_layer_key(layer_name, old_key)?;
-    let wrapped_json = serde_json::to_string(&new_wrapped_keys)?;
+    let wrapped_json = to_string(&new_wrapped_keys)?;
     repo.db.write(|tx| {
         tx.execute(
             "UPDATE layers SET key_id = ?1, wrapped_keys_json = ?2 WHERE name = ?3",

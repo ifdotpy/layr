@@ -13,7 +13,9 @@ use crate::store::{
     restore_order, summarize_warnings, tmp_sibling, validated_backing_dir, verify_donor_copy_mtimes, verify_live_install_origin,
     verify_unbumpable_dir,
 };
-use anyhow::{Context, Result, anyhow, bail};
+use Component::*;
+use History::*;
+use anyhow::{Context, Result, bail};
 use layr_core::{CacheDecl, LineRecord, MAIN_LAYER, Repo, now_unix};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
@@ -94,7 +96,7 @@ fn verify_symlink_contained(root: &Path, rel_link: &Path) -> Result<()> {
     let mut pending: VecDeque<Step> = rel_link
         .components()
         .filter_map(|c| match c {
-            Component::Normal(s) => Some(Step::Normal(s.to_os_string())),
+            Normal(s) => Some(Step::Normal(s.to_os_string())),
             _ => None,
         })
         .collect();
@@ -129,13 +131,13 @@ fn verify_symlink_contained(root: &Path, rel_link: &Path) -> Result<()> {
             bail!("unsafe absolute symlink in cache: {} -> {}", cur_rel.display(), target.display());
         }
         resolved.pop();
-        let mut expanded = Vec::new();
+        let mut expanded = vec![];
         for comp in target.components() {
             match comp {
-                Component::CurDir => {}
-                Component::ParentDir => expanded.push(Step::Parent),
-                Component::Normal(s) => expanded.push(Step::Normal(s.to_os_string())),
-                Component::RootDir | Component::Prefix(_) => {
+                CurDir => {}
+                ParentDir => expanded.push(Step::Parent),
+                Normal(s) => expanded.push(Step::Normal(s.to_os_string())),
+                RootDir | Prefix(_) => {
                     bail!("unsafe absolute symlink in cache: {} -> {}", cur_rel.display(), target.display())
                 }
             }
@@ -200,7 +202,7 @@ fn can_advance_source_commit(
     let Some(changed) = repo.changed_paths_between(old_commit, donor_head)? else {
         return Ok(false);
     };
-    let (listing_new, listing_old) = (History::Layr(repo).listing(donor_head)?, History::Layr(repo).listing(old_commit)?);
+    let (listing_new, listing_old) = (Layr(repo).listing(donor_head)?, Layr(repo).listing(old_commit)?);
     if !capture_obligations(donor_root, &listing_new, floor, settled_at, None, false, MAX_OBLIGATIONS).is_ok_and(|c| c.is_empty())
     {
         return Ok(false);
@@ -307,7 +309,7 @@ fn transfer_live_cache(
             };
             let donor_dirty: Vec<String> =
                 repo.workspace_changes_unlocked(donor)?.into_values().flatten().map(|f| f.path).collect();
-            let head_str = donor_head.as_deref().ok_or_else(|| anyhow!("unverified: donor build history is unknown"))?;
+            let head_str = donor_head.as_deref().context("unverified: donor build history is unknown")?;
             let prior_commit = meta.commit().map(str::to_owned);
             let prior_clean = meta.obligations.as_ref().is_some_and(BTreeMap::is_empty);
             let advanced = match prior_commit.as_deref() {
@@ -323,7 +325,7 @@ fn transfer_live_cache(
                 meta.settled_at = None;
             } else {
                 let commit = prior_commit.unwrap_or_else(|| head_str.to_owned());
-                let listing = History::Layr(repo).listing(&commit)?;
+                let listing = Layr(repo).listing(&commit)?;
                 let mut captured =
                     capture_obligations(donor_root, &listing, floor, meta.settled_at, None, false, MAX_OBLIGATIONS)
                         .map_err(obligation_err)?;
@@ -360,13 +362,13 @@ fn transfer_live_cache(
 
         if physical {
             let (reloc, eff, newest) = replace_dir(&staging, &dst_native, |_| {
-                let times = if uses_mtime { dir_times(&dst_native)? } else { Vec::new() };
+                let times = if uses_mtime { dir_times(&dst_native)? } else { vec![] };
                 let (reloc, eff) =
                     relocate_and_verify(&dst_native, Some(meta), dst_root, &decl.path, &decl.adapter, baseline, |eff, owed| {
                         if !uses_mtime {
-                            return Ok((Vec::new(), Vec::new()));
+                            return Ok((vec![], vec![]));
                         }
-                        trial.prepare(History::Layr(repo), dst_root, commit_ref.as_deref(), Some(eff), owed)
+                        trial.prepare(Layr(repo), dst_root, commit_ref.as_deref(), Some(eff), owed)
                     })?;
                 let newest = if uses_mtime { trial.settle_outputs(&dst_native, times, dst_root)? } else { None };
                 Ok((reloc, eff, newest))
@@ -376,18 +378,13 @@ fn transfer_live_cache(
             // Relocate in staging BEFORE mutating `dst_native` or `dst_root` mtimes; then swap
             // `dst_native`, prepare mtimes, settle outputs, and install managed symlink under one
             // `replace_dir` rollback guard so any failure restores the previous `dst_native`.
-            let times = if uses_mtime { dir_times(&staging)? } else { Vec::new() };
+            let times = if uses_mtime { dir_times(&staging)? } else { vec![] };
             let (mut reloc, eff, old_root, reloc_meta) =
                 relocate_dir(&staging, Some(meta), dst_root, &decl.path, &decl.adapter, baseline)?;
             let newest = replace_dir(&staging, &dst_native, |_| {
                 let newest = if uses_mtime {
-                    let (unbumpable, bumped_links) = trial.prepare(
-                        History::Layr(repo),
-                        dst_root,
-                        commit_ref.as_deref(),
-                        Some(eff),
-                        reloc_meta.obligations.as_ref(),
-                    )?;
+                    let (unbumpable, bumped_links) =
+                        trial.prepare(Layr(repo), dst_root, commit_ref.as_deref(), Some(eff), reloc_meta.obligations.as_ref())?;
                     if !unbumpable.is_empty() || !bumped_links.is_empty() {
                         reloc.warnings.extend(verify_unbumpable_dir(
                             &dst_native,
@@ -480,7 +477,7 @@ fn candidate_donor_lines(
     allow_ancestors: bool,
 ) -> Result<Vec<(String, usize)>> {
     let Some(dst_head) = dst.layer_heads.get("main").map(String::as_str) else {
-        return Ok(Vec::new());
+        return Ok(vec![]);
     };
     let hint_name = from_hint.map(|r| r.strip_prefix("refs/heads/").unwrap_or(r));
     // Filter to lines that actually have a non-empty cache directory before walking commit ancestry.
@@ -500,7 +497,7 @@ fn candidate_donor_lines(
         })
         .collect();
     if eligible.is_empty() {
-        return Ok(Vec::new());
+        return Ok(vec![]);
     }
     let need_ancestors: HashSet<&str> = eligible.iter().map(|(_, h)| h.as_str()).filter(|&h| h != dst_head).collect();
     let dists = if allow_ancestors && !need_ancestors.is_empty() {

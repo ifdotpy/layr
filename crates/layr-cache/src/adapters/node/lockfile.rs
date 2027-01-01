@@ -2,6 +2,9 @@
 //! manifests when no lockfile exists), read without following links, and the record of the
 //! installed lockfile that the package manager keeps in `node_modules`.
 
+use Cow::*;
+use GitHashAlgo::*;
+use NotContained::*;
 use anyhow::{Context, Result, bail};
 use layr_objects::fsutil::lstat_opt;
 use layr_objects::{GitHashAlgo, GitObjKind, GitOid, git_hash_with};
@@ -125,7 +128,7 @@ fn inputs(alias: &str, root: &Path, rel: Option<&Path>, algo: GitHashAlgo) -> Re
 
 #[cfg(test)]
 pub(crate) fn install_identity(alias: &str, root: &Path, rel: Option<&Path>) -> Result<String> {
-    Ok(inputs(alias, root, rel, GitHashAlgo::Sha1)?.v3_id)
+    Ok(inputs(alias, root, rel, Sha1)?.v3_id)
 }
 
 /// Record checks made in one save batch, by lockfile: the record beside a workspace root's
@@ -137,7 +140,7 @@ pub struct InstallChecks(HashMap<PathBuf, bool>);
 /// `(v3_id, legacy_id)` for the cache at `rel` when its package manager's install record matches
 /// the nearest lockfile.
 pub fn installed(alias: &str, root: &Path, rel: &Path, checks: &mut InstallChecks) -> Option<(String, String)> {
-    let parsed = inputs(alias, root, Some(rel), GitHashAlgo::Sha1).ok()?;
+    let parsed = inputs(alias, root, Some(rel), Sha1).ok()?;
     let Some(lock) = parsed.nearest else { return Some((parsed.v3_id, parsed.legacy_id)) };
     let path = lock.path.clone();
     checks.0.entry(path).or_insert_with(|| lock.recorded_in(None).is_some()).then_some((parsed.v3_id, parsed.legacy_id))
@@ -147,7 +150,7 @@ pub fn installed(alias: &str, root: &Path, rel: &Path, checks: &mut InstallCheck
 /// legacy 2.15.x row that lacks `ORIGIN_VERSION` evidence). Validates packages belonging to `rel`
 /// strictly inside `modules_dir`, and refuses lockless legacy rows when manifests exist.
 pub(crate) fn installed_at(alias: &str, root: &Path, rel: &Path, modules_dir: &Path) -> Option<StagedInstall> {
-    installed_at_with(alias, root, rel, modules_dir, GitHashAlgo::Sha1)
+    installed_at_with(alias, root, rel, modules_dir, Sha1)
 }
 
 pub(crate) fn installed_at_with(
@@ -180,20 +183,20 @@ enum NotContained {
 /// intermediate symlink or non-directory, and return the final leaf path.
 fn resolve_contained_path(base: &Path, rel: &str) -> Result<PathBuf, NotContained> {
     if rel.contains('\0') {
-        return Err(NotContained::Unsafe);
+        return Err(Unsafe);
     }
     let comps: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
     if comps.iter().any(|&c| c == "." || c == "..") {
-        return Err(NotContained::Unsafe);
+        return Err(Unsafe);
     }
-    let Some((leaf, parents)) = comps.split_last() else { return Err(NotContained::Unsafe) };
+    let Some((leaf, parents)) = comps.split_last() else { return Err(Unsafe) };
     let mut cur = base.to_path_buf();
     for c in parents {
         cur.push(c);
         match cur.symlink_metadata() {
             Ok(m) if m.is_dir() => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => return Err(NotContained::MissingParent),
-            _ => return Err(NotContained::Unsafe),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Err(MissingParent),
+            _ => return Err(Unsafe),
         }
     }
     cur.push(leaf);
@@ -257,7 +260,7 @@ fn pnpm_env_document(doc: &str) -> bool {
 
 /// `text` with CRLF line endings turned into LF, copied only when it has any.
 fn lf(text: &str) -> Cow<'_, str> {
-    if text.contains('\r') { Cow::Owned(text.replace("\r\n", "\n")) } else { Cow::Borrowed(text) }
+    if text.contains('\r') { Owned(text.replace("\r\n", "\n")) } else { Borrowed(text) }
 }
 
 fn split_node_modules(path: &str) -> Option<(&str, &str)> {
@@ -289,7 +292,7 @@ fn npm_optional_absent_or_installed(
             Ok(Some(_)) => npm_package_installed(dir, staged_leaf, lock, path, want),
             Err(_) => false,
         },
-        Err(why) => why == NotContained::MissingParent,
+        Err(why) => why == MissingParent,
     }
 }
 
@@ -391,7 +394,7 @@ fn yarn_classic_installed(lock: &str, record: &Value) -> bool {
         patterns.iter().all(|p| recorded.get(p.as_ref()).and_then(Value::as_str) == Some(resolved.as_deref().unwrap_or("")))
     };
     let mut seen = HashSet::new();
-    let (mut patterns, mut resolved, mut block) = (Vec::new(), None, false);
+    let (mut patterns, mut resolved, mut block) = (vec![], None, false);
     for line in lock.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
         if line.starts_with("    ") {
             if !block {
@@ -435,16 +438,16 @@ fn yarn_patterns(header: &str) -> Option<Vec<Cow<'_, str>>> {
 /// A Yarn 1 string: bare, or quoted with JSON escapes, decoded only when it has any. `None` for a
 /// quoted string that does not end at its closing quote.
 fn yarn_string(s: &str) -> Option<Cow<'_, str>> {
-    let Some(quoted) = s.strip_prefix('"') else { return Some(Cow::Borrowed(s)) };
+    let Some(quoted) = s.strip_prefix('"') else { return Some(Borrowed(s)) };
     match quoted.strip_suffix('"') {
-        Some(inner) if !inner.contains(['"', '\\']) => Some(Cow::Borrowed(inner)),
-        _ => serde_json::from_str(s).ok().map(Cow::Owned),
+        Some(inner) if !inner.contains(['"', '\\']) => Some(Borrowed(inner)),
+        _ => serde_json::from_str(s).ok().map(Owned),
     }
 }
 
 pub(super) fn verify_lockfile(alias: &str, ctx: &RelocateContext) -> Result<()> {
     let rel = (!ctx.cache_rel_path.is_empty()).then(|| Path::new(&ctx.cache_rel_path));
-    let want = inputs(alias, &ctx.new_root, rel, GitHashAlgo::Sha1)?.v3_id;
+    let want = inputs(alias, &ctx.new_root, rel, Sha1)?.v3_id;
     let meta = ctx.origin.as_ref();
     if !legacy_rows_enabled() && meta.is_some_and(|m| m.version < ORIGIN_VERSION) {
         bail!("node_modules lockfile stale: legacy cache disabled");

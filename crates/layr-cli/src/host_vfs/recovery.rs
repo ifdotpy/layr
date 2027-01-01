@@ -23,7 +23,7 @@ fn read_metadata(state: &Path) -> Result<MountMetadata> {
     if !path.symlink_metadata().context("missing mount metadata, cannot determine write policy")?.is_file() {
         bail!("invalid mount metadata");
     }
-    Ok(from_slice(&fs::read(path)?)?)
+    Ok(from_slice(&std::fs::read(path)?)?)
 }
 
 pub(super) fn save_baseline(vfs: &LineVfs) -> Result<()> {
@@ -70,7 +70,7 @@ fn empty_mount_inode(point: &Path) -> Result<u64> {
     if meta.dev() != point.parent().context("missing parent")?.metadata()?.dev() {
         bail!("already mounted: {}", point.display());
     }
-    if fs::read_dir(point)?.next().is_some() {
+    if std::fs::read_dir(point)?.next().is_some() {
         bail!("refusing to mount over nonempty directory {}", point.display());
     }
     Ok(meta.ino())
@@ -88,7 +88,7 @@ pub(crate) fn detach_dead_mount(point: &Path, key: &str) -> Result<()> {
     // (works both when `point` returns ENOTCONN and if `lines/<name>` was swapped for a symlink).
     let parent = point.parent().context("missing mount parent")?;
     let name = point.file_name().context("missing mount name")?;
-    let canonical = fs::canonicalize(parent)?.join(name);
+    let canonical = std::fs::canonicalize(parent)?.join(name);
     for _ in 0..8 {
         let rows = layr_objects::mountinfo::read().context("read /proc/self/mountinfo")?;
         let Some(top) = rows.iter().rfind(|r| r.mount_point == canonical) else {
@@ -290,7 +290,7 @@ mod tests {
     #[test]
     fn stranded_fuse_line_reports_real_vfs_state_path_when_backend_is_materialized() {
         let dir = std::env::temp_dir().join(format!("layr-rec-stranded-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
         let home = dir.join("home");
         let repo = Repo::init(&home, "demo").unwrap();
         let sid = "-0123456789abcdef0123456789abcdef";
@@ -307,6 +307,6 @@ mod tests {
         let expected_state = repo.project_dir.join("vfs-state").join(sid);
         assert!(msg.contains(&expected_state.display().to_string()), "expected state path in: {msg}");
         assert!(msg.contains("/epochs"), "expected epochs hint in: {msg}");
-        let _ = fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

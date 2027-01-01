@@ -1,12 +1,19 @@
 //! Incremental metadata negotiation (`have`/`common`), canonical ETags, and sidecar sync cursors.
 
 use crate::protocol::{ProjectMetaSnapshot, ProjectPushRequest, WireCommitRecord};
-use anyhow::Result;
-use layr_core::Repo;
-use layr_objects::{GitOid, ObjectId};
-use rusqlite::OptionalExtension;
+use anyhow::{Context, Result};
+use layr_cache::CacheEntryRecord;
+use layr_core::{MAIN_LAYER, Repo};
+use layr_objects::{
+    GitObjKind, GitOid, ObjectId,
+    fsutil::{opt_io, write_file_atomic},
+};
+use rusqlite::{OptionalExtension, Result as SqlResult};
 use serde::{Deserialize, Serialize};
+use serde_json::{from_slice, from_str, to_vec};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs;
 use std::path::PathBuf;
 
 /// Strong ETag of a `/meta` reply body.
@@ -38,17 +45,17 @@ pub(crate) fn prune_unreachable_push_commits(repo: &Repo, snap: &mut ProjectMeta
         layer_roots.insert(r.target_oid.clone());
         if !enc.contains(r.layer.as_str())
             && let Ok(go) = GitOid::from_hex(&r.target_oid)
-            && let Ok(Some((_, tgt, layr_objects::GitObjKind::Commit))) = repo.pool.peel_git_tag_chain(&go, false, false)
+            && let Ok(Some((_, tgt, GitObjKind::Commit))) = repo.pool.peel_git_tag_chain(&go, false, false)
         {
             layer_roots.insert(tgt.to_hex());
         }
     }
     let commit_layer: HashMap<&str, &str> = snap.commits.iter().map(|c| (c.oid.as_str(), c.layer.as_str())).collect();
     for oid in extra_roots {
-        let layer = commit_layer.get(oid.as_str()).copied().unwrap_or(layr_core::MAIN_LAYER);
+        let layer = commit_layer.get(oid.as_str()).copied().unwrap_or(MAIN_LAYER);
         roots.entry(layer).or_default().insert(oid.clone());
     }
-    let main_roots = roots.entry(layr_core::MAIN_LAYER).or_default();
+    let main_roots = roots.entry(MAIN_LAYER).or_default();
     for ch in &snap.changes {
         main_roots.extend(
             [Some(&ch.head_oid), ch.source_head_oid.as_ref(), ch.expected_target_oid.as_ref()].into_iter().flatten().cloned(),
@@ -77,7 +84,9 @@ pub struct SyncCursor {
     #[serde(default)]
     pub fetch_only: bool,
     #[serde(default)]
-    pub synced_refs: std::collections::BTreeMap<String, String>,
+    pub synced_refs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub mirror_refs: BTreeMap<String, (String, i64, String)>,
 }
 
 pub fn ref_key(layer: &str, name: &str) -> String {
@@ -89,18 +98,30 @@ fn cursor_path(repo: &Repo, remote: &str, url: &str) -> PathBuf {
     repo.project_dir.join("sync_cursors").join(format!("{}.json", &tag[..16]))
 }
 
-pub fn load_cursor(repo: &Repo, remote: &str, url: &str) -> Option<SyncCursor> {
-    serde_json::from_slice(&std::fs::read(cursor_path(repo, remote, url)).ok()?).ok()
+pub fn load_cursor(repo: &Repo, remote: &str, url: &str) -> Result<Option<SyncCursor>> {
+    let p = cursor_path(repo, remote, url);
+    (|| -> Result<_> { Ok(opt_io(fs::read(&p))?.map(|b| from_slice(&b)).transpose()?) })()
+        .with_context(|| format!("sync cursor {}", p.display()))
 }
 
-pub fn save_cursor(repo: &Repo, remote: &str, url: &str, cursor: &SyncCursor) {
-    if let Ok(b) = serde_json::to_vec(cursor) {
-        let _ = layr_objects::fsutil::write_file_atomic(&cursor_path(repo, remote, url), &b, "cursor", None, false);
+pub fn save_cursor(repo: &Repo, remote: &str, url: &str, cursor: &SyncCursor) -> Result<()> {
+    write_file_atomic(&cursor_path(repo, remote, url), &to_vec(cursor)?, "cursor", None, false)
+}
+
+pub fn clear_cursor(repo: &Repo, remote: &str, url: &str) -> Result<()> {
+    opt_io(fs::remove_file(cursor_path(repo, remote, url)))?;
+    Ok(())
+}
+
+/// Drop ETag/hydration state so the next pull forces a full fetch, while preserving mirror
+/// provenance and S3 rewrite leases.
+pub fn reset_cursor_hydration(repo: &Repo, remote: &str, url: &str, mut cur: SyncCursor) -> Result<()> {
+    (cur.etag, cur.state_hash, cur.full_at, cur.fetch_only) = (None, String::new(), 0, false);
+    if cur.synced_refs.is_empty() && cur.mirror_refs.is_empty() {
+        clear_cursor(repo, remote, url)
+    } else {
+        save_cursor(repo, remote, url, &cur)
     }
-}
-
-pub fn clear_cursor(repo: &Repo, remote: &str, url: &str) {
-    let _ = std::fs::remove_file(cursor_path(repo, remote, url));
 }
 
 pub fn is_lazy_repo(repo: &Repo) -> bool {
@@ -121,29 +142,27 @@ pub fn cursor_state_hash(repo: &Repo, url: &str, allowed: &BTreeSet<String>, cac
         h.update(s.as_bytes());
         h.update(&[sep]);
     };
-    feed(0, url);
-    feed(0, caches_mode);
+    for s in [url, caches_mode] {
+        feed(0, s);
+    }
     for l in allowed {
         feed(1, l);
     }
-    let mut keys: Vec<_> =
-        repo.layer_keys().unwrap_or_default().into_iter().map(|(l, k)| format!("{l}:{}", k.key_id())).collect();
-    keys.sort();
-    for k in &keys {
-        feed(2, k);
+    for (l, k) in repo.layer_keys().unwrap_or_default() {
+        feed(2, &format!("{l}:{}", k.key_id()));
     }
     let mut refs = repo.list_refs(None, None)?;
     refs.sort_by(|a, b| (&a.layer, &a.name).cmp(&(&b.layer, &b.name)));
     for r in &refs {
-        feed(3, &r.layer);
-        feed(3, &r.name);
-        feed(3, &r.target_oid);
+        for s in [&r.layer, &r.name, &r.target_oid] {
+            feed(3, s);
+        }
     }
     if caches_mode != "never" {
-        let mut caches: Vec<[String; 6]> = repo.db.read(|c| {
+        let mut caches: Vec<Vec<String>> = repo.db.read(|c| {
             Ok(c.prepare("SELECT commit_oid, cache_name, os, arch, toolchain, tree_id FROM cache_entries")?
-                .query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?]))?
-                .collect::<rusqlite::Result<_>>()?)
+                .query_map([], |r| (0..6).map(|i| r.get(i)).collect::<SqlResult<Vec<String>>>())?
+                .collect::<SqlResult<_>>()?)
         })?;
         caches.sort();
         for row in &caches {
@@ -162,11 +181,11 @@ pub fn canonical_meta_bytes(snap: &ProjectMetaSnapshot) -> Result<Vec<u8>> {
     let mut norm = snap.clone();
     norm.common.clear();
     norm.cache_entries.iter_mut().for_each(|ce| ce.last_used_at = 0);
-    fn key(c: &crate::protocol::CacheEntryRecord) -> (&str, &str, &str, &str, &str, &ObjectId, i64) {
-        (&c.commit_oid, &c.cache_name, &c.os, &c.arch, &c.toolchain, &c.tree_id, c.created_at)
+    fn key(c: &CacheEntryRecord) -> (&str, &str, &str, &str, &str, ObjectId, i64) {
+        (&c.commit_oid, &c.cache_name, &c.os, &c.arch, &c.toolchain, c.tree_id, c.created_at)
     }
     norm.cache_entries.sort_by(|a, b| key(a).cmp(&key(b)));
-    Ok(serde_json::to_vec(&norm)?)
+    Ok(to_vec(&norm)?)
 }
 
 pub fn canonical_meta_etag(snap: &ProjectMetaSnapshot) -> Result<String> {
@@ -177,24 +196,22 @@ fn load_commit_graph(repo: &Repo) -> Result<(Vec<(String, String, Vec<String>, i
     repo.db.read(|c| {
         let cs = c
             .prepare("SELECT oid, layer, parents_json, timestamp FROM commits")?
-            .query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(), r.get(3)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, from_str(&r.get::<_, String>(2)?).unwrap_or_default(), r.get(3)?)))?
+            .collect::<SqlResult<_>>()?;
         let rs = c
             .prepare("SELECT name, target_oid FROM refs")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+            .collect::<SqlResult<_>>()?;
         Ok((cs, rs))
     })
 }
 
 pub fn build_have_oids(repo: &Repo, allowed: &BTreeSet<String>) -> Result<Vec<String>> {
     if is_lazy_repo(repo) {
-        return Ok(Vec::new());
+        return Ok(vec![]);
     }
     let unlocked = repo.layer_keys().unwrap_or_default();
-    let locked_layers: HashSet<String> = repo
+    let locked: HashSet<String> = repo
         .list_layers()
         .unwrap_or_default()
         .into_iter()
@@ -202,29 +219,29 @@ pub fn build_have_oids(repo: &Repo, allowed: &BTreeSet<String>) -> Result<Vec<St
         .map(|l| l.name)
         .collect();
     let (all, (commits, refs)) = (allowed.contains("*"), load_commit_graph(repo)?);
-    let mut by_oid = HashMap::with_capacity(commits.len());
-    for (oid, layer, parents, ts) in &commits {
-        if (all || allowed.contains(layer)) && !locked_layers.contains(layer) {
-            by_oid.insert(oid.as_str(), (parents.first().map(String::as_str), *ts));
-        }
-    }
+    let by_oid: HashMap<_, _> = commits
+        .iter()
+        .filter(|(_, l, _, _)| (all || allowed.contains(l)) && !locked.contains(l))
+        .map(|(o, _, p, ts)| (o.as_str(), (p.first().map(String::as_str), *ts)))
+        .collect();
     let mut heads: Vec<_> = refs
         .iter()
         .filter_map(|(name, oid)| {
             let &(_, ts) = by_oid.get(oid.as_str())?;
             let prio = u8::from(name != "refs/heads/main") + u8::from(name.starts_with("refs/remotes/"));
-            Some((prio, std::cmp::Reverse(ts), oid.as_str()))
+            Some((prio, Reverse(ts), oid.as_str()))
         })
         .collect();
     heads.sort_unstable();
-    let (mut out, mut seen) = (Vec::with_capacity(MAX_HAVE_OIDS), HashSet::with_capacity(MAX_HAVE_OIDS));
+    let (mut out, mut seen) = (vec![], HashSet::new());
     for &(_, _, head) in &heads {
         if out.len() < MAX_HAVE_OIDS && seen.insert(head) {
             out.push(head.into());
         }
     }
+    let parent = |o| by_oid.get(o).and_then(|&(p, _)| p);
     for &(_, _, head) in &heads {
-        let (mut cur, mut depth, mut next) = (by_oid.get(head).and_then(|&(p, _)| p), 1usize, 1usize);
+        let (mut cur, mut depth, mut next) = (parent(head), 1usize, 1usize);
         while let Some(oid) = cur.filter(|o| by_oid.contains_key(o))
             && out.len() < MAX_HAVE_OIDS
         {
@@ -235,7 +252,7 @@ pub fn build_have_oids(repo: &Repo, allowed: &BTreeSet<String>) -> Result<Vec<St
                 out.push(oid.into());
                 next *= 2;
             }
-            cur = by_oid.get(oid).and_then(|&(p, _)| p);
+            cur = parent(oid);
             depth += 1;
         }
     }
@@ -258,8 +275,12 @@ fn walk_ancestry<'a>(map: &HashMap<&'a str, &'a [String]>, roots: impl IntoItera
     vis
 }
 
+fn parent_map(commits: &[WireCommitRecord]) -> HashMap<&str, &[String]> {
+    commits.iter().map(|c| (c.oid.as_str(), c.parents.as_slice())).collect()
+}
+
 pub fn commit_ancestry<'a>(commits: &'a [WireCommitRecord], roots: &HashSet<&str>) -> HashSet<&'a str> {
-    let map: HashMap<_, _> = commits.iter().map(|c| (c.oid.as_str(), c.parents.as_slice())).collect();
+    let map = parent_map(commits);
     walk_ancestry(&map, map.keys().copied().filter(|k| roots.contains(k)))
 }
 
@@ -267,15 +288,15 @@ pub fn filter_snapshot_for_have(repo: &Repo, snap: &mut ProjectMetaSnapshot, hav
     if have.is_empty() || is_lazy_repo(repo) {
         return;
     }
-    let map: HashMap<_, _> = snap.commits.iter().map(|c| (c.oid.as_str(), c.parents.as_slice())).collect();
+    let map = parent_map(&snap.commits);
     let reach = walk_ancestry(&map, snap.refs.iter().map(|r| r.target_oid.as_str()));
     let mut seen = HashSet::new();
-    let com: Vec<&str> = have.iter().map(String::as_str).filter(|o| reach.contains(o) && seen.insert(*o)).collect();
+    let com: Vec<String> = have.iter().filter(|o| reach.contains(o.as_str()) && seen.insert(o.as_str())).cloned().collect();
     if com.is_empty() {
         return;
     }
-    let omit: HashSet<String> = walk_ancestry(&map, com.iter().copied()).into_iter().map(str::to_owned).collect();
-    snap.common = com.into_iter().map(str::to_owned).collect();
+    let omit: HashSet<String> = walk_ancestry(&map, com.iter().map(String::as_str)).into_iter().map(str::to_owned).collect();
+    snap.common = com;
     snap.commits.retain(|c| !omit.contains(&c.oid));
 }
 
@@ -296,12 +317,7 @@ pub fn check_push_parents_reachable(repo: &Repo, req: &ProjectPushRequest) -> Re
     let map: HashMap<_, _> = cs.iter().map(|(o, _, p, _)| (o.as_str(), p.as_slice())).collect();
     let reach = walk_ancestry(&map, rs.iter().map(|(_, o)| o.as_str()));
     let has_obj = |o: &str| {
-        if o.len() == 40 {
-            GitOid::from_hex(o).is_ok_and(|g| repo.pool.has_git(&g))
-        } else {
-            GitOid::from_hex(o).is_ok_and(|g| repo.pool.has_git(&g))
-                || ObjectId::from_hex(o).is_ok_and(|b| repo.pool.has_blob(&b))
-        }
+        GitOid::from_hex(o).is_ok_and(|g| repo.pool.has_git(&g)) || ObjectId::from_hex(o).is_ok_and(|b| repo.pool.has_blob(&b))
     };
     for (o, need_reach) in checks {
         if (need_reach && !reach.contains(o)) || !has_obj(o) {

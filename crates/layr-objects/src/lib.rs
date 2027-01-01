@@ -641,6 +641,64 @@ mod tests {
         assert!(max_wave <= 256, "single manifest must stream in <=256-chunk waves, saw {max_wave}");
         assert_eq!(std::fs::read(d.join("stream_out/big.bin")).unwrap().len(), 1200);
 
+        // 3b. Swapped per-chunk lengths in >256-chunk manifest must be rejected; empty middle chunk allowed.
+        let mut bad_chunks: Vec<ObjectId> = (0..298u32).map(|i| pool.put_raw_chunk(&i.to_le_bytes()).unwrap()).collect();
+        bad_chunks.push(pool.put_raw_chunk(b"12345").unwrap());
+        bad_chunks.push(pool.put_raw_chunk(b"123").unwrap());
+        let mut swapped_lens = vec![4u32; 298];
+        swapped_lens.extend([3, 5]);
+        let bad_id = pool.put_chunked_manifest_with_lens(1200, bad_chunks, swapped_lens).unwrap();
+        let mut bad_tree = Tree::default();
+        bad_tree.entries.insert(
+            "bad.bin".into(),
+            TreeEntry {
+                name: "bad.bin".into(),
+                kind: EntryKind::File,
+                mode: 0o644,
+                size: 1200,
+                mtime: 1,
+                mtime_nsec: 0,
+                epoch_mtime: false,
+                git_oid: None,
+                object_id: Some(bad_id),
+                symlink_target: None,
+            },
+        );
+        let bad_tid = pool.put_blob(&bad_tree.encode().unwrap()).unwrap();
+        assert!(
+            materialize_cache_tree(&bad_tid, &d.join("stream_bad"), |ids| {
+                ids.iter().map(|&id| Ok((id, pool.get_blob_raw_frame(&id)?))).collect()
+            })
+            .is_err()
+        );
+        let mut empty_mid_chunks: Vec<ObjectId> = (0..299u32).map(|i| pool.put_raw_chunk(&i.to_le_bytes()).unwrap()).collect();
+        empty_mid_chunks.insert(150, pool.put_raw_chunk(b"").unwrap());
+        let mut empty_mid_lens = vec![4u32; 299];
+        empty_mid_lens.insert(150, 0);
+        let em_id = pool.put_chunked_manifest_with_lens(1196, empty_mid_chunks, empty_mid_lens).unwrap();
+        let mut em_tree = Tree::default();
+        em_tree.entries.insert(
+            "em.bin".into(),
+            TreeEntry {
+                name: "em.bin".into(),
+                kind: EntryKind::File,
+                mode: 0o644,
+                size: 1196,
+                mtime: 1,
+                mtime_nsec: 0,
+                epoch_mtime: false,
+                git_oid: None,
+                object_id: Some(em_id),
+                symlink_target: None,
+            },
+        );
+        let em_tid = pool.put_blob(&em_tree.encode().unwrap()).unwrap();
+        let em_written = materialize_cache_tree(&em_tid, &d.join("stream_em"), |ids| {
+            ids.iter().map(|&id| Ok((id, pool.get_blob_raw_frame(&id)?))).collect()
+        })
+        .unwrap();
+        assert_eq!(em_written, 1196);
+
         // 4. Private write reusing an existing public mode-0644 loose file must tighten mode to 0600.
         #[cfg(unix)]
         {

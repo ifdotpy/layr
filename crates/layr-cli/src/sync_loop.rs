@@ -20,6 +20,7 @@ use layr_net::{
     PullOutcome, PushOptions, RemoteTransport, compute_allowed_layers, effective_remotes, push_snapshot_digest,
     resolve_remote_policy, sync_pull_if_changed, sync_push_with_options,
 };
+use layr_objects::fsutil::unpoison;
 use layr_vfs_core::OverlapRegistry;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -132,7 +133,7 @@ impl SyncCoordinator {
 
     /// Return the latest status snapshot for `/_host/health` and `layr daemon status`.
     pub fn snapshot(&self) -> SyncStatusSnapshot {
-        let mut snap = self.status.lock().map(|g| g.clone()).unwrap_or_default();
+        let mut snap = self.status.lock().map_or_default(|g| g.clone());
         snap.dirty_events_seen = self.dirty_events.load(Ordering::Relaxed);
         snap
     }
@@ -175,7 +176,7 @@ impl SyncCoordinator {
     pub fn run_cycle_blocking(&self) -> SyncStatusSnapshot {
         let projects = Repo::list_projects(&self.home).unwrap_or_default();
         let (mut synced_projects, mut last_error, mut counts, mut seen) = (vec![], None, CycleCounts::default(), vec![]);
-        let mut pairs = self.pairs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut pairs = unpoison(self.pairs.lock());
 
         for proj in projects {
             let Ok(repo) = Repo::open(&self.home, &proj) else {
@@ -232,7 +233,7 @@ impl SyncCoordinator {
         let dirty_seen = self.dirty_events.load(Ordering::Relaxed);
         let now = now_unix();
 
-        let mut guard = self.status.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = unpoison(self.status.lock());
         guard.enabled = enabled;
         guard.mode = if enabled { "continuous" } else { "idle" }.into();
         guard.synced_projects = synced_projects;

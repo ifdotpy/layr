@@ -6,9 +6,12 @@
 //! answer from those in `O(dirty)`, without scanning 400k-file trees or running OS directory
 //! watchers. `OverlapRegistry` tells one listener about each dirty path as it happens.
 
+use Ordering::*;
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time;
 
 /// Callback invoked on real-time dirty-path events with `(line_name, rel_path, seq)`.
 pub type DirtyEventCallback = Arc<dyn Fn(&str, &str, u64) + Send + Sync>;
@@ -22,8 +25,8 @@ pub struct OverlapRegistry {
     listener: RwLock<Option<DirtyEventCallback>>,
 }
 
-impl std::fmt::Debug for OverlapRegistry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for OverlapRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OverlapRegistry").field("listening", &self.has_listener()).field("seq", &self.dirty_seq()).finish()
     }
 }
@@ -36,18 +39,18 @@ impl OverlapRegistry {
     /// Sequence number of the last dirty event sent to a listener.
     #[inline]
     pub fn dirty_seq(&self) -> u64 {
-        self.seq.load(Ordering::Acquire)
+        self.seq.load(Acquire)
     }
 
     #[inline]
     pub(crate) fn has_listener(&self) -> bool {
-        self.listening.load(Ordering::Acquire)
+        self.listening.load(Acquire)
     }
 
     /// Register or clear the real-time dirty-event callback.
     pub fn set_dirty_listener(&self, cb: Option<DirtyEventCallback>) {
         let mut listener = self.listener.write().unwrap();
-        self.listening.store(cb.is_some(), Ordering::Release);
+        self.listening.store(cb.is_some(), Release);
         *listener = cb;
     }
 
@@ -60,7 +63,7 @@ impl OverlapRegistry {
         // The callback runs outside the lock, so it may replace the listener.
         let cb = self.listener.read().unwrap().clone();
         if let Some(cb) = cb {
-            let seq = self.seq.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+            let seq = self.seq.fetch_add(1, AcqRel).saturating_add(1);
             cb(line_name, rel_path, seq);
         }
     }
@@ -83,13 +86,13 @@ pub struct FsMonitorLog {
 
 fn next_fsmonitor_generation() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
-    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = time::SystemTime::now().duration_since(time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    let seq = NEXT.fetch_add(1, Relaxed);
     (nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (seq << 1)) | 1
 }
 
-impl std::fmt::Debug for FsMonitorLog {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for FsMonitorLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FsMonitorLog").field("clock", &self.current_token()).finish()
     }
 }
@@ -109,12 +112,12 @@ impl FsMonitorLog {
     /// (used for managed-link mutations that must still invalidate close tokens).
     #[inline]
     pub fn bump_clock(&self) -> u64 {
-        self.clock.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+        self.clock.fetch_add(1, AcqRel).saturating_add(1)
     }
 
     #[inline]
     pub fn current_token(&self) -> u64 {
-        self.clock.load(Ordering::Acquire)
+        self.clock.load(Acquire)
     }
 
     /// Record a mutation to `rel_path` and advance the monotonic fsmonitor token.
@@ -168,7 +171,7 @@ impl FsMonitorLog {
     /// `fsmonitor_since`, and whether the answer is a full one (no token, or one before a reset).
     fn since(&self, token: u64) -> (u64, Vec<String>, bool) {
         let g = self.inner.lock().unwrap();
-        let now = self.clock.load(Ordering::Acquire);
+        let now = self.clock.load(Acquire);
         let full = token == 0 || token < g.reset_clock || token > now;
         let mut out: Vec<String> =
             g.changes.iter().filter(|&(_path, &tick)| full || tick > token).map(|(path, &_tick)| path.clone()).collect();
@@ -227,7 +230,7 @@ pub fn collect_line_who_else(
     lines: impl IntoIterator<Item = (String, Arc<crate::LineVfs>)>,
     rel_path: &str,
 ) -> (Vec<String>, Vec<String>, std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>) {
-    let (mut covered, mut dirty, mut lower_by_line) = (Vec::new(), Vec::new(), std::collections::BTreeMap::new());
+    let (mut covered, mut dirty, mut lower_by_line) = (vec![], vec![], std::collections::BTreeMap::new());
     for (name, vfs) in lines {
         if let Some((lower, is_dirty)) = vfs.who_else_snapshot(rel_path) {
             covered.push(name.clone());

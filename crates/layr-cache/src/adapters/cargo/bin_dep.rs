@@ -7,6 +7,8 @@ use crate::cache_common::{dep_matches_unbumpable, is_abs_dep_bytes};
 
 use super::watch::{DirHits, PkgRoot, WatchCtx, root_rel_hits, trace_abs_hit};
 use super::{read_with_mtime, write_relocated};
+use BinDepKind::*;
+use std::str;
 
 const DEP_INFO_VERSION: u32 = 1;
 const DEP_INFO_TAG: u8 = 0xff;
@@ -50,31 +52,31 @@ pub(super) fn parse_cargo_binary_dep(data: &[u8]) -> Option<BinDepEntries> {
     if (u32_(&mut at)?, u8_(&mut at)?, u8_(&mut at)?) != (DEP_INFO_VERSION as usize, DEP_INFO_TAG, DEP_INFO_SUBVER) {
         return None;
     }
-    let mut out = Vec::new();
+    let mut out = vec![];
     for _ in 0..u32_(&mut at)? {
         let kind = u8_(&mut at)?;
         let path = bytes(&mut at)?;
         if flag(&mut at)? {
             take(&mut at, CHECKSUM_HEADER_LEN)?;
             let c = bytes(&mut at)?;
-            std::str::from_utf8(&data[c]).ok()?;
+            str::from_utf8(&data[c]).ok()?;
         }
         let abs = is_abs_dep_bytes(&data[path.clone()]);
         let k = match (kind, abs) {
-            (RAW_KIND_PACKAGE, false) => BinDepKind::Package,
-            (RAW_KIND_TARGET_OR_ABS, false) => BinDepKind::Target,
-            (RAW_KIND_TARGET_OR_ABS, true) => BinDepKind::Absolute,
-            (RAW_KIND_WORKSPACE, false) => BinDepKind::Workspace,
+            (RAW_KIND_PACKAGE, false) => Package,
+            (RAW_KIND_TARGET_OR_ABS, false) => Target,
+            (RAW_KIND_TARGET_OR_ABS, true) => Absolute,
+            (RAW_KIND_WORKSPACE, false) => Workspace,
             _ => return None,
         };
         out.push((k, path));
     }
     for _ in 0..u32_(&mut at)? {
         let k = bytes(&mut at)?;
-        std::str::from_utf8(&data[k]).ok()?;
+        str::from_utf8(&data[k]).ok()?;
         if flag(&mut at)? {
             let v = bytes(&mut at)?;
-            std::str::from_utf8(&data[v]).ok()?;
+            str::from_utf8(&data[v]).ok()?;
         }
     }
     (at == data.len()).then_some(out)
@@ -93,8 +95,8 @@ pub(super) fn relocate_cargo_binary_dep(path: &Path, pairs: &[(String, String)])
     // Only rewrite BinDepKind::Absolute file paths; the trailing env-dep table stays untouched
     // so Cargo natively compares recorded compile-time env values against the live environment.
     for (kind, range) in entries {
-        if kind == BinDepKind::Absolute
-            && let Ok(s) = std::str::from_utf8(&data[range.clone()])
+        if kind == Absolute
+            && let Ok(s) = str::from_utf8(&data[range.clone()])
             && let Some((new, rest)) = pairs.iter().find_map(|(old, new)| {
                 if old.is_empty() {
                     return None;
@@ -129,11 +131,11 @@ pub(super) fn cargo_binary_dep_hits(
         return Ok(wctx.unproved());
     };
     for (kind, range) in entries {
-        if kind == BinDepKind::Target {
+        if kind == Target {
             continue;
         }
-        let p = std::str::from_utf8(&data[range])?;
-        if kind == BinDepKind::Package && !Path::new(p).is_absolute() {
+        let p = str::from_utf8(&data[range])?;
+        if kind == Package && !Path::new(p).is_absolute() {
             let Some(root) = unit_root else {
                 return Ok(wctx.unproved());
             };
@@ -147,7 +149,7 @@ pub(super) fn cargo_binary_dep_hits(
         {
             return Ok(Some(u.to_owned()));
         }
-        if kind == BinDepKind::Absolute
+        if kind == Absolute
             && Path::new(p).is_absolute()
             && let Some(u) = trace_abs_hit(p, wctx, dir_cache)
         {
