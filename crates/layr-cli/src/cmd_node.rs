@@ -1,19 +1,21 @@
 //! CLI handlers for `layr node ...` (Phase 1 EKS NodeDaemon CoW mounts, 32-byte job handoff,
 //! `PGDATA` block-CoW forks) and `layr cache save --erofs` / `save-ext4`.
 
-use crate::cmd_cache_vol::{attach_volume, check_by_name_mount, mount_workspace_context, wait_peer_healthy};
-use crate::cmd_surface::{ForkOptions, ImageSpecArgs, NodeServeArgs};
-use crate::context::{CliCtx, mib};
+use crate::{
+    cmd_cache_vol::{attach_volume, check_by_name_mount, mount_workspace_context, wait_peer_healthy},
+    cmd_surface::{ForkOptions, ImageSpecArgs, NodeServeArgs},
+    context::{CliCtx, mib},
+};
 use anyhow::Result;
 use layr_cache::{CacheEntryRecord, CacheManager, PlatformKey};
-use layr_core::db::{CACHE_FORMAT_EROFS, CACHE_FORMAT_EXT4};
-use layr_core::{Repo, now_unix, short_oid};
-use layr_node::client::{DEFAULT_CACHE_NAME, DEFAULT_NODE_SOCKET};
+use layr_core::{
+    Repo,
+    db::{CACHE_FORMAT_EROFS, CACHE_FORMAT_EXT4},
+    now_unix, short_oid,
+};
 use layr_node::{
-    DEFAULT_CACHE_CHUNK_SIZE, DEFAULT_IMAGE_CHUNK_SIZE, DebugFreezeReport, DebugFreezeSpec, ErofsBuildReport, FreezeRequest,
-    ImageComposeSpec, MemoRunReport, MemoRunSpec, MountRequest, SnapshotterConfig, build_erofs_tree_to_pool,
-    build_raw_ext4_tree_to_pool, compose_and_publish_image, debug_freeze, debug_restore, node_freeze, node_health, node_mount,
-    node_unmount, run_memoized, run_node_daemon, run_snapshotter_server,
+    client::{DEFAULT_CACHE_NAME, DEFAULT_NODE_SOCKET},
+    *,
 };
 use layr_objects::ObjectPool;
 use layr_run::{LEASE_TICKET_ENV, LeaseMode, MachineLease};
@@ -235,19 +237,20 @@ pub fn cmd_snapshotter_serve(
 // =============================================================================
 
 #[derive(clap::Args, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[command(next_help_heading = "Advanced")]
 #[serde(default)]
 pub struct MemoOptions {
-    #[arg(long, default_value = ".", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, default_value = ".", hide_short_help = true)]
     pub workspace: PathBuf,
-    #[arg(long = "env-key", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long = "env-key", hide_short_help = true)]
     pub env_keys: Vec<String>,
-    #[arg(long = "exclude", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long = "exclude", hide_short_help = true)]
     pub exclude: Vec<String>,
-    #[arg(long = "input", hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long = "input", hide_short_help = true)]
     pub extra_inputs: Vec<String>,
-    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, hide_short_help = true)]
     pub cache_failures: bool,
-    #[arg(long, hide_short_help = true, help_heading = "Advanced")]
+    #[arg(long, hide_short_help = true)]
     pub no_cache: bool,
 }
 

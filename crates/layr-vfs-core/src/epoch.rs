@@ -14,13 +14,20 @@
 //! - `clone_for_fork(dst)` clones `<state_dir>/epochs` via `reflink_dir` (`clonefile`
 //!   on macOS APFS / `FICLONE` on Linux) in `< 1 ms` CoW.
 
-use crate::inode::LowerRef;
-use crate::types::{VfsError, VfsResult};
+use crate::{
+    inode::LowerRef,
+    types::{VfsError, VfsResult},
+};
 use layr_objects::{reflink_dir, reflink_file};
-use std::collections::{BTreeMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::{self, Permissions, remove_dir_all, set_permissions},
+    path::{Path, PathBuf},
+    sync::atomic::{
+        AtomicU64,
+        Ordering::{AcqRel, Acquire},
+    },
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -52,6 +59,7 @@ pub enum SnapshotEntryKind {
         mtime: i64,
         mtime_nsec: u32,
         has_explicit_mtime: bool,
+        snapped_mtime: bool,
         has_explicit_mode: bool,
     },
     Dir {
@@ -140,7 +148,7 @@ impl EpochManager {
         if let Some(seq_str) = rel_path.rsplit('/').next().and_then(|s| s.strip_prefix("u_"))
             && let Ok(seq) = seq_str.parse::<u64>()
         {
-            self.next_file_seq.fetch_max(seq.saturating_add(1), Ordering::AcqRel);
+            self.next_file_seq.fetch_max(seq.saturating_add(1), AcqRel);
         }
     }
 
@@ -152,7 +160,7 @@ impl EpochManager {
     /// Allocate a brand-new unique relative upper file path inside an explicit `epoch`.
     pub fn alloc_upper_in_epoch(&self, epoch: u64) -> VfsResult<(u64, String, PathBuf)> {
         self.ensure_epoch_dir(epoch)?;
-        let seq = self.next_file_seq.fetch_add(1, Ordering::AcqRel);
+        let seq = self.next_file_seq.fetch_add(1, AcqRel);
         let rel = format!("e_{epoch}/files/u_{seq}");
         let abs = self.epochs_dir.join(&rel);
         Ok((epoch, rel, abs))
@@ -218,12 +226,12 @@ impl EpochManager {
             .get(&target_epoch)
             .cloned()
             .ok_or_else(|| VfsError::InvalidInput(format!("unknown epoch {target_epoch}")))?;
-        let stale: Vec<u64> = self.snapshots.keys().copied().filter(|&e| e > target_epoch).collect();
+        let stale: Vec<_> = self.snapshots.keys().copied().filter(|&e| e > target_epoch).collect();
         for e in stale {
             self.snapshots.remove(&e);
             self.frozen_epochs.remove(&e);
             if remove_dirs && !keep_epochs.contains(&e) {
-                let _ = fs::remove_dir_all(self.epochs_dir.join(format!("e_{e}")));
+                let _ = remove_dir_all(self.epochs_dir.join(format!("e_{e}")));
             }
         }
         Ok(snap)
@@ -263,7 +271,7 @@ impl EpochManager {
         self.take_target_and_prune_stale(target_epoch, true, keep_epochs)?;
         let old_active = self.active_epoch;
         if old_active > target_epoch && !self.frozen_epochs.contains(&old_active) && !keep_epochs.contains(&old_active) {
-            let _ = fs::remove_dir_all(self.epochs_dir.join(format!("e_{old_active}")));
+            let _ = remove_dir_all(self.epochs_dir.join(format!("e_{old_active}")));
         }
         self.activate_epoch(self.next_epoch_id)
     }
@@ -286,7 +294,7 @@ impl EpochManager {
 
     /// List all frozen checkpoints + the current active epoch.
     pub fn list_epochs(&self) -> Vec<EpochInfo> {
-        let mut out: Vec<EpochInfo> = self
+        let mut out: Vec<_> = self
             .snapshots
             .values()
             .map(|s| EpochInfo { epoch_id: s.epoch_id, label: s.label.clone(), created_at: s.created_at, frozen: true })
@@ -331,7 +339,7 @@ impl EpochManager {
             epochs_dir: dst_epochs,
             active_epoch: self.active_epoch,
             next_epoch_id: self.next_epoch_id,
-            next_file_seq: AtomicU64::new(self.next_file_seq.load(Ordering::Acquire)),
+            next_file_seq: AtomicU64::new(self.next_file_seq.load(Acquire)),
             snapshots: self.snapshots.clone(),
             frozen_epochs: self.frozen_epochs.clone(),
         };
@@ -345,7 +353,7 @@ pub fn ensure_owner_dir(path: &Path) -> VfsResult<()> {
     fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        let _ = set_permissions(path, Permissions::from_mode(0o700));
     }
     Ok(())
 }
@@ -354,7 +362,7 @@ pub fn ensure_owner_dir(path: &Path) -> VfsResult<()> {
 pub fn ensure_owner_rw_file(path: &Path) -> VfsResult<()> {
     #[cfg(unix)]
     {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        let _ = set_permissions(path, Permissions::from_mode(0o600));
     }
     Ok(())
 }

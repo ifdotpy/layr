@@ -1,35 +1,29 @@
-use crate::cmd_surface::UnifiedRunOptions;
-use crate::cmd_vcs::{check_batch_failures, print_archive_plan, print_union_merged, run_archive_policy};
-use crate::context::{CliCtx, GIB, mib, open_lock_file, preview};
-use crate::host_vfs::{MountLineRequest, host_health, host_try_fsmonitor, host_try_mount_line, host_try_unmount_line};
+use crate::{
+    cmd_surface::UnifiedRunOptions,
+    cmd_vcs::{check_batch_failures, print_archive_plan, print_union_merged, run_archive_policy},
+    context::{CliCtx, GIB, mib, open_lock_file, preview},
+    host_vfs::{MountLineRequest, host_health, host_try_fsmonitor, host_try_mount_line, host_try_unmount_line},
+};
 use anyhow::{Result, anyhow, bail};
-use layr_cache::adapters;
-use layr_cache::store::RestoreBatch;
-use layr_cache::{
-    ActionCache, ActionCacheRemote, CacheManager, CacheOriginMeta, Evidence, FuseWarmCaches, InstallChecks, MaterializeReport,
-    PlatformKey, SaveEviction, SaveOutcome, SkipReason, SkippedSave, adapter_evidence, adapter_is_mtime_based, restore_order,
-    restore_selected,
+use layr_cache::{adapters, store::RestoreBatch, *};
+use layr_collab::*;
+use layr_core::{
+    LineRecord, MAIN_LAYER, ProtectDecl, Repo, RepoConfig, RunStateSweep,
+    git::{LocalGitSubcmd, local_git_cmd},
+    normalize_repo_path, short_oid,
 };
-use layr_collab::{
-    AttachmentRecord, ChangeStatus, QueueDrainOutcome, add_comment, add_review, attach_release_files, attach_screenshot,
-    get_change, list_attachments, list_changes, open_change_with_expect, queue_change_with_expect, set_change_status,
-};
-use layr_core::git::{LocalGitSubcmd, local_git_cmd};
-use layr_core::{LineRecord, MAIN_LAYER, ProtectDecl, Repo, RepoConfig, RunStateSweep, normalize_repo_path, short_oid};
 use layr_objects::fsutil::lossy;
-use layr_run::{
-    BisectResult, Job, RunHost, RunResult, RunSpec, SandboxPolicy, SpeculativeQueueOptions, bisect_with_host, drain_merge_queue,
-    drain_merge_queue_speculative, resolve_lease_mode,
-};
+use layr_run::*;
 use serde_json::{from_str, json, to_value};
-use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::env;
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, HashMap, HashSet},
+    env, fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 struct FuseHost;
 
@@ -742,7 +736,7 @@ pub(crate) fn warm_line_mode(
     lowered_out: Option<&mut HashMap<String, (layr_objects::fsutil::FileStatKey, layr_objects::fsutil::FileStatKey, u32)>>,
 ) -> Result<CacheOutcomes> {
     let cache_existed = !explicit && repo.project_dir.join("caches").join(&line.name).symlink_metadata().is_ok();
-    let root = Path::new(&line.path);
+    let root = line.root();
     let config = repo.load_effective_config(Some(root))?;
     let mut outcomes = BTreeMap::new();
     let mut batch = if fresh_checkout && source.is_none() {
@@ -849,7 +843,7 @@ pub fn cmd_cache_warm(ctx: &CliCtx, name: Option<String>) -> Result<()> {
     if let Some(n) = &name
         && n != "all"
     {
-        let cfg = repo.load_effective_config(Some(Path::new(&line.path)))?;
+        let cfg = repo.load_effective_config(Some(line.root()))?;
         if !cfg.caches.contains_key(n) {
             bail!("no cache named '{n}' declared in layr.toml");
         }

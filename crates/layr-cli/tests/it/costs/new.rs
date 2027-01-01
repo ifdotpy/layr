@@ -16,6 +16,6 @@ fn contract() {
         sb.cmd("git", Some(&src), ["commit", "-m", "init"]).ok().unwrap();
         sb.cmd("git", Some(&src), ["gc", "-q"]).ok().unwrap();
         let (_, c) = sb.layr(layr_bin(), None, ["new", "--from-git", &src.to_string_lossy(), "demo"]).measure().unwrap();
-        assert_cost!(c, { DbOpens <= 8, GitPacksWritten == 1, GitObjectsPacked >= 100, ObjectsWritten == 0 });
+        assert_cost!(c, { DbOpens <= 2, GitPacksWritten == 1, GitObjectsPacked >= 100, ObjectsWritten == 0 });
     });
 }

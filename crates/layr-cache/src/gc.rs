@@ -1,20 +1,26 @@
 //! Ownership and reachability-based build cache GC (no arbitrary size cap required).
 
-use crate::adapters::{dir_disk_usage, raw_toolchain};
-use crate::cache_common::open_lock_file;
-use crate::store::{
-    CacheEntryRecord, CacheManager, EVICT_PROTECT_RECENT_SECS, action_cache_totals, delete_cache_key_if_stale_tx,
-    find_warm_ancestor_conn, is_real_dir, probe_unpacked_lock_noncreating, query_cache_entries, remove_path_any,
-    remove_unpacked_if_unused, validated_unpacked_root,
+use crate::{
+    adapters::{dir_disk_usage, raw_toolchain},
+    cache_common::open_lock_file,
+    store::{
+        CacheEntryRecord, CacheManager, EVICT_PROTECT_RECENT_SECS, action_cache_totals, delete_cache_key_if_stale_tx,
+        find_warm_ancestor_conn, is_real_dir, probe_unpacked_lock_noncreating, query_cache_entries, remove_path_any,
+        remove_unpacked_if_unused, validated_unpacked_root,
+    },
 };
 use anyhow::Result;
 use layr_core::{MAIN_LAYER, Repo, WORK_SLOTS_DIR, now_unix};
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension, Result as SqlResult};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use serde_json::from_str;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    fs::{File, canonicalize, read_dir},
+    io::Result as IoResult,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
 
 /// Result of running ownership/reachability-based cache GC (`CacheManager::gc_unreachable`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -55,9 +61,9 @@ struct DbReachPlan {
     remaining_tree_ids: HashSet<String>,
 }
 
-fn collect_root_commits(conn: &rusqlite::Connection) -> Result<(usize, BTreeSet<String>, HashSet<String>)> {
+fn collect_root_commits(conn: &Connection) -> Result<(usize, BTreeSet<String>, HashSet<String>)> {
     let (mut root_commits, mut rollback_heads, mut active_storage_keys, mut active_lines) =
-        (BTreeSet::<String>::new(), BTreeSet::<String>::new(), HashSet::<String>::new(), 0);
+        (BTreeSet::new(), BTreeSet::new(), HashSet::new(), 0);
 
     {
         let mut stmt = conn.prepare(
@@ -80,7 +86,7 @@ fn collect_root_commits(conn: &rusqlite::Connection) -> Result<(usize, BTreeSet<
             }
             active_storage_keys.insert(name.clone());
             for raw in [Some(heads_json), pending_json].into_iter().flatten() {
-                let map: BTreeMap<String, String> = serde_json::from_str(&raw)?;
+                let map: BTreeMap<String, String> = from_str(&raw)?;
                 if name == MAIN_LAYER
                     && let Some(h) = map.get(MAIN_LAYER)
                 {
@@ -103,7 +109,7 @@ fn collect_root_commits(conn: &rusqlite::Connection) -> Result<(usize, BTreeSet<
     for head in rollback_heads {
         if let Some(parents_json) =
             conn.query_row("SELECT parents_json FROM commits WHERE oid = ?1", [&head], |r| r.get::<_, String>(0)).optional()?
-            && let Ok(parents) = serde_json::from_str::<Vec<String>>(&parents_json)
+            && let Ok(parents) = from_str::<Vec<String>>(&parents_json)
         {
             root_commits.extend(parents);
         }
@@ -112,7 +118,7 @@ fn collect_root_commits(conn: &rusqlite::Connection) -> Result<(usize, BTreeSet<
 }
 
 fn plan_reachable_entries(
-    conn: &rusqlite::Connection,
+    conn: &Connection,
     leased_trees: &HashSet<String>,
     recent_cutoff: Option<i64>,
 ) -> Result<DbReachPlan> {
@@ -180,7 +186,7 @@ fn plan_reachable_entries(
 /// Finished trees in `_unpacked`, as `(tree id, path)`. Symlinks and `.tmp-` staging are left out.
 pub(crate) fn unpacked_trees(repo: &Repo) -> impl Iterator<Item = (String, PathBuf)> {
     validated_unpacked_root(repo)
-        .and_then(|root| fs::read_dir(root).ok())
+        .and_then(|root| read_dir(root).ok())
         .into_iter()
         .flatten()
         .flatten()
@@ -204,19 +210,19 @@ fn sweep_orphan_work_slots(
         return Ok((0, 0));
     }
     let list_locks = |dir: &Path| {
-        fs::read_dir(dir)
-            .and_then(|rd| rd.map(|e| e.map(|e| e.path())).collect::<std::io::Result<BTreeSet<_>>>())
+        read_dir(dir)
+            .and_then(|rd| rd.map(|e| e.map(|e| e.path())).collect::<IoResult<BTreeSet<_>>>())
             .ok()
             .map(|paths| paths.into_iter().filter(|p| p.extension().is_some_and(|x| x == "lock")).collect::<BTreeSet<_>>())
     };
     let (mut removed, mut freed) = (0, 0);
-    for store in fs::read_dir(&slots_root).into_iter().flatten().flatten() {
+    for store in read_dir(&slots_root).into_iter().flatten().flatten() {
         let key = store.file_name().to_string_lossy().into_owned();
         if active_storage_keys.contains(&key) || !store.file_type().is_ok_and(|ft| ft.is_dir()) {
             continue;
         }
         let Some(listed) = list_locks(&store.path()) else { continue };
-        let held: Option<Vec<fs::File>> = if dry_run {
+        let held: Option<Vec<File>> = if dry_run {
             let free = |p: &PathBuf| open_lock_file(p, false).is_ok_and(|f| f.is_none_or(|f| f.try_lock_shared().is_ok()));
             listed.iter().all(free).then(Vec::new)
         } else {
@@ -245,7 +251,7 @@ fn sweep_orphan_work_slots(
 impl CacheManager {
     /// Prune `.work-slots/<storage_key>` directories belonging to closed/deleted lines.
     pub fn sweep_orphan_work_slots(repo: &Repo, dry_run: bool) -> Result<usize> {
-        let active: HashSet<String> =
+        let active: HashSet<_> =
             repo.list_lines_with_archived()?.into_iter().flat_map(|l| [l.storage_key().to_owned(), l.name]).collect();
         let mut skipped = vec![];
         Ok(sweep_orphan_work_slots(repo, &active, dry_run, false, &mut skipped)?.0)
@@ -289,7 +295,7 @@ impl CacheManager {
                 let live: HashSet<String> = tx
                     .prepare("SELECT DISTINCT tree_id FROM cache_entries")?
                     .query_map([], |r| r.get(0))?
-                    .collect::<rusqlite::Result<_>>()?;
+                    .collect::<SqlResult<_>>()?;
                 Ok((n, b, live))
             })?;
             plan.report.evicted_cache_entries -= kept_back;
@@ -340,7 +346,7 @@ pub(crate) fn sweep_orphan_line_cache_dirs(
     };
     let now = SystemTime::now();
     let mut candidates = Vec::new();
-    for entry in fs::read_dir(&canon_caches).into_iter().flatten().flatten() {
+    for entry in read_dir(&canon_caches).into_iter().flatten().flatten() {
         let path = entry.path();
         let Ok(meta) = path.symlink_metadata() else { continue };
         if !meta.is_dir() {
@@ -363,7 +369,7 @@ pub(crate) fn sweep_orphan_line_cache_dirs(
         if referenced.contains(&name) {
             continue;
         }
-        let Ok(canon_target) = fs::canonicalize(&path) else { continue };
+        let Ok(canon_target) = canonicalize(&path) else { continue };
         if canon_target.parent() != Some(canon_caches.as_path()) || layr_core::dir_contains_project_db(&canon_target) {
             continue;
         }

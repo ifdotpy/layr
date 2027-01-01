@@ -166,12 +166,13 @@ fn recover_registered_fuse_lines_after_stop_and_crash() -> Result<()> {
     // kernel attributes cached before the in-place switch to the new head.
     let baseline = 1_000_000_000_u64;
     let mtime = std::time::UNIX_EPOCH + Duration::from_secs(baseline);
+    let initial_head = repo.get_commit(&repo.get_line("main")?.unwrap().layer_heads["main"])?.unwrap();
     for name in ["edit", "copy"] {
         let line = repo.get_line(name)?.unwrap();
         let path = repo.project_dir.join("vfs-state").join(line.storage_key()).join("mount.json");
         let mut metadata: Value = serde_json::from_slice(&fs::read(&path)?)?;
-        let head = repo.get_commit(&line.layer_heads["main"])?.unwrap();
-        assert!(metadata["baseline_mtime"].as_i64().unwrap() >= head.timestamp);
+        let recorded = metadata["baseline_mtime"].as_i64().unwrap();
+        assert!(recorded > baseline as i64 && recorded <= initial_head.timestamp, "recorded={recorded}");
         metadata["baseline_mtime"] = serde_json::json!(baseline);
         fs::write(path, serde_json::to_vec(&metadata)?)?;
     }
@@ -180,7 +181,8 @@ fn recover_registered_fuse_lines_after_stop_and_crash() -> Result<()> {
         assert_eq!(status["live"]["mounted_lines"].as_array().unwrap().len(), 3, "{status}");
         for path in [&edit, &fork] {
             assert_eq!(fs::read_to_string(path.join("saved"))?, "updated");
-            assert_eq!(path.join("saved").metadata()?.modified()?, mtime);
+            assert_eq!(path.join("layr.toml").metadata()?.modified()?, mtime);
+            assert!(path.join("saved").metadata()?.modified()? > mtime);
             assert_eq!(fs::read_to_string(path.join("dirty"))?, "draft");
             assert!(fs::write(path.join("sealed"), b"x").is_err());
         }

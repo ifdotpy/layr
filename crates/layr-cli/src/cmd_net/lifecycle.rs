@@ -6,12 +6,14 @@ use crate::context::open_lock_file;
 use layr_objects::fsutil::user_exec_cmd;
 #[cfg(target_os = "macos")]
 use layr_objects::fsutil::{LocalTool, local_tool_cmd};
-use std::ffi::OsString;
-use std::fs::{File, TryLockError};
-use std::io::{self, Write};
-use std::mem;
-use std::process::{self, Stdio};
-use std::thread;
+use std::{
+    ffi::OsString,
+    fs::{File, TryLockError},
+    io::{self, Write},
+    mem,
+    process::{self, Stdio},
+    thread,
+};
 
 const OWNER: &str = "host.lock";
 const NEXT: &str = "host.next.lock";
@@ -479,7 +481,7 @@ pub(super) fn exec_in_place(exe: &Path) -> Result<()> {
         }
     }
     use std::os::unix::process::CommandExt;
-    let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
+    let raw_args: Vec<_> = env::args_os().skip(1).collect();
     Err(user_exec_cmd(exe).args(restart_args(&raw_args)).exec())
         .with_context(|| format!("re-execing updated layr binary {}", exe.display()))
 }

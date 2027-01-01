@@ -8,7 +8,7 @@ pub(crate) use lockfile::{StagedInstall, installed_at, installed_at_with, legacy
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
-use std::fs;
+use std::fs::{self, canonicalize, read_link};
 use std::path::{Component, Path, PathBuf};
 
 use super::{CacheAdapter, Evidence, RelocateContext, RelocateReport, normalize_prefix, workspace_version};
@@ -66,7 +66,7 @@ impl CacheAdapter for NodeAdapter {
         let rewrites = symlinks
             .par_iter()
             .map(|link| -> Result<Option<bool>> {
-                let target = fs::read_link(link).with_context(|| format!("read_link {}", link.display()))?;
+                let target = read_link(link).with_context(|| format!("read_link {}", link.display()))?;
                 let new_target = if target.is_absolute() {
                     old_root
                         .as_deref()
@@ -93,18 +93,18 @@ impl CacheAdapter for NodeAdapter {
                 Ok(Some(target.is_relative()))
             })
             .collect::<Result<Vec<_>>>()?;
-        let canon_root = fs::canonicalize(&ctx.new_root).unwrap_or_else(|_| ctx.new_root.clone());
-        let canon_cache = fs::canonicalize(&ctx.cache_dir).unwrap_or_else(|_| ctx.cache_dir.clone());
-        let canon_scope = ctx.cache_dir.parent().and_then(Path::parent).and_then(|p| fs::canonicalize(p).ok());
+        let canon_root = canonicalize(&ctx.new_root).unwrap_or_else(|_| ctx.new_root.clone());
+        let canon_cache = canonicalize(&ctx.cache_dir).unwrap_or_else(|_| ctx.cache_dir.clone());
+        let canon_scope = ctx.cache_dir.parent().and_then(Path::parent).and_then(|p| canonicalize(p).ok());
         symlinks.par_iter().zip(&rewrites).try_for_each(|(link, rewrite)| -> Result<()> {
-            let target = fs::read_link(link)?;
+            let target = read_link(link)?;
             // Paths inside the destination cache are checked in `cache_dir`, which may not be
             // linked into the workspace yet.
             let resolved = match target.strip_prefix(&logical_root) {
                 Ok(rest) if target.is_absolute() => ctx.cache_dir.join(rest),
                 _ => link.parent().unwrap_or(&ctx.cache_dir).join(&target),
             };
-            let Ok(canon) = fs::canonicalize(&resolved) else {
+            let Ok(canon) = canonicalize(&resolved) else {
                 let relative = rewrite.unwrap_or(target.is_relative());
                 bail!(
                     "broken {}link {} -> {}",

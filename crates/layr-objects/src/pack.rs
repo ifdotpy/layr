@@ -5,16 +5,16 @@
 //! immutable 128 MiB packs) while remaining 100% backwards-compatible with loose `objects/blobs/`
 //! files and lock-free concurrent readers (`pread` on cached open `Arc<File>` descriptors).
 
-use crate::fsutil::unpoison;
-use crate::id::ObjectId;
-use crate::pool::MIN_BLOB_FRAME_LEN;
+use crate::{fsutil::unpoison, id::ObjectId, pool::MIN_BLOB_FRAME_LEN};
 use anyhow::{Context, Result, bail};
-use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, File, create_dir_all, metadata, read_dir, remove_file, rename},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 const PACK_IDX_MAGIC: &[u8; 8] = b"LPK1\0\0\0\0";
 const PACK_IDX_REC_LEN: usize = 44; // 32B ObjectId + 8B u64 offset + 4B u32 len
@@ -83,8 +83,8 @@ pub struct PackStore {
 
 impl PackStore {
     pub fn open(root: PathBuf, tmp_dir: PathBuf) -> Result<Self> {
-        fs::create_dir_all(&root)?;
-        fs::create_dir_all(&tmp_dir)?;
+        create_dir_all(&root)?;
+        create_dir_all(&tmp_dir)?;
         Ok(Self::open_readonly(root, tmp_dir))
     }
 
@@ -95,21 +95,20 @@ impl PackStore {
     }
 
     pub fn reload(&self) {
-        let dir_mtime = fs::metadata(&self.root).ok().and_then(|m| m.modified().ok());
+        let dir_mtime = metadata(&self.root).ok().and_then(|m| m.modified().ok());
         let mut packs = vec![];
         let mut index = HashMap::new();
         let mut total_bytes = 0u64;
-        let Ok(rd) = fs::read_dir(&self.root) else { return };
-        let mut idx_files: Vec<PathBuf> =
+        let Ok(rd) = read_dir(&self.root) else { return };
+        let mut idx_files: Vec<_> =
             rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "idx")).collect();
         idx_files.sort();
-        let idx_names: Vec<String> =
+        let idx_names: Vec<_> =
             idx_files.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
         for idx_path in idx_files {
             let Some(stem) = idx_path.file_stem().and_then(|s| s.to_str()) else { continue };
             let pack_path = self.root.join(format!("{stem}.pack"));
-            let (Ok(file), Ok(meta), Ok(idx_bytes)) = (File::open(&pack_path), fs::metadata(&pack_path), fs::read(&idx_path))
-            else {
+            let (Ok(file), Ok(meta), Ok(idx_bytes)) = (File::open(&pack_path), metadata(&pack_path), fs::read(&idx_path)) else {
                 continue;
             };
             let Some(body) = idx_bytes.strip_prefix(PACK_IDX_MAGIC) else { continue };
@@ -152,10 +151,10 @@ impl PackStore {
     }
 
     pub fn refresh_if_changed(&self) -> bool {
-        let cur = fs::metadata(&self.root).ok().and_then(|m| m.modified().ok());
-        let cur_names = match fs::read_dir(&self.root) {
+        let cur = metadata(&self.root).ok().and_then(|m| m.modified().ok());
+        let cur_names = match read_dir(&self.root) {
             Ok(rd) => {
-                let mut names: Vec<String> = rd
+                let mut names: Vec<_> = rd
                     .flatten()
                     .map(|e| e.path())
                     .filter(|p| p.extension().is_some_and(|x| x == "idx"))
@@ -253,10 +252,10 @@ impl PackStore {
             idxf.write_all(&idx_buf).context("write temp pack idx")?;
             idxf.sync_all().context("fsync temp pack idx")?;
         }
-        if let Err(e) = fs::rename(&tmp_pack, &dst_pack).and_then(|()| fs::rename(&tmp_idx, &dst_idx)) {
+        if let Err(e) = rename(&tmp_pack, &dst_pack).and_then(|()| rename(&tmp_idx, &dst_idx)) {
             // The names are unique to this call, so nothing here belongs to another writer.
             for path in [&tmp_pack, &tmp_idx, &dst_pack] {
-                let _ = fs::remove_file(path);
+                let _ = remove_file(path);
             }
             return Err(e.into());
         }
@@ -275,7 +274,7 @@ impl PackStore {
         min_count: usize,
     ) -> Result<PackCompactReport> {
         self.refresh_if_changed();
-        let mut candidates: Vec<(ObjectId, PathBuf, u64)> = vec![];
+        let mut candidates = vec![];
         let mut total_cand_bytes = 0u64;
         {
             let st = self.read_state();
@@ -310,7 +309,7 @@ impl PackStore {
 
         let mut report = PackCompactReport::default();
         let mut cur_items: Vec<(ObjectId, Vec<u8>)> = vec![];
-        let mut cur_paths: Vec<PathBuf> = vec![];
+        let mut cur_paths = vec![];
         let mut cur_bytes = 0u64;
 
         let mut flush_pack = |items: &mut Vec<(ObjectId, Vec<u8>)>, paths: &mut Vec<PathBuf>, bytes: &mut u64| -> Result<()> {
@@ -321,7 +320,7 @@ impl PackStore {
             report.packs_written += 1;
             report.blobs_packed += items.len() as u64;
             report.bytes_packed += std::mem::take(bytes);
-            report.loose_removed += paths.drain(..).filter(|p| fs::remove_file(p).is_ok()).count() as u64;
+            report.loose_removed += paths.drain(..).filter(|p| remove_file(p).is_ok()).count() as u64;
             items.clear();
             Ok(())
         };
@@ -363,7 +362,7 @@ impl PackStore {
         let mut report = PackGcReport::default();
         let mut candidates = vec![];
         for p in &st.packs {
-            let mtime = fs::metadata(self.root.join(format!("{}.pack", p.name))).and_then(|m| m.modified()).unwrap_or(p.mtime);
+            let mtime = metadata(self.root.join(format!("{}.pack", p.name))).and_then(|m| m.modified()).unwrap_or(p.mtime);
             let old_enough = threshold.is_some_and(|t| mtime < t);
             let (mut surviving, mut dead_ids, mut dead_b) = (vec![], vec![], 0u64);
             for &(id, off, len) in &p.entries {
@@ -413,14 +412,13 @@ impl PackStore {
     pub fn remove_pack_if_stale(&self, name: &str, threshold: Option<SystemTime>, barrier_path: &Path) -> Result<bool> {
         let barrier = fs::OpenOptions::new().create(true).read(true).append(true).open(barrier_path)?;
         barrier.lock()?;
-        let stale = threshold.is_some_and(|t| {
-            fs::metadata(self.root.join(format!("{name}.pack"))).and_then(|m| m.modified()).is_ok_and(|m| m < t)
-        });
+        let stale = threshold
+            .is_some_and(|t| metadata(self.root.join(format!("{name}.pack"))).and_then(|m| m.modified()).is_ok_and(|m| m < t));
         if !stale {
             return Ok(false);
         }
-        let _ = fs::remove_file(self.root.join(format!("{name}.idx")));
-        let _ = fs::remove_file(self.root.join(format!("{name}.pack")));
+        let _ = remove_file(self.root.join(format!("{name}.idx")));
+        let _ = remove_file(self.root.join(format!("{name}.pack")));
         Ok(true)
     }
 

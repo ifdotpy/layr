@@ -3,12 +3,13 @@
 use Cow::*;
 use DepRelocate::*;
 use anyhow::Result;
-use std::borrow::Cow;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::{
+    borrow::Cow,
+    fs,
+    path::{Path, PathBuf},
+};
 
-use crate::adapters::normalize_prefix;
-use crate::cache_common::for_each_makefile_prereq;
+use crate::{adapters::normalize_prefix, cache_common::for_each_makefile_prereq};
 
 use super::{read_with_mtime, write_relocated};
 
@@ -62,7 +63,7 @@ pub(super) fn replace_pairs<'a>(text: &'a str, pairs: &[(String, String)]) -> Co
         pairs.iter().map(|(old, _)| (!old.is_empty()).then(|| text.find(old.as_str())).flatten()).collect();
     let (mut out, mut cursor) = (None::<String>, 0usize);
     loop {
-        let mut best: Option<(usize, usize, &str)> = None;
+        let mut best = None;
         for (slot, (old, new)) in next.iter_mut().zip(pairs) {
             if let Some(pos) = *slot
                 && pos < cursor
@@ -202,7 +203,7 @@ pub(super) fn relocate_dep_info_file(path: &Path, pairs: &[(String, String)]) ->
         return Ok(Ok(Unchanged));
     }
 
-    let mut dep_pairs: Vec<(String, String)> = Vec::with_capacity(pairs.len() * 2);
+    let mut dep_pairs = Vec::with_capacity(pairs.len() * 2);
     for (old, new) in pairs {
         let (old_esc, new_esc) = (old.replace(' ', "\\ "), new.replace(' ', "\\ "));
         if old_esc != *old {

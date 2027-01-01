@@ -4,46 +4,57 @@
 //!
 //! Shares a single `NodeImageEngine` with the optional in-process `containerd` snapshotter.
 
-use crate::block_store::{
-    BlockBackend, ChunkedBlockDevice, CowBlockDevice, RemoteChunkFetcher, peer_client_from_url, push_tree_closure_to_peer,
+use crate::{
+    block_store::{
+        BlockBackend, ChunkedBlockDevice, CowBlockDevice, RemoteChunkFetcher, peer_client_from_url, push_tree_closure_to_peer,
+    },
+    client::{DEFAULT_CACHE_NAME, DEFAULT_NODE_SOCKET},
+    debug::DebugSnapshotManifest,
+    engine::{AttachedBlockDevice, MAX_IDLE_RO_MOUNTS, NodeImageEngine, RoLeaseRequest, RoReleaseRequest, mount_fs, umount_lazy},
+    erofs::{
+        BlockImageKind, BlockImageManifest, DEFAULT_IMAGE_CHUNK_SIZE, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_MANIFEST,
+        build_erofs_tree_to_pool_filtered, extract_erofs_bytes,
+    },
+    ublk::{BlockBackendMode, resolve_block_backend},
 };
-use crate::client::{DEFAULT_CACHE_NAME, DEFAULT_NODE_SOCKET};
-use crate::debug::DebugSnapshotManifest;
-use crate::engine::{
-    AttachedBlockDevice, MAX_IDLE_RO_MOUNTS, NodeImageEngine, RoLeaseRequest, RoReleaseRequest, mount_fs, umount_lazy,
-};
-use crate::erofs::{
-    BlockImageKind, BlockImageManifest, DEFAULT_IMAGE_CHUNK_SIZE, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_MANIFEST,
-    build_erofs_tree_to_pool_filtered, extract_erofs_bytes,
-};
-use crate::ublk::{BlockBackendMode, resolve_block_backend};
 use Ordering::*;
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
-use layr_net::{RemoteTransport, S3Store};
+use layr_net::{ProjectMetaSnapshot, RemoteTransport, S3Store};
 use layr_objects::{ObjectId, ObjectPool, Tree};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use std::{fs, process};
-use tokio::net::{TcpListener, UnixListener};
+use std::{
+    collections::HashMap,
+    fs,
+    net::SocketAddr,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    net::{TcpListener, UnixListener},
+    pin,
+    runtime::Handle,
+    select,
+    signal::ctrl_c,
+    spawn,
+    task::{JoinHandle, spawn_blocking},
+    time::{MissedTickBehavior, interval, sleep},
+};
 
 pub use layr_net::PROMETHEUS_CONTENT_TYPE;
 #[cfg(target_os = "linux")]
 use layr_objects::fsutil::{LocalTool, local_tool_cmd};
 use serde_json::json;
-use tokio::{select, spawn};
 
 fn default_drain_timeout_secs() -> u64 {
     30
@@ -274,7 +285,7 @@ pub struct NodeHealthResponse {
 /// 2. `extra_lowers` (explicit extra lower layers, in order)
 /// 3. `base_lower` (warm `main` `target-erofs` base) — lowest priority
 pub fn build_overlay_lowerdirs(base_lower: &Path, from_state_dir: Option<&Path>, extra_lowers: &[PathBuf]) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::with_capacity(extra_lowers.len() + 2);
+    let mut out = Vec::with_capacity(extra_lowers.len() + 2);
     let mut push_unique = |p: &Path| {
         if !out.iter().any(|existing| existing == p) {
             out.push(p.to_path_buf());
@@ -338,11 +349,17 @@ pub struct DaemonState {
     draining: AtomicBool,
     state_materialize_lock: Mutex<()>,
     pod_mounts: Mutex<HashMap<String, PodMount>>,
-    meta_cache: Mutex<HashMap<String, (Instant, layr_net::ProjectMetaSnapshot)>>,
+    meta_cache: Mutex<HashMap<String, (Instant, ProjectMetaSnapshot)>>,
 }
 
 impl DaemonState {
-    pub fn new(cfg: NodeDaemonConfig, rt: tokio::runtime::Handle) -> Result<Self> {
+    fn pods_l(&self) -> MutexGuard<'_, HashMap<String, PodMount>> {
+        self.pod_mounts.lock().unwrap()
+    }
+    fn meta_l(&self) -> MutexGuard<'_, HashMap<String, (Instant, ProjectMetaSnapshot)>> {
+        self.meta_cache.lock().unwrap()
+    }
+    pub fn new(cfg: NodeDaemonConfig, rt: Handle) -> Result<Self> {
         let engine = Arc::new(
             NodeImageEngine::new(
                 cfg.data_root.clone(),
@@ -376,7 +393,7 @@ impl DaemonState {
         self.engine.pool()
     }
     pub fn active_mounts(&self) -> usize {
-        self.pod_mounts.lock().unwrap().len()
+        self.pods_l().len()
     }
     pub fn is_draining(&self) -> bool {
         self.draining.load(Acquire)
@@ -390,11 +407,11 @@ impl DaemonState {
     }
 
     pub fn list_leases(&self) -> Vec<MountLeaseInfo> {
-        self.pod_mounts.lock().unwrap().values().map(|pm| pm.info.clone()).collect()
+        self.pods_l().values().map(|pm| pm.info.clone()).collect()
     }
 
     pub fn find_lease(&self, req: &LeaseQueryRequest) -> Option<MountLeaseInfo> {
-        let pods = self.pod_mounts.lock().unwrap();
+        let pods = self.pods_l();
         if let Some(ref pod_id) = req.pod_id {
             return pods.get(pod_id).map(|pm| pm.info.clone());
         }
@@ -450,14 +467,9 @@ impl DaemonState {
         Ok((matched.tree_id, matched.baseline_mtime, Some(matched.commit_oid.clone())))
     }
 
-    fn fetch_meta_snapshot(
-        &self,
-        project: &str,
-        peer_url: Option<&str>,
-        s3_url: Option<&str>,
-    ) -> Result<layr_net::ProjectMetaSnapshot> {
+    fn fetch_meta_snapshot(&self, project: &str, peer_url: Option<&str>, s3_url: Option<&str>) -> Result<ProjectMetaSnapshot> {
         let cache_key = format!("{project}|{}|{}", peer_url.unwrap_or(""), s3_url.unwrap_or(""));
-        if let Some((ts, snap)) = self.meta_cache.lock().unwrap().get(&cache_key)
+        if let Some((ts, snap)) = self.meta_l().get(&cache_key)
             && ts.elapsed() < META_CACHE_TTL
         {
             return Ok(snap.clone());
@@ -466,13 +478,13 @@ impl DaemonState {
             && let Ok(Some(client)) = self.engine.get_or_create_peer_client(u)
             && let Ok(snap) = client.get_project_meta_blocking(project, None, true)
         {
-            self.meta_cache.lock().unwrap().insert(cache_key, (Instant::now(), snap.clone()));
+            self.meta_l().insert(cache_key, (Instant::now(), snap.clone()));
             return Ok(snap);
         }
         if let Some(u) = s3_url {
             let t = RemoteTransport::parse(u)?;
             if let Some(snap) = S3Store::from_transport(&t, None)?.get_project_meta(project)? {
-                self.meta_cache.lock().unwrap().insert(cache_key, (Instant::now(), snap.clone()));
+                self.meta_l().insert(cache_key, (Instant::now(), snap.clone()));
                 return Ok(snap);
             }
         }
@@ -710,11 +722,10 @@ impl DaemonState {
         let extra_lower_paths =
             req.extra_lower_trees.iter().rev().map(|h| add_ro(ObjectId::from_hex(h)?)).collect::<Result<Vec<_>>>()?;
         devices.push(base_ro.device.clone());
-        let lower_dirs: Vec<String> =
-            build_overlay_lowerdirs(&base_ro.mount_point, from_state_dir.as_deref(), &extra_lower_paths)
-                .into_iter()
-                .map(|p| p.to_string_lossy().to_string())
-                .collect();
+        let lower_dirs: Vec<_> = build_overlay_lowerdirs(&base_ro.mount_point, from_state_dir.as_deref(), &extra_lower_paths)
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
 
         let (upper_dir, work_dir) = (pod_dir.join("upper"), pod_dir.join("work"));
         fs::create_dir_all(&upper_dir)?;
@@ -738,7 +749,7 @@ impl DaemonState {
 
     fn handle_unmount(&self, pod_id: &str) -> Result<bool> {
         Self::validate_pod_id(pod_id)?;
-        let Some(mut pm) = self.pod_mounts.lock().unwrap().remove(pod_id) else {
+        let Some(mut pm) = self.pods_l().remove(pod_id) else {
             return Ok(false);
         };
         for dev in &pm.devices {
@@ -763,7 +774,7 @@ impl DaemonState {
         Self::validate_pod_id(&req.pod_id)?;
         let t0 = Instant::now();
         let (upper, devices, ro_keys) = {
-            let guard = self.pod_mounts.lock().unwrap();
+            let guard = self.pods_l();
             guard
                 .get(&req.pod_id)
                 .and_then(|pm| Some((pm.upper_path.clone()?, pm.devices.clone(), pm.ro_keys.clone())))
@@ -792,7 +803,9 @@ impl DaemonState {
         if req.push_to_peer
             && let Some(u) = req.remote_url.as_deref().or(self.cfg.peer_url.as_deref())
         {
-            chunks_pushed = self.push_erofs_tree_to_peer(u, rep.tree_id)?;
+            let client =
+                peer_client_from_url(&self.cfg.layr_home, u)?.context("freeze push requires a peer:// or layr:// remote")?;
+            chunks_pushed = push_tree_closure_to_peer(&self.engine.pool, client, rep.tree_id, Some(&self.engine.rt))?;
         }
         Ok(FreezeResponse {
             ok: true,
@@ -802,12 +815,6 @@ impl DaemonState {
             chunks_pushed,
             freeze_ms: t0.elapsed().as_millis() as u64,
         })
-    }
-
-    fn push_erofs_tree_to_peer(&self, peer_url: &str, tree_id: ObjectId) -> Result<usize> {
-        let client = peer_client_from_url(&self.cfg.layr_home, peer_url)?
-            .ok_or_else(|| anyhow!("freeze push requires a peer:// or layr:// remote"))?;
-        push_tree_closure_to_peer(&self.engine.pool, client, tree_id, Some(&self.engine.rt))
     }
 
     pub fn handle_health(&self) -> NodeHealthResponse {
@@ -834,7 +841,7 @@ impl DaemonState {
 
     #[cfg(test)]
     pub(crate) fn insert_test_ro_pod_mount(&self, pod_id: &str, ro_path: PathBuf) {
-        self.pod_mounts.lock().unwrap().insert(
+        self.pods_l().insert(
             pod_id.to_string(),
             PodMount {
                 info: MountLeaseInfo {
@@ -864,7 +871,7 @@ impl DaemonState {
     }
 }
 
-pub async fn spawn_metrics_server(addr: &str, state: Arc<DaemonState>) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+pub async fn spawn_metrics_server(addr: &str, state: Arc<DaemonState>) -> Result<(SocketAddr, JoinHandle<()>)> {
     let tcp = TcpListener::bind(addr).await.with_context(|| format!("bind NodeDaemon metrics TCP listener on {addr}"))?;
     let local_addr = tcp.local_addr()?;
     let handle = spawn(async move {
@@ -872,7 +879,10 @@ pub async fn spawn_metrics_server(addr: &str, state: Arc<DaemonState>) -> Result
             let st = state.clone();
             spawn(async move {
                 let io = TokioIo::new(stream);
-                let svc = service_fn(move |req| handle_metrics_http(req, st.clone()));
+                let svc = service_fn(move |req| {
+                    let st = st.clone();
+                    async move { Ok::<_, hyper::Error>(build_http_resp(observability_reply(req.method(), req.uri().path(), &st))) }
+                });
                 let _ = http1::Builder::new().serve_connection(io, svc).await;
             });
         }
@@ -902,7 +912,7 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
         let _ = crate::nbd::ensure_nbd_module();
     }
 
-    let state = Arc::new(DaemonState::new(cfg.clone(), tokio::runtime::Handle::current())?);
+    let state = Arc::new(DaemonState::new(cfg.clone(), Handle::current())?);
 
     let mut background_tasks = vec![];
     if let Some(ref addr) = cfg.metrics_listen {
@@ -928,12 +938,12 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
 
     let disk_stats_state = state.clone();
     background_tasks.push(spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(30));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut interval = interval(Duration::from_secs(30));
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
             let st = disk_stats_state.clone();
-            let _ = tokio::task::spawn_blocking(move || st.refresh_nvme_pool_bytes()).await;
+            let _ = spawn_blocking(move || st.refresh_nvme_pool_bytes()).await;
         }
     }));
 
@@ -949,9 +959,9 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
         cfg.drain_timeout_secs,
     );
 
-    let mut drain_deadline: Option<Instant> = None;
+    let mut drain_deadline = None;
     let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
+    pin!(shutdown);
 
     let spawn_conn = |stream, st: Arc<DaemonState>| {
         spawn(async move {
@@ -967,7 +977,7 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
             }
             select! {
                 accept_res = listener.accept() => if let Ok((stream, _)) = accept_res { spawn_conn(stream, state.clone()); },
-                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                _ = sleep(Duration::from_millis(200)) => {}
             }
             continue;
         }
@@ -988,7 +998,7 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
     for task in background_tasks {
         task.abort();
     }
-    let pod_ids: Vec<String> = state.pod_mounts.lock().unwrap().keys().cloned().collect();
+    let pod_ids: Vec<_> = state.pods_l().keys().cloned().collect();
     for pid in pod_ids {
         let _ = state.handle_unmount(&pid);
     }
@@ -1017,7 +1027,7 @@ async fn read_json_body<T: serde::de::DeserializeOwned>(req: Request<Incoming>) 
 }
 
 async fn run_blocking<T: Send + 'static>(label: &str, f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| anyhow!("{label} task panicked: {e}"))?
+    spawn_blocking(f).await.map_err(|e| anyhow!("{label} task panicked: {e}"))?
 }
 
 /// `GET /health` and `GET /metrics`, the only routes of the TCP listener; anything else is a 404.
@@ -1096,13 +1106,6 @@ pub(crate) async fn handle_http(
     Ok(build_http_resp(handle_http_inner(req, state).await))
 }
 
-async fn handle_metrics_http(
-    req: Request<Incoming>,
-    state: Arc<DaemonState>,
-) -> std::result::Result<Response<Full<Bytes>>, hyper::Error> {
-    Ok(build_http_resp(observability_reply(req.method(), req.uri().path(), &state)))
-}
-
 pub(crate) fn prune_old_state_dirs(states_root: &Path, max_keep: usize) {
     let Ok(rd) = fs::read_dir(states_root) else {
         return;
@@ -1138,11 +1141,11 @@ fn chown_path(path: &Path, uid: u32, gid: u32) {
 async fn shutdown_signal() {
     use tokio::signal::unix::{SignalKind, signal};
     let Ok(mut sigterm) = signal(SignalKind::terminate()) else {
-        let _ = tokio::signal::ctrl_c().await;
+        let _ = ctrl_c().await;
         return;
     };
     select! {
-        _ = tokio::signal::ctrl_c() => {}
+        _ = ctrl_c() => {}
         _ = sigterm.recv() => {}
     }
 }

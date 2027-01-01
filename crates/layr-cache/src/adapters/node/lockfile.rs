@@ -6,17 +6,20 @@ use Cow::*;
 use GitHashAlgo::*;
 use NotContained::*;
 use anyhow::{Context, Result, bail};
-use layr_objects::fsutil::lstat_opt;
-use layr_objects::{GitHashAlgo, GitObjKind, GitOid, git_hash_with};
+use layr_objects::{GitHashAlgo, GitObjKind, GitOid, fsutil::lstat_opt, git_hash_with};
 use serde_json::{Map, Value};
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    io::ErrorKind,
+    path::{Component, Path, PathBuf},
+};
 
-use crate::adapters::registry::cache_ancestor_dirs;
-use crate::adapters::{ORIGIN_VERSION, RelocateContext, legacy_rows_enabled};
+use crate::{
+    adapters::registry::cache_ancestor_dirs,
+    adapters::{ORIGIN_VERSION, RelocateContext, legacy_rows_enabled},
+};
 
 /// Prefix of the identity of an install without a lockfile.
 pub(crate) const NO_LOCKFILE_SENTINEL: &str = "none";
@@ -185,7 +188,7 @@ fn resolve_contained_path(base: &Path, rel: &str) -> Result<PathBuf, NotContaine
     if rel.contains('\0') {
         return Err(Unsafe);
     }
-    let comps: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    let comps: Vec<_> = rel.split('/').filter(|s| !s.is_empty()).collect();
     if comps.iter().any(|&c| c == "." || c == "..") {
         return Err(Unsafe);
     }
@@ -203,12 +206,6 @@ fn resolve_contained_path(base: &Path, rel: &str) -> Result<PathBuf, NotContaine
     Ok(cur)
 }
 
-/// Read `rel` under `base`, verifying every intermediate component is a real directory (never a
-/// symlink) and the leaf is a regular file.
-fn read_contained_file(base: &Path, rel: &str) -> Option<Vec<u8>> {
-    read_regular_file(&resolve_contained_path(base, rel).ok()?)
-}
-
 impl Lock {
     /// Returns `Some(self_verified)` when the install matches the lockfile, where `self_verified`
     /// is true only when `staged`'s own `modules_dir` held and matched an exact in-tree record.
@@ -219,7 +216,7 @@ impl Lock {
             Some(("node_modules", m)) => (m.to_path_buf(), true),
             _ => (dir.join("node_modules"), false),
         };
-        let read = || read_contained_file(&record_base, record);
+        let read = || read_regular_file(&resolve_contained_path(&record_base, record).ok()?);
         match self.manager {
             "pnpm" => read().is_some_and(|installed| pnpm_installed(&self.bytes, &installed)).then_some(in_staged),
             "npm" => read().is_some_and(|installed| npm_installed(dir, staged, &self.bytes, &installed)).then_some(in_staged),
@@ -242,20 +239,22 @@ fn pnpm_installed(lock: &[u8], record: &[u8]) -> bool {
     let boundaries =
         lock.lines().filter(|l| l.strip_prefix("---").is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t']))).count();
     let main = match lock.strip_prefix("---\n").and_then(|l| l.split_once("\n---\n")) {
-        Some((env, main)) if boundaries == 2 && pnpm_env_document(env) => main,
+        Some((env, main)) if boundaries == 2 => {
+            let importers =
+                env.lines().skip_while(|l| *l != "importers:").skip(1).take_while(|l| l.is_empty() || l.starts_with(' '));
+            let mut fields = importers.filter(|l| l.starts_with("    ") && !l.starts_with("     ")).peekable();
+            if !(env.starts_with("lockfileVersion:")
+                && fields.peek().is_some()
+                && fields.all(|l| l.starts_with("    configDependencies:") || l.starts_with("    packageManagerDependencies:")))
+            {
+                return false;
+            }
+            main
+        }
         None if boundaries == 0 => &lock,
         _ => return false,
     };
     main.starts_with("lockfileVersion:") && main == record
-}
-
-/// The importers of pnpm's environment document list only config dependencies and pnpm itself.
-fn pnpm_env_document(doc: &str) -> bool {
-    let importers = doc.lines().skip_while(|l| *l != "importers:").skip(1).take_while(|l| l.is_empty() || l.starts_with(' '));
-    let mut fields = importers.filter(|l| l.starts_with("    ") && !l.starts_with("     ")).peekable();
-    doc.starts_with("lockfileVersion:")
-        && fields.peek().is_some()
-        && fields.all(|l| l.starts_with("    configDependencies:") || l.starts_with("    packageManagerDependencies:"))
 }
 
 /// `text` with CRLF line endings turned into LF, copied only when it has any.

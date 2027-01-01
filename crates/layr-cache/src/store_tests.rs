@@ -26,8 +26,8 @@ fn set_mtime(root: &Path, rel: &str, t: SystemTime) {
 fn plan(root: &Path, baseline: i64, blobs: Vec<(String, GitOid)>, changed: HashSet<String>) -> Vec<String> {
     let mut batch = RestoreBatch { head: Some("w".into()), dirty: changed.into_iter().collect(), ..Default::default() };
     batch.listings.insert("w".into(), blobs.into_iter().map(|(p, oid)| (p, (oid, false))).collect());
-    let (unbumpable, _) = batch.prepare(History::Git(root), root, Some("w"), Some(baseline), None).unwrap();
-    batch.restored_graph("w", baseline, None);
+    let (unbumpable, _) = batch.prepare(History::Git(root), root, Some("w"), Some(baseline), None, None).unwrap();
+    batch.restored_graph(baseline, None);
     batch.lower(root).unwrap();
     unbumpable
 }
@@ -260,7 +260,7 @@ fn only_changed_directory_entries_bump_their_directory() {
     batch.listings.insert("h".into(), listing(&head));
     batch.listings.insert("w".into(), warm);
     batch.diffs.insert("w".into(), ["src/a", "gone/g", "new/sub/x", "old/r", "moved/r"].map(String::from).into());
-    batch.prepare(History::Git(&root), &root, Some("w"), Some(baseline), None).unwrap();
+    batch.prepare(History::Git(&root), &root, Some("w"), Some(baseline), None, None).unwrap();
     let bumped: Vec<&str> =
         dirs.into_iter().filter(|d| std::fs::metadata(root.join(d)).unwrap().modified().unwrap() > old).collect();
     assert_eq!(bumped, ["", "new", "new/sub", "moved"]);
@@ -338,8 +338,8 @@ fn two_partial_exact_graphs_share_final_replay_time() {
                 batch.preserve(Some("ninja"), &sib, Some(now - 30));
             }
             for (decl, meta, rep) in &mut pair {
-                batch.prepare(History::Git(&root), &root, Some("head"), Some(baseline), meta.obligations.as_ref()).unwrap();
-                batch.restored_graph("head", baseline, Some(baseline));
+                batch.prepare(History::Git(&root), &root, Some("head"), Some(baseline), meta.obligations.as_ref(), None).unwrap();
+                batch.restored_graph(baseline, Some(baseline));
                 batch.include(decl, rep).unwrap();
             }
             let mut reports = [pair[0].2.clone(), pair[1].2.clone()];
@@ -388,8 +388,8 @@ fn restore_finish_verifies_regular_file_type_and_mixed_bump_replay_readback() {
         let mut batch = RestoreBatch { head: Some("head".into()), ..Default::default() };
         batch.listings.insert("head".into(), listing);
         for (decl, meta, rep) in &mut pair {
-            batch.prepare(History::Git(&root), &root, Some("head"), Some(baseline), meta.obligations.as_ref()).unwrap();
-            batch.restored_graph("head", baseline, Some(baseline));
+            batch.prepare(History::Git(&root), &root, Some("head"), Some(baseline), meta.obligations.as_ref(), None).unwrap();
+            batch.restored_graph(baseline, Some(baseline));
             batch.include(decl, rep).unwrap();
         }
         std::fs::remove_file(root.join("input")).unwrap();
@@ -466,8 +466,8 @@ fn restore_finish_verifies_regular_file_type_and_mixed_bump_replay_readback() {
                 batch.preserve(Some("ninja"), &sib, Some(now - 30));
             }
             for (decl, commit, meta, rep) in &mut items {
-                batch.prepare(History::Git(&root), &root, Some(commit), Some(baseline), meta.obligations.as_ref()).unwrap();
-                batch.restored_graph(commit, baseline, Some(baseline));
+                batch.prepare(History::Git(&root), &root, Some(commit), Some(baseline), meta.obligations.as_ref(), None).unwrap();
+                batch.restored_graph(baseline, Some(baseline));
                 batch.include(decl, rep).unwrap();
             }
             if mode == "touch" {
@@ -656,7 +656,7 @@ fn set_dir_mtime_maps_symlinked_ancestor_invalid_input_to_ok_without_aborting_re
     rep.platform = Some(platform);
     let mut batch =
         RestoreBatch { head: Some("head".into()), clean_dirs: Some(vec![("anc/sub".into(), expected)]), ..Default::default() };
-    batch.restored_graph("head", now - 59, Some(now - 59));
+    batch.restored_graph(now - 59, Some(now - 59));
     batch.stamps.push((cache_dir.clone(), meta));
     let mut reports = [rep];
     batch.finish(&root, &mut reports).unwrap();
@@ -665,4 +665,162 @@ fn set_dir_mtime_maps_symlinked_ancestor_invalid_input_to_ok_without_aborting_re
 
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[cfg(unix)]
+#[test]
+fn phase2_b011_b016_b061_live_dirty_scoped_floor_and_empty_cache_reject() {
+    let home = tmp_ws("p2-store");
+    let repo = Repo::init(&home, "demo").unwrap();
+    let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+    std::fs::create_dir_all(main_dir.join("crate_a/src")).unwrap();
+    std::fs::create_dir_all(main_dir.join("crate_b/src")).unwrap();
+    std::fs::write(main_dir.join("crate_a/src/lib.rs"), "pub fn a() {}\n").unwrap();
+    std::fs::write(main_dir.join("crate_b/src/lib.rs"), "pub fn b() {}\n").unwrap();
+    std::fs::write(main_dir.join("layr.toml"), "[caches.sdk]\npath = \".sdk\"\nadapter = \"none\"\n").unwrap();
+    let c1 = repo.commit("main", layr_core::CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
+
+    std::fs::write(main_dir.join("crate_b/src/lib.rs"), "pub fn b() -> u8 { 2 }\n").unwrap();
+    std::os::unix::fs::symlink("../../crate_a/src/lib.rs", main_dir.join("crate_b/src/sym.rs")).unwrap();
+    let c2 = repo.commit("main", layr_core::CommitOptions { message: "c2".into(), ..Default::default() }).unwrap()[0].oid.clone();
+
+    let now = layr_core::now_unix();
+    let t_old = UNIX_EPOCH + Duration::from_secs((now - 120) as u64);
+    let t_edit = UNIX_EPOCH + Duration::from_secs((now - 60) as u64);
+    let t_owed = UNIX_EPOCH + Duration::from_secs((now - 10) as u64);
+    let t_new = UNIX_EPOCH + Duration::from_secs((now - 5) as u64);
+    let set_t = |p: &Path, t: SystemTime| std::fs::File::open(p).unwrap().set_modified(t).unwrap();
+
+    // B061: empty Evidence::None cache directory must be skipped as Unverified with 0 DB rows,
+    // and `can_publish_clean_image` must reject it too.
+    let sdk_dir = main_dir.join(".sdk");
+    std::fs::create_dir_all(&sdk_dir).unwrap();
+    let decl = CacheDecl { path: ".sdk".into(), adapter: "none".into(), history: None, limit_gb: None };
+    let plat = PlatformKey::for_workspace("none", &main_dir);
+    let outcome =
+        CacheManager::save_declared(&repo, &main_dir, &sdk_dir, true, &c2, "sdk", &decl, &plat, &mut InstallChecks::default())
+            .unwrap();
+    match outcome {
+        SaveOutcome::Skipped(sk) => {
+            assert_eq!(sk.reason, SkipReason::Unverified);
+            assert!(sk.detail.as_deref().is_some_and(|d| d.contains("empty")), "{sk:?}");
+        }
+        SaveOutcome::Published(e) => panic!("empty Evidence::None cache must not publish: {e:?}"),
+    }
+    assert!(!CacheManager::has_any_cache_rows(&repo, "sdk", ".sdk").unwrap());
+    assert!(
+        !CacheManager::can_publish_clean_image(
+            &repo,
+            &main_dir,
+            &sdk_dir,
+            true,
+            &c2,
+            "sdk",
+            &decl,
+            &plat,
+            &mut InstallChecks::default()
+        )
+        .unwrap(),
+        "empty Evidence::None cache must fail can_publish_clean_image"
+    );
+
+    // B016: ancestor diff (`c1` -> `c2`, changing `crate_b/src/lib.rs` and adding `crate_b/src/sym.rs`)
+    // scoped to a `crate_a`-only `InputFloor`:
+    //   - must NOT bump unrelated `crate_b/src/lib.rs`
+    //   - MUST STILL bump changed symlink `crate_b/src/sym.rs` (Blocker #2)
+    //   - must NOT backdate a newer `crate_b/src/lib.rs` during `finish()` (Blocker #3, Neutral state)
+    //   - a global floor MUST fail closed and bump `crate_b/src/lib.rs`.
+    set_t(&main_dir.join("crate_a/src/lib.rs"), t_old);
+    set_t(&main_dir.join("crate_b/src/lib.rs"), t_new);
+    set_link_mtime(&main_dir.join("crate_b/src/sym.rs"), t_old).unwrap();
+    let scoped_floor = InputFloor {
+        files: BTreeMap::from([("crate_a/src/lib.rs".into(), (now - 30, 0))]),
+        subtrees: BTreeMap::new(),
+        global: None,
+        min_output: (now - 30, 0),
+    };
+    let mut batch_scoped = RestoreBatch { head: Some(c2.clone()), ..Default::default() };
+    let (_, scoped_links) =
+        batch_scoped.prepare(History::Layr(&repo), &main_dir, Some(&c1), Some(now - 30), None, Some(&scoped_floor)).unwrap();
+    batch_scoped.restored_graph(now - 30, Some(now - 30));
+    batch_scoped.finish(&main_dir, &mut []).unwrap();
+    assert_eq!(
+        std::fs::metadata(main_dir.join("crate_b/src/lib.rs")).unwrap().modified().unwrap(),
+        t_new,
+        "scoped ancestor floor must neither bump nor backdate unrelated changed crate_b source"
+    );
+    assert_eq!(scoped_links, vec!["crate_b/src/sym.rs"], "scoped ancestor floor must retain changed workspace symlinks");
+    assert!(
+        std::fs::metadata(main_dir.join("crate_a/src/lib.rs")).unwrap().modified().unwrap() > t_old,
+        "changed workspace symlink must bump its resolved in-workspace target"
+    );
+    set_t(&main_dir.join("crate_b/src/lib.rs"), t_old);
+    let global_floor = InputFloor { global: Some((now - 30, 0)), ..scoped_floor.clone() };
+    let mut batch_global = RestoreBatch { head: Some(c2.clone()), ..Default::default() };
+    batch_global.prepare(History::Layr(&repo), &main_dir, Some(&c1), Some(now - 30), None, Some(&global_floor)).unwrap();
+    assert!(
+        std::fs::metadata(main_dir.join("crate_b/src/lib.rs")).unwrap().modified().unwrap() > t_old,
+        "global ancestor floor must fail closed and bump changed crate_b source"
+    );
+
+    // B011: live fork (`eff == None`, `floor == Some(_)`) keeps pre-build committed dirty edits at
+    // donor mtime, replays post-build `owed` dirty edits, and MUST fail closed (bump & keep
+    // uncertain) for newly added uncommitted files and uncommitted symlinks (Blocker #1).
+    let added_rel = "crate_a/src/new_uncommitted.rs";
+    let added_path = main_dir.join(added_rel);
+    std::fs::write(&added_path, "pub fn added() {}\n").unwrap();
+    let sym_dirty_rel = "crate_a/src/dirty_sym.rs";
+    let sym_dirty_path = main_dir.join(sym_dirty_rel);
+    std::os::unix::fs::symlink("new_uncommitted.rs", &sym_dirty_path).unwrap();
+    set_t(&main_dir.join("crate_a/src/lib.rs"), t_edit);
+    set_t(&main_dir.join("crate_b/src/lib.rs"), t_edit);
+    set_t(&added_path, t_edit);
+    set_link_mtime(&sym_dirty_path, t_edit).unwrap();
+    let owed = BTreeMap::from([("crate_b/src/lib.rs".into(), (now - 10, 0))]);
+    let mut batch_live = RestoreBatch {
+        head: Some(c2.clone()),
+        dirty: vec!["crate_a/src/lib.rs".into(), "crate_b/src/lib.rs".into(), added_rel.into(), sym_dirty_rel.into()],
+        ..Default::default()
+    };
+    let (live_unbump, _) =
+        batch_live.prepare(History::Layr(&repo), &main_dir, Some(&c2), None, Some(&owed), Some(&scoped_floor)).unwrap();
+    assert_eq!(
+        std::fs::metadata(main_dir.join("crate_a/src/lib.rs")).unwrap().modified().unwrap(),
+        t_edit,
+        "clean already-built committed dirty edit must keep donor mtime on live fork"
+    );
+    assert!(batch_live.fixed.contains("crate_a/src/lib.rs"), "dirty edit must stay fixed (never lowered)");
+    assert!(!batch_live.bumped.contains_key("crate_a/src/lib.rs"), "verified committed dirty edit must not be bumped");
+    assert!(batch_live.bumped.contains_key(added_rel), "newly added uncommitted file must be marked bumped/uncertain");
+    assert!(
+        live_unbump.contains(&sym_dirty_rel.to_string()),
+        "uncommitted symlink pointing at non-committed file must fail closed as unbumpable: {live_unbump:?}"
+    );
+    assert!(
+        std::fs::metadata(&added_path).unwrap().modified().unwrap() > t_edit,
+        "newly added uncommitted file must be bumped fail-closed on live fork"
+    );
+    assert_eq!(
+        std::fs::metadata(main_dir.join("crate_b/src/lib.rs")).unwrap().modified().unwrap(),
+        t_owed,
+        "post-build owed dirty edit must replay obligation mtime"
+    );
+    let mut batch_unfloored = RestoreBatch { head: Some(c2), dirty: vec!["crate_a/src/lib.rs".into()], ..Default::default() };
+    batch_unfloored.prepare(History::Layr(&repo), &main_dir, None, None, None, None).unwrap();
+    assert!(
+        std::fs::metadata(main_dir.join("crate_a/src/lib.rs")).unwrap().modified().unwrap() > t_edit,
+        "unfloored live fork must fail closed and bump dirty files"
+    );
+
+    // Cargo `input_floor` must fail closed (`global.is_some()`) on synthetic `"local": []` fingerprints.
+    let fp_dir = main_dir.join("target/debug/.fingerprint/empty-local");
+    std::fs::create_dir_all(&fp_dir).unwrap();
+    std::fs::write(fp_dir.join("lib-empty.json"), r#"{"rustc":1,"local":[]}"#).unwrap();
+    let cargo_floor = crate::adapters::CargoAdapter.input_floor(&main_dir.join("target"), Some(&main_dir), "target").unwrap();
+    assert!(
+        cargo_floor.as_ref().is_some_and(|f| f.global.is_some()),
+        "empty local fingerprint array must fail closed with global floor: {cargo_floor:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
 }

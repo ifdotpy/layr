@@ -326,7 +326,9 @@ fn cache_save_distinguishes_undeclared_caches_from_missing_dirs() -> anyhow::Res
     assert_eq!(empty_sdk["missing"], serde_json::json!([{ "cache": "sdk", "path": "sdk" }]));
     fs::write(main.join("sdk/tool.bin"), b"sdk-payload")?;
     run(&["cache", "save", "sdk"]);
-    run(&["--json", "run", "--save-caches", "--", "sh", "-c", "rm -rf sdk/*"]);
+    let empty_sdk_run: serde_json::Value =
+        serde_json::from_str(&run(&["--json", "run", "--save-caches", "--", "sh", "-c", "rm -rf sdk/*"]))?;
+    assert!(empty_sdk_run.get("skipped_caches").is_none(), "empty Evidence::None skips silently on run: {empty_sdk_run}");
     let after_empty_run = repo.db.cache_entries_summary()?;
     assert_eq!(after_empty_run.len(), 1);
     assert!(after_empty_run[0].4 > 0, "empty run --save-caches must not overwrite warm sdk row: {after_empty_run:?}");

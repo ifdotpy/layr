@@ -7,17 +7,24 @@
 //!
 //! Never holds write locks across disk I/O, decompression, or AEAD decryption.
 
-use crate::chunk_cache::{ChunkCache, ChunkCacheKey, DEFAULT_CHUNK_CACHE_BYTES};
-use crate::types::{VfsError, VfsResult};
+use crate::{
+    chunk_cache::{ChunkCache, ChunkCacheKey, DEFAULT_CHUNK_CACHE_BYTES},
+    types::{VfsError, VfsResult},
+};
 use EntryKind::*;
 use LowerTreeRef::*;
 use Ordering::*;
-use layr_objects::cost::{self, Cost};
-use layr_objects::fsutil::unpoison;
-use layr_objects::{EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, TreeEntry, decode_git_tree_with};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use layr_objects::{
+    EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, TreeEntry,
+    cost::{self, Cost},
+    decode_git_tree_with,
+    fsutil::unpoison,
+};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::{Arc, Mutex, RwLock},
+};
 
 const MAX_PREFETCH_IN_FLIGHT: usize = 4;
 const MAX_PREFETCH_PENDING: usize = 512;
@@ -154,7 +161,7 @@ impl TreeCache {
         let dir_id = |rel: &str| ObjectId::hash_tagged(b"layr-vdir", format!("{root_id}:{rel}").as_bytes());
         let mut dirs: BTreeMap<String, BTreeMap<String, TreeEntry>> = BTreeMap::from([(String::new(), BTreeMap::new())]);
         for (full, mut te) in tree.entries {
-            let parts: Vec<&str> = full.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+            let parts: Vec<_> = full.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
             let Some((&leaf, parents)) = parts.split_last() else {
                 continue;
             };
@@ -165,13 +172,9 @@ impl TreeCache {
                     name: (*seg).to_string(),
                     kind: Dir,
                     mode: 0o755,
-                    size: 0,
                     mtime: te.mtime,
-                    mtime_nsec: 0,
-                    epoch_mtime: false,
-                    git_oid: None,
                     object_id: Some(dir_id(&child_rel)),
-                    symlink_target: None,
+                    ..Default::default()
                 });
                 dirs.entry(child_rel.clone()).or_default();
                 prefix = child_rel;
@@ -213,13 +216,8 @@ impl TreeCache {
                     mode,
                     // Git trees don't store blob sizes; resolved lazily via `git_blob_size`.
                     // Submodule gitlinks (`0o160000`) point to commits, not trees: expose as empty dir.
-                    size: 0,
-                    mtime: 0,
-                    mtime_nsec: 0,
-                    epoch_mtime: false,
                     git_oid: (ge.mode != 0o160000).then_some(ge.oid),
-                    object_id: None,
-                    symlink_target: None,
+                    ..Default::default()
                 },
             );
         }
@@ -274,7 +272,7 @@ impl TreeCache {
                 Err(actual) => cur = actual,
             }
         }
-        let missing: Vec<GitOid> = {
+        let missing = {
             let mut pending = unpoison(self.prefetch_pending.lock());
             let mut out = vec![];
             for oid in oids {

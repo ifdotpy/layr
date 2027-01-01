@@ -16,15 +16,20 @@
 //!   uses owner-writable `0o700`/`0o600`), eliminating the `0555` parent chmod trap
 //!   and `0444` git-pack `EACCES`.
 
-use crate::mtime::{MtimePolicy, ns_time, wall_clock_ns};
-use crate::tree_cache::LowerTreeRef;
-use crate::types::{FileAttr, FileType, FileType::*, ROOT_INO};
+use crate::{
+    mtime::{MtimePolicy, ns_time, wall_clock_ns},
+    tree_cache::LowerTreeRef,
+    types::{FileAttr, FileType, FileType::*, ROOT_INO},
+};
 use layr_objects::{GitOid, LayerKey, ObjectId};
-use std::collections::{BTreeMap, HashSet};
-use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
-use std::{fmt, mem};
+use std::mem::take;
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt,
+    sync::atomic::Ordering::{AcqRel, Acquire, Release},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64},
+    sync::{Arc, Mutex, MutexGuard, RwLock},
+};
 
 /// Maximum directory depth guarded against cycles during ancestor walks.
 const MAX_ANCESTOR_DEPTH: usize = 4096;
@@ -88,6 +93,17 @@ pub struct InodeState {
     pub dir: Option<DirState>,
 }
 
+impl InodeState {
+    #[inline]
+    pub(crate) fn dir_ref(&self) -> crate::VfsResult<&DirState> {
+        self.dir.as_ref().ok_or(crate::VfsError::NotDir)
+    }
+    #[inline]
+    pub(crate) fn dir_mut(&mut self) -> crate::VfsResult<&mut DirState> {
+        self.dir.as_mut().ok_or(crate::VfsError::NotDir)
+    }
+}
+
 /// Single virtual inode with lock-free hot-path attributes and per-inode mutex.
 #[derive(Debug)]
 pub struct Inode {
@@ -108,6 +124,9 @@ pub struct Inode {
     /// consumers (such as Git's `trustctime` index stat cache) observe every change.
     pub ctime_ns: AtomicU64,
     pub has_explicit_mtime: AtomicBool,
+    /// True when a clean lower file retains its last write/rename/ctime timestamp across `layr snap`
+    /// (unlike `has_explicit_mtime`, never forces copy-up preservation when the lower blob changes).
+    pub snapped_mtime: AtomicBool,
     /// Logical POSIX permission bits (`0o7777`).
     pub mode: AtomicU32,
     /// Fast-path atomic flag: true once this file/dir/symlink lives in the upper layer.
@@ -130,7 +149,7 @@ impl Inode {
     pub fn attr(&self, uid: u32, gid: u32, mtime_policy: &MtimePolicy) -> FileAttr {
         let size = self.size.load(Acquire);
         let in_upper = self.in_upper.load(Acquire);
-        let explicit = self.has_explicit_mtime.load(Acquire);
+        let explicit = self.has_explicit_mtime.load(Acquire) || self.snapped_mtime.load(Acquire);
         let raw = self.get_mtime();
         let (mtime, mtime_nsec) = if in_upper || explicit { raw } else { mtime_policy.lower_mtime(raw) };
         let (ctime, ctime_nsec) = ns_time(self.ctime_ns.load(Acquire));
@@ -173,6 +192,42 @@ impl Inode {
     pub fn get_mtime(&self) -> (i64, u32) {
         *self.mtime.lock().unwrap()
     }
+    #[inline]
+    pub(crate) fn is_upper(&self) -> bool {
+        self.in_upper.load(Acquire)
+    }
+    #[inline]
+    pub(crate) fn set_upper(&self, v: bool) {
+        self.in_upper.store(v, Release);
+    }
+    #[inline]
+    pub(crate) fn explicit_mtime(&self) -> bool {
+        self.has_explicit_mtime.load(Acquire)
+    }
+    #[inline]
+    pub(crate) fn set_explicit_mtime(&self, v: bool) {
+        self.has_explicit_mtime.store(v, Release);
+    }
+    #[inline]
+    pub(crate) fn is_snapped(&self) -> bool {
+        self.snapped_mtime.load(Acquire)
+    }
+    #[inline]
+    pub(crate) fn set_snapped(&self, v: bool) {
+        self.snapped_mtime.store(v, Release);
+    }
+    #[inline]
+    pub(crate) fn writers(&self) -> u32 {
+        self.writable_opens.load(Acquire)
+    }
+    #[inline]
+    pub(crate) fn get_mode(&self) -> u32 {
+        self.mode.load(Acquire)
+    }
+    #[inline]
+    pub(crate) fn get_size(&self) -> u64 {
+        self.size.load(Acquire)
+    }
 
     #[inline]
     pub fn set_mtime(&self, pair: (i64, u32)) {
@@ -205,6 +260,7 @@ impl Inode {
 }
 
 /// Initialization parameters for allocating a new inode in [`InodeSlab`].
+#[derive(Default)]
 pub struct InodeInit {
     pub kind: FileType,
     pub parent_ino: u64,
@@ -214,6 +270,7 @@ pub struct InodeInit {
     pub mtime: i64,
     pub mtime_nsec: u32,
     pub has_explicit_mtime: bool,
+    pub snapped_mtime: bool,
     pub in_upper: bool,
     pub initial_nlookup: u64,
     pub lower_ref: Option<LowerRef>,
@@ -226,24 +283,7 @@ pub struct InodeInit {
 
 impl InodeInit {
     pub fn new(kind: FileType, parent_ino: u64, name: String, mode: u32, mtime: i64) -> Self {
-        Self {
-            kind,
-            parent_ino,
-            name,
-            mode,
-            size: 0,
-            mtime,
-            mtime_nsec: 0,
-            has_explicit_mtime: false,
-            in_upper: false,
-            initial_nlookup: 0,
-            lower_ref: None,
-            upper_rel_path: None,
-            upper_epoch: None,
-            symlink_target: None,
-            is_managed_link: false,
-            opaque: false,
-        }
+        Self { kind, parent_ino, name, mode, mtime, ..Default::default() }
     }
 
     fn into_inode(self, ino: u64, generation: u64, ctime_ns: u64) -> Arc<Inode> {
@@ -256,6 +296,7 @@ impl InodeInit {
             mtime: Mutex::new((self.mtime, self.mtime_nsec)),
             ctime_ns: AtomicU64::new(ctime_ns),
             has_explicit_mtime: AtomicBool::new(self.has_explicit_mtime),
+            snapped_mtime: AtomicBool::new(self.snapped_mtime),
             mode: AtomicU32::new(self.mode & 0o7777),
             in_upper: AtomicBool::new(self.in_upper),
             nlink: AtomicU32::new(1),
@@ -402,7 +443,7 @@ impl InodeSlab {
     pub fn bump_all_generations(&self) {
         self.restart_ctime();
         let mut g = self.inner.write().unwrap();
-        let recycled = mem::take(&mut g.upper_free_list);
+        let recycled = take(&mut g.upper_free_list);
         g.free_list.extend(recycled);
         g.min_generation = g.min_generation.saturating_add(1).max(1);
         let floor = g.min_generation;
@@ -458,7 +499,7 @@ impl InodeSlab {
         if ino == ROOT_INO {
             return Some(String::new());
         }
-        let mut parts: Vec<String> = Vec::with_capacity(8);
+        let mut parts = Vec::with_capacity(8);
         self.walk_to_root(ino, |node| {
             let st = node.lock_state();
             if node.ino != ROOT_INO {
@@ -510,7 +551,7 @@ impl InodeSlab {
                 if prev_parent != 0 {
                     st.detached_parent_ino = prev_parent;
                 }
-                st.dir.as_mut().map_or_default(|dir| mem::take(&mut dir.children))
+                st.dir.as_mut().map_or_default(|dir| take(&mut dir.children))
             };
             node.parent_ino.store(0, Release);
             if node.kind != Directory {
@@ -544,6 +585,7 @@ mod tests {
             mtime: 100,
             mtime_nsec: 0,
             has_explicit_mtime: false,
+            snapped_mtime: false,
             in_upper: true,
             initial_nlookup: 1,
             lower_ref: None,
@@ -562,6 +604,7 @@ mod tests {
             mtime: 100,
             mtime_nsec: 0,
             has_explicit_mtime: false,
+            snapped_mtime: false,
             in_upper: true,
             initial_nlookup: 1,
             lower_ref: None,

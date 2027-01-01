@@ -10,6 +10,6 @@ fn contract() {
         std::fs::create_dir_all(main.join("out")).unwrap();
         std::fs::write(main.join("out/artifact.bin"), "cached-bytes\n").unwrap();
         let (_, c) = sb.layr(layr_bin(), Some(&main), ["cache", "save", "build"]).measure().unwrap();
-        assert_cost!(c, { ObjectsWritten >= 1, ObjectBytesWritten >= 13, DbOpens <= 10, SqlWriteTxns <= 4 });
+        assert_cost!(c, { ObjectsWritten >= 1, ObjectBytesWritten >= 13, DbOpens <= 3, SqlWriteTxns <= 2 });
     });
 }

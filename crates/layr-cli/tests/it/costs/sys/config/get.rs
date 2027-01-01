@@ -7,6 +7,6 @@ fn contract() {
         let main = init_cost_repo(sb);
         sb.layr(layr_bin(), Some(&main), ["sys", "config", "set", "check.fast", "true"]).ok().unwrap();
         let (_, c) = sb.layr(layr_bin(), Some(&main), ["sys", "config", "get", "check.fast"]).measure().unwrap();
-        assert_cost!(c, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 5 });
+        assert_cost!(c, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 3 });
     });
 }

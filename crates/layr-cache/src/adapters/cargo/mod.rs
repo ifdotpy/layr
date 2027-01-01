@@ -6,6 +6,7 @@ mod cargo_tests;
 mod env_dep;
 mod watch;
 
+use CargoFileKind::*;
 use bin_dep::{cargo_binary_dep_hits, relocate_cargo_binary_dep};
 use env_dep::{DepRelocate, relocate_dep_info_file, relocation_pairs, replace_pairs};
 use watch::{DirHits, WatchCtx, collect_cargo_unit_roots, fingerprint_json_hits};
@@ -13,16 +14,18 @@ use watch::{DirHits, WatchCtx, collect_cargo_unit_roots, fingerprint_json_hits};
 use anyhow::{Context, Result, bail};
 use layr_objects::fsutil::unpoison;
 use rayon::prelude::*;
-use serde_json::Value;
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
+use serde_json::{Value, from_slice, from_str, to_vec};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet},
+    fs::{self, canonicalize, read, read_dir, read_to_string},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed},
+    },
+    time::SystemTime,
 };
-use std::time::SystemTime;
 
 pub use super::clamp_baseline_mtime;
 
@@ -187,22 +190,22 @@ impl CacheAdapter for CargoAdapter {
         let trim_paths_lock = Mutex::new(());
 
         work.par_iter().try_for_each(|(path, kind)| -> Result<()> {
-            let _trim_guard = (*kind == CargoFileKind::TrimPathsJson).then(|| unpoison(trim_paths_lock.lock()));
-            if !matches!(kind, CargoFileKind::Entry | CargoFileKind::Ignored) {
-                checked.fetch_add(1, Ordering::Relaxed);
+            let _trim_guard = (*kind == TrimPathsJson).then(|| unpoison(trim_paths_lock.lock()));
+            if !matches!(kind, Entry | Ignored) {
+                checked.fetch_add(1, Relaxed);
             }
             let secs = super::output_secs(path)?;
-            all_oldest.fetch_min(secs, Ordering::Relaxed);
-            if !matches!(kind, CargoFileKind::Ignored | CargoFileKind::StaleBuildCache) {
-                oldest.fetch_min(secs, Ordering::Relaxed);
-                has_comparison.store(true, Ordering::Relaxed);
+            all_oldest.fetch_min(secs, Relaxed);
+            if !matches!(kind, Ignored | StaleBuildCache) {
+                oldest.fetch_min(secs, Relaxed);
+                has_comparison.store(true, Relaxed);
             }
             let corrupt = |problem: String| {
                 unpoison(broken.lock()).push((path.clone(), *kind, problem));
                 false
             };
             let changed = match kind {
-                CargoFileKind::DepInfo => match relocate_dep_info_file(path, &pairs)? {
+                DepInfo => match relocate_dep_info_file(path, &pairs)? {
                     Ok(DepRelocate::Unchanged) => false,
                     Ok(DepRelocate::Rewritten) => true,
                     Ok(DepRelocate::StaleEnvDep { rewritten }) => {
@@ -211,22 +214,22 @@ impl CacheAdapter for CargoAdapter {
                     }
                     Err(problem) => corrupt(problem),
                 },
-                CargoFileKind::FingerprintJson => relocate_fingerprint_json(path, &pairs)?,
-                CargoFileKind::TrimPathsJson => relocate_trim_paths_json(path, &pairs)?,
-                CargoFileKind::RootOutput => relocate_plain_path_file(path, &pairs)?,
-                CargoFileKind::StaleBuildCache => {
+                FingerprintJson => relocate_fingerprint_json(path, &pairs)?,
+                TrimPathsJson => relocate_trim_paths_json(path, &pairs)?,
+                RootOutput => relocate_plain_path_file(path, &pairs)?,
+                StaleBuildCache => {
                     !pairs.is_empty()
-                        && fs::read_to_string(path).ok().is_some_and(|t| {
+                        && read_to_string(path).ok().is_some_and(|t| {
                             pairs.iter().any(|(old, _)| t.contains(old.as_str())) && fs::remove_file(path).is_ok()
                         })
                 }
-                CargoFileKind::Timestamp if !pairs.is_empty() && file_name_str(path).is_some_and(|n| n.starts_with("dep-")) => {
+                Timestamp if !pairs.is_empty() && file_name_str(path).is_some_and(|n| n.starts_with("dep-")) => {
                     relocate_cargo_binary_dep(path, &pairs)?.unwrap_or_else(corrupt)
                 }
-                CargoFileKind::Timestamp | CargoFileKind::Artifact | CargoFileKind::Entry | CargoFileKind::Ignored => false,
+                Timestamp | Artifact | Entry | Ignored => false,
             };
             if changed {
-                rewritten.fetch_add(1, Ordering::Relaxed);
+                rewritten.fetch_add(1, Relaxed);
             }
             Ok(())
         })?;
@@ -242,7 +245,7 @@ impl CacheAdapter for CargoAdapter {
         let shown = |path: &Path| path.strip_prefix(&ctx.cache_dir).unwrap_or(path).display().to_string();
         for (path, kind, problem) in broken {
             let file = shown(&path);
-            let units = if kind == CargoFileKind::Timestamp {
+            let units = if kind == Timestamp {
                 path.parent().filter(|p| p.starts_with(&ctx.cache_dir)).map_or_default(|p| vec![p.to_path_buf()])
             } else {
                 cargo_unit_fingerprints(&ctx.cache_dir, &path, fp_map.as_ref().unwrap())
@@ -294,11 +297,11 @@ impl CacheAdapter for CargoAdapter {
             let noun = if env_invalidated == 1 { "unit" } else { "units" };
             notes.push(format!("invalidated {env_invalidated} {noun} with compile-time env-dep referencing old root"));
         }
-        let baseline = if has_comparison.load(Ordering::Relaxed) { oldest.into_inner() } else { all_oldest.into_inner() };
+        let baseline = if has_comparison.load(Relaxed) { oldest.into_inner() } else { all_oldest.into_inner() };
         notes.push(format!("sources at or before {baseline}"));
         Ok(RelocateReport {
-            rewritten_files: rewritten.load(Ordering::Relaxed),
-            checked_files: checked.load(Ordering::Relaxed),
+            rewritten_files: rewritten.load(Relaxed),
+            checked_files: checked.load(Relaxed),
             baseline_mtime: Some(baseline),
             notes,
             warnings,
@@ -320,8 +323,8 @@ impl CacheAdapter for CargoAdapter {
         }
         let old_prefix = ctx.old_root.as_deref().map(normalize_prefix);
         let new_prefix = normalize_prefix(&ctx.new_root);
-        let canon_root = fs::canonicalize(&ctx.new_root).ok();
-        let canon_cache = fs::canonicalize(&ctx.cache_dir).ok();
+        let canon_root = canonicalize(&ctx.new_root).ok();
+        let canon_cache = canonicalize(&ctx.cache_dir).ok();
         let ws_rel = cargo_workspace_rel(&ctx.new_root, &ctx.cache_rel_path);
         let mut work = Vec::new();
         collect_cargo_metadata_files(&ctx.cache_dir, CargoDirState::Root, &mut work)?;
@@ -354,9 +357,9 @@ impl CacheAdapter for CargoAdapter {
             };
             // The units to invalidate, the input, and whether the dep-info also names a bumped link's target.
             let hit = match kind {
-                CargoFileKind::DepInfo => {
+                DepInfo => {
                     checked_deps += 1;
-                    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+                    let text = read_to_string(path).with_context(|| format!("read {}", path.display()))?;
                     let hit = match dep_info_hits(&text, &wctx, unbumpable) {
                         Some(u) => Some((u, false)),
                         None => dep_info_hits(&text, &wctx, bumped_links).map(|u| (u, target_already_in_dep(&text, &wctx, u))),
@@ -365,16 +368,16 @@ impl CacheAdapter for CargoAdapter {
                         (cargo_unit_fingerprints(&ctx.cache_dir, path, &fp_by_profile_hash), u.to_owned(), target_in_dep)
                     })
                 }
-                CargoFileKind::FingerprintJson => {
-                    let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-                    let val: Value = serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+                FingerprintJson => {
+                    let raw = read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+                    let val: Value = from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
                     let is_run_bs = fname.starts_with("run-build-script-");
                     fingerprint_json_hits(&val, &wctx, unit_root, is_run_bs, &mut dir_cache)
                         .map(|u| (own_units(is_run_bs), u, false))
                 }
-                CargoFileKind::Timestamp if fname.starts_with("dep-") => {
+                Timestamp if fname.starts_with("dep-") => {
                     checked_deps += 1;
-                    let data = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+                    let data = read(path).with_context(|| format!("read {}", path.display()))?;
                     cargo_binary_dep_hits(&data, &wctx, unit_root, &mut dir_cache)
                         .unwrap_or_else(|_| Some(all_links[0].clone()))
                         .map(|u| (own_units(fname.starts_with("dep-build-script-")), u, false))
@@ -522,31 +525,31 @@ impl CargoDirState {
 
     fn classify_file(self, path: &Path, fname: &str) -> CargoFileKind {
         if self.in_build() && fname == "CMakeCache.txt" {
-            return CargoFileKind::StaleBuildCache;
+            return StaleBuildCache;
         }
         if self.is_ignored()
             || (self == Self::Root && matches!(fname, "CACHEDIR.TAG" | ".rustc_info.json" | ".cargo-lock"))
             || (matches!(self, Self::Root | Self::Profile { .. } | Self::ProfileSub)
                 && matches!(fname, ".cargo-lock" | ".cargo-build-lock" | ".cargo-artifact-lock"))
         {
-            return CargoFileKind::Ignored;
+            return Ignored;
         }
         if path.extension().and_then(|e| e.to_str()) == Some("d") {
-            CargoFileKind::DepInfo
+            DepInfo
         } else if self == Self::Fingerprint && path.extension().and_then(|e| e.to_str()) == Some("json") {
-            CargoFileKind::FingerprintJson
+            FingerprintJson
         } else if matches!(self, Self::Root | Self::Profile { .. } | Self::ProfileSub | Self::BuildUnitOut)
             && fname.ends_with(".trim-paths.json")
         {
-            CargoFileKind::TrimPathsJson
+            TrimPathsJson
         } else if matches!(self, Self::RunDir | Self::ClassicBuildUnit | Self::BuildHash { .. })
             && matches!(fname, "root-output" | "output" | "stdout")
         {
-            CargoFileKind::RootOutput
+            RootOutput
         } else if self == Self::Fingerprint || fname == "invoked.timestamp" {
-            CargoFileKind::Timestamp
+            Timestamp
         } else {
-            CargoFileKind::Artifact
+            Artifact
         }
     }
 }
@@ -571,14 +574,14 @@ pub(super) fn collect_cargo_metadata_files(
     state: CargoDirState,
     out: &mut Vec<(PathBuf, CargoFileKind)>,
 ) -> Result<()> {
-    for entry in fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
+    for entry in read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
         let entry = entry?;
         let path = entry.path();
         let ft = entry.file_type()?;
         if ft.is_symlink() {
             // A dangling link has no time a build tool reads.
             if path.exists() {
-                let kind = if state.is_ignored() { CargoFileKind::Ignored } else { CargoFileKind::Entry };
+                let kind = if state.is_ignored() { Ignored } else { Entry };
                 out.push((path, kind));
             }
             continue;
@@ -591,7 +594,7 @@ pub(super) fn collect_cargo_metadata_files(
         if ft.is_dir() {
             let next = state.enter(&path, &fname);
             collect_cargo_metadata_files(&path, next, out)?;
-            let kind = if next.is_ignored() { CargoFileKind::Ignored } else { CargoFileKind::Entry };
+            let kind = if next.is_ignored() { Ignored } else { Entry };
             out.push((path, kind));
         } else if ft.is_file() {
             out.push((path.clone(), state.classify_file(&path, &fname)));
@@ -603,7 +606,7 @@ pub(super) fn collect_cargo_metadata_files(
 pub(super) fn index_classic_fingerprints(work: &[(PathBuf, CargoFileKind)]) -> HashMap<(PathBuf, String), Vec<PathBuf>> {
     let mut map: HashMap<(PathBuf, String), Vec<PathBuf>> = HashMap::new();
     for (path, kind) in work {
-        if *kind == CargoFileKind::Entry
+        if *kind == Entry
             && let Some(parent) = path.parent()
             && parent.file_name().is_some_and(|n| n == ".fingerprint")
             && let Some(profile) = parent.parent()
@@ -702,7 +705,7 @@ fn cargo_unit_fingerprints(
 
 pub(super) fn read_with_mtime(path: &Path) -> Result<(Vec<u8>, SystemTime)> {
     let orig_mtime = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?.modified()?;
-    let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let bytes = read(path).with_context(|| format!("read {}", path.display()))?;
     Ok((bytes, orig_mtime))
 }
 
@@ -731,12 +734,11 @@ fn relocate_json_file(
     rewrite: impl FnOnce(&mut Value, &[(String, String)]) -> bool,
 ) -> Result<bool> {
     let (bytes, orig_mtime) = read_with_mtime(path)?;
-    let mut val: Value =
-        serde_json::from_slice(&bytes).with_context(|| format!("corrupted Cargo {label} JSON in {}", path.display()))?;
+    let mut val: Value = from_slice(&bytes).with_context(|| format!("corrupted Cargo {label} JSON in {}", path.display()))?;
     if pairs.is_empty() || !rewrite(&mut val, pairs) {
         return Ok(false);
     }
-    write_relocated(path, &serde_json::to_vec(&val)?, orig_mtime)
+    write_relocated(path, &to_vec(&val)?, orig_mtime)
 }
 
 fn relocate_fingerprint_json(path: &Path, pairs: &[(String, String)]) -> Result<bool> {
@@ -853,7 +855,7 @@ fn package_fingerprint_dirs_in(cache_dir: &Path, profile: &Path, pkg: &str) -> V
     let norm = |s: &str| s.replace('-', "_");
     let want = norm(pkg);
     let mut found = Vec::new();
-    let entries = |dir: PathBuf| fs::read_dir(dir).into_iter().flatten().flatten();
+    let entries = |dir: PathBuf| read_dir(dir).into_iter().flatten().flatten();
     for entry in entries(profile.join("build")) {
         if norm(&entry.file_name().to_string_lossy()) == want {
             found.extend(entries(entry.path()).map(|h| h.path().join("fingerprint")));

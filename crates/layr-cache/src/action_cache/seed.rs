@@ -1,26 +1,25 @@
 //! Seed `layr-cc` action cache (`cc:` + `dm:` Direct Mode) directly from existing warm
 //! `.o` objects in a Ninja/GN out-dir or `compile_commands.json` without recompiling.
 
-use super::{
-    ActionExecCtx, CompilePrep, DirectPrep, ParsedCompile, PrepOutcome, PreparedCompileMiss, action_row_bytes, bin_stem_lower,
-    compiler_version_fingerprint, effective_action_cache_budget, env_action_cache_max_bytes, inputs_unchanged,
-    is_direct_uncacheable, is_supported_cc_binary, load_valid_manifest, parse_cacheable_compile, parse_makefile_deps,
-    prune_action_budget, store_cc_object, store_direct_bytes,
-};
+use super::*;
+use DirectPrep::*;
+use EntryOutcome::*;
+use WorkItem::*;
 use crate::cache_common::{lookup_action_oid, resolve_under};
 use anyhow::{Context, Result, bail};
 use layr_core::ProjectDb;
-use layr_objects::ObjectPool;
-use layr_objects::fsutil::user_exec_cmd;
+use layr_objects::{ObjectPool, fsutil::user_exec_cmd};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
-use std::fs::{canonicalize, metadata, read, read_to_string};
-use std::mem::take;
-use std::path::{Path, PathBuf};
-use std::str::from_utf8;
-use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::{canonicalize, metadata, read, read_to_string},
+    mem::take,
+    path::{Path, PathBuf},
+    str::from_utf8,
+    sync::Mutex,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 /// One compilation database record (`compile_commands.json` or `ninja -t compdb`).
 #[derive(Clone, Debug, Deserialize)]
@@ -291,7 +290,6 @@ fn fast_starts_with_cc(cmd: &str) -> bool {
 }
 
 fn classify_entry(entry: &CompDbEntry, canon_dirs: &HashMap<&str, PathBuf>) -> Option<WorkItem> {
-    use WorkItem::*;
     let dir = canon_dirs.get(entry.directory.as_str())?;
     let missing_out = entry.output.as_deref().is_some_and(|out| !resolve_under(dir, Path::new(out)).is_file());
     let compile_item = |argv: &[String]| {
@@ -324,7 +322,6 @@ fn classify_entry(entry: &CompDbEntry, canon_dirs: &HashMap<&str, PathBuf>) -> O
 
 /// Seed `layr-cc` action cache (`cc:` + `dm:`) from compilation database entries without recompiling.
 pub fn seed_compdb(pool: &ObjectPool, db: &ProjectDb, entries: &[CompDbEntry], opts: &SeedOptions) -> Result<SeedReport> {
-    use WorkItem::*;
     let started = Instant::now();
     let mut canon_dirs = HashMap::new();
     for entry in entries {
@@ -360,7 +357,6 @@ pub fn seed_compdb(pool: &ObjectPool, db: &ProjectDb, entries: &[CompDbEntry], o
         run_pipeline()
     };
 
-    use EntryOutcome::*;
     let mut report = SeedReport { total: outcomes.len(), ..SeedReport::default() };
     for outcome in outcomes {
         match outcome {
@@ -434,14 +430,6 @@ fn memoized_compiler_version(
     probed
 }
 
-fn extract_output_arg(args: &[String]) -> Option<&str> {
-    let i = args.iter().position(|a| a.starts_with("-o"))?;
-    match &args[i][2..] {
-        "" => args.get(i + 1).map(String::as_str),
-        joined => Some(joined),
-    }
-}
-
 fn seed_one(
     pool: &ObjectPool,
     db: &ProjectDb,
@@ -450,13 +438,18 @@ fn seed_one(
     ninja_deps: &HashMap<PathBuf, NinjaDepsMap>,
     version_memo: &Mutex<HashMap<(String, PathBuf), Option<String>>>,
 ) -> EntryOutcome {
-    use DirectPrep::*;
-    use EntryOutcome::*;
     use PrepOutcome as PO;
-    let WorkItem::Compile { dir: cwd, out, argv } = item else { return SkippedStale };
+    let Compile { dir: cwd, out, argv } = item else { return SkippedStale };
     let pass = |s: &str| SkippedPassthrough(s.into());
     let (compiler, compiler_args) = (&argv[0], &argv[1..]);
-    if let Some(out) = out.as_deref().or_else(|| extract_output_arg(compiler_args))
+    let out = out.as_deref().or_else(|| {
+        let i = compiler_args.iter().position(|a| a.starts_with("-o"))?;
+        match &compiler_args[i][2..] {
+            "" => compiler_args.get(i + 1).map(String::as_str),
+            joined => Some(joined),
+        }
+    });
+    if let Some(out) = out
         && !resolve_under(cwd, Path::new(out)).is_file()
     {
         return SkippedStale;
@@ -572,10 +565,10 @@ mod tests {
         assert_eq!(toks[3], "-Werror=#pragma");
         assert_eq!(toks[4], "-fmodule-name=//base:base");
         assert_eq!(strip_compiler_wrappers(&toks)[0], "../../bin/clang++");
-        let layr_cc: Vec<String> =
+        let layr_cc: Vec<_> =
             ["/usr/local/bin/layr-cc", "clang++", "-c", "a.cc", "-o", "a.o"].into_iter().map(String::from).collect();
         assert_eq!(strip_compiler_wrappers(&layr_cc)[0], "clang++");
-        let layr_sub: Vec<String> =
+        let layr_sub: Vec<_> =
             ["layr", "cache", "cc", "--", "clang++", "-c", "a.cc", "-o", "a.o"].into_iter().map(String::from).collect();
         assert_eq!(strip_compiler_wrappers(&layr_sub)[0], "clang++");
         assert!(split_shell_command(r#"clang++ "unterminated"#).is_none());
@@ -634,8 +627,7 @@ mod tests {
         assert_eq!((rep2.seeded, rep2.already_cached), (0, 1));
 
         // `.ninja_deps` v4 allows seeding b.o even after Ninja deleted b.o.d!
-        let b_ns =
-            fs::metadata(build.join("b.o")).unwrap().modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+        let b_ns = metadata(build.join("b.o")).unwrap().modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
         fs::write(build.join(".ninja_deps"), build_ninja_deps_v4(&["b.o", "b.cc"], 0, b_ns, &[1])).unwrap();
         let rep_nd = seed_compdb(&repo.pool, &repo.db, &entries[1..2], &opts).unwrap();
         assert_eq!((rep_nd.seeded, rep_nd.skipped_stale), (1, 0));
@@ -659,19 +651,19 @@ mod tests {
         assert_eq!((rep_hdr.seeded, rep_hdr.skipped_stale), (0, 1));
 
         // Delete a.o and verify layr-cc gets an instant Direct Mode hit even with a mutated PATH!
-        let orig_obj = fs::read(build.join("a.o")).unwrap();
+        let orig_obj = read(build.join("a.o")).unwrap();
         fs::remove_file(build.join("a.o")).unwrap();
         let mut ctx = ActionExecCtx { cwd: fs::canonicalize(&build).unwrap(), ..ActionExecCtx::from_current_process() };
         let orig_path = ctx.env.get("PATH").cloned().unwrap_or_else(|| "/usr/bin:/bin".into());
         ctx.env.insert("PATH".into(), format!("/mutated/path/dir:{orig_path}"));
-        let argv: Vec<String> =
+        let argv: Vec<_> =
             ["clang++", "-MMD", "-MF", "a.o.d", "-O2", "-c", "a.cc", "-o", "a.o"].into_iter().map(String::from).collect();
         ActionCache::zero_stats(&repo.db).unwrap();
         match ActionCache::lookup_in_ctx(&repo.pool, &repo.db, &argv, &ctx, None).unwrap() {
             crate::ActionLookupOutcome::Hit { .. } => {}
             other => panic!("expected Direct Mode hit from seeded cache, got {other:?}"),
         }
-        assert_eq!(fs::read(build.join("a.o")).unwrap(), orig_obj);
+        assert_eq!(read(build.join("a.o")).unwrap(), orig_obj);
         assert_eq!(ActionCache::stats(&repo.db).unwrap().direct_hits, 1);
 
         // Seeding a TU with `__DATE__` in a header skips caching via `-Wdate-time`.

@@ -7,17 +7,22 @@ pub use why::{explain_why, notes_for_path};
 use AttachmentKind::*;
 use ChangeStatus::*;
 use anyhow::{Context, Result, anyhow, bail};
-use layr_core::db::{ATTACHMENT_SELECT_COLS, insert_attachment_ignore_tx};
-use layr_core::git::validate_git_ref_name;
-use layr_core::{CommitRecord, LineRecord, MAIN_LAYER, Repo, UnionMerge, now_unix, short_oid};
+use layr_core::{
+    CommitRecord, LineRecord, MAIN_LAYER, Repo, UnionMerge,
+    db::{ATTACHMENT_SELECT_COLS, insert_attachment_ignore_tx},
+    git::validate_git_ref_name,
+    now_unix, short_oid,
+};
 use layr_objects::ObjectId;
 use rusqlite::{OptionalExtension, Row, Transaction, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_str, json, to_string};
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -131,7 +136,7 @@ fn canonical_sign_bytes(
     blobs: &[ObjectId],
     created_at: i64,
 ) -> Result<Vec<u8>> {
-    let hex_blobs: Vec<String> = blobs.iter().map(ObjectId::to_hex).collect();
+    let hex_blobs: Vec<_> = blobs.iter().map(ObjectId::to_hex).collect();
     Repo::canonical_attachment_sign_bytes(target_kind, target_id, kind.as_str(), author_peer, payload, &hex_blobs, created_at)
 }
 
@@ -196,7 +201,7 @@ pub fn attach_with_blobs(
 }
 
 pub fn verify_attachment(repo: &Repo, att: &AttachmentRecord) -> Result<bool> {
-    let hex_blobs: Vec<String> = att.blobs.iter().map(ObjectId::to_hex).collect();
+    let hex_blobs: Vec<_> = att.blobs.iter().map(ObjectId::to_hex).collect();
     repo.verify_attachment_sig(
         &att.target_kind,
         &att.target_id,
@@ -483,7 +488,7 @@ pub fn add_note(
     if trimmed.is_empty() {
         bail!("note body cannot be empty");
     }
-    let mut norm_paths: Vec<String> = paths
+    let mut norm_paths: Vec<_> = paths
         .iter()
         .map(|p| {
             let s = if cfg!(windows) { p.replace('\\', "/") } else { p.clone() };

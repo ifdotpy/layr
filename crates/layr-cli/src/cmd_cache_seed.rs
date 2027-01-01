@@ -49,7 +49,7 @@ pub fn cmd_cache_seed_cc(ctx: &CliCtx, args: CacheSeedCcArgs) -> Result<()> {
             report.elapsed_ms,
         );
         if !report.passthrough_reasons.is_empty() {
-            let mut items: Vec<(&String, &usize)> = report.passthrough_reasons.iter().collect();
+            let mut items: Vec<_> = report.passthrough_reasons.iter().collect();
             items.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
             for (reason, count) in items.into_iter().take(10) {
                 println!("  passthrough ({count}): {reason}");

@@ -16,12 +16,15 @@ use crate::action_cache::probes::contains_bytes;
 use anyhow::{Result, bail};
 use layr_core::now_unix;
 use layr_objects::fsutil::FileStatKey;
-use std::borrow::Cow;
-use std::collections::HashMap;
-use std::fs::File;
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    str::from_utf8,
+    sync::{OnceLock, RwLock},
+};
 
 const MAX_DIGEST_CACHE_ENTRIES: usize = 65_536;
 
@@ -90,7 +93,7 @@ impl HeaderFlags {
             "clang -E -dI",
         ]);
         let gcc_raw_safe = !bytes.contains(&0)
-            && std::str::from_utf8(bytes).is_ok_and(|s| {
+            && from_utf8(bytes).is_ok_and(|s| {
                 let n = strip_line_splices(s);
                 !["??", "##", "%:"].iter().any(|p| s.contains(p))
                     && !["__has_include", "__has_embed", "__DATE__", "__TIME__", "__TIMESTAMP__", "??", "##", "%:"]

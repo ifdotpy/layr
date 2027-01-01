@@ -9,23 +9,27 @@ use crate::{Errno, ProjectState, parse_layers_json, parse_layers_value};
 use Ordering::*;
 use VfsError::*;
 use layr_objects::fsutil::parse_query_form;
-use layr_vfs_core::overlap::{collect_line_overlaps, collect_line_who_else};
-use layr_vfs_core::{LayerSpec, LineVfs, VfsError, VfsResult, WritePolicy};
+use layr_vfs_core::{
+    LayerSpec, LineVfs, VfsError, VfsResult, WritePolicy,
+    overlap::{collect_line_overlaps, collect_line_who_else},
+};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::fs;
-use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read, Write};
-use std::net::TcpListener;
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::net::UnixListener;
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::{
+    collections::BTreeMap,
+    fs::{self, Permissions, remove_file, set_permissions, symlink_metadata},
+    io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read, Write},
+    net::TcpListener,
+    os::fd::{AsRawFd, RawFd},
+    os::unix::fs::{FileTypeExt, PermissionsExt},
+    os::unix::net::UnixListener,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    sync::{Arc, Condvar, Mutex},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -58,11 +62,11 @@ fn generate_hex_token() -> String {
 }
 
 fn cleanup_control_files(sock_path: &Path, ctl_path: Option<&Path>) {
-    if fs::symlink_metadata(sock_path).is_ok_and(|m| m.file_type().is_socket()) {
-        let _ = fs::remove_file(sock_path);
+    if symlink_metadata(sock_path).is_ok_and(|m| m.file_type().is_socket()) {
+        let _ = remove_file(sock_path);
     }
     if let Some(ctl) = ctl_path {
-        let _ = fs::remove_file(ctl);
+        let _ = remove_file(ctl);
     }
 }
 
@@ -79,8 +83,8 @@ pub(crate) struct ControlServer {
 impl ControlServer {
     pub(crate) fn start(state: Arc<ProjectState>, sock_path: PathBuf) -> Result<Self, Errno> {
         // Remove stale socket file if present, refusing to clobber non-socket files.
-        match fs::symlink_metadata(&sock_path) {
-            Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&sock_path)?,
+        match symlink_metadata(&sock_path) {
+            Ok(meta) if meta.file_type().is_socket() => remove_file(&sock_path)?,
             Ok(_) => return Err(Errno(libc::EEXIST)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
@@ -88,9 +92,9 @@ impl ControlServer {
 
         let (listener, ctl_path) = match UnixListener::bind(&sock_path) {
             Ok(ul) => {
-                let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+                let _ = set_permissions(&sock_path, Permissions::from_mode(0o600));
                 if let Err(e) = ul.set_nonblocking(true) {
-                    let _ = fs::remove_file(&sock_path);
+                    let _ = remove_file(&sock_path);
                     return Err(e.into());
                 }
                 (ControlListener::Unix(ul), None)
@@ -105,7 +109,7 @@ impl ControlServer {
                 let token = generate_hex_token();
                 let ctl = sock_path.with_extension("ctl");
                 fs::write(&ctl, json!({ "addr": addr, "token": token }).to_string())?;
-                let _ = fs::set_permissions(&ctl, fs::Permissions::from_mode(0o600));
+                let _ = set_permissions(&ctl, Permissions::from_mode(0o600));
                 (ControlListener::Tcp { listener: tl, token }, Some(ctl))
             }
             Err(e) => return Err(e.into()),
@@ -550,6 +554,7 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> Result<HttpRespo
             "mounted_lines": state.project.list_lines(),
             "mounted_runs": state.project.list_runs(),
             "partial_switch_base": true,
+            "keep_baseline": true,
             "persistent_line_policy": true,
             "tracks_writable_opens": false,
             "write_dirty_tracking": true,
@@ -607,7 +612,7 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> Result<HttpRespo
             let bm = state.effective_baseline(r.baseline_mtime.unwrap_or(0));
             let layers = parse_optional_layers(r.layers_json.as_ref(), bm)?;
             vfs.switch_base_clearing_paths(layers, r.baseline_mtime, r.reset_upper, &r.clear_paths)?;
-            json!({ "ok": true })
+            json!({ "ok": true, "baseline_mtime": vfs.baseline_mtime() })
         }
         ("GET", "/_host/overlaps") => {
             let line = parse_query_form(&req.query)

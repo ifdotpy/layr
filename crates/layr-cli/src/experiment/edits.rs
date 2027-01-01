@@ -1,15 +1,19 @@
 //! Materialize subsets of the original edit script. All coordinates refer to
 //! the frozen endpoints, never to an intermediate (shortened) file.
-use super::Series;
-use super::origins::{FileHistory, Location, Stamps};
+use super::{
+    Series,
+    origins::{FileHistory, Location, Stamps},
+};
 use anyhow::Result;
 use layr_core::{Repo, run_delta::RunDelta};
 use serde::Serialize;
 use similar::{DiffTag, TextDiff};
-use std::cell::OnceCell;
-use std::collections::BTreeMap;
-use std::ops::Range;
-use std::time::{Duration, Instant};
+use std::{
+    cell::OnceCell,
+    collections::BTreeMap,
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 #[derive(Default)]
 pub(super) struct Trial {

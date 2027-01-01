@@ -1,13 +1,17 @@
 //! The workspace walk shared by status, snap and fork: which entries belong to which layer,
 //! and the check that a directory listing did not drop tracked files.
 
-use crate::layer::{LayerRouter, MAIN_LAYER};
-use crate::repo::Repo;
+use crate::{
+    layer::{LayerRouter, MAIN_LAYER},
+    repo::Repo,
+};
 use anyhow::{Result, bail};
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::ErrorKind;
-use std::path::Path;
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::ErrorKind,
+    path::Path,
+};
 
 pub(crate) struct WorkspaceFilter {
     pub(crate) cache_paths: HashSet<String>,
@@ -94,8 +98,13 @@ fn walk_workspace_entry(
     router: &LayerRouter,
     visit: &mut Visit,
 ) -> Result<()> {
-    let (rel, meta) = (crate::path_to_repo_rel(path.strip_prefix(root)?), path.symlink_metadata()?);
+    let rel_path = path.strip_prefix(root)?;
+    let (rel, meta) = (crate::path_to_repo_rel(rel_path), path.symlink_metadata()?);
     let Some(owner) = filter.owner(router, path, &rel, &meta) else { return Ok(()) };
+    // Non-UTF-8 workspace entry names cannot exist on macOS APFS or Windows and cannot be stored
+    // in Layr's UTF-8 Git trees, VFS layers, or SQLite metadata. Reject any non-ignored entry
+    // uniformly on every OS instead of silently rewriting it to U+FFFD (see `db::require_utf8_path`).
+    crate::db::require_utf8_path(rel_path, "workspace entry")?;
     if meta.is_dir() {
         return walk_workspace_dir(root, path, filter, router, visit);
     }
