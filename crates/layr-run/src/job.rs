@@ -48,9 +48,13 @@ impl Job {
         #[cfg(not(unix))]
         let owner = {
             File::create_new(&path)?;
-            File::create_new(Self::lock_path(&path))
-                .and_then(|f| f.lock().map(|()| f))
-                .inspect_err(|_| drop(fs::remove_file(&path)))?
+            let lock = Self::lock_path(&path);
+            let f = File::create_new(&lock).inspect_err(|_| drop(fs::remove_file(&path)))?;
+            f.lock().inspect_err(|_| {
+                let _ = fs::remove_file(&lock);
+                let _ = fs::remove_file(&path);
+            })?;
+            f
         };
         #[cfg(unix)]
         let owner = {

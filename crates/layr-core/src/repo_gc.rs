@@ -285,17 +285,26 @@ impl Repo {
             let (path, name_os) = (entry.path(), entry.file_name());
             let name = name_os.to_string_lossy();
             let Ok(meta) = path.symlink_metadata() else { continue };
-            if name.starts_with(".run-") && name.ends_with(".log") {
+            if name.starts_with(".run-") && (name.ends_with(".log") || name.ends_with(".log.lock")) {
                 if meta.is_file() && older_than_grace(&meta, now, grace) {
+                    let is_lock = name.ends_with(".lock");
+                    if is_lock
+                        && !fs::symlink_metadata(canon_runs.join(name.trim_end_matches(".lock")))
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        continue;
+                    }
                     #[cfg(unix)]
                     let unlocked = fs::File::open(&path).is_ok_and(|f| f.try_lock().is_ok());
                     #[cfg(not(unix))]
-                    let unlocked = match fs::File::open(path.with_extension("log.lock")) {
+                    let unlocked = match fs::File::open(if is_lock { path.clone() } else { path.with_extension("log.lock") }) {
                         Ok(f) => f.try_lock().is_ok(),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => !is_lock,
                         Err(_) => false,
                     };
-                    if unlocked {
+                    if unlocked && is_lock {
+                        let _ = fs::remove_file(&path);
+                    } else if unlocked {
                         for ext in ["log", "log.lock", "cancel", "result", "result.tmp"] {
                             let _ = fs::remove_file(path.with_extension(ext));
                         }
@@ -2160,12 +2169,14 @@ fn trash_sweep_and_safe_remove_invariants() {
     fs::write(runs.join(".run-old.log"), b"log").unwrap();
     fs::write(runs.join(".run-old.cancel"), b"1").unwrap();
     fs::write(runs.join(".run-old.result"), b"0").unwrap();
+    fs::write(runs.join(".run-lone.log.lock"), b"").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(&mounted_root, runs.join("run-sym")).unwrap();
     repo.sweep_orphan_run_dirs(Duration::ZERO);
     assert!(!runs.join(".run-old.log").exists());
     assert!(!runs.join(".run-old.cancel").exists());
     assert!(!runs.join(".run-old.result").exists());
+    assert!(!runs.join(".run-lone.log.lock").exists());
     #[cfg(unix)]
     assert!(runs.join("run-sym").symlink_metadata().is_ok());
 

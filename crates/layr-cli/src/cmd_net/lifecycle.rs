@@ -92,13 +92,13 @@ impl Lease {
         let next = open_lock(home, NEXT)?;
         next.try_lock().context("a daemon handoff is already in progress")?;
         let owner = open_lock(home, OWNER)?;
-        if let Some(pid) = replace_pid {
+        let lease = if let Some(pid) = replace_pid {
             let previous = verified_host(home)?;
             if previous.pid != pid || !holds_lock(home, OWNER, &owner, pid)? {
                 bail!("daemon changed before restart");
             }
             write_owner_pid(home, NEXT, &next)?;
-            Ok(Self { home: home.to_path_buf(), owner, waiting: Some(next), previous: Some(Box::new(previous)) })
+            Self { home: home.to_path_buf(), owner, waiting: Some(next), previous: Some(Box::new(previous)) }
         } else {
             owner.try_lock().context("a Layr daemon already owns this home")?;
             if let Some(st) = load_host_state(home)
@@ -108,8 +108,11 @@ impl Lease {
                 bail!("an older daemon may still own this home (pid {}), stop it before starting a new daemon", st.pid);
             }
             write_owner_pid(home, OWNER, &owner)?;
-            Ok(Self { home: home.to_path_buf(), owner, waiting: None, previous: None })
-        }
+            Self { home: home.to_path_buf(), owner, waiting: None, previous: None }
+        };
+        #[cfg(windows)]
+        let _ = fs::remove_file(stop_signal_path(home, process::id()));
+        Ok(lease)
     }
 
     pub async fn wait_for_owner(&self) -> Result<()> {

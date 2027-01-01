@@ -243,7 +243,6 @@ async fn wait_for_shutdown_signal(home: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         let stop_file = lifecycle::stop_signal_path(home, std::process::id());
-        let _ = fs::remove_file(&stop_file);
         let poll = async {
             loop {
                 if fs::symlink_metadata(&stop_file).is_ok() {
@@ -282,6 +281,10 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
     let flags = opts.flags;
     let policy = flags.to_store_policy();
     let _owner = (!flags.enable_pair).then(|| Lease::claim(&ctx.home, None)).transpose()?;
+    #[cfg(windows)]
+    if flags.enable_pair {
+        let _ = fs::remove_file(lifecycle::stop_signal_path(&ctx.home, std::process::id()));
+    }
     let pair_state = flags.enable_pair.then(|| {
         let proj = flags.pair_project.or_else(|| ctx.project.clone());
         Arc::new(match opts.pair_caps.clone() {

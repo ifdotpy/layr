@@ -137,3 +137,10 @@ jobs:
         run: cargo test --locked -p layr-cache --lib clang_cl
       - name: Run loopback cc_daemon tests
         run: cargo test --locked -p layr-cli --bin layr cc_daemon
+      - name: Run Windows fs, job, and lease tests
+        run: |
+          cargo test --locked -p layr-objects --lib open_nofollow_for_mtime_updates_file_and_dir_times
+          cargo test --locked -p layr-objects --lib strip_win_verbatim_guards_drive_unc_and_reserved_names
+          cargo test --locked -p layr-run --lib hardlink_check_detects_aliased_file
+          cargo test --locked -p layr-run --lib job_log_read_write_and_inspect_work_while_owner_lock_held
+          cargo test --locked -p layr-cli --bin layr lease_holds_lock_and_owner_alive_while_locked

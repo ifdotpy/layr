@@ -98,16 +98,34 @@ pub fn lstat_opt(path: &Path) -> io::Result<Option<Metadata>> {
     opt_io(fs::symlink_metadata(path))
 }
 
-/// Strip the Windows `\\?\` drive prefix when safe (< 248 chars, `X:\...`) so external tools
+#[cfg(any(windows, test))]
+fn strip_win_verbatim_str(s: &str) -> Option<String> {
+    let (out, tail) = if let Some(u) = s.strip_prefix(r"\\?\UNC\") {
+        let (srv, rest) = u.split_once('\\')?;
+        (u.len() < 246 && !srv.is_empty() && !rest.is_empty()).then(|| (format!(r"\\{u}"), u))?
+    } else {
+        let r = s.strip_prefix(r"\\?\")?;
+        (r.len() < 248 && matches!(r.as_bytes(), [d, b':', b'\\', ..] if d.is_ascii_alphabetic()))
+            .then(|| (r.to_owned(), &r[3..]))?
+    };
+    let ok = tail.split(['\\', '/']).all(|c| {
+        let st = c.split('.').next().unwrap_or(c).to_ascii_uppercase();
+        !c.ends_with(['.', ' '])
+            && !matches!(
+                st.as_bytes(),
+                b"CON" | b"PRN" | b"AUX" | b"NUL" | [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+            )
+    });
+    ok.then_some(out)
+}
+
+/// Strip Windows verbatim prefixes when safe (`\\?\X:\...` or `\\?\UNC\server\share\...`,
+/// `< 248` chars, no trailing dots/spaces or reserved DOS device names) so external tools
 /// (`git.exe`, `cmd.exe`) accept canonicalized paths.
 pub fn strip_win_verbatim(path: &Path) -> std::borrow::Cow<'_, Path> {
     #[cfg(windows)]
-    if let Some(s) = path.to_str()
-        && let Some(rest) = s.strip_prefix(r"\\?\")
-        && rest.as_bytes().get(1) == Some(&b':')
-        && rest.len() < 248
-    {
-        return std::borrow::Cow::Owned(std::path::PathBuf::from(rest));
+    if let Some(stripped) = path.to_str().and_then(strip_win_verbatim_str) {
+        return std::borrow::Cow::Owned(std::path::PathBuf::from(stripped));
     }
     std::borrow::Cow::Borrowed(path)
 }
@@ -884,5 +902,43 @@ mod tests {
         d.set_modified(target).unwrap();
         assert_eq!(d.metadata().unwrap().modified().unwrap(), target);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_win_verbatim_guards_drive_unc_and_reserved_names() {
+        for (input, expected) in [
+            (r"\\?\C:\work\repo", Some(r"C:\work\repo")),
+            (r"\\?\c:\", Some(r"c:\")),
+            (r"\\?\UNC\srv\share\repo", Some(r"\\srv\share\repo")),
+            (r"\\?\C:\dir\com0.txt", Some(r"C:\dir\com0.txt")),
+            (r"\\?\C:\dir\null.txt", Some(r"C:\dir\null.txt")),
+            (r"\\?\C:\dir\console", Some(r"C:\dir\console")),
+        ] {
+            assert_eq!(strip_win_verbatim_str(input).as_deref(), expected, "input={input}");
+        }
+        let long_drive = format!(r"\\?\C:\{}", "a".repeat(245));
+        let long_unc = format!(r"\\?\UNC\srv\share\{}", "a".repeat(236));
+        for input in [
+            r"\\?\C:",
+            r"\\?\C:rel",
+            r"\\?\1:\foo",
+            r"\\?\UNC\srv",
+            r"\\?\UNC\srv\",
+            r"\\?\Volume{abc}\x",
+            r"\\?\C:\dir\nul",
+            r"\\?\C:\dir\NUL.txt",
+            r"\\?\C:\dir\Con",
+            r"\\?\C:\dir\prn.dat",
+            r"\\?\C:\dir\aux",
+            r"\\?\C:\dir\com1",
+            r"\\?\C:\dir\LPT9.log",
+            r"\\?\C:\dir\trail.",
+            r"\\?\C:\dir\space ",
+            r"\\?\C:\dir\..\x",
+            long_drive.as_str(),
+            long_unc.as_str(),
+        ] {
+            assert_eq!(strip_win_verbatim_str(input), None, "expected None for {input}");
+        }
     }
 }

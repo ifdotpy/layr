@@ -85,7 +85,10 @@ impl<'r> RunDelta<'r> {
         let path = if path.is_absolute() {
             let runs = self.repo.project_dir.join("runs");
             path.strip_prefix(runs.join(run)).ok().or_else(|| {
-                let root = self.runs.get_or_init(|| runs.canonicalize().ok()).as_ref()?;
+                let root = self
+                    .runs
+                    .get_or_init(|| runs.canonicalize().ok().map(|p| layr_objects::fsutil::strip_win_verbatim(&p).into_owned()))
+                    .as_ref()?;
                 path.strip_prefix(root.join(run)).ok()
             })?
         } else {
