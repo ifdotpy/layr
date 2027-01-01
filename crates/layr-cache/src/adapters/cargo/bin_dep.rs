@@ -1,14 +1,16 @@
 //! Cargo binary dep-info (`dep-*` in `.fingerprint/` / `build/*/fingerprint/`) codec and relocation.
 
 use anyhow::Result;
-use std::path::Path;
+use std::{path::Path, str};
 
 use crate::cache_common::{dep_matches_unbumpable, is_abs_dep_bytes};
 
-use super::watch::{DirHits, PkgRoot, WatchCtx, root_rel_hits, trace_abs_hit};
-use super::{read_with_mtime, write_relocated};
+use super::{
+    read_with_mtime,
+    watch::{DirHits, PkgRoot, WatchCtx, root_rel_hits, trace_abs_hit},
+    write_relocated,
+};
 use BinDepKind::*;
-use std::str;
 
 const DEP_INFO_VERSION: u32 = 1;
 const DEP_INFO_TAG: u8 = 0xff;

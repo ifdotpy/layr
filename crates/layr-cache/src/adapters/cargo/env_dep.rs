@@ -3,12 +3,13 @@
 use Cow::*;
 use DepRelocate::*;
 use anyhow::Result;
-use std::borrow::Cow;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::{
+    borrow::Cow,
+    fs,
+    path::{Path, PathBuf},
+};
 
-use crate::adapters::normalize_prefix;
-use crate::cache_common::for_each_makefile_prereq;
+use crate::{adapters::normalize_prefix, cache_common::for_each_makefile_prereq};
 
 use super::{read_with_mtime, write_relocated};
 

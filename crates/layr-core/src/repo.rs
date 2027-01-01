@@ -8,16 +8,19 @@
 //! - Full `op_log` + atomic `undo`
 //! - Compact revsets + cross-project GC + native `.git` sync.
 
-use crate::config::{GlobalConfig, LayerDecl, RepoConfig, verify_peer_signature};
-use crate::conflict::{Diff, contains_conflict_markers, extract_conflict_hunks};
-use crate::db::{ProjectDb, WarmCacheAttach};
-use crate::git::{self, git_fetch_public_with_have, git_push_public_with_lease, import_git_dir_objects, new_v7, parse_oid};
-use crate::layer::{LayerRouter, MAIN_LAYER, unlock_peer_layers};
-use crate::model::*;
-use crate::repo_merge::{GitTreeEntries, GitTreeLeaf, WorkspaceScan};
-use crate::revset::{RevsetContext, eval_revset};
-use crate::stat_cache::{StatEntry, StatFence};
-use crate::{git_index, git_remotes, repo_gc};
+use crate::{
+    config::{GlobalConfig, LayerDecl, RepoConfig, verify_peer_signature},
+    conflict::{Diff, contains_conflict_markers, extract_conflict_hunks},
+    db::{ProjectDb, WarmCacheAttach},
+    git::{self, git_fetch_public_with_have, git_push_public_with_lease, import_git_dir_objects, new_v7, parse_oid},
+    git_index, git_remotes,
+    layer::{LayerRouter, MAIN_LAYER, unlock_peer_layers},
+    model::*,
+    repo_gc,
+    repo_merge::{GitTreeEntries, GitTreeLeaf, WorkspaceScan},
+    revset::{RevsetContext, eval_revset},
+    stat_cache::{StatEntry, StatFence},
+};
 use Component::*;
 use GitHashAlgo::*;
 use GitObjKind::*;
@@ -37,7 +40,10 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::fmt;
-use std::fs;
+use std::fs::{
+    self, File, Metadata, Permissions, canonicalize, create_dir, create_dir_all, read_dir, read_link, read_to_string, remove_dir,
+    remove_dir_all, remove_file, rename, write,
+};
 use std::io::{self, ErrorKind};
 use std::mem;
 use std::path::{Component, Path, PathBuf};
@@ -130,7 +136,7 @@ impl FlatFile {
         self.write_to_meta(path, exclusive).map(|_| ())
     }
 
-    pub(crate) fn write_to_meta(&self, path: &Path, exclusive: bool) -> io::Result<Option<fs::Metadata>> {
+    pub(crate) fn write_to_meta(&self, path: &Path, exclusive: bool) -> io::Result<Option<Metadata>> {
         use io::Write;
         if self.symlink {
             #[cfg(unix)]
@@ -139,7 +145,7 @@ impl FlatFile {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let mode = if self.mode == 0 { 0o644 } else { self.mode & 0o777 };
-        let mut opts = fs::File::options();
+        let mut opts = File::options();
         #[cfg(unix)]
         opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
         let mut file = opts.write(true).create(true).truncate(true).create_new(exclusive).open(path)?;
@@ -147,13 +153,13 @@ impl FlatFile {
             let mut meta = file.metadata()?;
             #[cfg(unix)]
             if (meta.permissions().mode() & 0o777) != mode {
-                file.set_permissions(fs::Permissions::from_mode(mode))?;
+                file.set_permissions(Permissions::from_mode(mode))?;
                 meta = file.metadata()?;
             }
             Ok(Some(meta))
         });
         if exclusive && result.is_err() {
-            let _ = fs::remove_file(path);
+            let _ = remove_file(path);
         }
         result
     }
@@ -176,13 +182,13 @@ pub struct WorkTree {
 /// A transient GC root owned by a live run. GC also reclaims pins after a worker exits.
 #[derive(Debug)]
 pub struct RunPin {
-    owner: fs::File,
+    owner: File,
     path: PathBuf,
 }
 
 impl Drop for RunPin {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = remove_file(&self.path);
     }
 }
 
@@ -256,9 +262,9 @@ impl CloneProjectGuard {
     pub fn reserve(home: &Path, project: &str) -> Result<Self> {
         Repo::validate_project_name(project)?;
         let projects_root = home.join("projects");
-        fs::create_dir_all(&projects_root)?;
+        create_dir_all(&projects_root)?;
         let project_dir = projects_root.join(project);
-        match fs::create_dir(&project_dir) {
+        match create_dir(&project_dir) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 bail!("project '{project}' already exists at {}", project_dir.display());
@@ -267,16 +273,16 @@ impl CloneProjectGuard {
         }
         let token = format!("{}-{}", process::id(), rand::random::<u128>());
         let lock_path = project_dir.join(Self::LOCK_FILE);
-        if let Err(e) = fs::File::options()
+        if let Err(e) = File::options()
             .create_new(true)
             .write(true)
             .open(&lock_path)
             .and_then(|mut f| io::Write::write_all(&mut f, token.as_bytes()))
         {
-            let _ = fs::remove_dir(&project_dir);
+            let _ = remove_dir(&project_dir);
             return Err(e).with_context(|| format!("write clone lock {}", lock_path.display()));
         }
-        let canon_root = fs::canonicalize(&projects_root)?;
+        let canon_root = canonicalize(&projects_root)?;
         #[cfg(unix)]
         let dir_id = {
             let m = project_dir.symlink_metadata()?;
@@ -305,13 +311,13 @@ impl CloneProjectGuard {
             return false;
         }
         self.project_dir.file_name().and_then(|n| n.to_str()) == Some(self.project.as_str())
-            && self.project_dir.parent().and_then(|p| fs::canonicalize(p).ok()).as_deref() == Some(self.projects_root.as_path())
-            && fs::read_to_string(self.project_dir.join(Self::LOCK_FILE)).ok().as_deref() == Some(self.token.as_str())
+            && self.project_dir.parent().and_then(|p| canonicalize(p).ok()).as_deref() == Some(self.projects_root.as_path())
+            && read_to_string(self.project_dir.join(Self::LOCK_FILE)).ok().as_deref() == Some(self.token.as_str())
     }
 
     pub fn commit(mut self) {
         if self.owns_dir() {
-            let _ = fs::remove_file(self.project_dir.join(Self::LOCK_FILE));
+            let _ = remove_file(self.project_dir.join(Self::LOCK_FILE));
         }
         self.committed = true;
     }
@@ -321,21 +327,21 @@ impl Drop for CloneProjectGuard {
     fn drop(&mut self) {
         if !self.committed && self.owns_dir() {
             for f in ["meta.sqlite", "meta.sqlite-wal", "meta.sqlite-shm"] {
-                let _ = fs::remove_file(self.project_dir.join(f));
+                let _ = remove_file(self.project_dir.join(f));
             }
             let tmp = self.projects_root.join(format!(".layr-clone-abort-{}-{}", process::id(), rand::random::<u32>()));
-            if fs::rename(&self.project_dir, &tmp).is_ok() {
-                let _ = fs::remove_dir_all(&tmp);
+            if rename(&self.project_dir, &tmp).is_ok() {
+                let _ = remove_dir_all(&tmp);
             } else {
-                let _ = fs::remove_dir_all(&self.project_dir);
+                let _ = remove_dir_all(&self.project_dir);
             }
         }
     }
 }
 
 pub struct LineWorkspaceGuard {
-    _line: fs::File,
-    _barrier: fs::File,
+    _line: File,
+    _barrier: File,
 }
 
 #[derive(Clone)]
@@ -408,12 +414,12 @@ impl Repo {
         Self::validate_project_name(project)?;
         let home = Self::abs_home_path(home.as_ref())?;
         let projects_root = home.join("projects");
-        fs::create_dir_all(&projects_root)?;
+        create_dir_all(&projects_root)?;
         let project_dir = projects_root.join(project);
-        match fs::create_dir(&project_dir) {
+        match create_dir(&project_dir) {
             Ok(()) => Self::init_inner(&home, project).inspect_err(|_| {
                 if !project_dir.join("meta.sqlite").is_file() {
-                    let _ = fs::remove_dir_all(&project_dir);
+                    let _ = remove_dir_all(&project_dir);
                 }
             }),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
@@ -443,8 +449,8 @@ impl Repo {
         let global_cfg = GlobalConfig::load_or_init(&home)?;
         let pool = ObjectPool::open(home.join("objects"))?;
         let project_dir = home.join("projects").join(project);
-        fs::create_dir_all(project_dir.join("lines/main"))?;
-        fs::create_dir_all(project_dir.join("caches"))?;
+        create_dir_all(project_dir.join("lines/main"))?;
+        create_dir_all(project_dir.join("caches"))?;
         let db = ProjectDb::open(project_dir.join("meta.sqlite"))?;
         let now = now_unix();
         db.write(|tx| {
@@ -470,7 +476,7 @@ impl Repo {
     fn ensure_main_line(&self) -> Result<()> {
         if self.get_line(MAIN_LAYER)?.is_none() {
             let line_dir = self.project_dir.join("lines/main");
-            fs::create_dir_all(&line_dir)?;
+            create_dir_all(&line_dir)?;
             let (cid, sid, now) = (new_change_id(), Self::new_line_storage_id(), now_unix());
             self.db.write(|tx| {
                 tx.execute(
@@ -585,7 +591,7 @@ impl Repo {
         let dir = home.as_ref().join("projects");
         let mut out = vec![];
         if dir.is_dir() {
-            for e in fs::read_dir(dir)? {
+            for e in read_dir(dir)? {
                 let e = e?;
                 if ProjectDb::is_layr_project_db(&e.path().join("meta.sqlite")) {
                     out.push(e.file_name().to_string_lossy().to_string());
@@ -617,7 +623,7 @@ impl Repo {
                 }
             }
             let has = |t: Option<&toml::Table>, k: &str| t.is_some_and(|m| m.contains_key(k));
-            let raw = fs::read_to_string(&local_path)?;
+            let raw = read_to_string(&local_path)?;
             let mut raw_tbl: toml::Table = toml::from_str(&raw)?;
             let limits =
                 crate::config::take_cache_limits(&mut raw_tbl).with_context(|| format!("parse {}", local_path.display()))?;
@@ -731,16 +737,16 @@ impl Repo {
         if !path.is_file() {
             return Ok(RepoConfig::default());
         }
-        RepoConfig::parse_project_local(&fs::read_to_string(&path)?).with_context(|| format!("parse {}", path.display()))
+        RepoConfig::parse_project_local(&read_to_string(&path)?).with_context(|| format!("parse {}", path.display()))
     }
 
     pub fn save_repo_config(&self, cfg: &RepoConfig) -> Result<()> {
-        fs::create_dir_all(&self.project_dir)?;
+        create_dir_all(&self.project_dir)?;
         let dst = self.project_dir.join("layr.toml");
         let mut rendered_tbl: toml::Table = cfg.to_table()?;
         // Preserve explicit empty `inputs = []` overrides in existing local `[checks.<k>]`
         // tables across unrelated `load_project_local_config -> save_repo_config` round-trips.
-        if let Ok(prev_raw) = fs::read_to_string(&dst)
+        if let Ok(prev_raw) = read_to_string(&dst)
             && let Ok(prev_tbl) = toml::from_str::<toml::Table>(&prev_raw)
             && let Some(prev_checks) = prev_tbl.get("checks").and_then(|v| v.as_table())
             && let Some(cur_checks) = rendered_tbl.get_mut("checks").and_then(|v| v.as_table_mut())
@@ -755,8 +761,8 @@ impl Repo {
             }
         }
         let tmp = self.project_dir.join(format!(".layr.toml.{}.{}.tmp", process::id(), rand::random::<u32>()));
-        fs::write(&tmp, toml::to_string_pretty(&rendered_tbl)?)?;
-        Ok(fs::rename(&tmp, dst)?)
+        write(&tmp, toml::to_string_pretty(&rendered_tbl)?)?;
+        Ok(rename(&tmp, dst)?)
     }
 
     // -------------------------------------------------------------------------
@@ -938,10 +944,10 @@ impl Repo {
             if let Some((cfg_path, prev)) = main_cfg_backup {
                 match prev {
                     Some(bytes) => {
-                        let _ = fs::write(&cfg_path, bytes);
+                        let _ = write(&cfg_path, bytes);
                     }
                     None => {
-                        let _ = fs::remove_file(&cfg_path);
+                        let _ = remove_file(&cfg_path);
                     }
                 }
             }
@@ -1759,7 +1765,7 @@ impl Repo {
         let _moves = if !dry_run {
             Some(Self::open_lock_file(&lock_path)?)
         } else {
-            opt_io(fs::File::open(&lock_path)).with_context(|| format!("open lock {}", lock_path.display()))?
+            opt_io(File::open(&lock_path)).with_context(|| format!("open lock {}", lock_path.display()))?
         };
         if let Some(ref f) = _moves {
             f.lock_shared().context("lock archive moves (shared)")?;
@@ -1790,7 +1796,7 @@ impl Repo {
                 bail!("lines root {} is a symlink; refusing cache reference discovery", lines_root.display())
             }
             Some(m) if m.is_dir() => {
-                for e in fs::read_dir(&lines_root).with_context(|| format!("read lines root {}", lines_root.display()))? {
+                for e in read_dir(&lines_root).with_context(|| format!("read lines root {}", lines_root.display()))? {
                     let e = e.with_context(|| format!("read entry in lines root {}", lines_root.display()))?;
                     if push_ws(e.path(), "line dir")? {
                         referenced.insert(e.file_name().to_string_lossy().to_string());
@@ -1856,12 +1862,12 @@ impl Repo {
     /// (matching both verbatim paths and symlink-aliased `LAYR_HOME` prefixes without following
     /// chained user symlinks like `app -> target/app`).
     pub fn is_symlink_into_dir(link: &Path, dir: &Path) -> bool {
-        let Ok(t) = fs::read_link(link) else {
+        let Ok(t) = read_link(link) else {
             return false;
         };
         (t.starts_with(dir) && t != dir)
             || (t.is_absolute()
-                && fs::canonicalize(dir).is_ok_and(|c| t.ancestors().skip(1).any(|a| fs::canonicalize(a).is_ok_and(|a| a == c))))
+                && canonicalize(dir).is_ok_and(|c| t.ancestors().skip(1).any(|a| canonicalize(a).is_ok_and(|a| a == c))))
     }
 
     pub(crate) fn is_managed_cache_symlink(&self, p: &Path) -> bool {
@@ -1894,7 +1900,7 @@ impl Repo {
                 continue;
             }
             let matches = if meta.is_symlink() && nf.symlink {
-                fs::read_link(&dst).is_ok_and(|t| t.as_os_str().as_encoded_bytes() == nf.bytes.as_slice())
+                read_link(&dst).is_ok_and(|t| t.as_os_str().as_encoded_bytes() == nf.bytes.as_slice())
             } else if meta.is_file() && !nf.symlink {
                 fs::read(&dst).is_ok_and(|b| b == nf.bytes)
             } else {
@@ -1962,14 +1968,14 @@ impl Repo {
             return Ok(());
         }
         let parent = dst.parent().context("missing workspace parent")?;
-        fs::create_dir_all(parent)?;
+        create_dir_all(parent)?;
         let native = line.mount_kind == "native";
         if let Ok(meta) = dst.symlink_metadata() {
             if meta.is_dir() {
                 Self::remove_empty_dir_tree(&dst)
                     .with_context(|| format!("refusing to overwrite non-empty directory {}", dst.display()))?;
             } else if !native && (f.symlink || meta.is_symlink()) {
-                fs::remove_file(&dst)?;
+                remove_file(&dst)?;
             }
         }
         if !native {
@@ -1978,9 +1984,9 @@ impl Repo {
         let publish = |dir: &Path| {
             let tmp = dir.join(format!(".layr-write-{}", new_v7()));
             f.write_to(&tmp, true)?;
-            let result = fs::rename(&tmp, &dst);
+            let result = rename(&tmp, &dst);
             if result.is_err() {
-                let _ = fs::remove_file(tmp);
+                let _ = remove_file(tmp);
             }
             result
         };
@@ -2000,19 +2006,19 @@ impl Repo {
         static LOCAL_STAGE: Mutex<()> = Mutex::new(());
         let _guard = unpoison(LOCAL_STAGE.lock());
         let local = parent.join(".layr-cache");
-        let created = fs::create_dir(&local).is_ok();
+        let created = create_dir(&local).is_ok();
         if !local.symlink_metadata()?.is_dir() {
             bail!("unsafe staging directory {}", local.display());
         }
         // Scope Git's ignore rule to this one private scratch directory.
         let scratch = local.join(new_v7().to_string());
-        fs::create_dir(&scratch)?;
+        create_dir(&scratch)?;
         let ignore = scratch.join(".gitignore");
-        let result = fs::write(&ignore, b"*\n").and_then(|_| publish(&scratch));
-        let _ = fs::remove_file(ignore);
-        let _ = fs::remove_dir(&scratch);
+        let result = write(&ignore, b"*\n").and_then(|_| publish(&scratch));
+        let _ = remove_file(ignore);
+        let _ = remove_dir(&scratch);
         if created {
-            let _ = fs::remove_dir(&local);
+            let _ = remove_dir(&local);
         }
         Ok(result?)
     }
@@ -2026,7 +2032,7 @@ impl Repo {
             return false;
         };
         if f.symlink {
-            meta.is_symlink() && fs::read_link(dst).is_ok_and(|t| t.as_os_str().as_encoded_bytes() == f.bytes.as_slice())
+            meta.is_symlink() && read_link(dst).is_ok_and(|t| t.as_os_str().as_encoded_bytes() == f.bytes.as_slice())
         } else if meta.is_file() {
             #[cfg(unix)]
             let cur_exec = (meta.permissions().mode() & 0o111) != 0;
@@ -2155,7 +2161,7 @@ impl Repo {
     fn remove_tracked_file_and_prune(&self, root: &Path, rel: &str, kind: &str) -> Result<()> {
         let p = root.join(rel);
         if p.symlink_metadata().is_ok() && !self.is_managed_cache_symlink(&p) {
-            opt_io(fs::remove_file(&p)).with_context(|| format!("remove {kind} file {}", p.display()))?;
+            opt_io(remove_file(&p)).with_context(|| format!("remove {kind} file {}", p.display()))?;
             Self::prune_empty_parents(root, &p);
         }
         Ok(())
@@ -2163,7 +2169,7 @@ impl Repo {
 
     pub fn sync_line_workspace_from_trees(&self, line: &LineRecord, old_heads: &LayerHeads) -> Result<()> {
         if Self::only_main_changed(old_heads, &line.layer_heads) {
-            fs::create_dir_all(&line.path)?;
+            create_dir_all(&line.path)?;
             let owned = self.diff_and_check_main_transition(
                 line,
                 old_heads.get("main").map(String::as_str),
@@ -2174,7 +2180,7 @@ impl Repo {
             return self.apply_git_diff(line, &refs);
         }
         let root = Path::new(&line.path);
-        fs::create_dir_all(root)?;
+        create_dir_all(root)?;
         let (old_files, new_files, deleted_owned) = self.preflight_flat_tree_transition(line, old_heads, &line.layer_heads)?;
         let deleted_refs: BTreeSet<&str> = deleted_owned.iter().map(String::as_str).collect();
         for rel in &deleted_refs {
@@ -2188,7 +2194,7 @@ impl Repo {
         }
         for gl in self.main_gitlink_dirs(line)? {
             Self::ensure_ancestors_traversable(root, &gl, &deleted_refs)?;
-            fs::create_dir_all(root.join(gl))?;
+            create_dir_all(root.join(gl))?;
         }
         Ok(())
     }
@@ -2196,7 +2202,7 @@ impl Repo {
     pub fn prune_empty_parents(root: &Path, path: &Path) {
         let mut cur = path.parent();
         while let Some(dir) = cur {
-            if dir == root || !dir.starts_with(root) || fs::remove_dir(dir).is_err() {
+            if dir == root || !dir.starts_with(root) || remove_dir(dir).is_err() {
                 break;
             }
             cur = dir.parent();
@@ -2241,7 +2247,7 @@ impl Repo {
     ) -> Result<(Vec<(String, StatEntry)>, Option<GitTreeEntries>)> {
         let _pin = self.pool.pin_git_packs(false)?;
         let root = Path::new(&line.path);
-        fs::create_dir_all(root)?;
+        create_dir_all(root)?;
         let keys = self.all_layer_keys()?;
         let mut git_leaves: GitTreeEntries = BTreeMap::new();
         let mut main_tree: Option<GitTreeEntries> = None;
@@ -2279,7 +2285,7 @@ impl Repo {
                 }
             }
             for d in dirs {
-                fs::create_dir_all(root.join(d))?;
+                create_dir_all(root.join(d))?;
             }
         }
 
@@ -2321,7 +2327,7 @@ impl Repo {
                     pool_needed.push((rel, leaf));
                     continue;
                 };
-                let cloned: Option<fs::Metadata> = (|| {
+                let cloned: Option<Metadata> = (|| {
                     let open_fallback = || {
                         Self::ensure_no_symlink_ancestors(&donor_root, &rel).ok()?;
                         open_nofollow(&donor_root.join(&rel), false, false).ok()
@@ -2344,20 +2350,20 @@ impl Repo {
                     }
                     let dst_path = root.join(&rel);
                     let mode = leaf.mode & 0o777;
-                    let mut dst_opts = fs::File::options();
+                    let mut dst_opts = File::options();
                     dst_opts.write(true).create_new(true);
                     #[cfg(unix)]
                     dst_opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
                     let dst_f = dst_opts.open(&dst_path).ok()?;
                     let res = match layr_objects::reflink::try_ficlone_fd(&src_f, &dst_f) {
-                        Ok(true) => (|| -> Option<fs::Metadata> {
+                        Ok(true) => (|| -> Option<Metadata> {
                             if !src_matches() {
                                 return None;
                             }
                             let mut dm = dst_f.metadata().ok()?;
                             #[cfg(unix)]
                             if (dm.permissions().mode() & 0o777) != mode {
-                                dst_f.set_permissions(fs::Permissions::from_mode(mode)).ok()?;
+                                dst_f.set_permissions(Permissions::from_mode(mode)).ok()?;
                                 dm = dst_f.metadata().ok()?;
                             }
                             cost::inc(Cost::ReflinkFiles);
@@ -2371,7 +2377,7 @@ impl Repo {
                     };
                     if res.is_none() {
                         drop(dst_f);
-                        let _ = fs::remove_file(&dst_path);
+                        let _ = remove_file(&dst_path);
                     }
                     res
                 })();
@@ -2412,7 +2418,7 @@ impl Repo {
         }
         for gl in gitlinks {
             Self::ensure_ancestors_traversable(root, &gl, &BTreeSet::new())?;
-            fs::create_dir_all(root.join(gl))?;
+            create_dir_all(root.join(gl))?;
         }
         Ok((raw_seeds, main_tree))
     }
@@ -2492,11 +2498,11 @@ impl Repo {
     /// Acquire an exclusive advisory lock for workspace + `.git` synchronization on `line_name`
     /// using Rust std `File::lock()` (prevents concurrent `status` repair from racing an active
     /// `land`/`rebase` on `.git/index.lock`).
-    pub(crate) fn open_lock_file(lock_path: &Path) -> Result<fs::File> {
+    pub(crate) fn open_lock_file(lock_path: &Path) -> Result<File> {
         if let Some(par) = lock_path.parent() {
-            fs::create_dir_all(par)?;
+            create_dir_all(par)?;
         }
-        fs::File::options()
+        File::options()
             .create(true)
             .read(true)
             .write(true)
@@ -2505,7 +2511,7 @@ impl Repo {
             .with_context(|| format!("open lock {}", lock_path.display()))
     }
 
-    fn lock_file_path(lock_path: &Path, label: &str) -> Result<fs::File> {
+    fn lock_file_path(lock_path: &Path, label: &str) -> Result<File> {
         let file = Self::open_lock_file(lock_path)?;
         file.lock().with_context(|| format!("lock {label}"))?;
         Ok(file)
@@ -2521,7 +2527,7 @@ impl Repo {
 
     /// Archive and restore hold this exclusively around their DB write, rename and rollback.
     /// Lock order: line workspace lock, then this, then the snapshot barrier.
-    pub(crate) fn lock_archive_moves(&self) -> Result<fs::File> {
+    pub(crate) fn lock_archive_moves(&self) -> Result<File> {
         Self::lock_file_path(&self.archive_move_lock_path(), "archive moves")
     }
 
@@ -2539,7 +2545,7 @@ impl Repo {
 
     /// Non-blocking lock on the line lock file only (without `snapshot_barrier`), preserving
     /// canonical lock order `line lock -> archive-move.lock` for cache directory sweeps.
-    pub fn try_lock_line_file(&self, line_name: &str) -> Result<fs::File> {
+    pub fn try_lock_line_file(&self, line_name: &str) -> Result<File> {
         let f = Self::open_lock_file(&self.line_workspace_lock_path(line_name))?;
         f.try_lock().with_context(|| format!("line workspace '{line_name}' is busy"))?;
         Ok(f)
@@ -2553,7 +2559,7 @@ impl Repo {
         Ok(LineWorkspaceGuard { _line, _barrier })
     }
 
-    pub(crate) fn lock_home_attach(&self) -> Result<fs::File> {
+    pub(crate) fn lock_home_attach(&self) -> Result<File> {
         Self::lock_file_path(&self.home.join("locks/attach.lock"), "home attach")
     }
 
@@ -2699,8 +2705,8 @@ impl Repo {
         let real_git = git_dir
             .symlink_metadata()
             .ok()
-            .filter(fs::Metadata::is_symlink)
-            .and_then(|_| fs::canonicalize(git_dir).ok().zip(fs::canonicalize(self.project_dir.join("git")).ok()))
+            .filter(Metadata::is_symlink)
+            .and_then(|_| canonicalize(git_dir).ok().zip(canonicalize(self.project_dir.join("git")).ok()))
             .and_then(|(g, r)| (g.parent() == Some(r.as_path())).then_some(g))
             .unwrap_or_else(|| git_dir.to_path_buf());
         let r = self.load_effective_config(Some(worktree)).and_then(|cfg| {
@@ -3015,9 +3021,9 @@ impl Repo {
     }
 
     fn pin_run_roots(&self, kind: &str, data: &impl serde::Serialize) -> Result<RunPin> {
-        fs::create_dir_all(self.project_dir.join("runs"))?;
+        create_dir_all(self.project_dir.join("runs"))?;
         let path = self.validated_project_subdir("runs").context("invalid runs directory")?.join(format!(".{kind}-{}", new_v7()));
-        let pin = RunPin { owner: fs::File::create_new(&path)?, path };
+        let pin = RunPin { owner: File::create_new(&path)?, path };
         pin.owner.lock()?;
         to_writer(&pin.owner, data)?;
         Ok(pin)
@@ -4580,7 +4586,7 @@ impl Repo {
         }
 
         let root = Path::new(&line.path);
-        fs::create_dir_all(root)?;
+        create_dir_all(root)?;
         let router = self.list_layers().ok().and_then(|ls| LayerRouter::from_layers(&ls).ok());
         let deleted_paths: BTreeSet<&str> = stash_changed
             .iter()
@@ -4659,7 +4665,7 @@ impl Repo {
     pub(crate) fn dir_entries_all_in(root: &Path, dir: &Path, allowed: &BTreeSet<&str>) -> Result<bool> {
         let mut stack = vec![dir.to_path_buf()];
         while let Some(cur) = stack.pop() {
-            for entry in fs::read_dir(&cur)? {
+            for entry in read_dir(&cur)? {
                 let entry = entry?;
                 let p = entry.path();
                 let md = p.symlink_metadata()?;
@@ -5293,8 +5299,7 @@ impl Repo {
                     l.storage_id.is_some() && {
                         // Not stored: a line outside its managed folder was attached.
                         let managed = self.project_dir.join("lines").join(&l.name);
-                        let same_c =
-                            fs::canonicalize(&l.path).ok().zip(fs::canonicalize(&managed).ok()).is_some_and(|(a, b)| a == b);
+                        let same_c = canonicalize(&l.path).ok().zip(canonicalize(&managed).ok()).is_some_and(|(a, b)| a == b);
                         Path::new(&l.path) != managed && Path::new(&l.path) != Path::new("lines").join(&l.name) && !same_c
                     }
                 });
@@ -5395,7 +5400,7 @@ impl Repo {
             .iter()
             .filter(|l| !current_heads_by_line.contains_key(&l.name) && l.is_attached)
             .map(|l| {
-                fs::canonicalize(&l.path)
+                canonicalize(&l.path)
                     .unwrap_or_else(|_| resolve_path_with_symlinks(Path::new(&l.path)).unwrap_or_else(|_| PathBuf::from(&l.path)))
             })
             .collect();
@@ -5456,14 +5461,14 @@ impl Repo {
                             l.name
                         );
                     }
-                    let canon_lp = fs::canonicalize(lp).unwrap_or_else(|_| lp.to_path_buf());
+                    let canon_lp = canonicalize(lp).unwrap_or_else(|_| lp.to_path_buf());
                     if prev_opt.is_none() || canon_lp != lp {
                         self.check_path_no_home_or_other_project_overlap(&canon_lp)?;
                         for o in &cur_lines_vec {
                             if o.name == l.name {
                                 continue;
                             }
-                            let oc = fs::canonicalize(&o.path).unwrap_or_else(|_| PathBuf::from(&o.path));
+                            let oc = canonicalize(&o.path).unwrap_or_else(|_| PathBuf::from(&o.path));
                             if canon_lp.starts_with(&oc) || oc.starts_with(&canon_lp) {
                                 bail!("refusing undo: attached path '{}' overlaps line '{}'", canon_lp.display(), o.name);
                             }
@@ -5474,7 +5479,7 @@ impl Repo {
                     && !l.is_attached
                     && lp
                         .symlink_metadata()
-                        .is_ok_and(|m| !m.is_dir() || fs::read_dir(lp).ok().and_then(|mut rd| rd.next()).is_some())
+                        .is_ok_and(|m| !m.is_dir() || read_dir(lp).ok().and_then(|mut rd| rd.next()).is_some())
                 {
                     bail!("refusing undo: destination '{}' for restored line '{}' is occupied", lp.display(), l.name);
                 }
@@ -5809,7 +5814,7 @@ impl Repo {
         &self,
         remote: &str,
         branch: &str,
-        exchange: impl FnOnce(&fs::File) -> Result<(GitOid, T)>,
+        exchange: impl FnOnce(&File) -> Result<(GitOid, T)>,
     ) -> Result<T> {
         self.exchange_git_branch(remote, branch, None, |lock| exchange(lock).map(|(oid, result)| (oid, result, None)))
     }
@@ -5819,7 +5824,7 @@ impl Repo {
         remote: &str,
         branch: &str,
         fetch_ref: Option<&str>,
-        exchange: impl FnOnce(&fs::File) -> Result<(GitOid, T, Option<fs::File>)>,
+        exchange: impl FnOnce(&File) -> Result<(GitOid, T, Option<File>)>,
     ) -> Result<T> {
         let name = format!("refs/remotes/{remote}/{branch}");
         let mirror = git::validate_strict_git_ref_name(&name).is_ok();
@@ -5930,7 +5935,7 @@ impl Repo {
                             git_dir
                         };
                         let p = base.join(url);
-                        p.exists().then(|| fs::canonicalize(&p).ok().and_then(|c| c.to_str().map(str::to_owned))).flatten()
+                        p.exists().then(|| canonicalize(&p).ok().and_then(|c| c.to_str().map(str::to_owned))).flatten()
                     } else {
                         Some(url.to_owned())
                     }
@@ -6239,7 +6244,7 @@ impl Repo {
 
     /// Recursively remove a directory tree ONLY if it contains zero files or symlinks.
     pub fn remove_empty_dir_tree(dir: &Path) -> Result<()> {
-        for e in fs::read_dir(dir)? {
+        for e in read_dir(dir)? {
             let p = e?.path();
             let m = p.symlink_metadata()?;
             if m.is_dir() {
@@ -6248,7 +6253,7 @@ impl Repo {
                 bail!("directory '{}' is not empty (contains '{}')", dir.display(), p.display());
             }
         }
-        fs::remove_dir(dir)?;
+        remove_dir(dir)?;
         Ok(())
     }
 }
@@ -6330,7 +6335,7 @@ fn git_history_repairs_legacy_index_and_preserves_original_oid() -> Result<()> {
     repo.db.write(|tx| Ok(tx.execute("UPDATE commits SET parents_json = 'broken' WHERE oid = ?1", [parent.to_hex()])?))?;
     let corrupt = repo.blame_at(&head.to_hex(), "source", Some((1, 2)))?;
     assert!(corrupt.truncated_reason.is_some() && corrupt.rows.iter().all(|row| row.unresolved));
-    fs::remove_dir_all(home)?;
+    remove_dir_all(home)?;
     Ok(())
 }
 
@@ -6348,7 +6353,7 @@ pub(crate) fn find_nested_git_or_project_db(root: &Path) -> NestedHazard {
         if repo_gc::dir_has_direct_project_db(&dir) {
             return NestedHazard::ProjectDb;
         }
-        let Ok(rd) = fs::read_dir(&dir) else {
+        let Ok(rd) = read_dir(&dir) else {
             return NestedHazard::Unreadable(dir.display().to_string());
         };
         for entry in rd {
@@ -6410,7 +6415,7 @@ pub(crate) fn resolve_path_with_symlinks(path: &Path) -> Result<PathBuf> {
         match comp {
             CurDir => {}
             ParentDir => {
-                if let Ok(c) = fs::canonicalize(&out) {
+                if let Ok(c) = canonicalize(&out) {
                     if !c.is_dir() {
                         bail!("'{}' is not a directory", out.display());
                     }
@@ -6430,13 +6435,13 @@ fn record_symlink_cache_scope(link_path: &Path, raw_caches: &Path, canon_caches:
     if !lstat_opt(link_path).with_context(|| format!("stat {}", link_path.display()))?.is_some_and(|m| m.is_symlink()) {
         return Ok(());
     }
-    let Some(raw_target) = opt_io(fs::read_link(link_path)).with_context(|| format!("read_link {}", link_path.display()))? else {
+    let Some(raw_target) = opt_io(read_link(link_path)).with_context(|| format!("read_link {}", link_path.display()))? else {
         return Ok(());
     };
     let resolved =
         if raw_target.is_absolute() { raw_target } else { link_path.parent().unwrap_or(Path::new(".")).join(raw_target) };
     let (lexical, canon) =
-        (resolve_path_with_symlinks(&resolved).unwrap_or_else(|_| resolved.clone()), fs::canonicalize(&resolved).ok());
+        (resolve_path_with_symlinks(&resolved).unwrap_or_else(|_| resolved.clone()), canonicalize(&resolved).ok());
     let extract = |p: &Path, base: &Path| match p.strip_prefix(base).ok()?.components().next() {
         Some(Normal(seg)) => Some(seg.to_string_lossy().to_string()),
         _ => None,
@@ -6451,7 +6456,7 @@ fn record_symlink_cache_scope(link_path: &Path, raw_caches: &Path, canon_caches:
 }
 
 fn scan_workspace_cache_symlinks(dir: &Path, raw_caches: &Path, canon_caches: &Path, out: &mut HashSet<String>) -> Result<()> {
-    let Some(entries) = opt_io(fs::read_dir(dir)).with_context(|| format!("scan workspace {}", dir.display()))? else {
+    let Some(entries) = opt_io(read_dir(dir)).with_context(|| format!("scan workspace {}", dir.display()))? else {
         return Ok(());
     };
     for entry in entries {
@@ -6484,7 +6489,7 @@ pub(crate) fn same_fs_dev(_a: &Path, _b: &Path) -> bool {
 fn packed_git_import_flags_committed_conflict_markers() -> Result<()> {
     let home = env::temp_dir().join(format!("layr-packed-import-{}", new_v7()));
     let src = home.join("src");
-    fs::create_dir_all(&src)?;
+    create_dir_all(&src)?;
     let git = |args: &[&str]| -> Result<String> {
         let out = crate::git::clean_git_cmd()
             .current_dir(&src)
@@ -6501,13 +6506,13 @@ fn packed_git_import_flags_committed_conflict_markers() -> Result<()> {
     };
     git(&["init", "-q", "-b", "main"])?;
     for i in 0..120 {
-        fs::write(src.join(format!("f{i}.txt")), format!("file {i}\n"))?;
+        write(src.join(format!("f{i}.txt")), format!("file {i}\n"))?;
     }
-    fs::write(src.join("merge.txt"), "<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n")?;
+    write(src.join("merge.txt"), "<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n")?;
     git(&["add", "-A"])?;
     git(&["commit", "-q", "-m", "conflicted"])?;
     let conflicted = git(&["rev-parse", "HEAD"])?;
-    fs::write(src.join("merge.txt"), "a\n")?;
+    write(src.join("merge.txt"), "a\n")?;
     git(&["commit", "-q", "-am", "resolved"])?;
 
     let repo = Repo::init(home.join("layr"), "imp")?;
@@ -6516,13 +6521,13 @@ fn packed_git_import_flags_committed_conflict_markers() -> Result<()> {
     assert!(!repo.pool.git_path(&tip).exists(), "a bulk import must be packed, not loose");
     assert!(repo.get_commit(&conflicted)?.context("conflicted commit")?.has_conflicts);
     assert!(!repo.get_commit(&tip.to_hex())?.context("tip commit")?.has_conflicts);
-    let _ = fs::remove_dir_all(&home);
+    let _ = remove_dir_all(&home);
     Ok(())
 }
 
 #[cfg(test)]
 fn git_test_repo(dir: &Path, files: usize) -> Result<impl Fn(&[&str]) -> Result<String> + '_> {
-    fs::create_dir_all(dir)?;
+    create_dir_all(dir)?;
     let git = move |args: &[&str]| -> Result<String> {
         let out = crate::git::clean_git_cmd()
             .current_dir(dir)
@@ -6539,7 +6544,7 @@ fn git_test_repo(dir: &Path, files: usize) -> Result<impl Fn(&[&str]) -> Result<
     };
     git(&["init", "-q", "-b", "main"])?;
     for i in 0..files {
-        fs::write(dir.join(format!("f{i}.txt")), format!("file {i}\n"))?;
+        write(dir.join(format!("f{i}.txt")), format!("file {i}\n"))?;
     }
     git(&["add", "-A"])?;
     git(&["commit", "-q", "-m", "files"])?;
@@ -6554,12 +6559,12 @@ fn git_import_fails_closed_when_a_source_object_is_missing() -> Result<()> {
         let src = home.join(name);
         let git = git_test_repo(&src, files)?;
         let blob = git(&["rev-parse", "HEAD:f1.txt"])?;
-        fs::remove_file(src.join(".git/objects").join(&blob[..2]).join(&blob[2..]))?;
+        remove_file(src.join(".git/objects").join(&blob[..2]).join(&blob[2..]))?;
         let repo = Repo::init(home.join(format!("layr-{name}")), "imp")?;
         let err = format!("{:#}", repo.import_from_git_dir(&src.join(".git"), "HEAD").unwrap_err());
         assert!(err.contains(&blob), "{name}: {err}");
     }
-    let _ = fs::remove_dir_all(&home);
+    let _ = remove_dir_all(&home);
     Ok(())
 }
 
@@ -6584,6 +6589,6 @@ fn failed_new_project_import_leaves_no_project() -> Result<()> {
     }
     assert!(!layr_home.join("projects/imp").exists(), "a failed import must remove the project");
     assert!(Repo::open(&layr_home, "imp").is_err());
-    let _ = fs::remove_dir_all(&home);
+    let _ = remove_dir_all(&home);
     Ok(())
 }

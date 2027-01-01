@@ -29,20 +29,24 @@ use crate::digest_cache::{hash_file_blake3_cached, hash_open_file_blake3};
 use CounterKind::*;
 use anyhow::{Context, Result, bail};
 use layr_core::{ProjectDb, now_unix};
-use layr_objects::cost::{self, Cost};
-use layr_objects::fsutil::FileStatKey;
-use layr_objects::{ObjectId, ObjectPool};
+use layr_objects::{
+    ObjectId, ObjectPool,
+    cost::{self, Cost},
+    fsutil::FileStatKey,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::env;
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
-use std::process;
-use std::process::Command;
-use std::str;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    env,
+    fs::{self, File, canonicalize, read},
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    process,
+    process::Command,
+    str,
+    sync::atomic::{AtomicU64, Ordering},
+    sync::{Mutex, OnceLock, RwLock},
+};
 
 const ARTIFACT_MAGIC: &[u8; 4] = b"LCC2";
 const STATS_FILE_NAME: &str = "action_cache_stats.json";
@@ -335,7 +339,7 @@ impl ActionCache {
         };
 
         let abs_input = resolve_under(&ctx.cwd, &parsed.input_file);
-        let raw_source = fs::read(&abs_input).with_context(|| format!("read input source {}", abs_input.display()))?;
+        let raw_source = read(&abs_input).with_context(|| format!("read input source {}", abs_input.display()))?;
         if contains_time_macro(&raw_source) {
             return passthrough(db, vec!["source uses __DATE__, __TIME__ or __TIMESTAMP__".into()]);
         }
@@ -407,7 +411,7 @@ impl ActionCache {
         if !abs_output.is_file() {
             return Ok(None);
         }
-        let obj_bytes = fs::read(&abs_output).with_context(|| format!("read compiled object {}", abs_output.display()))?;
+        let obj_bytes = read(&abs_output).with_context(|| format!("read compiled object {}", abs_output.display()))?;
         let payload = encode_artifact(&obj_bytes);
         let stored_len = payload.len() as u64;
         let cap = effective_action_cache_budget(db, &prepared.cwd, prepared.action_cache_max_bytes);
@@ -1091,7 +1095,7 @@ fn preprocess(
     fs::create_dir_all(parent).ok()?;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let path = parent.join(format!(".layr-cc-dep.{}.{seq}.tmp", process::id()));
-    fs::File::create_new(&path).ok()?;
+    File::create_new(&path).ok()?;
     let tmp = TempFileGuard(path);
     cmd.arg(mode).arg("-MF").arg(&tmp.0);
     if parsed.dep_flags.iter().any(|f| f == "-MP") {
@@ -1274,7 +1278,7 @@ fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedC
         if abs == abs_input {
             continue;
         }
-        let bytes = fs::read(&abs)?;
+        let bytes = read(&abs)?;
         if has_include_probe(&bytes, prepared.framework_search.is_some()) || contains_time_macro(&bytes) {
             return Ok(0);
         }
@@ -1456,9 +1460,9 @@ struct CachedFileDigest {
 fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
     static MEM_CACHE: OnceLock<RwLock<HashMap<PathBuf, (FileStatKey, String)>>> = OnceLock::new();
 
-    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canon = canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let now = now_unix();
-    let mut file = fs::File::open(&canon).ok()?;
+    let mut file = File::open(&canon).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() {
         return None;
@@ -1537,8 +1541,8 @@ fn compiler_version_fingerprint(db: &ProjectDb, compiler: &str, cwd: &Path, env:
         crate::adapters::executable_path(compiler, env.get("PATH")?, cwd)?
     };
     let now = now_unix();
-    let resolved = fs::canonicalize(path).ok()?;
-    let mut file = fs::File::open(&resolved).ok()?;
+    let resolved = canonicalize(path).ok()?;
+    let mut file = File::open(&resolved).ok()?;
     let meta = file.metadata().ok()?;
     let stat_key = FileStatKey::of(&meta);
     let safe_to_cache = stat_key.settled(now);

@@ -16,15 +16,19 @@
 //!   uses owner-writable `0o700`/`0o600`), eliminating the `0555` parent chmod trap
 //!   and `0444` git-pack `EACCES`.
 
-use crate::mtime::{MtimePolicy, ns_time, wall_clock_ns};
-use crate::tree_cache::LowerTreeRef;
-use crate::types::{FileAttr, FileType, FileType::*, ROOT_INO};
+use crate::{
+    mtime::{MtimePolicy, ns_time, wall_clock_ns},
+    tree_cache::LowerTreeRef,
+    types::{FileAttr, FileType, FileType::*, ROOT_INO},
+};
 use layr_objects::{GitOid, LayerKey, ObjectId};
-use std::collections::{BTreeMap, HashSet};
-use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
-use std::{fmt, mem};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt, mem,
+    sync::atomic::Ordering::{AcqRel, Acquire, Release},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64},
+    sync::{Arc, Mutex, MutexGuard, RwLock},
+};
 
 /// Maximum directory depth guarded against cycles during ancestor walks.
 const MAX_ANCESTOR_DEPTH: usize = 4096;

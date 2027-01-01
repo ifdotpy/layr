@@ -3,13 +3,16 @@
 use crate::util::run_blocking;
 use anyhow::Result;
 use layr_core::Repo;
-use layr_objects::fsutil::unpoison;
-use layr_objects::{DEFAULT_COMPACT_BUDGET_BYTES, DEFAULT_MIN_PACK_BLOBS, GcReport, GitOid, ObjectId, ObjectPool};
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use layr_objects::{
+    DEFAULT_COMPACT_BUDGET_BYTES, DEFAULT_MIN_PACK_BLOBS, GcReport, GitOid, ObjectId, ObjectPool, fsutil::unpoison,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock};
 
 const DEFAULT_PIN_TTL: Duration = Duration::from_secs(1800);

@@ -1,25 +1,29 @@
-use crate::cmd_surface::UnifiedRunOptions;
-use crate::cmd_vcs::{check_batch_failures, print_archive_plan, print_union_merged, run_archive_policy};
-use crate::context::{CliCtx, GIB, mib, open_lock_file, preview};
-use crate::host_vfs::{MountLineRequest, host_health, host_try_fsmonitor, host_try_mount_line, host_try_unmount_line};
+use crate::{
+    cmd_surface::UnifiedRunOptions,
+    cmd_vcs::{check_batch_failures, print_archive_plan, print_union_merged, run_archive_policy},
+    context::{CliCtx, GIB, mib, open_lock_file, preview},
+    host_vfs::{MountLineRequest, host_health, host_try_fsmonitor, host_try_mount_line, host_try_unmount_line},
+};
 use anyhow::{Result, anyhow, bail};
-use layr_cache::adapters;
-use layr_cache::store::RestoreBatch;
-use layr_cache::*;
+use layr_cache::{adapters, store::RestoreBatch, *};
 use layr_collab::*;
-use layr_core::git::{LocalGitSubcmd, local_git_cmd};
-use layr_core::{LineRecord, MAIN_LAYER, ProtectDecl, Repo, RepoConfig, RunStateSweep, normalize_repo_path, short_oid};
+use layr_core::{
+    LineRecord, MAIN_LAYER, ProtectDecl, Repo, RepoConfig, RunStateSweep,
+    git::{LocalGitSubcmd, local_git_cmd},
+    normalize_repo_path, short_oid,
+};
 use layr_objects::fsutil::lossy;
 use layr_run::*;
 use serde_json::{from_str, json, to_value};
-use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::env;
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, HashMap, HashSet},
+    env, fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 struct FuseHost;
 

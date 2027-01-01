@@ -4,39 +4,44 @@
 
 pub mod recovery;
 
-use crate::context::open_lock_file;
-use crate::sync_loop::{SyncCoordinator, SyncStatusSnapshot};
+use crate::{
+    context::open_lock_file,
+    sync_loop::{SyncCoordinator, SyncStatusSnapshot},
+};
 use Detach::*;
 use Ordering::*;
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
-use hyper::service::service_fn;
+use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 use layr_core::Repo;
-use layr_objects::fsutil::{http1_exchange, parse_query, percent_encode};
-use layr_objects::{GitOid, ObjectId, ObjectPool};
-use layr_vfs_core::overlap::{collect_line_overlaps, collect_line_who_else};
-use layr_vfs_core::{LayerSpec, LineConfig, LineVfs, OverlapRegistry, TreeCache, WritePolicy};
+use layr_objects::{
+    GitOid, ObjectId, ObjectPool,
+    fsutil::{http1_exchange, parse_query, percent_encode},
+};
+use layr_vfs_core::{
+    LayerSpec, LineConfig, LineVfs, OverlapRegistry, TreeCache, WritePolicy,
+    overlap::{collect_line_overlaps, collect_line_who_else},
+};
 use layr_vfs_fuse::{FuseHub, FuseMountConfig, UnmountStatus, fuse_uring_available};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, from_slice, from_str, from_value, json, to_string, to_vec, to_vec_pretty};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::convert::Infallible;
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::process::{self, Stdio};
 use std::result::Result as StdResult;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
-use std::{env, fmt, fs, thread};
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
-use tokio::task::spawn_blocking;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    convert::Infallible,
+    env, fmt, fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::{self, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    sync::{Arc, Condvar, Mutex},
+    thread,
+    time::Duration,
+};
+use tokio::{net::TcpListener, sync::oneshot, task::spawn_blocking};
 
 macro_rules! dto {
     ($($(#[$meta:meta])* $vis:vis struct $name:ident { $($body:tt)* })*) => {
@@ -1220,10 +1225,17 @@ pub fn host_try_switch_base(
     #[cfg(unix)]
     {
         if let Some(sock) = fskit_control(home, project) {
-            if !reset_upper {
+            let mut effective_bm = baseline_mtime;
+            if !reset_upper || effective_bm.is_none() {
                 match unix_http_status_json::<(), Value>(&sock, "GET", "/_host/health", None) {
-                    Some((200..300, Some(v))) if v["partial_switch_base"] == true => {}
-                    Some((200..300, _)) => return UnsupportedHost,
+                    Some((200..300, Some(v))) if !reset_upper && v["partial_switch_base"] != true => return UnsupportedHost,
+                    Some((200..300, Some(v))) => {
+                        if effective_bm.is_none() && v["keep_baseline"] != true {
+                            effective_bm = Some(layr_core::now_unix());
+                        }
+                    }
+                    Some((200..300, None)) if !reset_upper => return UnsupportedHost,
+                    Some((200..300, None)) => effective_bm = effective_bm.or_else(|| Some(layr_core::now_unix())),
                     _ => return Failed,
                 }
             }
@@ -1231,12 +1243,13 @@ pub fn host_try_switch_base(
                 return Failed;
             };
             let body = json!({
-                "line_name": line_name, "layers_json": layers_json, "baseline_mtime": baseline_mtime,
+                "line_name": line_name, "layers_json": layers_json, "baseline_mtime": effective_bm,
                 "reset_upper": reset_upper, "clear_paths": clear_paths,
             });
             return match unix_http_status_json::<_, Value>(&sock, "POST", "/_host/switch-base", Some(&body)) {
-                Some((200..300, _)) => {
-                    if update_macos_fskit_manifest_heads(home, project, line_name, baseline_mtime, &layers_json).is_ok() {
+                Some((200..300, reply)) => {
+                    let manifest_bm = reply.and_then(|v| v["baseline_mtime"].as_i64()).or(effective_bm);
+                    if update_macos_fskit_manifest_heads(home, project, line_name, manifest_bm, &layers_json).is_ok() {
                         Switched
                     } else {
                         Failed

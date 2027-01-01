@@ -2,19 +2,26 @@
 //! not read again. An entry is settled when its `ctime` is older than a reading of the filesystem
 //! clock taken before the scan, so any later change gets a different `ctime`.
 
-use crate::model::{LineRecord, WriteActivity, now_unix};
-use crate::repo::{FlatFile, Repo};
+use crate::{
+    model::{LineRecord, WriteActivity, now_unix},
+    repo::{FlatFile, Repo},
+};
 use anyhow::Result;
-use layr_objects::cost::{self, Cost};
-use layr_objects::fsutil::{self, FileStatKey};
-use layr_objects::{GitHashAlgo, GitObjKind, GitOid, git_hash_with, hash_git_blob_file_with};
+use layr_objects::{
+    GitHashAlgo, GitObjKind, GitOid,
+    cost::{self, Cost},
+    fsutil::{self, FileStatKey},
+    git_hash_with, hash_git_blob_file_with,
+};
 use rusqlite::{Connection, Transaction, params};
-use std::collections::HashMap;
-use std::fs::{File, Metadata};
-use std::path::Path;
+use std::{
+    collections::HashMap,
+    fs::{File, Metadata},
+    io,
+    path::Path,
+};
 
 use serde_json::to_string;
-use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 

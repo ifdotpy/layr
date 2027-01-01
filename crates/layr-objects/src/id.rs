@@ -1,8 +1,7 @@
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::fmt;
 use std::result::Result as StdResult;
-use std::str::FromStr;
+use std::{fmt, str::FromStr};
 
 macro_rules! impl_hex_traits {
     ($name:ident, $short:literal) => {

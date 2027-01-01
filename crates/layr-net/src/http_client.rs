@@ -3,17 +3,21 @@
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use http::{Method, StatusCode};
-use layr_objects::cost::{self, Cost, NetOp};
-use layr_objects::fsutil::lossy;
+use layr_objects::{
+    cost::{self, Cost, NetOp},
+    fsutil::lossy,
+};
 use reqwest::Url;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::from_slice;
-use std::fmt;
-use std::io::{self, Error, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::{
+    fmt,
+    io::{self, Error, ErrorKind, Read, Write},
+    net::{SocketAddr, TcpStream},
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 type LoopbackResult<T> = std::result::Result<T, LoopbackError>;
 

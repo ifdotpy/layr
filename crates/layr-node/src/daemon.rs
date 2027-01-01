@@ -7,8 +7,6 @@
 use crate::block_store::{
     BlockBackend, ChunkedBlockDevice, CowBlockDevice, RemoteChunkFetcher, peer_client_from_url, push_tree_closure_to_peer,
 };
-use crate::client::{DEFAULT_CACHE_NAME, DEFAULT_NODE_SOCKET};
-use crate::debug::DebugSnapshotManifest;
 use crate::engine::{
     AttachedBlockDevice, MAX_IDLE_RO_MOUNTS, NodeImageEngine, RoLeaseRequest, RoReleaseRequest, mount_fs, umount_lazy,
 };
@@ -16,34 +14,41 @@ use crate::erofs::{
     BlockImageKind, BlockImageManifest, DEFAULT_IMAGE_CHUNK_SIZE, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_MANIFEST,
     build_erofs_tree_to_pool_filtered, extract_erofs_bytes,
 };
-use crate::ublk::{BlockBackendMode, resolve_block_backend};
+use crate::{
+    client::{DEFAULT_CACHE_NAME, DEFAULT_NODE_SOCKET},
+    debug::DebugSnapshotManifest,
+    ublk::{BlockBackendMode, resolve_block_backend},
+};
 use Ordering::*;
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use layr_net::{RemoteTransport, S3Store};
 use layr_objects::{ObjectId, ObjectPool, Tree};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use std::{fs, process};
-use tokio::net::{TcpListener, UnixListener};
+use std::{
+    collections::HashMap,
+    fs,
+    net::SocketAddr,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    net::{TcpListener, UnixListener},
+    select, spawn,
+};
 
 pub use layr_net::PROMETHEUS_CONTENT_TYPE;
 #[cfg(target_os = "linux")]
 use layr_objects::fsutil::{LocalTool, local_tool_cmd};
 use serde_json::json;
-use tokio::{select, spawn};
 
 fn default_drain_timeout_secs() -> u64 {
     30

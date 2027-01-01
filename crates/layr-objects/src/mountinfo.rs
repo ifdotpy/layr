@@ -1,8 +1,6 @@
 //! Single `/proc/self/mountinfo` parser shared by `layr-core`, `layr-vfs-fuse`, and `layr-cli`.
 
-use std::io;
-use std::path::PathBuf;
-use std::str;
+use std::{io, path::PathBuf, str};
 
 /// One parsed `/proc/self/mountinfo` entry with octal-unescaped paths and source.
 #[derive(Clone, Debug, PartialEq, Eq)]

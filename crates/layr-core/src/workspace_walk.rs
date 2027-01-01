@@ -1,13 +1,17 @@
 //! The workspace walk shared by status, snap and fork: which entries belong to which layer,
 //! and the check that a directory listing did not drop tracked files.
 
-use crate::layer::{LayerRouter, MAIN_LAYER};
-use crate::repo::Repo;
+use crate::{
+    layer::{LayerRouter, MAIN_LAYER},
+    repo::Repo,
+};
 use anyhow::{Result, bail};
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::ErrorKind;
-use std::path::Path;
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::ErrorKind,
+    path::Path,
+};
 
 pub(crate) struct WorkspaceFilter {
     pub(crate) cache_paths: HashSet<String>,

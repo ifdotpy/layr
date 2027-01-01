@@ -7,22 +7,30 @@
 //! sticky index flags (`assume-unchanged` / `skip-worktree`), `.gitattributes`, or corrupt
 //! checksums so callers seamlessly fall back to native `git`.
 
-use crate::git::{detect_git_hash_algo_from_config, read_synced_index_head_checked, read_verified_index_sha};
-use crate::git_remotes;
-use crate::repo::Repo;
-use crate::repo_merge::GitTreeLeaf;
-use crate::stat_cache::StatEntry;
+use crate::{
+    git::{detect_git_hash_algo_from_config, read_synced_index_head_checked, read_verified_index_sha},
+    git_remotes,
+    repo::Repo,
+    repo_merge::GitTreeLeaf,
+    stat_cache::StatEntry,
+};
 use Ordering::*;
 use anyhow::{Context, Result, bail, ensure};
-use layr_objects::fsutil::{open_nofollow, unpoison, write_file_atomic};
-use layr_objects::{GitHashAlgo, GitOid, ObjectPool};
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
-use std::io::{ErrorKind, Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use std::{array, fs, str};
+use layr_objects::{
+    GitHashAlgo, GitOid, ObjectPool,
+    fsutil::{open_nofollow, unpoison, write_file_atomic},
+};
+use std::{
+    array,
+    cmp::Ordering,
+    collections::{BTreeMap, HashMap},
+    fs,
+    io::{ErrorKind, Read, Write},
+    path::{Path, PathBuf},
+    str,
+    sync::{Mutex, MutexGuard},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 const SPLIT_MIN_ENTRIES: usize = 32;
 const SPLIT_MAX_DELTA: usize = 256;

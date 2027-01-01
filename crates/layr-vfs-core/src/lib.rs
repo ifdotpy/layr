@@ -4403,4 +4403,103 @@ mod tests {
         );
         re.unmount();
     }
+
+    #[test]
+    fn switch_base_snap_propagates_dir_replacement_and_retargeted_symlink_mtimes() {
+        let dir = tmp_dir("snap-dir-sym");
+        let pool = ObjectPool::open(dir.join("objects")).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let base = 1_700_000_000i64;
+        let put_tree = |entries: &mut [GitTreeEntry]| -> GitOid {
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            pool.put_git_object(GitObjKind::Tree, &encode_git_tree(entries)).unwrap()
+        };
+
+        // 1. Directory replacement (`mv src parked; mv alt src`): unloaded `alt/main.rs` moving
+        //    into `src/main.rs` must inherit the directory rename timestamp (live and after reopen),
+        //    while untouched `keep.txt` retains `base`.
+        let blob_a = gblob(&pool, b"A\n");
+        let blob_b = gblob(&pool, b"B\n");
+        let blob_k = gblob(&pool, b"keep\n");
+        let t_src_a = put_tree(&mut [GitTreeEntry { mode: 0o100644, name: "main.rs".into(), oid: blob_a }]);
+        let t_src_b = put_tree(&mut [GitTreeEntry { mode: 0o100644, name: "main.rs".into(), oid: blob_b }]);
+        let t_dir0 = put_tree(&mut [
+            GitTreeEntry { mode: 0o040000, name: "alt".into(), oid: t_src_b },
+            GitTreeEntry { mode: 0o100644, name: "keep.txt".into(), oid: blob_k },
+            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src_a },
+        ]);
+        let t_dir1 = put_tree(&mut [
+            GitTreeEntry { mode: 0o100644, name: "keep.txt".into(), oid: blob_k },
+            GitTreeEntry { mode: 0o040000, name: "parked".into(), oid: t_src_a },
+            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src_b },
+        ]);
+        let state1 = dir.join("state-dir");
+        let vfs = open_vfs("dir-swap", &state1, pool.clone(), tc.clone(), vec![LayerSpec::git("main", t_dir0, base)], base);
+        let src0 = vfs.lookup(ROOT_INO, "src").unwrap();
+        let main0 = vfs.lookup(src0.ino, "main.rs").unwrap();
+        assert_eq!(main0.mtime, base);
+        // Do NOT look up `alt/main.rs` before moving `alt` into `src`.
+        vfs.rename(ROOT_INO, "src", ROOT_INO, "parked").unwrap();
+        vfs.rename(ROOT_INO, "alt", ROOT_INO, "src").unwrap();
+        let src_moved = vfs.lookup(ROOT_INO, "src").unwrap();
+        assert!(src_moved.ctime > base);
+        vfs.switch_base_clearing_paths(
+            vec![LayerSpec::git("main", t_dir1, base)],
+            None,
+            false,
+            &["alt/main.rs".into(), "parked/main.rs".into(), "src/main.rs".into()],
+        )
+        .unwrap();
+        assert_eq!(vfs.baseline_mtime(), base, "dir swap keeps warm baseline for untouched files");
+        let main_live = vfs.lookup(src_moved.ino, "main.rs").unwrap();
+        assert!(
+            (main_live.mtime, main_live.mtime_nsec) >= (src_moved.ctime, src_moved.ctime_nsec),
+            "replaced dir descendant must advance mtime live: {main_live:?} vs {src_moved:?}"
+        );
+        assert_eq!(vfs.lookup(ROOT_INO, "keep.txt").unwrap().mtime, base);
+        vfs.unmount();
+        drop(vfs);
+        let re = open_vfs("dir-swap", &state1, pool.clone(), tc.clone(), vec![LayerSpec::git("main", t_dir1, base)], base);
+        let src_re = re.lookup(ROOT_INO, "src").unwrap();
+        let main_re = re.lookup(src_re.ino, "main.rs").unwrap();
+        assert_eq!((main_re.mtime, main_re.mtime_nsec), (main_live.mtime, main_live.mtime_nsec));
+        assert_eq!(re.read(main_re.ino, 0, 16).unwrap(), b"B\n");
+        re.unmount();
+
+        // 2. Retargeted symlink (`ln -sfn ../alt src/main.rs`): `alt` must advance its mtime
+        //    (and baseline advances) so Cargo/Ninja rebuild both live and after reopen.
+        let sym_a = gblob(&pool, b"../a");
+        let sym_alt = gblob(&pool, b"../alt");
+        let t_slink0 = put_tree(&mut [GitTreeEntry { mode: 0o120000, name: "main.rs".into(), oid: sym_a }]);
+        let t_slink1 = put_tree(&mut [GitTreeEntry { mode: 0o120000, name: "main.rs".into(), oid: sym_alt }]);
+        let t_sym0 = put_tree(&mut [
+            GitTreeEntry { mode: 0o100644, name: "a".into(), oid: blob_a },
+            GitTreeEntry { mode: 0o100644, name: "alt".into(), oid: blob_b },
+            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_slink0 },
+        ]);
+        let t_sym1 = put_tree(&mut [
+            GitTreeEntry { mode: 0o100644, name: "a".into(), oid: blob_a },
+            GitTreeEntry { mode: 0o100644, name: "alt".into(), oid: blob_b },
+            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_slink1 },
+        ]);
+        let state2 = dir.join("state-sym");
+        let svfs = open_vfs("sym-retarget", &state2, pool.clone(), tc.clone(), vec![LayerSpec::git("main", t_sym0, base)], base);
+        let alt0 = svfs.lookup(ROOT_INO, "alt").unwrap();
+        assert_eq!(alt0.mtime, base);
+        let sdir = svfs.lookup(ROOT_INO, "src").unwrap().ino;
+        svfs.unlink(sdir, "main.rs").unwrap();
+        svfs.symlink(sdir, "main.rs", "../alt").unwrap();
+        svfs.switch_base_clearing_paths(vec![LayerSpec::git("main", t_sym1, base)], None, false, &["src/main.rs".into()])
+            .unwrap();
+        assert!(svfs.baseline_mtime() > base, "retargeted symlink must advance baseline_mtime");
+        let alt_live = svfs.lookup(ROOT_INO, "alt").unwrap();
+        assert!(alt_live.mtime > base, "retargeted symlink target must advance mtime live: {alt_live:?}");
+        let new_bm = svfs.baseline_mtime();
+        svfs.unmount();
+        drop(svfs);
+        let sre = open_vfs("sym-retarget", &state2, pool, tc, vec![LayerSpec::git("main", t_sym1, new_bm)], new_bm);
+        let alt_re = sre.lookup(ROOT_INO, "alt").unwrap();
+        assert_eq!((alt_re.mtime, alt_re.mtime_nsec), (alt_live.mtime, alt_live.mtime_nsec));
+        sre.unmount();
+    }
 }

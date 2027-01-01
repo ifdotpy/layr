@@ -1,10 +1,12 @@
 //! `.ninja_log` validation and baseline-time bounding.
 
 use anyhow::{Context, Result, bail};
-use std::collections::HashMap;
-use std::fs;
-use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::HashMap,
+    fs,
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use super::check_ninja_dep;
 use crate::adapters::{MtimeUnavailable, Stamp};

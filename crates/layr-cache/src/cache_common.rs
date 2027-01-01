@@ -6,18 +6,21 @@ use Component::*;
 use ControlFlow::*;
 use anyhow::{Context, Result};
 use layr_core::{ProjectDb, now_unix};
-use layr_objects::ObjectId;
-use layr_objects::fsutil::{lstat_opt, open_nofollow, opt_io, write_file_atomic};
+use layr_objects::{
+    ObjectId,
+    fsutil::{lstat_opt, open_nofollow, opt_io, write_file_atomic},
+};
 use rusqlite::params;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
-use std::collections::VecDeque;
-use std::ffi::OsString;
-use std::fs;
-use std::io::{self, ErrorKind, Read};
-use std::ops::ControlFlow;
-use std::path::{Component, Path, PathBuf};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    borrow::Cow,
+    collections::VecDeque,
+    ffi::OsString,
+    fs::{self, File, canonicalize},
+    io::{self, ErrorKind, Read},
+    ops::ControlFlow,
+    path::{Component, Path, PathBuf},
+};
 
 /// Shared symlink hop bound across verification and floor tracing (inherited from floor walker).
 pub(crate) const MAX_SYMLINK_HOPS: usize = 32;
@@ -39,7 +42,7 @@ pub(crate) fn is_not_found_or_not_dir(e: &io::Error) -> bool {
 
 /// Open an existing lock file without creating it or following a link. `Ok(None)`: there is none.
 /// `InvalidInput`: something other than a regular file is there.
-pub(crate) fn open_lock_file(path: &Path, write: bool) -> io::Result<Option<fs::File>> {
+pub(crate) fn open_lock_file(path: &Path, write: bool) -> io::Result<Option<File>> {
     let regular = |m: fs::Metadata| m.is_file().then_some(()).ok_or(io::Error::from(ErrorKind::InvalidInput));
     let Some(meta) = lstat_opt(path)? else { return Ok(None) };
     regular(meta)?;
@@ -78,7 +81,7 @@ pub(crate) fn resolve_no_symlink(base: &Path, p: &str) -> std::result::Result<Op
             }
         }
     }
-    match fs::canonicalize(&cur) {
+    match canonicalize(&cur) {
         Ok(c) => Ok(Some(c)),
         Err(e) if is_not_found_or_not_dir(&e) => Ok(None),
         Err(_) => Err(()),
@@ -387,7 +390,7 @@ pub(crate) fn symlink_chain_hits(root: &Path, start: &str, unbumpable: &[String]
     if unbumpable.is_empty() {
         return None;
     }
-    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_root = canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut queue = VecDeque::new();
     push_path_components(Path::new(start), &mut PathBuf::new(), &mut queue, false);
     trace_symlink_queue(&canon_root, queue, &canon_root, unbumpable, true, &|_| false, &mut |_| None)
@@ -511,7 +514,7 @@ impl ResponseFiles {
                 return None;
             }
             let mut text = String::new();
-            fs::File::open(&path).ok()?.take(remaining + 1).read_to_string(&mut text).ok()?;
+            File::open(&path).ok()?.take(remaining + 1).read_to_string(&mut text).ok()?;
             remaining = remaining.checked_sub(text.len() as u64)?;
             if text.starts_with('\u{feff}') || text.contains(['\0', '"', '\'', '\\', '\x0b', '\x0c']) {
                 return None;
@@ -556,7 +559,7 @@ pub(crate) fn touch_action_keys(db: &ProjectDb, keys: &[&str]) {
 
 pub(crate) fn is_native_executable_binary(path: &Path) -> bool {
     let mut magic = [0u8; 4];
-    if fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_err() {
+    if File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_err() {
         return false;
     }
     matches!(

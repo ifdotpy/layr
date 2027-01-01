@@ -342,3 +342,58 @@ fn live_fork_and_remount_keep_policy_and_child_links() -> Result<()> {
     std::fs::remove_dir_all(&repo.home)?;
     Ok(())
 }
+
+#[test]
+fn legacy_fskit_host_without_keep_baseline_advances_baseline_and_manifest() -> Result<()> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let (repo, _, req) = setup()?;
+    write_macos_fskit_manifest(&repo.home, &req, || Ok(()))?;
+    let sock = fskit_sock_path(&repo.home, &repo.project);
+    let listener = std::os::unix::net::UnixListener::bind(&sock)?;
+    let server = std::thread::spawn(move || -> Value {
+        // 1. Older v2.24.3 FSKit /_host/health has `partial_switch_base: true` without `keep_baseline`.
+        reply_json(listener.accept().unwrap().0, "GET /_host/health ", serde_json::json!({ "partial_switch_base": true }));
+        // 2. Capture the /_host/switch-base JSON body and reply like v2.24.3 (`{"ok": true}`).
+        let mut stream = listener.accept().unwrap().0;
+        let mut reader = BufReader::new(&mut stream);
+        let mut req_line = String::new();
+        reader.read_line(&mut req_line).unwrap();
+        assert!(req_line.starts_with("POST /_host/switch-base "));
+        let mut clen = 0usize;
+        loop {
+            let mut h = String::new();
+            reader.read_line(&mut h).unwrap();
+            let t = h.trim();
+            if t.is_empty() {
+                break;
+            }
+            if let Some(v) = t.strip_prefix("Content-Length:").or_else(|| t.strip_prefix("content-length:")) {
+                clen = v.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0u8; clen];
+        reader.read_exact(&mut body).unwrap();
+        let sent: Value = serde_json::from_slice(&body).unwrap();
+        let resp = r#"{"ok":true}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+            resp.len()
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&sock);
+        sent
+    });
+
+    assert!(matches!(
+        host_try_switch_base(&repo.home, "p", "old", None, req.layer_heads.clone(), false, vec!["a".into()]),
+        SwitchBaseStatus::Switched
+    ));
+    let sent = server.join().unwrap();
+    let sent_bm = sent["baseline_mtime"].as_i64().expect("older FSKit host must receive integer baseline_mtime");
+    assert!(sent_bm > 42, "fallback baseline_mtime must advance past 42, got {sent_bm}");
+    let manifest: Value = serde_json::from_slice(&fs::read(repo.project_dir.join("layrfs2-project.json"))?)?;
+    assert_eq!(manifest["lines"][0]["baselineMtime"], sent_bm, "manifest must record fallback baseline_mtime");
+    std::fs::remove_dir_all(&repo.home)?;
+    Ok(())
+}

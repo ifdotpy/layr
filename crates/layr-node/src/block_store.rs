@@ -13,19 +13,27 @@ use crate::erofs::{BlockImageManifest, erofs_file_chunk_ranges};
 use anyhow::{Context, Result, anyhow, bail};
 use layr_core::GlobalConfig;
 use layr_net::{PeerClient, RemoteTransport, S3Store};
-use layr_objects::cost::{self, Cost};
-use layr_objects::{DecodedBlobFrame, ObjectId, ObjectPool, decode_and_verify_blob_frame};
+use layr_objects::{
+    DecodedBlobFrame, ObjectId, ObjectPool,
+    cost::{self, Cost},
+    decode_and_verify_blob_frame,
+};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{File, OpenOptions};
-use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
-use tokio::{runtime::Handle, task::spawn_blocking};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs::{File, OpenOptions},
+    os::unix::fs::FileExt,
+    path::{Path, PathBuf},
+    sync::atomic::Ordering::Relaxed,
+    sync::atomic::{AtomicBool, AtomicU64},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    runtime::Handle,
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
+    task::spawn_blocking,
+};
 
 /// Abstract block device trait served by the NBD server.
 pub trait BlockBackend: Send + Sync {

@@ -3,19 +3,21 @@
 //! Serves both LAN peers (`peer://`) and hosted `layr-cloud` (`layr://`).
 //! See `docs/protocol.md` for the full wire specification.
 
-use crate::gc_coord::GcCoordinator;
-use crate::http_client::{MeteredHttpClient, MeteredResponse};
 pub use crate::negotiate::meta_etag;
-use crate::negotiate::{self, csv_param, if_none_match};
-use crate::pairing::{PairRequest, PeerPairState, handle_pair_request};
-use crate::peer::*;
-use crate::policy::StorePolicyState;
-use crate::transfer::{check_has_objects, parse_obj, read_batch_get_frames, store_batch_frames};
-use crate::util::project_db_path;
-use crate::wire::*;
 pub use crate::wire::{
     BATCH_KIND_BLOB, BATCH_KIND_GIT, BATCH_KIND_GIT_RAW, BATCH_MAGIC, BATCH_MEDIA_TYPE, BatchFrame, HEADER_PROTO, IDS_MAGIC,
     IDS_MEDIA_TYPE, MAX_NETWORK_FRAME_RAW_LEN, PROTO_VERSION, decode_batch_frames, encode_batch_frames, validate_raw_blob_frame,
+};
+use crate::{
+    gc_coord::GcCoordinator,
+    http_client::{MeteredHttpClient, MeteredResponse},
+    negotiate::{self, csv_param, if_none_match},
+    pairing::{PairRequest, PeerPairState, handle_pair_request},
+    peer::*,
+    policy::StorePolicyState,
+    transfer::{check_has_objects, parse_obj, read_batch_get_frames, store_batch_frames},
+    util::project_db_path,
+    wire::*,
 };
 use anyhow::Error as AnyError;
 use anyhow::{Context, Result, anyhow, bail};
@@ -37,25 +39,29 @@ use layr_core::{
     layer::{strictly_widens_paths, validate_non_main_layer_name},
     now_unix, short_oid, verify_peer_signature,
 };
-use layr_objects::cost::{self, Cost, NetOp, net_op::peer};
-use layr_objects::fsutil::unpoison;
 use layr_objects::{
     GitHashAlgo, GitObjKind, GitOid, ObjectId, ObjectPool, WrappedLayerKey, decode_git_commit, git_hash_with, unwrap_layer_key,
+};
+use layr_objects::{
+    cost::{self, Cost, NetOp, net_op::peer},
+    fsutil::unpoison,
 };
 use rusqlite::{OptionalExtension, Result as SqlResult, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_slice, from_str, json, to_string, to_vec};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::future::Future;
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicU8, AtomicU64};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
-use std::{env, fmt, fs, io};
-use tokio::sync::oneshot;
-use tokio::{net::TcpListener, spawn, task::spawn_blocking};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    env, fmt, fs,
+    future::Future,
+    io,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::atomic::Ordering::Relaxed,
+    sync::atomic::{AtomicU8, AtomicU64},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    time::{Duration, Instant},
+};
+use tokio::{net::TcpListener, spawn, sync::oneshot, task::spawn_blocking};
 fn parse_oid(h: &str) -> Result<GitOid> {
     GitOid::from_hex(h)
 }

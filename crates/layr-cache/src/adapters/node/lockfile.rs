@@ -6,17 +6,20 @@ use Cow::*;
 use GitHashAlgo::*;
 use NotContained::*;
 use anyhow::{Context, Result, bail};
-use layr_objects::fsutil::lstat_opt;
-use layr_objects::{GitHashAlgo, GitObjKind, GitOid, git_hash_with};
+use layr_objects::{GitHashAlgo, GitObjKind, GitOid, fsutil::lstat_opt, git_hash_with};
 use serde_json::{Map, Value};
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    io::ErrorKind,
+    path::{Component, Path, PathBuf},
+};
 
-use crate::adapters::registry::cache_ancestor_dirs;
-use crate::adapters::{ORIGIN_VERSION, RelocateContext, legacy_rows_enabled};
+use crate::{
+    adapters::registry::cache_ancestor_dirs,
+    adapters::{ORIGIN_VERSION, RelocateContext, legacy_rows_enabled},
+};
 
 /// Prefix of the identity of an install without a lockfile.
 pub(crate) const NO_LOCKFILE_SENTINEL: &str = "none";

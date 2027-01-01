@@ -2,9 +2,11 @@
 //! expanded include spellings (-dI) from the same preprocessing invocation.
 //! A depfile alone doesn't say which *missing* bundles could change the result.
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Component, Path, PathBuf},
+};
 
 pub(crate) fn frameworks(args: &[String]) -> bool {
     if args.iter().any(|a| a.starts_with("-F") || a.starts_with("-iframework")) {

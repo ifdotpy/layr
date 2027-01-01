@@ -10,10 +10,12 @@
 //! [`DELTA_CACHE_BYTES`] budget, and delta chains are resolved iteratively with a depth limit and
 //! a cycle check.
 
-use crate::fsutil::opt_io;
-use crate::fsutil::unpoison;
-use crate::git_codec::{GitHasher, GitObjKind, git_digest, git_hash_with};
-use crate::id::{GitHashAlgo, GitOid};
+use crate::{
+    fsutil::opt_io,
+    fsutil::unpoison,
+    git_codec::{GitHasher, GitObjKind, git_digest, git_hash_with},
+    id::{GitHashAlgo, GitOid},
+};
 use EntryBase::*;
 #[cfg(test)]
 use GitHashAlgo::Sha1;
@@ -26,7 +28,7 @@ use std::cmp;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions, create_dir_all, metadata};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -363,7 +365,7 @@ impl GitPack {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let (Ok(fm), Ok(pm)) = (self.file.metadata(), fs::metadata(&self.pack_path)) else {
+            let (Ok(fm), Ok(pm)) = (self.file.metadata(), metadata(&self.pack_path)) else {
                 return false;
             };
             pm.is_file() && fm.dev() == pm.dev() && fm.ino() == pm.ino()
@@ -821,7 +823,7 @@ impl GitPackSet {
     /// arrives during the listing changes one of the two on the next check.
     /// A missing directory has no packs; any other error fails closed.
     fn scan(&self) -> Result<(Option<SystemTime>, Vec<OsString>)> {
-        let meta = opt_io(fs::metadata(&self.dir)).with_context(|| format!("stat {}", self.dir.display()))?;
+        let meta = opt_io(metadata(&self.dir)).with_context(|| format!("stat {}", self.dir.display()))?;
         Ok((meta.map(|m| m.modified()).transpose()?, idx_names(&self.dir)?))
     }
 
@@ -1022,9 +1024,9 @@ impl GitPackWriter {
     /// `count` is the number of objects the caller expects to append; appending fewer costs one
     /// extra pass over the file in `finish`, appending more is an error.
     pub fn create_with(tmp_dir: &Path, algo: GitHashAlgo, count: u32) -> Result<Self> {
-        fs::create_dir_all(tmp_dir)?;
+        create_dir_all(tmp_dir)?;
         let tmp_pack = tmp_dir.join(format!("tmp-gitpack-{}-{:016x}.pack", std::process::id(), rand::random::<u64>()));
-        let file = fs::OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
@@ -1138,13 +1140,13 @@ impl GitPackWriter {
         let idx_sum = git_digest(algo, &idx);
         idx.extend_from_slice(idx_sum.as_bytes());
         let tmp_idx = self.tmp_pack.with_extension("idx");
-        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp_idx)?;
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp_idx)?;
         f.write_all(&idx)?;
         f.sync_all()?;
         drop(f);
 
         if !pack_dir.is_dir() {
-            fs::create_dir_all(pack_dir)?;
+            create_dir_all(pack_dir)?;
             if let Some(parent) = pack_dir.parent() {
                 sync_dir(parent)?;
             }

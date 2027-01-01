@@ -1,19 +1,23 @@
 //! Ownership and reachability-based build cache GC (no arbitrary size cap required).
 
-use crate::adapters::{dir_disk_usage, raw_toolchain};
-use crate::cache_common::open_lock_file;
 use crate::store::{
     CacheEntryRecord, CacheManager, EVICT_PROTECT_RECENT_SECS, action_cache_totals, delete_cache_key_tx, is_real_dir,
     probe_unpacked_lock_noncreating, query_cache_entries, remove_path_any, remove_unpacked_if_unused,
+};
+use crate::{
+    adapters::{dir_disk_usage, raw_toolchain},
+    cache_common::open_lock_file,
 };
 use anyhow::Result;
 use layr_core::{MAIN_LAYER, Repo, WORK_SLOTS_DIR, now_unix};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
 
 /// Result of running ownership/reachability-based cache GC (`CacheManager::gc_unreachable`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

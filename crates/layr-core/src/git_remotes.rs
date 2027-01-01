@@ -5,14 +5,16 @@
 //! every machine. Each remote gets a `pushurl` that always fails: a plain `git push` from a line
 //! folder must not send the line's commits past `layr push` and its layer checks.
 
-use crate::git::clean_git_in;
-use crate::git_index::common_git_dir;
+use crate::{git::clean_git_in, git_index::common_git_dir};
 use anyhow::{Result, bail};
 use layr_objects::fsutil::lossy;
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::{ErrorKind::*, Write};
-use std::path::{Path, PathBuf};
-use std::{env, fs, str};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env, fs,
+    io::{ErrorKind::*, Write},
+    path::{Path, PathBuf},
+    str,
+};
 
 /// The project setting that names the URL of `origin` in the `.git/config` of every line.
 pub const GIT_ORIGIN_KEY: &str = "git.origin";

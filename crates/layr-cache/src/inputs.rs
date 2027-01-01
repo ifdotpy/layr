@@ -6,15 +6,16 @@
 //! beneath them. Comparing `ctime` against `max(floor, settled_at)` catches timestamp-preserving
 //! rewrites (`touch -r`, `cp -p`) while ignoring clean source lowerings from a prior restore.
 
-use crate::adapters::Stamp;
-use crate::store::SkipReason;
+use crate::{adapters::Stamp, store::SkipReason};
 use layr_objects::{GitObjKind, GitOid, git_hash_with};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, Metadata};
-use std::io::{ErrorKind, Read};
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs::{self, Metadata},
+    io::{ErrorKind, Read},
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 /// Per-input comparison floor for a timestamp build graph.
 /// `global` applies to every tracked path; `subtrees` applies to a directory and

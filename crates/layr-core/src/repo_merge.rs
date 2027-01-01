@@ -1,14 +1,17 @@
 //! Lazy Git tree-OID operations, unified 3-way merge/commit engine, fast workspace sync,
 //! and racy-safe `stat_cache` for native `status()` (avoids decompressing unchanged blobs).
 
-use crate::conflict::{contains_conflict_markers, extract_conflict_hunks, merge_3way_for_path, merge_3way_union};
-use crate::git_index;
-use crate::layer::{LayerRouter, MAIN_LAYER};
-use crate::model::{CommitRecord, FileChangeKind, FileStatus, LayerRecord, LineRecord, MergeResult, UnionMerge};
-use crate::repo::{FlatFile, Repo, parse_author_name_email, push_unique};
-use crate::stat_cache::{StatEntry, StatFence, trusted_device};
 use crate::workspace_walk::{
     WorkspaceFilter, ensure_listing_complete, is_apple_double, walk_workspace_dir, walk_workspace_paths,
+};
+use crate::{
+    conflict::{contains_conflict_markers, extract_conflict_hunks, merge_3way_for_path, merge_3way_union},
+    git::parse_oid,
+    git_index,
+    layer::{LayerRouter, MAIN_LAYER},
+    model::{CommitRecord, FileChangeKind, FileStatus, LayerRecord, LineRecord, MergeResult, UnionMerge},
+    repo::{FlatFile, Repo, parse_author_name_email, push_unique},
+    stat_cache::{StatEntry, StatFence, trusted_device},
 };
 use anyhow::{Context, Result, anyhow, bail};
 use layr_objects::{
@@ -16,15 +19,17 @@ use layr_objects::{
     fsutil::{lstat_opt, opt_io},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use std::borrow::Cow;
-use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Error as IoError, ErrorKind::*};
-use std::path::Path;
-use std::time::UNIX_EPOCH;
-use std::{fs, str};
+use std::{
+    borrow::Cow,
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs,
+    path::Path,
+    str,
+    time::UNIX_EPOCH,
+};
 
-use crate::git::parse_oid;
 use FileChangeKind::*;
 use GitObjKind::*;
 #[cfg(unix)]

@@ -5,10 +5,12 @@
 //! Write-only in production code: business logic must never branch on counter values.
 
 use crate::fsutil::unpoison;
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use std::sync::{Mutex, OnceLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::*},
+    sync::{Mutex, OnceLock},
+};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};

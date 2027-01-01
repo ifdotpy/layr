@@ -19,11 +19,13 @@ use layr_vfs_core::{
 };
 use libc::{c_char, c_int};
 use serde_json::{Value, from_str};
-use std::ffi::CStr;
-use std::mem::MaybeUninit;
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::{
+    ffi::CStr,
+    mem::MaybeUninit,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
 pub const LAYR_VFS_TYPE_REGULAR: u32 = 1;
 pub const LAYR_VFS_TYPE_DIRECTORY: u32 = 2;

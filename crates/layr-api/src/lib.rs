@@ -4,8 +4,7 @@
 //! orchestrators) can consume Layr's structured responses without pulling in core storage or VFS crates.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::ops::Not;
+use std::{collections::BTreeMap, ops::Not};
 
 /// Monotonic major schema version for `layr-api` DTOs.
 pub const API_MAJOR: u32 = 1;

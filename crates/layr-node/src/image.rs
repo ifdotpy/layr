@@ -6,24 +6,31 @@
 //! `containerd.io/snapshot/layr.*` annotations so `layr-snapshotter` on EKS AL2023 mounts
 //! the rootfs via lazy-paged NBD+EROFS in `<50 ms` without downloading multi-GB tarballs.
 
-use crate::block_store::{peer_client_from_url, push_tree_closure_to_peer};
-use crate::erofs::{DEFAULT_IMAGE_CHUNK_SIZE, build_erofs_tree_to_pool};
+use crate::{
+    block_store::{peer_client_from_url, push_tree_closure_to_peer},
+    erofs::{DEFAULT_IMAGE_CHUNK_SIZE, build_erofs_tree_to_pool},
+};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use http::Method;
 use layr_core::now_unix;
 use layr_net::{MeteredHttpClient, run_aws};
-use layr_objects::ObjectPool;
-use layr_objects::cost::net_op::oci;
-use layr_objects::fsutil::{LocalTool, local_tool_cmd, sha256_hex};
+use layr_objects::{
+    ObjectPool,
+    cost::net_op::oci,
+    fsutil::{LocalTool, local_tool_cmd, sha256_hex},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, to_vec};
-use std::collections::BTreeMap;
-use std::io::Write;
-use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-use std::{env, fs, process};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    io::Write,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+    process,
+    time::{Duration, Instant},
+};
 
 pub const ANNO_LAYR_TREE_ID: &str = "containerd.io/snapshot/layr.tree_id";
 pub const ANNO_LAYR_PROJECT: &str = "containerd.io/snapshot/layr.project";

@@ -8,8 +8,10 @@
 //! ECS, SSO, and named profiles), then multiplexes all HEAD/GET/PUT requests concurrently
 //! over a single pooled HTTP/2 `MeteredHttpClient`.
 
-use crate::http_client::{MeteredHttpClient, MeteredResponse};
-use crate::protocol::{ProjectMetaSnapshot, merge_change_record, sanitize_wire_change};
+use crate::{
+    http_client::{MeteredHttpClient, MeteredResponse},
+    protocol::{ProjectMetaSnapshot, merge_change_record, sanitize_wire_change},
+};
 use anyhow::{Result, bail};
 use http::{Method, StatusCode};
 use jiff::Timestamp;
@@ -22,9 +24,11 @@ use layr_objects::{
     fsutil::{percent_encode, sha256_hex},
 };
 use sha2::{Digest, Sha256};
-use std::env;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::{
+    env,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 #[derive(Clone, Debug)]
 pub struct AwsCredentials {

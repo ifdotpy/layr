@@ -10,11 +10,13 @@ use layr_core::ProjectDb;
 use layr_objects::ObjectPool;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 /// One compilation database record (`compile_commands.json` or `ninja -t compdb`).
 #[derive(Clone, Debug, Deserialize)]

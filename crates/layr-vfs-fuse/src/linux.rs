@@ -40,22 +40,25 @@ use fuser::{
     Notifier, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty,
     ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, Session, SessionACL, TimeOrNow, WriteFlags,
 };
-use layr_objects::fsutil::time_parts;
-use layr_objects::mountinfo::{self, MountRow};
+use layr_objects::{
+    fsutil::time_parts,
+    mountinfo::{self, MountRow},
+};
 use layr_vfs_core::*;
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::ffi::OsStr;
-use std::fs;
-use std::io;
-use std::ops::Range;
-use std::os::unix::fs::{FileExt, MetadataExt};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::thread;
-use std::time::Instant;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    ffi::OsStr,
+    fs, io,
+    ops::Range,
+    os::unix::fs::{FileExt, MetadataExt},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::{Arc, Mutex, RwLock},
+    thread,
+    time::Instant,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 /// Maximum single read/write payload negotiated with FUSE (1 MiB) — matches `fuser` io_uring
 /// payload buffer size so replies never exceed the ring buffer (`EMSGSIZE`).

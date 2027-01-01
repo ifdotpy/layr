@@ -3,11 +3,13 @@
 //! Used identically by the CLI (`layr show <rev>:<path>`, `layr blame --rev`, `layr status <path>`)
 //! and the in-process MCP server (`layr_show`, `layr_blame`, `layr_status`, `layr_why`).
 
-use crate::git::parse_oid;
-use crate::layer::{LayerRouter, MAIN_LAYER};
-use crate::model::{CommitRecord, FileChangeKind, LineRecord, WriteActivity};
-use crate::repo::Repo;
-use crate::repo_merge::{GitTreeLeaf, WorkspaceProbe};
+use crate::{
+    git::parse_oid,
+    layer::{LayerRouter, MAIN_LAYER},
+    model::{CommitRecord, FileChangeKind, LineRecord, WriteActivity},
+    repo::Repo,
+    repo_merge::{GitTreeLeaf, WorkspaceProbe},
+};
 use FileChangeKind::*;
 use GitObjKind::*;
 use WhoElseSource::*;

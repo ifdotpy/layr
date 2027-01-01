@@ -14,23 +14,28 @@
 //! the row archived and the folder still under `lines/`; GC marks whichever location holds the
 //! `.git` (and stays incomplete if neither does), and `line_restore` accepts either.
 
-use crate::layer::MAIN_LAYER;
-use crate::model::*;
-use crate::proc_paths;
-use crate::repo::{Repo, same_fs_dev};
+use crate::{
+    layer::MAIN_LAYER,
+    model::*,
+    proc_paths,
+    repo::{Repo, same_fs_dev},
+};
 use anyhow::{Context, Result, anyhow, bail};
 use layr_objects::fsutil::{lstat_opt, opt_io};
 use rusqlite::Result as SqlResult;
-use rusqlite::types::{Value, ValueRef};
-use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::Number;
+use rusqlite::{
+    Connection, OptionalExtension, params,
+    types::{Value, ValueRef},
+};
 use serde_json::Value as JsonValue;
-use serde_json::{from_str, to_string};
-use std::collections::{BTreeMap, HashSet};
-use std::ffi;
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use serde_json::{Number, from_str, to_string};
+use std::{
+    collections::{BTreeMap, HashSet},
+    ffi,
+    fs::{self, create_dir_all, read_dir, rename},
+    io::ErrorKind,
+    path::{Component, Path, PathBuf},
+};
 
 /// Project subdirectory that holds archived workspace folders.
 pub const ARCHIVE_DIR: &str = "archive";
@@ -378,7 +383,7 @@ impl Repo {
             bail!("{} is not a plain file", head.display());
         }
         let root = dir.canonicalize()?;
-        let entries = fs::read_dir(self.common_git().join("worktrees"))?;
+        let entries = read_dir(self.common_git().join("worktrees"))?;
         crate::git_store::visit_worktrees(entries, Some(&dg), |other| {
             let back = other.join("gitdir");
             if !back.symlink_metadata()?.is_file() {
@@ -405,7 +410,7 @@ impl Repo {
             Ok(())
         })?;
         let linked = dg.join("worktrees");
-        if opt_io(fs::read_dir(&linked)).context("cannot read .git/worktrees")?.is_some_and(|mut rd| rd.next().is_some()) {
+        if opt_io(read_dir(&linked)).context("cannot read .git/worktrees")?.is_some_and(|mut rd| rd.next().is_some()) {
             bail!("it has linked Git worktrees in {}", linked.display());
         }
         let parent = dir.parent().context("bad workspace path")?;
@@ -475,7 +480,7 @@ impl Repo {
             }
         }
         self.archive_live_blocker(&line, &managed, proc_paths::held_paths().as_deref())?;
-        fs::create_dir_all(self.project_dir.join(ARCHIVE_DIR))?;
+        create_dir_all(self.project_dir.join(ARCHIVE_DIR))?;
         let archive_root = self.validated_project_subdir(ARCHIVE_DIR).context("archive folder is not a plain project folder")?;
         let leaf = match &line.storage_id {
             Some(sid) => sid.clone(),
@@ -504,7 +509,7 @@ impl Repo {
             Ok(())
         })?;
         let restore_row = || self.db.write(|tx| Self::reinsert_archived_row_tx(tx, name, None));
-        if let Err(e) = fs::rename(&managed, &target) {
+        if let Err(e) = rename(&managed, &target) {
             // Put the row back: the folder never moved.
             let undo = restore_row();
             let e = anyhow!(e).context(format!("move {} to {}", managed.display(), target.display()));
@@ -514,7 +519,7 @@ impl Repo {
             });
         }
         if let Err(e) = self.relink_worktree(&line, &target) {
-            fs::rename(&target, &managed).with_context(|| format!("{e:#}; also failed to move {} back", target.display()))?;
+            rename(&target, &managed).with_context(|| format!("{e:#}; also failed to move {} back", target.display()))?;
             restore_row().with_context(|| format!("{e:#}; also failed to restore line {name}"))?;
             self.relink_worktree(&line, &managed).with_context(|| format!("{e:#}; also failed to restore Git link"))?;
             return Err(e);
@@ -574,7 +579,7 @@ impl Repo {
         if self.get_line(name)?.is_some() {
             bail!("an active line '{name}' already exists");
         }
-        fs::create_dir_all(self.project_dir.join("lines"))?;
+        create_dir_all(self.project_dir.join("lines"))?;
         let managed = self.managed_line_dir(name)?;
         let leaf = a.archive_dir.file_name().context("bad archive folder")?;
         // Anything at either location that is not a plain folder is an error, never "absent":
@@ -599,7 +604,7 @@ impl Repo {
             (Some(src), true, false) => {
                 self.own_git_mirror_on_parent_fs(&a.record, &src)
                     .with_context(|| format!("{} is not the archived workspace", src.display()))?;
-                fs::rename(&src, &managed).with_context(|| format!("move {} back to {}", src.display(), managed.display()))?;
+                rename(&src, &managed).with_context(|| format!("move {} back to {}", src.display(), managed.display()))?;
                 Some(src)
             }
             // A crash after the DB update left the folder in place.
@@ -617,7 +622,7 @@ impl Repo {
         {
             if let Some(src) = moved
                 && let Err(m) =
-                    fs::rename(&managed, &src).map_err(anyhow::Error::from).and_then(|_| self.relink_worktree(&a.record, &src))
+                    rename(&managed, &src).map_err(anyhow::Error::from).and_then(|_| self.relink_worktree(&a.record, &src))
             {
                 return Err(e.context(format!("also failed to move {} back to {}: {m}", managed.display(), src.display())));
             }

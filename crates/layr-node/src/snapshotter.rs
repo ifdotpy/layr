@@ -7,22 +7,24 @@
 //!   via shared `/dev/nbdN` + `erofs` RO lowerdir + per-container NVMe `overlayfs` upperdir in
 //!   `<50 ms` — skipping multi-GB `ImagePull`, `gunzip`, and `untar`!
 
-use crate::client::{node_ro_acquire, node_ro_release};
-use crate::engine::{NodeImageEngine, RoLeaseRequest, RoReleaseRequest};
-use crate::image::{ANNO_LAYR_PEER, ANNO_LAYR_PROJECT, ANNO_LAYR_S3, ANNO_LAYR_TREE_ID};
+use crate::{
+    client::{node_ro_acquire, node_ro_release},
+    engine::{NodeImageEngine, RoLeaseRequest, RoReleaseRequest},
+    image::{ANNO_LAYR_PEER, ANNO_LAYR_PROJECT, ANNO_LAYR_S3, ANNO_LAYR_TREE_ID},
+};
 use anyhow::{Context, Result, anyhow};
 use bytes::{BufMut, Bytes, BytesMut};
 use http::{HeaderValue, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
-use hyper::server::conn::http2;
-use hyper::service::service_fn;
+use hyper::{body::Incoming, server::conn::http2, service::service_fn};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 use tokio::net::UnixListener;
 
 #[derive(Clone, Debug)]

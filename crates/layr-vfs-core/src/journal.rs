@@ -9,10 +9,13 @@
 //! - Atomic `temp + sync_data + rename` compaction.
 
 use crate::types::{VfsError, VfsResult as Result};
+use FrameStop::*;
 use layr_objects::fsutil::opt_io;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
 
 const JOURNAL_MAGIC: &[u8; 8] = b"LYRJ0002";
 /// Upper bound for a single `JournalOp` frame payload (only holds 1-2 paths + metadata).
@@ -165,7 +168,7 @@ impl MetadataJournal {
             (vec![], 0)
         } else if let Some(body) = raw.strip_prefix(JOURNAL_MAGIC) {
             let (ops, valid, stop) = decode_frames(body);
-            if let FrameStop::Corrupt(reason) = stop {
+            if let Corrupt(reason) = stop {
                 return Err(preserve_corrupt_journal(&path, &raw, reason));
             }
             (ops, (JOURNAL_MAGIC.len() + valid) as u64)
@@ -224,7 +227,7 @@ impl MetadataJournal {
             return Err(VfsError::Io(format!("corrupt journal header in {}", path.display())));
         };
         let (ops, valid, stop) = decode_frames(body);
-        if stop != FrameStop::Eof || valid != body.len() {
+        if stop != Eof || valid != body.len() {
             return Err(VfsError::Io(format!("incomplete journal in {}", path.display())));
         }
         Ok(ops)
@@ -341,31 +344,31 @@ fn decode_frames(buf: &[u8]) -> (Vec<JournalOp>, usize, FrameStop) {
     let mut valid = 0;
     while !rest.is_empty() {
         if rest.len() < 8 {
-            return (ops, valid, FrameStop::TruncatedTail);
+            return (ops, valid, TruncatedTail);
         }
         let len = u32::from_le_bytes(rest[0..4].try_into().unwrap()) as usize;
         let expected_crc = u32::from_le_bytes(rest[4..8].try_into().unwrap());
         let Some(frame_len) = (1..=MAX_FRAME_LEN).contains(&len).then(|| 8usize.checked_add(len)).flatten() else {
-            return (ops, valid, FrameStop::Corrupt("invalid frame length"));
+            return (ops, valid, Corrupt("invalid frame length"));
         };
         if frame_len > rest.len() {
             if rest.len() > 8 && !(TAG_WRITE..=TAG_DEMOTE).contains(&rest[8]) {
-                return (ops, valid, FrameStop::Corrupt("invalid frame tag"));
+                return (ops, valid, Corrupt("invalid frame tag"));
             }
-            return (ops, valid, FrameStop::TruncatedTail);
+            return (ops, valid, TruncatedTail);
         }
         let payload = &rest[8..frame_len];
         if crc32fast::hash(payload) != expected_crc {
-            return (ops, valid, FrameStop::Corrupt("frame checksum mismatch"));
+            return (ops, valid, Corrupt("frame checksum mismatch"));
         }
         let Some(op) = decode_op(payload) else {
-            return (ops, valid, FrameStop::Corrupt("invalid frame payload"));
+            return (ops, valid, Corrupt("invalid frame payload"));
         };
         ops.push(op);
         rest = &rest[frame_len..];
         valid = buf.len() - rest.len();
     }
-    (ops, valid, FrameStop::Eof)
+    (ops, valid, Eof)
 }
 
 trait JournalField: Sized {

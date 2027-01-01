@@ -2,11 +2,13 @@ use crate::cmd_collab::{
     CacheOutcomes, cache_outcome, print_attachments, print_caches, report_missing, warm_line, warm_line_best_effort,
     warm_line_mode,
 };
-use crate::cmd_node::cmd_node_unmount;
-use crate::cmd_surface::{CloseArgs, ForkOptions};
-use crate::context::{CliCtx, canon_or, clip_chars, preview};
-use crate::host_vfs::{self, *};
-use crate::jobs;
+use crate::{
+    cmd_node::cmd_node_unmount,
+    cmd_surface::{CloseArgs, ForkOptions},
+    context::{CliCtx, canon_or, clip_chars, preview},
+    host_vfs::{self, *},
+    jobs,
+};
 use CloseOutcome::*;
 use ErrorKind::*;
 use ExpectedTip::*;
@@ -19,27 +21,34 @@ use layr_cache::{CacheManager, store::prepare_fuse_caches};
 use layr_collab::{
     AttachmentKind, AttachmentRecord, ChangeRecord, add_note, check_non_check_gate, explain_why, list_attachments, notes_for_path,
 };
-use layr_core::conflict::Diff;
-use layr_core::git::{FSMONITOR_OFFLINE_NOTICE, live_fsmonitor_hook, mark_index_fsmonitor_valid};
-use layr_core::git_remotes::{GIT_ORIGIN_KEY, origin_setting_ok, sync_git_info_exclude};
-use layr_core::repo::MergeTargetChanged;
-use layr_core::*;
+use layr_core::{
+    conflict::Diff,
+    git::{FSMONITOR_OFFLINE_NOTICE, live_fsmonitor_hook, mark_index_fsmonitor_valid},
+    git_remotes::{GIT_ORIGIN_KEY, origin_setting_ok, sync_git_info_exclude},
+    repo::MergeTargetChanged,
+    *,
+};
 use layr_net::{decode_box_public, find_peer_in_home, get_peer, grant_caps, open_home_peers_db};
 use layr_objects::{GitObjKind, fsutil::write_file_atomic, reflink_file};
 use layr_run::{GateCaches, Job, RunSpec};
 use layr_vfs_core::{JournalOp, MetadataJournal, WritePolicy, overlap::fsmonitor_position};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, to_string, to_value};
-use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::env;
-use std::fs::{self, create_dir_all, read_dir, remove_file, symlink_metadata};
-use std::io::{ErrorKind, Write};
-use std::mem;
-use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::thread;
-use std::time::Duration;
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, HashMap, HashSet},
+    env,
+    fs::{
+        self, Metadata, create_dir, create_dir_all, read_dir, read_to_string, remove_dir_all, remove_file, symlink_metadata,
+        write,
+    },
+    io::{ErrorKind, Write},
+    mem,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+    thread,
+    time::Duration,
+};
 use toml::Table;
 
 fn warn_full_scan(reason: &str) {
@@ -1380,7 +1389,7 @@ pub(crate) fn execute_land(
     let close_target = if !extra.close || res.has_conflicts { None } else { source_line_name.filter(|s| s != MAIN_LAYER) };
     let (mut closed_line, mut kept_open_reason) = (None, None);
     if let Some(target_to_close) = close_target {
-        match close_line_checked_at_tip(ctx, &repo, &target_to_close, false, Main(&pinned_src_oid)) {
+        match close_line_checked_at_tip(ctx, &repo, None, &target_to_close, false, Main(&pinned_src_oid)) {
             Ok(Closed) => closed_line = Some(target_to_close),
             Ok(TipMoved(cur_tip)) => {
                 kept_open_reason = Some(format!(
@@ -1728,7 +1737,7 @@ impl OwnedDirsGuard {
         if let Some(par) = p.parent() {
             create_dir_all(par)?;
         }
-        fs::create_dir(p).map_err(|e| {
+        create_dir(p).map_err(|e| {
             if e.kind() == AlreadyExists {
                 anyhow!("refusing to overwrite occupied destination '{}'", p.display())
             } else {
@@ -1745,7 +1754,7 @@ impl OwnedDirsGuard {
 impl Drop for OwnedDirsGuard {
     fn drop(&mut self) {
         for p in self.0.iter().rev() {
-            let _ = fs::remove_dir_all(p);
+            let _ = remove_dir_all(p);
         }
     }
 }
@@ -1900,7 +1909,7 @@ enum CloseOutcome {
 }
 
 pub(crate) fn close_line_checked(ctx: &CliCtx, repo: &Repo, name: &str, force: bool) -> Result<()> {
-    let _ = close_line_checked_at_tip(ctx, repo, name, force, Any)?;
+    let _ = close_line_checked_at_tip(ctx, repo, None, name, force, Any)?;
     Ok(())
 }
 
@@ -1909,6 +1918,7 @@ pub(crate) fn close_line_checked(ctx: &CliCtx, repo: &Repo, name: &str, force: b
 fn close_line_checked_at_tip(
     ctx: &CliCtx,
     repo: &Repo,
+    guard_cwd: Option<&Path>,
     name: &str,
     force: bool,
     expected: ExpectedTip<'_>,
@@ -1941,6 +1951,7 @@ fn close_line_checked_at_tip(
     };
     let mut ws_lock = acquire_locks()?;
     let mut lr = repo.require_line(name)?;
+    refuse_close_if_cwd_inside_record(repo, guard_cwd, &lr)?;
     if let Some(moved) = tip_moved(&lr)? {
         return Ok(moved);
     }
@@ -1951,10 +1962,8 @@ fn close_line_checked_at_tip(
         Ok(Closed)
     };
     if native && !repo.has_legacy_fskit_view(&lr)? {
-        if !force {
-            repo.check_line_clean_for_delete_unlocked(name)?;
-        }
-        repo.delete_checked_line(name, force)?;
+        let lr = if !force { repo.check_line_clean_for_delete_record_unlocked(&lr)? } else { lr };
+        repo.delete_checked_line_record(&lr, force)?;
         return closed(ws_lock);
     }
     let refresh_token = |lr: &LineRecord| -> Result<Option<String>> {
@@ -2052,18 +2061,28 @@ pub(crate) fn main_line_dir(repo: &Repo) -> String {
         .unwrap_or_else(|| repo.project_dir.join("lines/main").display().to_string())
 }
 
-pub(crate) fn refuse_close_if_cwd_inside(repo: &Repo, guard_cwd: Option<&Path>, name: &str) -> Result<()> {
+fn refuse_close_if_cwd_inside_record(repo: &Repo, guard_cwd: Option<&Path>, lr: &LineRecord) -> Result<()> {
     if let Some(orig) = guard_cwd
-        && name != MAIN_LAYER
-        && let Some(lr) = repo.get_line(name)?
+        && lr.name != MAIN_LAYER
         && !(lr.is_attached && lr.mount_kind != "fuse")
         && path_is_within(orig, Path::new(&lr.path))
     {
         bail!(
-            "refusing to close line '{name}' while your shell's cwd is inside it (that would orphan cwd).\nRun:\n  cd {} && layr close {}",
+            "refusing to close line '{}' while your shell's cwd is inside it (that would orphan cwd).\nRun:\n  cd {} && layr close {}",
+            lr.name,
             shell_quote_arg(&main_line_dir(repo)),
-            shell_quote_arg(name),
+            shell_quote_arg(&lr.name),
         );
+    }
+    Ok(())
+}
+
+pub(crate) fn refuse_close_if_cwd_inside(repo: &Repo, guard_cwd: Option<&Path>, name: &str) -> Result<()> {
+    if guard_cwd.is_some()
+        && name != MAIN_LAYER
+        && let Some(lr) = repo.get_line(name)?
+    {
+        refuse_close_if_cwd_inside_record(repo, guard_cwd, &lr)?;
     }
     Ok(())
 }
@@ -2082,16 +2101,16 @@ pub fn cmd_line_delete(
         bail!("invalid --expect-tip '{exp}': expected a full 40- or 64-character lowercase hex commit OID");
     }
     let repo = ctx.open_repo()?;
-    refuse_close_if_cwd_inside(&repo, guard_cwd, &name)?;
     let exp_tip = expect_tip.map_or(Any, Main);
-    let (_, warning) = discard(&repo, &name, reason, || match close_line_checked_at_tip(ctx, &repo, &name, force, exp_tip)? {
-        Closed => Ok(()),
-        TipMoved(cur) => bail!(
-            "kept '{name}' open: tip ({}) differs from --expect-tip ({})",
-            fmt_opt_oid(cur.as_deref()),
-            expect_tip.map_or_default(short_oid)
-        ),
-    })?;
+    let (_, warning) =
+        discard(&repo, &name, reason, || match close_line_checked_at_tip(ctx, &repo, guard_cwd, &name, force, exp_tip)? {
+            Closed => Ok(()),
+            TipMoved(cur) => bail!(
+                "kept '{name}' open: tip ({}) differs from --expect-tip ({})",
+                fmt_opt_oid(cur.as_deref()),
+                expect_tip.map_or_default(short_oid)
+            ),
+        })?;
     warn_reason_note("line closed", warning);
     ctx.emit_or(&json!({ "closed": name, "force": force }), || println!("Deleted line '{name}'"))
 }
@@ -2123,8 +2142,8 @@ pub fn cmd_close_merged(ctx: &CliCtx, guard_cwd: Option<&Path>) -> Result<()> {
             Ok(true) => {}
         }
         let head = l.layer_heads.get(MAIN_LAYER).map(String::as_str);
-        let res = refuse_close_if_cwd_inside(&repo, guard_cwd, &l.name).and_then(|()| {
-            match close_line_checked_at_tip(ctx, &repo, &l.name, false, Merged(&l))? {
+        let res = refuse_close_if_cwd_inside_record(&repo, guard_cwd, &l).and_then(|()| {
+            match close_line_checked_at_tip(ctx, &repo, guard_cwd, &l.name, false, Merged(&l))? {
                 Closed => Ok(()),
                 TipMoved(cur) => {
                     bail!("changed concurrently ({} -> {})", fmt_opt_oid(head), fmt_opt_oid(cur.as_deref()))
@@ -2236,7 +2255,7 @@ fn create_live_line(
             // A lost or timed-out response may leave this state mounted. Never remove
             // backing dirs or recurse through a potentially live mountpoint.
             owned.disarm();
-            fs::remove_dir_all(&git).with_context(|| format!("{e:#}; could not remove {}", git.display()))?;
+            remove_dir_all(&git).with_context(|| format!("{e:#}; could not remove {}", git.display()))?;
             return Err(e);
         }
     };
@@ -2335,7 +2354,7 @@ fn load_cli_checkpoints_checked(dir: &Path) -> (Vec<CliCheckpointMeta>, Vec<(Str
     };
     let entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
     // Pass order: live VFS (`v_*.meta.json`), native sibling (`e_*.meta.json`), legacy (`e_*/.checkpoint.json`).
-    let mut push = |name: String, path: PathBuf, force_live: Option<bool>| match fs::read_to_string(&path)
+    let mut push = |name: String, path: PathBuf, force_live: Option<bool>| match read_to_string(&path)
         .map_err(|e| e.to_string())
         .and_then(|s| serde_json::from_str::<CliCheckpointMeta>(&s).map_err(|e| e.to_string()))
     {
@@ -2387,7 +2406,7 @@ fn set_line_active_epoch(repo: &Repo, line_name: &str, epoch: u64) -> Result<()>
     })
 }
 
-fn copy_entry_file(src: &Path, dst: &Path, meta: &fs::Metadata) -> Result<()> {
+fn copy_entry_file(src: &Path, dst: &Path, meta: &Metadata) -> Result<()> {
     if let Some(p) = dst.parent() {
         create_dir_all(p)?;
     }
@@ -2411,7 +2430,7 @@ pub(crate) fn execute_checkpoint_save(ctx: &CliCtx, message: Option<String>) -> 
     if line_pre.mount_kind == "fuse" {
         create_dir_all(&ckpt_root)?;
         let probe = ckpt_root.join(format!(".probe.{}.{}", std::process::id(), uuid::Uuid::now_v7().simple()));
-        fs::write(&probe, b"")?;
+        write(&probe, b"")?;
         let _ = remove_file(&probe);
         let Some(epoch) = host_try_checkpoint(&ctx.home, &repo.project, &line_name, &label) else {
             bail!(
@@ -2425,7 +2444,7 @@ pub(crate) fn execute_checkpoint_save(ctx: &CliCtx, message: Option<String>) -> 
             live_vfs: true,
             ..Default::default()
         };
-        fs::write(ckpt_root.join(format!("v_{epoch}.meta.json")), serde_json::to_vec_pretty(&meta)?)?;
+        write(ckpt_root.join(format!("v_{epoch}.meta.json")), serde_json::to_vec_pretty(&meta)?)?;
         set_line_active_epoch(&repo, &line_name, epoch)?;
         return Ok(json!({ "epoch": epoch, "live_vfs": true, "line": line_name }));
     }
@@ -2464,7 +2483,7 @@ pub(crate) fn execute_checkpoint_save(ctx: &CliCtx, message: Option<String>) -> 
         base_heads: Some(line.layer_heads),
         live_vfs: false,
     };
-    fs::write(ckpt_root.join(format!("e_{next_epoch}.meta.json")), serde_json::to_vec_pretty(&meta)?)?;
+    write(ckpt_root.join(format!("e_{next_epoch}.meta.json")), serde_json::to_vec_pretty(&meta)?)?;
     set_line_active_epoch(&repo, &line_name, u64::from(next_epoch))?;
     Ok(to_value(&meta)?)
 }
@@ -2712,7 +2731,7 @@ fn walk_overlay_entries(
     src: &Path,
     dst: &Path,
     is_isolated_tree: bool,
-    mut on_entry: impl FnMut(&Path, &Path, &fs::Metadata) -> Result<()>,
+    mut on_entry: impl FnMut(&Path, &Path, &Metadata) -> Result<()>,
 ) -> Result<()> {
     if !src.is_dir() {
         return Ok(());
@@ -3127,7 +3146,7 @@ pub fn cmd_config_set(ctx: &CliCtx, key: String, value: String) -> Result<()> {
     // Patch only `checks.<name>.command` in `<project_dir>/layr.toml` so committed check fields
     // (`save_caches`, `peer`, `inputs`) and other local settings remain untouched.
     let local_path = repo.project_dir.join("layr.toml");
-    let mut root: Table = if local_path.is_file() { toml::from_str(&fs::read_to_string(&local_path)?)? } else { Table::new() };
+    let mut root: Table = if local_path.is_file() { toml::from_str(&read_to_string(&local_path)?)? } else { Table::new() };
     let checks = ensure_toml_table(&mut root, "checks", "checks")?;
     let entry = ensure_toml_table(checks, name, &format!("checks.{name}"))?;
     entry.insert("command".into(), toml::Value::String(value.clone()));
@@ -3514,7 +3533,8 @@ mod git_fsmonitor_answer_tests {
         .unwrap();
         let ctx = super::CliCtx { home: home.clone(), project: Some("demo".into()), cwd: main_dir, ..Default::default() };
         assert!(matches!(
-            super::close_line_checked_at_tip(&ctx, &repo, &l_race.name, false, super::ExpectedTip::Merged(&stale_race)).unwrap(),
+            super::close_line_checked_at_tip(&ctx, &repo, None, &l_race.name, false, super::ExpectedTip::Merged(&stale_race))
+                .unwrap(),
             super::CloseOutcome::TipMoved(_)
         ));
         assert!(repo.get_line(&l_race.name).unwrap().is_some(), "line with concurrent private commit must stay open");
@@ -3525,7 +3545,8 @@ mod git_fsmonitor_answer_tests {
         repo.line_delete(&l_repl.name, true).unwrap();
         let repl_new = repo.line_new(&l_repl.name, Some(&stale_repl.layer_heads["main"]), None).unwrap();
         assert!(matches!(
-            super::close_line_checked_at_tip(&ctx, &repo, &l_repl.name, false, super::ExpectedTip::Merged(&stale_repl)).unwrap(),
+            super::close_line_checked_at_tip(&ctx, &repo, None, &l_repl.name, false, super::ExpectedTip::Merged(&stale_repl))
+                .unwrap(),
             super::CloseOutcome::TipMoved(_)
         ));
         assert_eq!(repo.require_line(&l_repl.name).unwrap().change_id, repl_new.change_id);
@@ -3535,7 +3556,8 @@ mod git_fsmonitor_answer_tests {
         let stale_undo = repo.require_line(&l_undo.name).unwrap();
         repo.undo().unwrap();
         assert!(matches!(
-            super::close_line_checked_at_tip(&ctx, &repo, &l_undo.name, false, super::ExpectedTip::Merged(&stale_undo)).unwrap(),
+            super::close_line_checked_at_tip(&ctx, &repo, None, &l_undo.name, false, super::ExpectedTip::Merged(&stale_undo))
+                .unwrap(),
             super::CloseOutcome::TipMoved(_)
         ));
         assert!(repo.get_line(&l_undo.name).unwrap().is_some(), "source whose merge was undone must stay open");

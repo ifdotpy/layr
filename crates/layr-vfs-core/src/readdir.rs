@@ -15,8 +15,10 @@
 //! per enumeration, not once per page. A cache miss rebuilds the current listing; the cookie
 //! still finds its place in it.
 
-use crate::chunk_cache::StampedLru;
-use crate::types::{FileType, VfsError, VfsResult};
+use crate::{
+    chunk_cache::StampedLru,
+    types::{FileType, VfsError, VfsResult},
+};
 use std::sync::{Arc, Mutex};
 
 /// Cookies below this value are reserved for adapters (for example `.` = 1 and `..` = 2).

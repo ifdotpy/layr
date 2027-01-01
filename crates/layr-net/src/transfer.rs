@@ -1,22 +1,27 @@
 //! Object transfer, unified tree-delta walking, `LID1` negotiation, `LBP1` Kind-3 batching,
 //! and pack-per-batch receive (`layr-net`, v2.2).
 
-use crate::negotiate::commit_ancestry;
-use crate::protocol::{MetaFetch, PeerClient, ProjectMetaSnapshot, WireCommitRecord, block_on_net};
-use crate::remote::{RemoteTransport, S3Store};
-use crate::util::run_blocking;
-use crate::wire::*;
+use crate::{
+    negotiate::commit_ancestry,
+    protocol::{MetaFetch, PeerClient, ProjectMetaSnapshot, WireCommitRecord, block_on_net},
+    remote::{RemoteTransport, S3Store},
+    util::run_blocking,
+    wire::*,
+};
 use WireObject::*;
 use anyhow::{Result, anyhow, bail};
-use layr_objects::cost::{self, Cost};
-use layr_objects::{EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, decode_git_tree_with};
+use layr_objects::{
+    EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree,
+    cost::{self, Cost},
+    decode_git_tree_with,
+};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
-use std::mem;
-use std::sync::Arc;
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs, mem,
+    sync::Arc,
+};
+use tokio::{sync::Semaphore, task::JoinSet};
 
 const HAS_JSON_BATCH: usize = 4096;
 const BATCH_PUT_MAX_ITEMS: usize = 256;

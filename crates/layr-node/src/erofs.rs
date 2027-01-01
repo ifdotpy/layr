@@ -15,11 +15,14 @@ use layr_objects::{ObjectId, ObjectPool, Tree, TreeEntry, fsutil::lossy};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::to_vec_pretty;
-use std::collections::BTreeMap;
-use std::io::Read;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-use std::path::{Component, Path, PathBuf};
-use std::{fs, mem};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Read,
+    mem,
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+    path::{Component, Path, PathBuf},
+};
 
 pub const EROFS_SUPER_MAGIC_V1: u32 = 0xE0F5_E1E2;
 pub const EROFS_SUPER_OFFSET: usize = 1024;

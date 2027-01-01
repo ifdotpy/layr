@@ -1,9 +1,11 @@
 //! Single-pass streaming CI cache warm (`layr cache fetch-warm`), reusing local pool objects
 //! and delegating batched BFS tree/file/chunk materialization to `layr_objects::materialize_cache_tree`.
 
-use crate::protocol::block_on_net;
-use crate::remote::RemoteTransport;
-use crate::transfer::{ObjectBackend, fetch_raw_blob_frames, sync_concurrency};
+use crate::{
+    protocol::block_on_net,
+    remote::RemoteTransport,
+    transfer::{ObjectBackend, fetch_raw_blob_frames, sync_concurrency},
+};
 use anyhow::{Context, Result, bail};
 use layr_cache::PlatformKey;
 use layr_core::{
@@ -11,13 +13,14 @@ use layr_core::{
     git::{LocalGitSubcmd, local_git_cmd},
     normalize_repo_path,
 };
-use layr_objects::fsutil::lossy;
-use layr_objects::{ObjectPool, materialize_cache_tree};
+use layr_objects::{ObjectPool, fsutil::lossy, materialize_cache_tree};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StreamWarmReport {

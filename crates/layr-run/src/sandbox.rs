@@ -10,9 +10,11 @@
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 /// Process-level sandbox configuration for `layr2 run --sandbox`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

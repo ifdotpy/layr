@@ -15,10 +15,12 @@
 use anyhow::Result;
 use layr_core::now_unix;
 use layr_objects::fsutil::FileStatKey;
-use std::collections::HashMap;
-use std::fs::File;
-use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::{
+    collections::HashMap,
+    fs::File,
+    path::{Path, PathBuf},
+    sync::{OnceLock, RwLock},
+};
 
 const MAX_DIGEST_CACHE_ENTRIES: usize = 65_536;
 

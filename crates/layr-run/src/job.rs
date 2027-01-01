@@ -6,15 +6,17 @@ use layr_objects::{
     fsutil::{open_nofollow, opt_io},
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
-use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
-use std::thread;
-use std::time::Duration;
+use std::{
+    collections::{BTreeSet, HashMap},
+    fs::{self, File, remove_file},
+    io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, Condvar, LazyLock, Mutex, OnceLock},
+    thread,
+    time::Duration,
+};
 
 #[derive(Debug)]
 pub struct Job {
@@ -259,7 +261,7 @@ impl Job {
         let mut file = File::create_new(&tmp)?;
         let publish = file.write_all(&bytes).and_then(|()| fs::rename(&tmp, self.path.with_extension("result")));
         if publish.is_err() {
-            let _ = fs::remove_file(&tmp);
+            let _ = remove_file(&tmp);
         }
         Ok(publish?)
     }
@@ -377,7 +379,7 @@ impl Job {
             value["timed_out"] = json!(true);
         }
         if cancel {
-            let _ = fs::remove_file(request);
+            let _ = remove_file(request);
         }
         // A live run has no artifacts yet; report it rather than fail the lookup.
         if let Some(pos) = cursor.or(artifact.map(|_| 0))
@@ -418,9 +420,9 @@ pub(crate) fn retry_eintr(mut lock: impl FnMut() -> io::Result<()>) -> io::Resul
 impl Drop for Job {
     fn drop(&mut self) {
         if !self.path.with_extension("result").exists() {
-            let _ = fs::remove_file(&self.path);
+            let _ = remove_file(&self.path);
         }
-        let _ = fs::remove_file(self.path.with_extension("cancel"));
+        let _ = remove_file(self.path.with_extension("cancel"));
     }
 }
 

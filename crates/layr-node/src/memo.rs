@@ -13,12 +13,13 @@ use layr_objects::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, to_vec};
-use std::collections::{BTreeMap, BTreeSet};
-use std::env;
-use std::fs;
-use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env, fs,
+    path::{Component, Path, PathBuf},
+    process::Stdio,
+    time::{Duration, Instant},
+};
 
 const MAX_ATTESTATIONS_PER_SEED: usize = 8;
 const MAX_STORED_OUTPUT_BYTES: usize = 512 * 1024;

@@ -25,20 +25,24 @@
 
 use anyhow::Result;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::{OsStr, OsString};
-use std::fs;
-use std::ops::ControlFlow;
-use std::path::{Component, Path, PathBuf};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    ffi::{OsStr, OsString},
+    fs::{canonicalize, read, read_dir, read_to_string},
+    ops::ControlFlow,
+    path::{Component, Path, PathBuf},
+};
 use toml::Value as TomlValue;
 
-use crate::adapters::{Stamp, normalize_prefix};
 use crate::cache_common::{
     MAX_DIR_WALK_BUDGET, MAX_DIR_WALK_DEPTH, dep_matches_unbumpable, for_each_makefile_prereq, is_abs_dep_path,
     is_not_found_or_not_dir, norm_os_path, norm_slashes, push_path_components, resolve_no_symlink, trace_symlink_queue,
     walk_symlink_queue,
 };
-use crate::inputs::{InputFloor, lower_to, stamp_of};
+use crate::{
+    adapters::{Stamp, normalize_prefix},
+    inputs::{InputFloor, lower_to, stamp_of},
+};
 
 use super::bin_dep::{BinDepKind, parse_cargo_binary_dep};
 use super::{
@@ -121,7 +125,7 @@ impl<'a> WatchCtx<'a> {
         let canon_ws_cache = canon_root.map(|cr| {
             Path::new(rel_cache)
                 .parent()
-                .and_then(|p| fs::canonicalize(cr.join(p)).ok())
+                .and_then(|p| canonicalize(cr.join(p)).ok())
                 .and_then(|cp| Path::new(rel_cache).file_name().map(|f| cp.join(f)))
                 .unwrap_or_else(|| cr.join(rel_cache))
         });
@@ -202,7 +206,7 @@ fn has_parent_component(path: &Path) -> bool {
 
 fn read_regular_toml(path: &Path) -> Result<Option<TomlValue>, ()> {
     match path.symlink_metadata() {
-        Ok(m) if m.is_file() => fs::read_to_string(path).ok().and_then(|s| toml::from_str(&s).ok()).map(Some).ok_or(()),
+        Ok(m) if m.is_file() => read_to_string(path).ok().and_then(|s| toml::from_str(&s).ok()).map(Some).ok_or(()),
         Err(e) if is_not_found_or_not_dir(&e) => Ok(None),
         _ => Err(()),
     }
@@ -225,7 +229,7 @@ fn resolve_external_no_symlink(cand: &Path, repo_root: &Path) -> Option<(PathBuf
     if lcp.as_os_str().is_empty() {
         return None;
     }
-    let canon_lcp = fs::canonicalize(&lcp).ok()?;
+    let canon_lcp = canonicalize(&lcp).ok()?;
     let tail = cand.strip_prefix(&lcp).ok()?.to_str()?;
     let resolved = resolve_no_symlink(&canon_lcp, tail).ok().flatten()?;
     Some((resolved, canon_lcp != lcp))
@@ -257,7 +261,7 @@ fn ext_dir_has_manifest_or_overflow(targets: &HashSet<PathBuf>, budget: &mut usi
         if !visited.insert(dir.clone()) {
             continue;
         }
-        let Ok(rd) = fs::read_dir(&dir) else {
+        let Ok(rd) = read_dir(&dir) else {
             return true;
         };
         for entry in rd {
@@ -277,7 +281,7 @@ fn ext_dir_has_manifest_or_overflow(targets: &HashSet<PathBuf>, budget: &mut usi
             if ft.is_dir() {
                 stack.push(entry.path());
             } else if ft.is_symlink()
-                && let Ok(c) = fs::canonicalize(entry.path())
+                && let Ok(c) = canonicalize(entry.path())
                 && c.is_dir()
             {
                 stack.push(c);
@@ -363,7 +367,7 @@ impl RepoInventory {
             if !inv.clean {
                 break;
             }
-            let Ok(rd) = fs::read_dir(&dir) else {
+            let Ok(rd) = read_dir(&dir) else {
                 inv.clean = false;
                 break;
             };
@@ -417,7 +421,7 @@ impl RepoInventory {
                 } else if ft.is_dir() {
                     stack.push(p);
                 } else if ft.is_symlink()
-                    && let Ok(canon_d) = fs::canonicalize(&p)
+                    && let Ok(canon_d) = canonicalize(&p)
                     && canon_d.is_dir()
                 {
                     dir_links.push(p);
@@ -600,7 +604,7 @@ pub(super) fn collect_cargo_unit_roots(
                 let Some(unit_dir) = path.parent() else { continue };
                 let Some((pkg, _)) = unit_pkg_and_hash_from_fingerprint(path) else { continue };
                 if fname.starts_with("dep-") {
-                    if let Ok(raw) = fs::read(path)
+                    if let Ok(raw) = read(path)
                         && let Some(entries) = parse_cargo_binary_dep(&raw)
                     {
                         let (mut rels, mut non_pkg) = (vec![], HashSet::new());
@@ -630,7 +634,7 @@ pub(super) fn collect_cargo_unit_roots(
                         unit_pkg_rels.insert(unit_dir.to_path_buf(), (pkg, rels, non_pkg));
                     }
                 } else if fname.starts_with("build-script-")
-                    && let Ok(raw) = fs::read_to_string(path)
+                    && let Ok(raw) = read_to_string(path)
                 {
                     let h = raw.trim();
                     if is_cargo_unit_hash(h) {
@@ -678,7 +682,7 @@ pub(super) fn collect_cargo_unit_roots(
         let mut dep_toks = vec![];
         let mut read_any = false;
         for dp in dep_paths {
-            if let Ok(text) = fs::read_to_string(dp) {
+            if let Ok(text) = read_to_string(dp) {
                 read_any = true;
                 for_each_makefile_prereq(&text, false, false, |tok| {
                     if !is_env_tok(tok) {
@@ -868,7 +872,7 @@ pub(super) fn collect_cargo_unit_roots(
     }
 
     for (run_dir, pkg, json_path) in run_bs_units {
-        let Ok(raw) = fs::read_to_string(&json_path) else { continue };
+        let Ok(raw) = read_to_string(&json_path) else { continue };
         let Ok(val) = serde_json::from_str::<Value>(&raw) else { continue };
         let Some(deps) = val.get("deps").and_then(Value::as_array) else { continue };
         let resolved = deps
@@ -913,7 +917,7 @@ fn walk_dir_entries<T>(
     }
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&d) else {
+        let Ok(rd) = read_dir(&d) else {
             return Some(on_error());
         };
         for entry in rd {
@@ -1105,7 +1109,7 @@ impl FloorRecorder<'_> {
             &mut Walk::default(),
             || true,
             |d, name, walk, stack| {
-                let Ok(c) = fs::canonicalize(d.join(name)) else {
+                let Ok(c) = canonicalize(d.join(name)) else {
                     return Some(true);
                 };
                 if c.starts_with(self.canon_root) && !allowed_ws.is_some_and(|a| c.starts_with(a)) {
@@ -1253,7 +1257,7 @@ fn trace_path_hops(
     );
     match res {
         Break(v) => v,
-        Continue(end) => fs::canonicalize(&end).ok().map(Some),
+        Continue(end) => canonicalize(&end).ok().map(Some),
     }
 }
 
@@ -1304,13 +1308,13 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
     let (Some(root), true) = (root, has_units) else {
         return Ok(Some(InputFloor::uniform(min_all)));
     };
-    let Ok(canon_root) = fs::canonicalize(root) else {
+    let Ok(canon_root) = canonicalize(root) else {
         return Ok(Some(InputFloor::uniform(min_all)));
     };
 
     let (new_prefix, canon_prefix) = (normalize_prefix(root), normalize_prefix(&canon_root));
     let old_prefix = (canon_prefix != new_prefix).then_some(canon_prefix.as_str());
-    let (canon_cache, ws_rel) = (fs::canonicalize(cache_dir).ok(), cargo_workspace_rel(root, cache_rel_path));
+    let (canon_cache, ws_rel) = (canonicalize(cache_dir).ok(), cargo_workspace_rel(root, cache_rel_path));
     let wctx = WatchCtx::new(
         root,
         Some(&canon_root),
@@ -1349,7 +1353,7 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
             continue;
         }
         let ts = base_ts(path);
-        let Ok(raw) = fs::read(path) else {
+        let Ok(raw) = read(path) else {
             rec.floor.min_global(ts);
             continue;
         };
@@ -1383,7 +1387,7 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
             continue;
         }
         let ts = base_ts(path);
-        let val = fs::read_to_string(path).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let val = read_to_string(path).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
         let Some(local) = val.as_ref().and_then(|v| v.get("local")?.as_array()).filter(|a| !a.is_empty()) else {
             rec.floor.min_global(ts);
             continue;

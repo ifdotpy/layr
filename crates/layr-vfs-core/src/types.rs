@@ -1,8 +1,7 @@
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use layr_objects::{GitOid, LayerKey, ObjectId};
 use serde::{Deserialize, Serialize};
-use std::fmt;
-use std::io;
+use std::{fmt, io};
 
 /// Root inode number in every `LineVfs` and `ProjectVfs`.
 pub const ROOT_INO: u64 = 1;

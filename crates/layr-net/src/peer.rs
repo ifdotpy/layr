@@ -10,10 +10,12 @@ use layr_objects::{LayerKey, decode_b64_array, fsutil::unpoison, wrap_layer_key}
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::to_string;
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 pub const HEADER_PEER: &str = "x-layr-peer";
 pub const HEADER_SIG: &str = "x-layr-sig";

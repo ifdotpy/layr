@@ -7,17 +7,24 @@
 //!
 //! Never holds write locks across disk I/O, decompression, or AEAD decryption.
 
-use crate::chunk_cache::{ChunkCache, ChunkCacheKey, DEFAULT_CHUNK_CACHE_BYTES};
-use crate::types::{VfsError, VfsResult};
+use crate::{
+    chunk_cache::{ChunkCache, ChunkCacheKey, DEFAULT_CHUNK_CACHE_BYTES},
+    types::{VfsError, VfsResult},
+};
 use EntryKind::*;
 use LowerTreeRef::*;
 use Ordering::*;
-use layr_objects::cost::{self, Cost};
-use layr_objects::fsutil::unpoison;
-use layr_objects::{EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, TreeEntry, decode_git_tree_with};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use layr_objects::{
+    EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, TreeEntry,
+    cost::{self, Cost},
+    decode_git_tree_with,
+    fsutil::unpoison,
+};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::{Arc, Mutex, RwLock},
+};
 
 const MAX_PREFETCH_IN_FLIGHT: usize = 4;
 const MAX_PREFETCH_PENDING: usize = 512;

@@ -56,13 +56,14 @@ use layr_core::{AmendRefused, Repo, git::set_layr_exe, layr_home, layr_home_env,
 use layr_node::client::DEFAULT_NODE_SOCKET;
 use layr_objects::cost::{self, Cost};
 use layr_run::LeaseMode;
-use std::env;
-use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::process::ExitCode;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    env, fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::OnceLock,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 #[derive(Parser, Debug)]
 #[command(name = "layr", version, about = "Layr — CoW workspaces, stacked layers, caches, and agentic VCS")]

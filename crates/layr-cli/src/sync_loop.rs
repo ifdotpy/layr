@@ -23,15 +23,15 @@ use layr_net::{
 use layr_objects::fsutil::unpoison;
 use layr_vfs_core::OverlapRegistry;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::env;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use tokio::sync::Notify;
-use tokio::task::spawn_blocking;
-use tokio::time::sleep;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    env,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{sync::Notify, task::spawn_blocking, time::sleep};
 
 const DEFAULT_SYNC_INTERVAL_SECS: u64 = 15;
 const DIRTY_DEBOUNCE_MS: u64 = 2500;

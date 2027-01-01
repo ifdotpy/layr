@@ -3,24 +3,27 @@
 //! All requests are dispatched in process. Only a detached background attempt
 //! outlives the session and gets its own worker.
 
-use crate::cmd_collab::{check_cache_source, execute_bisect_range};
-use crate::cmd_surface;
-use crate::cmd_vcs::*;
-use crate::context::CliCtx;
-use crate::jobs;
+use crate::{
+    cmd_collab::{check_cache_source, execute_bisect_range},
+    cmd_surface,
+    cmd_vcs::*,
+    context::CliCtx,
+    jobs,
+};
 use anyhow::{Error as AnyError, Result, anyhow, bail};
 use layr_api::{API_MAJOR, FileEncoding, RELEASE};
 use layr_cache::{ActionCache, CacheManager, PlatformKey, SaveOutcome, nothing_to_save};
 use layr_collab::{ChangeStatus, get_change, list_attachments, list_changes};
 use layr_core::{CommitOptions, short_oid};
 use layr_objects::ObjectId;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, from_str, json, to_string};
-use std::io::{self, BufRead, Write};
-use std::path::Path;
-use std::sync::LazyLock;
-use std::{env, error, fmt};
+use std::{
+    env, error, fmt,
+    io::{self, BufRead, Write},
+    path::Path,
+    sync::LazyLock,
+};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 

@@ -4,10 +4,6 @@ use ErrorKind::*;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use std::collections::BTreeMap;
-use std::ffi::{CStr, CString, OsStr, OsString};
-use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::{
     fd::FromRawFd,
@@ -17,10 +13,16 @@ use std::os::{
         io::AsRawFd,
     },
 };
-use std::path::{Component, Path};
-use std::process::Command;
-use std::sync::{LockResult, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::BTreeMap,
+    ffi::{CStr, CString, OsStr, OsString},
+    fs::{self, File, Metadata, OpenOptions},
+    io::{self, ErrorKind, Read, Write},
+    path::{Component, Path},
+    process::Command,
+    sync::{LockResult, PoisonError},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 /// Lowercase hex SHA-256 digest (shared SSOT across S3 SigV4 and release verification).
 pub fn sha256_hex(bytes: &[u8]) -> String {

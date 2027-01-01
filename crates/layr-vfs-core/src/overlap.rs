@@ -7,11 +7,13 @@
 //! watchers. `OverlapRegistry` tells one listener about each dirty path as it happens.
 
 use Ordering::*;
-use std::collections::HashMap;
-use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time;
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{Arc, Mutex, RwLock},
+    time,
+};
 
 /// Callback invoked on real-time dirty-path events with `(line_name, rel_path, seq)`.
 pub type DirtyEventCallback = Arc<dyn Fn(&str, &str, u64) + Send + Sync>;

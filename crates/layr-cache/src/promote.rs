@@ -1,21 +1,25 @@
 //! Line-local CoW reflink cache adoption on `layr fork` and promotion on `layr land`.
 
-use crate::action_cache::truncate_diagnostic;
-use crate::adapters::node::{InstallChecks, installed, installed_at};
-use crate::adapters::*;
-use crate::inputs::{InputFloor, capture_obligations, stamp_of};
-use crate::store::*;
+use crate::{
+    action_cache::truncate_diagnostic,
+    adapters::node::{InstallChecks, installed, installed_at},
+    adapters::*,
+    inputs::{InputFloor, capture_obligations, stamp_of},
+    store::*,
+};
 use Component::*;
 use History::*;
 use anyhow::{Context, Result, bail};
 use layr_core::{CacheDecl, LineRecord, MAIN_LAYER, Repo, now_unix};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::ffi::OsString;
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    ffi::OsString,
+    fs,
+    io::ErrorKind,
+    path::{Component, Path, PathBuf},
+};
 
 /// Outcome of promoting declared caches from a landed source line into the target line.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

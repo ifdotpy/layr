@@ -8,11 +8,13 @@
 
 use Ordering::*;
 use layr_objects::{GitOid, LayerKey, ObjectId};
-use std::borrow::Borrow;
-use std::collections::{HashMap, VecDeque};
-use std::hash::Hash;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::{
+    borrow::Borrow,
+    collections::{HashMap, VecDeque},
+    hash::Hash,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::{Arc, Mutex},
+};
 
 /// Generic stamped LRU map (`HashMap` + lazy chronological `VecDeque`).
 ///

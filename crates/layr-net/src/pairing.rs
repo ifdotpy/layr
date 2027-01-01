@@ -5,19 +5,19 @@
 //! `POST /v2/pair`, receives X25519-wrapped private layer keys, configures `~/.layr/config.toml`
 //! with `priority = 10`, `caches = Auto`, and stores unlocked layer metadata in `meta.sqlite`.
 
-use crate::http_client::MeteredHttpClient;
-use crate::peer::{decode_box_public, derive_peer_id, register_peer_in_home};
-use crate::protocol::block_on_net;
-use crate::remote::{cloud_base_url, peer_base_url};
-use crate::util::project_db_path;
+use crate::{
+    http_client::MeteredHttpClient,
+    peer::{decode_box_public, derive_peer_id, register_peer_in_home},
+    protocol::block_on_net,
+    remote::{cloud_base_url, peer_base_url},
+    util::project_db_path,
+};
 use anyhow::{Context, Result, bail};
 use layr_core::{CacheSyncPolicy, GlobalConfig, LayerVisibility, PeerRecord, RemotePolicyConfig, Repo, now_unix};
 use layr_objects::{WrappedLayerKey, unwrap_layer_key};
 use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
-use std::path::Path;
-use std::sync::Mutex;
+use std::{collections::BTreeSet, path::Path, sync::Mutex};
 
 const CROCKFORD: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 

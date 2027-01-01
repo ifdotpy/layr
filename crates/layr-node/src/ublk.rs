@@ -11,11 +11,12 @@ use crate::block_store::BlockBackend;
 use BlockBackendMode::*;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use std::fmt;
-use std::io;
-use std::path::{Path, PathBuf};
-use std::str::FromStr;
-use std::sync::Arc;
+use std::{
+    fmt, io,
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::Arc,
+};
 
 /// Block device transport backend for EROFS / CoW-ext4 mounts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

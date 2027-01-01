@@ -1,8 +1,6 @@
 use layr_objects::{GitOid, ObjectId, WrappedLayerKey};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::fmt;
-use std::time;
+use std::{collections::BTreeMap, fmt, time};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum LayerVisibility {

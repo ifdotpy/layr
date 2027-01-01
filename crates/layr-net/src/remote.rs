@@ -5,12 +5,14 @@
 //! machine-relative policies (`priority`, `caches = Auto | OnDemand | Never`, `layers`).
 //! `git://` remotes strictly admit `Layer("main")` ONLY and refuse/filter private layers.
 
-use crate::http_client::{MeteredHttpClient, parse_cloud_scope_url};
-use crate::negotiate::{self, *};
-use crate::protocol::*;
-use crate::s3_sigv4::{SigV4S3Client, merge_meta_snapshots_checked};
-use crate::transfer::*;
-use crate::util::run_blocking;
+use crate::{
+    http_client::{MeteredHttpClient, parse_cloud_scope_url},
+    negotiate::{self, *},
+    protocol::*,
+    s3_sigv4::{SigV4S3Client, merge_meta_snapshots_checked},
+    transfer::*,
+    util::run_blocking,
+};
 use PullOutcome::*;
 use RemoteTransport::*;
 use anyhow::{Context, Result, anyhow, bail};
@@ -19,20 +21,25 @@ use layr_core::{
     git::{GitPushOutcome, PushMode, git_push_public_outcome, push_tracked, validate_strict_git_ref_name},
     *,
 };
-use layr_objects::cost::{self, Cost, net_op::s3};
-use layr_objects::fsutil::lossy;
-use layr_objects::fsutil::{opt_io, write_file_atomic};
-use layr_objects::{GitHashAlgo, GitObjKind, GitOid, ObjectId, Tree, WrappedLayerKey, unwrap_layer_key};
+use layr_objects::{
+    GitHashAlgo, GitObjKind, GitOid, ObjectId, Tree, WrappedLayerKey,
+    cost::{self, Cost, net_op::s3},
+    fsutil::lossy,
+    fsutil::{opt_io, write_file_atomic},
+    unwrap_layer_key,
+};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_slice, from_str, to_string, to_vec_pretty};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::env;
-use std::ffi::OsStr;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{self, Command, Output};
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    env,
+    ffi::OsStr,
+    fs::{self, read},
+    path::{Path, PathBuf},
+    process::{self, Command, Output},
+    sync::Arc,
+};
 
 /// Parsed transport for any Layr `Remote` URL.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -290,7 +297,7 @@ impl S3Store {
 
     pub async fn get_bytes_with_etag_async(&self, rel: &str) -> Result<Option<(Vec<u8>, Option<String>)>> {
         if let Some(p) = self.local_path(rel) {
-            return match opt_io(fs::read(&p))? {
+            return match opt_io(read(&p))? {
                 Some(b) => {
                     let etag = Self::local_file_etag(&b);
                     Ok(Some((b, Some(etag))))
@@ -327,7 +334,7 @@ impl S3Store {
                     }
                     bail!("aws s3api get-object s3://{bucket}/{key} failed: {}", stderr.trim());
                 }
-                let data = fs::read(tmp)?;
+                let data = read(tmp)?;
                 cost::add(Cost::NetBytesReceived, data.len() as u64);
                 let etag = from_slice::<Value>(&out.stdout).ok().and_then(|v| v["ETag"].as_str().map(str::to_string));
                 Ok(Some((data, etag)))
@@ -349,7 +356,7 @@ impl S3Store {
                 let lock_path = p.with_extension("lock");
                 let lock_file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&lock_path)?;
                 lock_file.lock()?;
-                let existing = opt_io(fs::read(&p))?;
+                let existing = opt_io(read(&p))?;
                 let ok = match (expected, existing.as_deref()) {
                     ("*", None) => true,
                     ("*", Some(_)) => false,

@@ -7,18 +7,22 @@
 //! - O(1) lock-free 64-bit global inode bit-packing:
 //!   `global_ino = ((mount_id as u64) << 40) | (local_ino & ((1 << 40) - 1))`.
 
-use crate::mtime::wall_clock_now;
-use crate::overlap::OverlapRegistry;
-use crate::readdir::{DEFAULT_READDIR_CACHE_CAPACITY, DirEntry, ReaddirCache, ReaddirPage};
-use crate::tree_cache::TreeCache;
-use crate::types::{FileAttr, FileType, ROOT_INO, SetAttr, StatFs, VfsError, VfsResult, XattrPolicy, current_uid_gid};
-use crate::vfs::{LineVfs, validate_name};
+use crate::{
+    mtime::wall_clock_now,
+    overlap::OverlapRegistry,
+    readdir::{DEFAULT_READDIR_CACHE_CAPACITY, DirEntry, ReaddirCache, ReaddirPage},
+    tree_cache::TreeCache,
+    types::{FileAttr, FileType, ROOT_INO, SetAttr, StatFs, VfsError, VfsResult, XattrPolicy, current_uid_gid},
+    vfs::{LineVfs, validate_name},
+};
 use VfsError::*;
-use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::{
+    collections::btree_map::Entry,
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    sync::atomic::{AtomicU32, Ordering},
+    sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
+};
 
 pub const PROJECT_ROOT_INO: u64 = 1;
 pub const LINES_DIR_INO: u64 = 2;

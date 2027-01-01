@@ -2,9 +2,11 @@
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+};
 
 use super::*;
 use crate::cache_common::{dep_matches_unbumpable, find_ninja_rule_colon, tokenize_makefile_prereqs};

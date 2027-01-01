@@ -4,10 +4,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use layr_core::Repo;
 use layr_run::Job;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
-use std::process::Stdio;
-use std::sync::Arc;
-use std::time::Duration;
+use std::{
+    io::{BufRead, BufReader, Write},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
 
 #[derive(Default, Debug, clap::Args, serde::Deserialize, serde::Serialize)]
 #[serde(default)]

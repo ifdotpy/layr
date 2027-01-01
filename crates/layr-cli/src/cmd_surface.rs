@@ -5,16 +5,23 @@
 //! `cmd_net`, `cmd_node`, and `cmd_release` implementations so storage, security, and
 //! Git/OCI compatibility remain 100% identical while eliminating legacy command sprawl.
 
-use crate::context::{CliCtx, clip_chars};
-use crate::{cmd_collab::*, cmd_net::*, cmd_node::*, cmd_vcs::*, jobs};
+use crate::{
+    cmd_collab::*,
+    cmd_net::*,
+    cmd_node::*,
+    cmd_vcs::*,
+    context::{CliCtx, clip_chars},
+    jobs,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
-use layr_node::NodeDaemonConfig;
-use layr_node::client::DEFAULT_NODE_SOCKET;
+use layr_node::{NodeDaemonConfig, client::DEFAULT_NODE_SOCKET};
 use layr_run::resolve_lease_mode;
 use serde_json::{json, to_value};
-use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+};
 
 fn is_remote_source(s: &str) -> bool {
     ["peer://", "layr://", "layr+http://", "s3://", "s3+file://", "http://", "https://", "git://", "ssh://", "file://"]

@@ -7,17 +7,22 @@ pub use why::{explain_why, notes_for_path};
 use AttachmentKind::*;
 use ChangeStatus::*;
 use anyhow::{Context, Result, anyhow, bail};
-use layr_core::db::{ATTACHMENT_SELECT_COLS, insert_attachment_ignore_tx};
-use layr_core::git::validate_git_ref_name;
-use layr_core::{CommitRecord, LineRecord, MAIN_LAYER, Repo, UnionMerge, now_unix, short_oid};
+use layr_core::{
+    CommitRecord, LineRecord, MAIN_LAYER, Repo, UnionMerge,
+    db::{ATTACHMENT_SELECT_COLS, insert_attachment_ignore_tx},
+    git::validate_git_ref_name,
+    now_unix, short_oid,
+};
 use layr_objects::ObjectId;
 use rusqlite::{OptionalExtension, Row, Transaction, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_str, json, to_string};
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]

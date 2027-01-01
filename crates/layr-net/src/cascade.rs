@@ -1,26 +1,34 @@
 //! Priority-ordered read-through object cascade (`local NVMe -> LAN peers -> local S3 -> cloud`)
 //! implementing `layr_objects::ReadThroughFetcher` (ADR-0005, ADR-0008).
 
-use crate::protocol::{PeerClient, block_on_net};
-use crate::remote::{RemoteTransport, effective_remotes};
-use crate::transfer::{ObjectBackend, WireObject, fetch_raw_blob_frames, sync_concurrency};
-use crate::wire::validate_raw_blob_frame;
+use crate::{
+    protocol::{PeerClient, block_on_net},
+    remote::{RemoteTransport, effective_remotes},
+    transfer::{ObjectBackend, WireObject, fetch_raw_blob_frames, sync_concurrency},
+    wire::validate_raw_blob_frame,
+};
 use anyhow::Result;
-use layr_cache::action_cache::{MAX_REMOTE_ERROR_BYTES, truncate_diagnostic};
-use layr_cache::{ActionCacheRemote, RemoteActionErrors, RemoteActionGet};
+use layr_cache::{
+    ActionCacheRemote, RemoteActionErrors, RemoteActionGet,
+    action_cache::{MAX_REMOTE_ERROR_BYTES, truncate_diagnostic},
+};
 use layr_core::{CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo, now_unix};
-use layr_objects::cost::{self, Cost};
-use layr_objects::fsutil::unpoison;
-use layr_objects::fsutil::write_file_atomic;
-use layr_objects::{GitOid, ObjectId, ObjectPool, ReadThroughFetcher};
-use std::collections::{BTreeMap, HashMap};
-use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use layr_objects::{
+    GitOid, ObjectId, ObjectPool, ReadThroughFetcher,
+    cost::{self, Cost},
+    fsutil::unpoison,
+    fsutil::write_file_atomic,
+};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    fs::{self, OpenOptions},
+    path::{Path, PathBuf},
+    sync::atomic::AtomicU64,
+    sync::atomic::Ordering::Relaxed,
+    sync::{Arc, Condvar, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 
 const PEER_OFFLINE_BACKOFF: Duration = Duration::from_secs(10);
 

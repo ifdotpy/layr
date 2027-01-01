@@ -14,13 +14,17 @@
 //! - `clone_for_fork(dst)` clones `<state_dir>/epochs` via `reflink_dir` (`clonefile`
 //!   on macOS APFS / `FICLONE` on Linux) in `< 1 ms` CoW.
 
-use crate::inode::LowerRef;
-use crate::types::{VfsError, VfsResult};
+use crate::{
+    inode::LowerRef,
+    types::{VfsError, VfsResult},
+};
 use layr_objects::{reflink_dir, reflink_file};
-use std::collections::{BTreeMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::{self, Permissions, remove_dir_all, set_permissions},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -224,7 +228,7 @@ impl EpochManager {
             self.snapshots.remove(&e);
             self.frozen_epochs.remove(&e);
             if remove_dirs && !keep_epochs.contains(&e) {
-                let _ = fs::remove_dir_all(self.epochs_dir.join(format!("e_{e}")));
+                let _ = remove_dir_all(self.epochs_dir.join(format!("e_{e}")));
             }
         }
         Ok(snap)
@@ -264,7 +268,7 @@ impl EpochManager {
         self.take_target_and_prune_stale(target_epoch, true, keep_epochs)?;
         let old_active = self.active_epoch;
         if old_active > target_epoch && !self.frozen_epochs.contains(&old_active) && !keep_epochs.contains(&old_active) {
-            let _ = fs::remove_dir_all(self.epochs_dir.join(format!("e_{old_active}")));
+            let _ = remove_dir_all(self.epochs_dir.join(format!("e_{old_active}")));
         }
         self.activate_epoch(self.next_epoch_id)
     }
@@ -346,7 +350,7 @@ pub fn ensure_owner_dir(path: &Path) -> VfsResult<()> {
     fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        let _ = set_permissions(path, Permissions::from_mode(0o700));
     }
     Ok(())
 }
@@ -355,7 +359,7 @@ pub fn ensure_owner_dir(path: &Path) -> VfsResult<()> {
 pub fn ensure_owner_rw_file(path: &Path) -> VfsResult<()> {
     #[cfg(unix)]
     {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        let _ = set_permissions(path, Permissions::from_mode(0o600));
     }
     Ok(())
 }

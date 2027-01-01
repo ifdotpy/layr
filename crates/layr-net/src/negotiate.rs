@@ -11,10 +11,12 @@ use layr_objects::{
 use rusqlite::{OptionalExtension, Result as SqlResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, from_str, to_vec};
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::fs;
-use std::path::PathBuf;
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    fs,
+    path::PathBuf,
+};
 
 /// Strong ETag of a `/meta` reply body.
 pub fn meta_etag(body: &[u8]) -> String {

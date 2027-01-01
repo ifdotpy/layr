@@ -1,11 +1,13 @@
 //! Cross-project fail-closed garbage collection and ephemeral run-directory sweeping (ADR-0002).
 
-use crate::db::ProjectDb;
-use crate::git::{clean_git_cmd, parse_obj, parse_oid};
-use crate::layer::MAIN_LAYER;
-use crate::model::{LineRecord, WriteActivity};
-use crate::repo::{LayerHeads, Repo};
-use crate::resolve_line_git_dir;
+use crate::{
+    db::ProjectDb,
+    git::{clean_git_cmd, parse_obj, parse_oid},
+    layer::MAIN_LAYER,
+    model::{LineRecord, WriteActivity},
+    repo::{LayerHeads, Repo},
+    resolve_line_git_dir,
+};
 use GitObjKind::*;
 use WriteActivity::*;
 use anyhow::{Result, bail};

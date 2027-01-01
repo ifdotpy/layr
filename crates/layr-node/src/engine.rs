@@ -4,22 +4,28 @@
 //! Owns the single per-node NVMe `ObjectPool`, RAM `ChunkLru`, `ChunkStats`, and lease-counted
 //! shared read-only EROFS mounts (`SharedRoMount`).
 
-use crate::block_store::{BlockBackend, ChunkLru, ChunkStats, ChunkedBlockDevice, RemoteChunkFetcher, peer_client_from_url};
-use crate::erofs::{BlockImageKind, BlockImageManifest, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_EXT4, IMAGE_ENTRY_MANIFEST};
-use crate::nbd::NbdServer;
-use crate::ublk::{BlockBackendMode, UblkServer, is_ublk_fallback_error, resolve_block_backend};
+use crate::{
+    block_store::{BlockBackend, ChunkLru, ChunkStats, ChunkedBlockDevice, RemoteChunkFetcher, peer_client_from_url},
+    erofs::{BlockImageKind, BlockImageManifest, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_EXT4, IMAGE_ENTRY_MANIFEST},
+    nbd::NbdServer,
+    ublk::{BlockBackendMode, UblkServer, is_ublk_fallback_error, resolve_block_backend},
+};
 use EntryKind::*;
 use Ordering::*;
 use anyhow::{Context, Result, anyhow, bail};
 use layr_net::PeerClient;
-use layr_objects::fsutil::{LocalTool, local_tool_cmd, lossy};
-use layr_objects::{EntryKind, ObjectId, ObjectPool, Tree, decode_and_verify_blob_frame};
+use layr_objects::{
+    EntryKind, ObjectId, ObjectPool, Tree, decode_and_verify_blob_frame,
+    fsutil::{LocalTool, local_tool_cmd, lossy},
+};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, create_dir_all, read_dir},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    sync::{Arc, Mutex},
+};
 
 pub const MAX_IDLE_RO_MOUNTS: usize = 8;
 
@@ -117,8 +123,8 @@ impl NodeImageEngine {
         block_backend: BlockBackendMode,
         rt: tokio::runtime::Handle,
     ) -> Result<Self> {
-        fs::create_dir_all(&data_root)?;
-        fs::create_dir_all(&mount_root)?;
+        create_dir_all(&data_root)?;
+        create_dir_all(&mount_root)?;
         let pool = ObjectPool::open(data_root.join("objects"))?;
         let shared_lru = Arc::new(Mutex::new(ChunkLru::with_max_bytes(mem_cache_mb.saturating_mul(1024 * 1024))));
         Ok(Self {
@@ -184,10 +190,10 @@ impl NodeImageEngine {
             return current_bytes;
         }
         let blobs_root = self.pool.root().join("blobs");
-        let Ok(buckets) = fs::read_dir(&blobs_root) else { return current_bytes };
+        let Ok(buckets) = read_dir(&blobs_root) else { return current_bytes };
         let mut files: Vec<(std::time::SystemTime, u64, ObjectId, PathBuf)> = vec![];
         for b in buckets.flatten() {
-            let Ok(rd) = fs::read_dir(b.path()) else { continue };
+            let Ok(rd) = read_dir(b.path()) else { continue };
             for f in rd.flatten() {
                 let p = f.path();
                 let Ok(m) = fs::symlink_metadata(&p) else { continue };
@@ -426,7 +432,7 @@ impl NodeImageEngine {
         }
 
         let mount_point = self.mount_root.join("ro").join(&key);
-        fs::create_dir_all(&mount_point)?;
+        create_dir_all(&mount_point)?;
         let block_dev = self.attach_block_device(dev.clone())?;
         mount_fs("erofs", block_dev.dev_path(), &mount_point, "ro")?;
         let _ = dev.prefetch_hot_chunks();

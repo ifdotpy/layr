@@ -1,9 +1,11 @@
 //! Stacked `Layer` path routing and key management (ADR-0003).
 
-use crate::config::{LocalPeerConfig, RepoConfig};
-use crate::model::{FileChangeKind, LayerRecord, LayerVisibility, LineRecord, now_unix};
-use crate::repo::{MAIN_REF, Repo, push_unique};
-use crate::short_oid;
+use crate::{
+    config::{LocalPeerConfig, RepoConfig},
+    model::{FileChangeKind, LayerRecord, LayerVisibility, LineRecord, now_unix},
+    repo::{MAIN_REF, Repo, push_unique},
+    short_oid,
+};
 use CommittedToml::*;
 use LayerSyncOp::*;
 use LayerVisibility::*;
@@ -16,9 +18,11 @@ use layr_objects::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{from_str, to_string};
-use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{BTreeMap, HashSet, VecDeque},
+    fs::{self, canonicalize, read_to_string},
+    path::{Path, PathBuf},
+};
 
 /// Validated DB update produced by `prepare_declared_layers_sync` and applied atomically in a tx.
 pub(crate) enum LayerSyncOp {
@@ -185,7 +189,7 @@ impl Repo {
         }
         let history_path = keys_dir.join(format!("{layer_name}.history.json"));
         let mut history: Vec<String> = if history_path.is_file() {
-            let raw = fs::read_to_string(&history_path)?;
+            let raw = read_to_string(&history_path)?;
             from_str(&raw).map_err(|e| anyhow!("corrupt key history file '{}': {e}", history_path.display()))?
         } else {
             vec![]
@@ -203,7 +207,7 @@ impl Repo {
         if validate_non_main_layer_name(layer_name).is_err() {
             return vec![];
         }
-        let Ok(raw) = fs::read_to_string(self.project_dir.join("keys").join(format!("{layer_name}.history.json"))) else {
+        let Ok(raw) = read_to_string(self.project_dir.join("keys").join(format!("{layer_name}.history.json"))) else {
             return vec![];
         };
         from_str::<Vec<String>>(&raw)
@@ -560,11 +564,11 @@ impl Repo {
 
     /// Find the committed `main`-layer HEAD for workspace `root` (canonicalizing for macOS `/var`).
     fn line_head_for_root(&self, root: &Path) -> Result<Option<String>> {
-        let r_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let r_canon = canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         Ok(self
             .list_lines()?
             .into_iter()
-            .find(|l| fs::canonicalize(&l.path).unwrap_or_else(|_| PathBuf::from(&l.path)) == r_canon)
+            .find(|l| canonicalize(&l.path).unwrap_or_else(|_| PathBuf::from(&l.path)) == r_canon)
             .and_then(|l| l.layer_heads.get(MAIN_LAYER).cloned()))
     }
 
