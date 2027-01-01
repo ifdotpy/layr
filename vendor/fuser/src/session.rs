@@ -458,7 +458,13 @@ impl<FS: Filesystem> Session<FS> {
         let mut threads = Vec::with_capacity(n_threads);
         let session_id = CURRENT_SESSION.get();
         #[cfg(target_os = "linux")]
-        let uring_count = if crate::uring::PAYLOAD.load(Ordering::Relaxed) > 0 {
+        let uring_payload = if negotiated.contains(InitFlags::FUSE_OVER_IO_URING) {
+            crate::uring::PAYLOAD.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        #[cfg(target_os = "linux")]
+        let uring_count = if uring_payload > 0 {
             crate::uring::possible_cpus()
         } else {
             0
@@ -472,7 +478,7 @@ impl<FS: Filesystem> Session<FS> {
                 .chain((0..uring_count).map(|_| channels[0].sender())),
         ));
 
-        // layr patch: ring threads of FUSE over io_uring, when asked for (`crate::set_uring`).
+        // layr patch: ring threads of FUSE over io_uring, when negotiated (`crate::set_uring`).
         #[cfg(target_os = "linux")]
         let uring_threads = if uring_count > 0 {
             crate::uring::spawn(
@@ -486,6 +492,8 @@ impl<FS: Filesystem> Session<FS> {
                 in_flight.clone(),
                 n_threads,
                 session_id,
+                uring_payload,
+                uring_count,
             )
         } else {
             Vec::new()
@@ -861,15 +869,6 @@ pub struct BackgroundSession {
 const UNMOUNT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl BackgroundSession {
-    /// Unmount the filesystem; `join` later. (layr patch)
-    pub fn umount(&mut self) -> io::Result<()> {
-        if let Some(mount) = self.mount.lock().take() {
-            mount.umount(self.last_unmount())?;
-        }
-        self.mounted = false;
-        Ok(())
-    }
-
     /// Release the mount handle without invoking `umount` (layr patch: call only after
     /// verifying the mount point was already detached, so `Drop` never touches a new mount).
     pub fn disarm_mount(&mut self) {
@@ -1020,6 +1019,3 @@ impl Drop for BackgroundSession {
         }
     }
 }
-
-// The abort test uses fusectl, which only exists on Linux; on other targets the
-// whole module would be dead code

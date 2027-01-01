@@ -40,8 +40,8 @@ use crate::passthrough::BackingId;
 pub(crate) enum ReplySender {
     Channel(ChannelSender),
     /// For a request whose interrupts the session tracks, which it stops once it is answered.
-    /// Sent through the device that read it, as an untracked one is
-    Tracked(Arc<LoopRequests>),
+    /// Carries the request's own sender (e.g. `ChannelSender::capture` for io_uring).
+    Tracked(Arc<LoopRequests>, ChannelSender),
     #[cfg(test)]
     Assert(AssertSender),
     #[cfg(test)]
@@ -54,8 +54,7 @@ impl ReplySender {
     /// Send data.
     pub(crate) fn send(&self, data: &[IoSlice<'_>]) -> std::io::Result<()> {
         match self {
-            ReplySender::Channel(sender) => sender.send(data),
-            ReplySender::Tracked(requests) => requests.sender().send(data),
+            ReplySender::Channel(sender) | ReplySender::Tracked(_, sender) => sender.send(data),
             #[cfg(test)]
             ReplySender::Assert(sender) => sender.send(data),
             #[cfg(test)]
@@ -81,8 +80,7 @@ impl ReplySender {
     /// The device that the request was read from, with which backing files are registered
     pub(crate) fn channel(&self) -> &ChannelSender {
         match self {
-            ReplySender::Channel(sender) => sender,
-            ReplySender::Tracked(requests) => requests.sender(),
+            ReplySender::Channel(sender) | ReplySender::Tracked(_, sender) => sender,
             #[cfg(test)]
             ReplySender::Assert(_) | ReplySender::Sync(_) | ReplySender::Capture(_) => {
                 unreachable!()
@@ -146,7 +144,7 @@ impl ReplyRaw {
     fn try_send_ll_mut(&mut self, response: &impl Response) -> std::io::Result<()> {
         assert!(self.sender.is_some());
         let sender = self.sender.take().unwrap();
-        if let ReplySender::Tracked(requests) = &sender {
+        if let ReplySender::Tracked(requests, _) = &sender {
             // Before the kernel has the answer, and may give a new request the same unique
             requests.answered(self.unique.0);
         }

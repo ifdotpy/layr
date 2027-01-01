@@ -815,7 +815,7 @@ impl<'a> RequestWithSender<'a> {
     /// those its event loop tracks, once it is sent: every reply is to be made with one
     fn sender(&self) -> ReplySender {
         match self.tracked.take() {
-            Some(requests) => ReplySender::Tracked(requests),
+            Some(requests) => ReplySender::Tracked(requests, self.ch.clone()),
             None => ReplySender::Channel(self.ch.clone()),
         }
     }

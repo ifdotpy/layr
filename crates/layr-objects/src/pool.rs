@@ -2516,9 +2516,13 @@ thread_local! {
     static ZSTD_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 64 * 1024]);
 }
 
+fn zstd_err(code: usize) -> anyhow::Error {
+    anyhow!("zstd: {}", get_error_name(code))
+}
+
 fn zstd_compress_into<W: WriteBuf + ?Sized>(dst: &mut W, input: &[u8]) -> Result<()> {
     add(Cost::ObjectBytesTranscoded, input.len() as u64);
-    ZSTD_CCTX.with_borrow_mut(|c| c.compress(dst, input, ZSTD_LEVEL)).map_err(|c| anyhow!("zstd: {}", get_error_name(c)))?;
+    ZSTD_CCTX.with_borrow_mut(|c| c.compress(dst, input, ZSTD_LEVEL)).map_err(zstd_err)?;
     Ok(())
 }
 
@@ -2541,7 +2545,7 @@ pub fn zstd_compress(input: &[u8]) -> Result<Vec<u8>> {
 
 fn zstd_decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     let mut dst = Vec::with_capacity(expected_len);
-    let n = ZSTD_DCTX.with_borrow_mut(|d| d.decompress(&mut dst, input)).map_err(|c| anyhow!("zstd: {}", get_error_name(c)))?;
+    let n = ZSTD_DCTX.with_borrow_mut(|d| d.decompress(&mut dst, input)).map_err(zstd_err)?;
     add(Cost::ObjectBytesTranscoded, n as u64);
     Ok(dst)
 }
@@ -2550,12 +2554,12 @@ fn zstd_decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
 /// frame content-size headers (protects HTTP endpoints against decompression bombs).
 pub fn zstd_decompress_bounded(input: &[u8], max_len: usize) -> Result<Vec<u8>> {
     let out = ZSTD_DCTX.with_borrow_mut(|dctx| {
-        ZSTD_BUF.with_borrow_mut(|buf| -> Result<Vec<u8>> {
+        let res = ZSTD_BUF.with_borrow_mut(|buf| -> Result<Vec<u8>> {
             let _ = dctx.reset(ResetDirective::SessionOnly);
             let (mut ib, mut out) = (InBuffer::around(input), vec![]);
             loop {
                 let mut ob = OutBuffer::around(buf.as_mut_slice());
-                let hint = dctx.decompress_stream(&mut ob, &mut ib).map_err(|c| anyhow!("zstd: {}", get_error_name(c)))?;
+                let hint = dctx.decompress_stream(&mut ob, &mut ib).map_err(zstd_err)?;
                 let p = ob.as_slice();
                 if out.len().saturating_add(p.len()) > max_len {
                     bail!("zstd body exceeds {max_len} bytes");
@@ -2569,7 +2573,11 @@ pub fn zstd_decompress_bounded(input: &[u8], max_len: usize) -> Result<Vec<u8>> 
                 }
             }
             Ok(out)
-        })
+        });
+        if dctx.sizeof() > 4 << 20 {
+            *dctx = DCtx::create();
+        }
+        res
     })?;
     add(Cost::ObjectBytesTranscoded, out.len() as u64);
     Ok(out)
@@ -2923,8 +2931,10 @@ mod git_pack_gc_tests {
 
         // Error recovery: oversized, truncated, and corrupt inputs must not poison thread-local DCtx.
         let large_comp = zstd_compress(&large).unwrap();
+        assert!(zstd_decompress(&large_comp, 0).is_err());
         assert!(zstd_decompress_bounded(&large_comp, 1024).is_err());
         assert!(zstd_decompress_bounded(&large_comp[..large_comp.len() / 2], large.len()).is_err());
+        assert!(zstd_decompress_bounded(b"not-zstd", 64).is_err());
         assert!(zstd_decompress(b"not-zstd", 16).is_err());
         assert_eq!(zstd_decompress(&large_comp, large.len()).unwrap(), large);
         assert_eq!(zstd_decompress_bounded(&large_comp, large.len()).unwrap(), large);

@@ -3,8 +3,7 @@
 //! This is an improved rewrite of the FUSE userspace library (lowlevel interface) to fully take
 //! advantage of Rust's architecture. libfuse is not used, to mount and unmount either.
 //!
-//! A filesystem implements [`Filesystem`]. To write its methods as `async fn`, it implements
-//! [`asynchronous::AsyncFilesystem`] instead: see the [`asynchronous`] module.
+//! A filesystem implements [`Filesystem`].
 
 // layr patch: the vendored copy builds as a path dependency, whose warnings cargo shows.
 #![allow(dead_code)]
@@ -73,6 +72,12 @@ pub use crate::passthrough::BackingId;
 #[cfg(target_os = "linux")]
 pub fn set_uring(payload: usize) {
     uring::PAYLOAD.store(payload, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[doc(hidden)]
+#[cfg(target_os = "linux")]
+pub fn dispatch_captured_tracked<FS: Filesystem>(fs: FS, raw_req: &[u8]) -> io::Result<Vec<u8>> {
+    uring::dispatch_captured_tracked(fs, raw_req)
 }
 
 pub use crate::poll_events::PollEvents;

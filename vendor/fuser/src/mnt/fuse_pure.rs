@@ -219,12 +219,16 @@ fn receive_fusermount_message(socket: &UnixStream) -> Result<DevFuse, Error> {
 
     // A connected socket carries no peer address. Asking nix for one makes it read the
     // address family of storage the kernel never wrote
+    #[cfg(target_os = "linux")]
+    let recv_flags = MsgFlags::MSG_CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let recv_flags = MsgFlags::empty();
     let msg = loop {
         match recvmsg::<()>(
             socket.as_raw_fd(),
             &mut iov,
             Some(&mut cmsg_buffer),
-            MsgFlags::empty(),
+            recv_flags,
         ) {
             Ok(msg) => break msg,
             Err(nix::errno::Errno::EINTR) => continue,
@@ -298,13 +302,14 @@ fn fuse_mount_fusermount(
 
     // layr patch: the child end has no CLOEXEC flag, so the spawn needs no pre_exec hook and the
     // standard library uses posix_spawn. A fork of a large server process (many lines) is slow.
+    // Create both ends CLOEXEC first so `recv_fd` is never inheritable, then clear CLOEXEC on
+    // `child_fd` right before `spawn()`.
     let (child_fd, recv_fd) = nix::sys::socket::socketpair(
         nix::sys::socket::AddressFamily::Unix,
         nix::sys::socket::SockType::Stream,
         None,
-        nix::sys::socket::SockFlag::empty(),
+        nix::sys::socket::SockFlag::SOCK_CLOEXEC,
     )?;
-    fcntl(recv_fd.as_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
     let child_socket = UnixStream::from(child_fd);
     let receive_socket = UnixStream::from(recv_fd);
 
@@ -321,6 +326,7 @@ fn fuse_mount_fusermount(
         .arg(mountpoint)
         .env(FUSERMOUNT_COMM_ENV, child_socket.as_raw_fd().to_string());
 
+    fcntl(child_socket.as_fd(), FcntlArg::F_SETFD(FdFlag::empty()))?;
     let mut fusermount_child = builder
         .spawn()
         .map_err(|err| crate::mnt::context(format_args!("spawning {fusermount_bin}"), err))?;

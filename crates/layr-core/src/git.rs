@@ -19,6 +19,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, create_dir_all, read_dir, read_to_string, remove_dir_all, remove_file, rename},
     io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write},
+    mem::DropGuard,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -1482,13 +1483,16 @@ fn git_config_body(algo: GitHashAlgo, bare: bool) -> String {
     format!("[core]\n\trepositoryformatversion = {ver}\n\t{body}\n{ext}")
 }
 
-fn make_temp_git_bridge(algo: GitHashAlgo) -> Result<std::mem::DropGuard<PathBuf, fn(PathBuf)>> {
-    let tmp = std::mem::DropGuard::new(
-        std::env::temp_dir().join(format!("layr2-gitbridge-{}-{}", std::process::id(), rand::random::<u32>())),
-        (|p| {
-            let _ = remove_dir_all(p);
-        }) as fn(PathBuf),
-    );
+fn make_temp_git_bridge(algo: GitHashAlgo) -> Result<DropGuard<PathBuf, fn(PathBuf)>> {
+    let path = loop {
+        let p = std::env::temp_dir().join(format!("layr2-gitbridge-{}-{}", std::process::id(), rand::random::<u32>()));
+        match fs::create_dir(&p) {
+            Ok(()) => break p,
+            Err(e) if e.kind() == AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let tmp = DropGuard::new(path, (|p| _ = remove_dir_all(p)) as fn(PathBuf));
     create_dir_all(tmp.join("objects/info"))?;
     create_dir_all(tmp.join("refs/heads"))?;
     fs::write(tmp.join("HEAD"), "ref: refs/heads/main\n")?;

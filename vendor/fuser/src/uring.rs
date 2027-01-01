@@ -318,10 +318,11 @@ pub(crate) fn spawn<FS: Filesystem>(
     in_flight: Arc<InFlight>,
     base_index: usize,
     session_id: u64,
+    payload: usize,
+    n_queues: usize,
 ) -> Vec<JoinHandle<()>> {
-    let n = possible_cpus();
-    let mut threads = Vec::new();
-    for q in 0..n {
+    let mut threads = Vec::with_capacity(n_queues);
+    for q in 0..n_queues {
         let (fs, dev, in_flight) = (fs.clone(), dev.clone(), in_flight.clone());
         let t = std::thread::Builder::new()
             .name(format!("fuser-uring-{q}"))
@@ -338,6 +339,7 @@ pub(crate) fn spawn<FS: Filesystem>(
                     kernel_abi,
                     in_flight,
                     base_index + q,
+                    payload,
                 ) {
                     if q == 0 {
                         log::warn!("fuse io_uring queue {q}: {e}");
@@ -364,9 +366,10 @@ fn queue_loop<FS: Filesystem>(
     kernel_abi: Option<Version>,
     in_flight: Arc<InFlight>,
     index: usize,
+    payload: usize,
 ) -> io::Result<()> {
     pin(q);
-    let payload = PAYLOAD.load(Ordering::Relaxed).max(1 << 20);
+    let payload = payload.max(1 << 20);
     let mut ring = Ring::new(8)?;
     let devfd = dev.as_raw_fd();
     let mut ents: Vec<Ent> = (0..ENTRIES)
@@ -416,7 +419,8 @@ fn queue_loop<FS: Filesystem>(
     };
     let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
     let mut done = Vec::new();
-    let mut buf: Vec<u8> = Vec::with_capacity(payload + IN_HEADER + OP_IN);
+    // 8-byte aligned request staging buffer (satisfies `ArgumentIterator` alignment check).
+    let mut buf_words: Vec<u64> = vec![0u64; (payload + IN_HEADER + OP_IN).div_ceil(8)];
     loop {
         ring.submit_and_wait()?;
         done.clear();
@@ -427,25 +431,36 @@ fn queue_loop<FS: Filesystem>(
                 return Err(io::Error::from_raw_os_error(-res));
             }
             let e = &mut ents[i];
-            let h = e.header();
-            let len = u32::from_ne_bytes(h[0..4].try_into().unwrap()) as usize;
-            let unique = u64::from_ne_bytes(h[8..16].try_into().unwrap());
-            let commit_id =
-                u64::from_ne_bytes(h[ENT_IN_OUT + 8..ENT_IN_OUT + 16].try_into().unwrap());
-            let psz = u32::from_ne_bytes(h[ENT_IN_OUT + 16..ENT_IN_OUT + 20].try_into().unwrap())
-                as usize;
+            let payload_len = e.payload.len();
+            let (len, unique, commit_id, psz) = {
+                let h = e.header();
+                (
+                    u32::from_ne_bytes(h[0..4].try_into().unwrap()) as usize,
+                    u64::from_ne_bytes(h[8..16].try_into().unwrap()),
+                    u64::from_ne_bytes(h[ENT_IN_OUT + 8..ENT_IN_OUT + 16].try_into().unwrap()),
+                    u32::from_ne_bytes(h[ENT_IN_OUT + 16..ENT_IN_OUT + 20].try_into().unwrap())
+                        as usize,
+                )
+            };
             let op = len.saturating_sub(IN_HEADER + psz).min(OP_IN);
-            buf.clear();
-            buf.extend_from_slice(&h[..IN_HEADER]);
-            buf.extend_from_slice(&h[OP_IN..OP_IN + op]);
-            buf.extend_from_slice(&e.payload[..psz.min(e.payload.len())]);
+            let pcopy = psz.min(payload_len);
+            let total_len = IN_HEADER + op + pcopy;
+            // SAFETY: `buf_words` is 8-byte aligned and sized for `IN_HEADER + OP_IN + payload`.
+            let buf: &mut [u8] =
+                unsafe { std::slice::from_raw_parts_mut(buf_words.as_mut_ptr().cast(), total_len) };
+            {
+                let h = e.header();
+                buf[..IN_HEADER].copy_from_slice(&h[..IN_HEADER]);
+                buf[IN_HEADER..IN_HEADER + op].copy_from_slice(&h[OP_IN..OP_IN + op]);
+            }
+            buf[IN_HEADER + op..total_len].copy_from_slice(&e.payload[..pcopy]);
             // The joined request has the length of a /dev/fuse read.
-            let total = buf.len() as u32;
+            let total = total_len as u32;
             buf[0..4].copy_from_slice(&total.to_ne_bytes());
             captured.lock().unwrap().clear();
             match RequestWithSender::new(
                 ChannelSender::capture(dev.clone(), captured.clone()),
-                &buf,
+                buf,
                 negotiated,
             ) {
                 Some(req) => {
@@ -460,7 +475,6 @@ fn queue_loop<FS: Filesystem>(
                 None => {}
             }
             let out = std::mem::take(&mut *captured.lock().unwrap());
-            let payload_len = e.payload.len();
             if out.len() >= OUT_HEADER {
                 let data = &out[OUT_HEADER..];
                 if data.len() <= payload_len {
@@ -492,4 +506,38 @@ fn queue_loop<FS: Filesystem>(
             ring.push_cmd(devfd, CMD_COMMIT_AND_FETCH, 0, idx, commit_id, q as u16);
         }
     }
+}
+
+/// Dispatch one synthetic FUSE request through a tracked `io_uring` `ChannelSender::capture`
+/// worker slot and return the captured wire reply bytes (used by `layr-vfs-fuse` regression tests).
+pub(crate) fn dispatch_captured_tracked<FS: Filesystem>(
+    fs: FS,
+    raw_req: &[u8],
+) -> io::Result<Vec<u8>> {
+    let dev = Arc::new(DevFuse::new(std::fs::File::open("/dev/null")?));
+    let ch = Channel::new(dev.clone());
+    // Slot 0 = normal `/dev/fuse` loop, slot 1 = `io_uring` worker loop with raw device sender in `InFlight`.
+    let in_flight = Arc::new(InFlight::new([ch.sender(), ch.sender()]));
+    let se = SessionEventLoop {
+        thread_name: "fuser-uring-test".to_string(),
+        ch,
+        filesystem: Arc::new(FilesystemHolder::new(fs)),
+        allowed: SessionACL::All,
+        session_owner: nix::unistd::geteuid(),
+        negotiated: InitFlags::FUSE_OVER_IO_URING,
+        kernel_capabilities: InitFlags::FUSE_OVER_IO_URING,
+        kernel_abi: Some(Version(7, 43)),
+        in_flight: in_flight.clone(),
+        index: 1,
+    };
+    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let req = RequestWithSender::new(
+        ChannelSender::capture(dev, captured.clone()),
+        raw_req,
+        se.negotiated,
+    )
+    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid synthetic FUSE request"))?;
+    req.dispatch(&se);
+    in_flight.end();
+    Ok(std::mem::take(&mut *captured.lock().unwrap()))
 }

@@ -240,7 +240,11 @@ pub fn encode_action_bundle(oid: &ObjectId, payload: &[u8]) -> Result<Vec<u8>> {
     for part in payload.chunks(CHUNK) {
         let cid = ObjectId::hash_tagged(b"RAW1", part);
         chunks.push(cid);
-        items.push((BATCH_KIND_BLOB, cid.to_hex(), encode_blob_frame(b"RAW1", part)?));
+        let mut frame = encode_blob_frame(b"RAW1", part)?;
+        if frame.capacity() > frame.len().saturating_mul(2) {
+            frame.shrink_to_fit();
+        }
+        items.push((BATCH_KIND_BLOB, cid.to_hex(), frame));
     }
     let m = ChunkManifest { total_len: payload.len() as u64, chunks, chunk_lens: vec![] };
     items[0].2 = encode_blob_frame(b"CHK1", &serde_json::to_vec(&m)?)?;

@@ -22,6 +22,7 @@ use GitObjKind::*;
 use Ordering::*;
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::{Compression, Crc, Decompress, FlushDecompress, Status, write::ZlibEncoder};
+use std::mem::DropGuard;
 use std::{
     cell::RefCell,
     cmp,
@@ -980,19 +981,6 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Removes the temporary pack files unless the pack was committed or already present.
-struct TempFiles {
-    paths: Vec<PathBuf>,
-}
-
-impl Drop for TempFiles {
-    fn drop(&mut self) {
-        for p in &self.paths {
-            let _ = fs::remove_file(p);
-        }
-    }
-}
-
 /// Streams whole objects into a new pack in a temporary file. [`GitPackWriter::finish`] writes the
 /// index, makes both files durable and moves them into place, pack first and index last, so a
 /// reader never sees an index without its complete pack. Dropping the writer before `finish`
@@ -1005,7 +993,7 @@ pub struct GitPackWriter {
     entries: Vec<(GitOid, u32, u64)>,
     pos: u64,
     expected: u32,
-    temp: TempFiles,
+    temp: DropGuard<[PathBuf; 2], fn([PathBuf; 2])>,
 }
 
 /// What [`GitPackWriter::finish`] did.
@@ -1035,7 +1023,10 @@ impl GitPackWriter {
             .create_new(true)
             .open(&tmp_pack)
             .with_context(|| format!("create {}", tmp_pack.display()))?;
-        let temp = TempFiles { paths: vec![tmp_pack.clone(), tmp_pack.with_extension("idx")] };
+        let temp = DropGuard::new(
+            [tmp_pack.clone(), tmp_pack.with_extension("idx")],
+            (|paths: [PathBuf; 2]| paths.iter().for_each(|p| _ = fs::remove_file(p))) as fn([PathBuf; 2]),
+        );
         let mut w = Self {
             tmp_pack,
             algo,
@@ -1176,7 +1167,7 @@ impl GitPackWriter {
             }
             sync_dir(pack_dir)?;
         }
-        self.temp.paths.clear();
+        DropGuard::dismiss(self.temp);
         Ok(PackWrite::Written(pack))
     }
 }
