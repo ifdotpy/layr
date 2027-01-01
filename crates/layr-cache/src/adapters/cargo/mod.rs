@@ -11,6 +11,7 @@ use env_dep::{DepRelocate, relocate_dep_info_file, relocation_pairs, replace_pai
 use watch::{DirHits, WatchCtx, collect_cargo_unit_roots, fingerprint_json_hits};
 
 use anyhow::{Context, Result, bail};
+use layr_objects::fsutil::unpoison;
 use rayon::prelude::*;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -186,8 +187,7 @@ impl CacheAdapter for CargoAdapter {
         let trim_paths_lock = Mutex::new(());
 
         work.par_iter().try_for_each(|(path, kind)| -> Result<()> {
-            let _trim_guard =
-                (*kind == CargoFileKind::TrimPathsJson).then(|| trim_paths_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            let _trim_guard = (*kind == CargoFileKind::TrimPathsJson).then(|| unpoison(trim_paths_lock.lock()));
             if !matches!(kind, CargoFileKind::Entry | CargoFileKind::Ignored) {
                 checked.fetch_add(1, Ordering::Relaxed);
             }
@@ -198,7 +198,7 @@ impl CacheAdapter for CargoAdapter {
                 has_comparison.store(true, Ordering::Relaxed);
             }
             let corrupt = |problem: String| {
-                broken.lock().unwrap_or_else(|e| e.into_inner()).push((path.clone(), *kind, problem));
+                unpoison(broken.lock()).push((path.clone(), *kind, problem));
                 false
             };
             let changed = match kind {
@@ -206,7 +206,7 @@ impl CacheAdapter for CargoAdapter {
                     Ok(DepRelocate::Unchanged) => false,
                     Ok(DepRelocate::Rewritten) => true,
                     Ok(DepRelocate::StaleEnvDep { rewritten }) => {
-                        stale_env_deps.lock().unwrap_or_else(|e| e.into_inner()).push(path.clone());
+                        unpoison(stale_env_deps.lock()).push(path.clone());
                         rewritten
                     }
                     Err(problem) => corrupt(problem),
@@ -232,9 +232,9 @@ impl CacheAdapter for CargoAdapter {
         })?;
 
         let mut warnings = Vec::new();
-        let mut broken = broken.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut broken = unpoison(broken.into_inner());
         broken.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
-        let mut stale_env_deps = stale_env_deps.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut stale_env_deps = unpoison(stale_env_deps.into_inner());
         stale_env_deps.sort();
         let fp_map = (!broken.is_empty() || !stale_env_deps.is_empty()).then(|| index_classic_fingerprints(&work));
         let mut invalidated = HashSet::new();
@@ -243,7 +243,7 @@ impl CacheAdapter for CargoAdapter {
         for (path, kind, problem) in broken {
             let file = shown(&path);
             let units = if kind == CargoFileKind::Timestamp {
-                path.parent().filter(|p| p.starts_with(&ctx.cache_dir)).map(|p| vec![p.to_path_buf()]).unwrap_or_default()
+                path.parent().filter(|p| p.starts_with(&ctx.cache_dir)).map_or_default(|p| vec![p.to_path_buf()])
             } else {
                 cargo_unit_fingerprints(&ctx.cache_dir, &path, fp_map.as_ref().unwrap())
             };
@@ -259,7 +259,7 @@ impl CacheAdapter for CargoAdapter {
         if corrupt_details.len() <= MAX_INLINE_WARNINGS {
             warnings.extend(corrupt_details);
         } else {
-            let first = corrupt_details[0].split_once(": ").map(|(_, d)| d).unwrap_or(&corrupt_details[0]);
+            let first = corrupt_details[0].split_once(": ").map_or(corrupt_details[0].as_str(), |(_, d)| d);
             warnings.push(format!("invalidated {} units (corrupted Cargo dep-info, e.g. {first})", invalidated.len()));
         }
 
@@ -846,7 +846,7 @@ fn package_fingerprint_dirs(cache_dir: &Path, fp_file: &Path, pkg: &str) -> Vec<
     } else {
         parent.parent().and_then(Path::parent)
     };
-    profile.map(|p| package_fingerprint_dirs_in(cache_dir, p, pkg)).unwrap_or_default()
+    profile.map_or_default(|p| package_fingerprint_dirs_in(cache_dir, p, pkg))
 }
 
 fn package_fingerprint_dirs_in(cache_dir: &Path, profile: &Path, pkg: &str) -> Vec<PathBuf> {

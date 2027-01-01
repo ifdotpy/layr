@@ -6,30 +6,44 @@
 //! `git://` remotes strictly admit `Layer("main")` ONLY and refuse/filter private layers.
 
 use crate::http_client::{MeteredHttpClient, parse_cloud_scope_url};
-use crate::negotiate;
-use crate::protocol::{
-    MetaFetch, PeerClient, ProjectMetaSnapshot, ProjectPushRequest, apply_project_meta_checked, apply_project_meta_opts,
-    block_on_net, read_project_meta_snapshot,
+use crate::negotiate::{
+    self, CURSOR_FULL_SYNC_SECS, SyncCursor, build_have_oids, cursor_state_hash, load_cursor, prune_unreachable_push_commits,
+    ref_key, reset_cursor_hydration, save_cursor,
 };
-use crate::s3_sigv4::SigV4S3Client;
+use crate::protocol::{
+    ApplyMetaOutcome, MetaFetch, PeerClient, ProjectMetaSnapshot, ProjectPushRequest, ProjectPushResponse, WireCommitRecord,
+    apply_project_meta_checked, apply_project_meta_reconcile, block_on_net, filter_attachments_to_snapshot_with_known,
+    read_project_meta_snapshot,
+};
+use crate::s3_sigv4::{SigV4S3Client, merge_meta_snapshots_checked};
 use crate::transfer::{
-    ObjectBackend, WireObject, collect_push_objects, pull_missing_objects_parallel, push_objects_peer, push_objects_s3,
+    ObjectBackend, TransferCount, WireObject, collect_push_objects, parse_oid, pull_missing_objects_parallel, push_objects_peer,
+    push_objects_s3,
 };
 use crate::util::run_blocking;
+use PullOutcome::*;
+use RemoteTransport::*;
 use anyhow::{Context, Result, anyhow, bail};
 use http::{Method, StatusCode};
 use layr_core::{
-    CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo,
-    git::{GitPushOutcome, PushMode, git_push_public_outcome, push_tracked},
+    CacheSyncPolicy, CloneProjectGuard, GlobalConfig, LayerRecord, LayerVisibility, MAIN_LAYER, RefRecord, RemotePolicyConfig,
+    Repo,
+    git::{GitPushOutcome, PushMode, git_push_public_outcome, push_tracked, validate_strict_git_ref_name},
+    git_remotes, now_unix, short_oid,
 };
-use layr_objects::cost::{self, Cost};
-use layr_objects::{GitOid, ObjectId};
+use layr_objects::cost::{self, Cost, net_op::s3};
+use layr_objects::fsutil::lossy;
+use layr_objects::fsutil::{opt_io, write_file_atomic};
+use layr_objects::{GitHashAlgo, GitObjKind, GitOid, ObjectId, Tree, WrappedLayerKey, unwrap_layer_key};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use serde_json::{Value, from_slice, from_str, to_string, to_vec_pretty};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{self, Command, Output};
 use std::sync::Arc;
 
 /// Parsed transport for any Layr `Remote` URL.
@@ -91,8 +105,8 @@ impl RemoteTransport {
             if bucket.is_empty() {
                 bail!("invalid s3:// URL '{url}': missing bucket name");
             }
-            let mut endpoint = std::env::var("LAYR_S3_ENDPOINT").ok().filter(|s| !s.is_empty());
-            let mut local_dir = std::env::var("LAYR_S3_LOCAL_DIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+            let mut endpoint = env::var("LAYR_S3_ENDPOINT").ok().filter(|s| !s.is_empty());
+            let mut local_dir = env::var("LAYR_S3_LOCAL_DIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
             for (k, v) in
                 query_part.into_iter().flat_map(|q| q.split('&')).filter_map(|p| p.split_once('=')).filter(|(_, v)| !v.is_empty())
             {
@@ -105,7 +119,7 @@ impl RemoteTransport {
             return Ok(Self::S3 { bucket, prefix, endpoint, local_dir });
         }
         if url.starts_with("http://") || url.starts_with("https://") {
-            return Ok(if layr_core::git_remotes::is_git_http_url(url) {
+            return Ok(if git_remotes::is_git_http_url(url) {
                 Self::Git { url: url.to_string() }
             } else {
                 Self::Peer { base_url: url.trim_end_matches('/').to_string() }
@@ -121,7 +135,7 @@ impl RemoteTransport {
             }
             bail!("invalid git:// URL '{url}': missing host (expected git://host/path)");
         }
-        if layr_core::git_remotes::is_git_remote_url(url) || Path::new(url).exists() {
+        if git_remotes::is_git_remote_url(url) || Path::new(url).exists() {
             return Ok(Self::Git { url: url.to_string() });
         }
         bail!("unrecognized remote URL scheme: '{url}'");
@@ -209,9 +223,7 @@ pub struct S3Store {
 
 impl S3Store {
     pub fn from_transport(transport: &RemoteTransport, auth_token: Option<String>) -> Result<Self> {
-        let RemoteTransport::S3 { bucket, prefix, endpoint, local_dir } = transport.clone() else {
-            bail!("expected S3 transport")
-        };
+        let S3 { bucket, prefix, endpoint, local_dir } = transport.clone() else { bail!("expected S3 transport") };
         // Use native pure-Rust SigV4 HTTP/2 client for real AWS S3 (and SigV4-authenticated
         // custom endpoints without bearer auth), eliminating per-object `aws` CLI forks.
         let sigv4 = if local_dir.is_none() && (endpoint.is_none() || auth_token.is_none()) {
@@ -269,7 +281,7 @@ impl S3Store {
         }
         if let Some((url, bearer)) = self.http_target(rel) {
             let hdrs = Self::http_headers(bearer.as_deref(), None, None);
-            let resp = self.http_client.send(layr_objects::cost::net_op::s3::HEAD, Method::HEAD, &url, &hdrs, Vec::new()).await?;
+            let resp = self.http_client.send(s3::HEAD, Method::HEAD, &url, &hdrs, vec![]).await?;
             let ok = resp.status().is_success();
             resp.drain_body().await;
             return Ok(ok);
@@ -290,7 +302,7 @@ impl S3Store {
 
     pub async fn get_bytes_with_etag_async(&self, rel: &str) -> Result<Option<(Vec<u8>, Option<String>)>> {
         if let Some(p) = self.local_path(rel) {
-            return match layr_objects::fsutil::opt_io(fs::read(&p))? {
+            return match opt_io(fs::read(&p))? {
                 Some(b) => {
                     let etag = Self::local_file_etag(&b);
                     Ok(Some((b, Some(etag))))
@@ -300,7 +312,7 @@ impl S3Store {
         }
         if let Some((url, bearer)) = self.http_target(rel) {
             let hdrs = Self::http_headers(bearer.as_deref(), None, None);
-            let resp = self.http_client.send(layr_objects::cost::net_op::s3::GET, Method::GET, &url, &hdrs, Vec::new()).await?;
+            let resp = self.http_client.send(s3::GET, Method::GET, &url, &hdrs, vec![]).await?;
             if resp.status() == StatusCode::NOT_FOUND {
                 resp.drain_body().await;
                 return Ok(None);
@@ -321,7 +333,7 @@ impl S3Store {
             with_aws_tmp_file(|tmp| {
                 let out = run_aws(&["s3api", "get-object", "--bucket", &bucket, "--key", &key], &[tmp.as_ref()])?;
                 if !out.status.success() {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let stderr = lossy(&out.stderr);
                     if stderr.contains("NoSuchKey") || stderr.contains("(404)") || stderr.contains("Not Found") {
                         return Ok(None);
                     }
@@ -329,9 +341,7 @@ impl S3Store {
                 }
                 let data = fs::read(tmp)?;
                 cost::add(Cost::NetBytesReceived, data.len() as u64);
-                let etag = serde_json::from_slice::<serde_json::Value>(&out.stdout)
-                    .ok()
-                    .and_then(|v| v["ETag"].as_str().map(str::to_string));
+                let etag = from_slice::<Value>(&out.stdout).ok().and_then(|v| v["ETag"].as_str().map(str::to_string));
                 Ok(Some((data, etag)))
             })
         })
@@ -351,7 +361,7 @@ impl S3Store {
                 let lock_path = p.with_extension("lock");
                 let lock_file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&lock_path)?;
                 lock_file.lock()?;
-                let existing = layr_objects::fsutil::opt_io(fs::read(&p))?;
+                let existing = opt_io(fs::read(&p))?;
                 let ok = match (expected, existing.as_deref()) {
                     ("*", None) => true,
                     ("*", Some(_)) => false,
@@ -361,16 +371,16 @@ impl S3Store {
                 if !ok {
                     return Ok(false);
                 }
-                layr_objects::fsutil::write_file_atomic(&p, &bytes, "s3", None, false)?;
+                write_file_atomic(&p, &bytes, "s3", None, false)?;
                 drop(lock_file);
                 return Ok(true);
             }
-            layr_objects::fsutil::write_file_atomic(&p, &bytes, "s3", None, false)?;
+            write_file_atomic(&p, &bytes, "s3", None, false)?;
             return Ok(true);
         }
         if let Some((url, bearer)) = self.http_target(rel) {
             let hdrs = Self::http_headers(bearer.as_deref(), Some("application/octet-stream"), cond);
-            let resp = self.http_client.send(layr_objects::cost::net_op::s3::PUT, Method::PUT, &url, &hdrs, bytes).await?;
+            let resp = self.http_client.send(s3::PUT, Method::PUT, &url, &hdrs, bytes).await?;
             let status = resp.status();
             resp.drain_body().await;
             if cond.is_some() && matches!(status, StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT) {
@@ -401,7 +411,7 @@ impl S3Store {
                 }
                 let out = run_aws(&args, &[])?;
                 if !out.status.success() {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let stderr = lossy(&out.stderr);
                     if cond_owned.is_some()
                         && (stderr.contains("PreconditionFailed")
                             || stderr.contains("ConditionalRequestConflict")
@@ -429,13 +439,11 @@ impl S3Store {
     }
     pub fn get_project_meta_with_etag(&self, project: &str) -> Result<Option<(ProjectMetaSnapshot, Option<String>)>> {
         let (s, r) = (self.clone(), format!("projects/{project}/meta.json"));
-        block_on_net(async move { s.get_bytes_with_etag_async(&r).await })?
-            .map(|(b, e)| Ok((serde_json::from_slice(&b)?, e)))
-            .transpose()
+        block_on_net(async move { s.get_bytes_with_etag_async(&r).await })?.map(|(b, e)| Ok((from_slice(&b)?, e))).transpose()
     }
     pub fn put_project_meta_if_match(&self, project: &str, snap: &ProjectMetaSnapshot, cond: Option<&str>) -> Result<bool> {
         let (s, r, b, c) =
-            (self.clone(), format!("projects/{project}/meta.json"), serde_json::to_vec_pretty(snap)?, cond.map(str::to_string));
+            (self.clone(), format!("projects/{project}/meta.json"), to_vec_pretty(snap)?, cond.map(str::to_string));
         block_on_net(async move { s.put_bytes_if_match_async(&r, b, c.as_deref()).await })
     }
 }
@@ -447,7 +455,7 @@ pub(crate) enum AwsLocalConfig {
     GetRegion,
 }
 
-pub(crate) fn run_aws_local(cmd: AwsLocalConfig) -> Result<std::process::Output> {
+pub(crate) fn run_aws_local(cmd: AwsLocalConfig) -> Result<Output> {
     let args: &[&str] = match cmd {
         AwsLocalConfig::ExportCredentials => &["configure", "export-credentials", "--format", "env-no-export"],
         AwsLocalConfig::GetRegion => &["configure", "get", "region"],
@@ -457,8 +465,8 @@ pub(crate) fn run_aws_local(cmd: AwsLocalConfig) -> Result<std::process::Output>
 }
 
 /// Single audited entry point for invoking remote `aws` CLI operations (S3 fallback, ECR auth).
-pub fn run_aws(args: &[&str], paths: &[&OsStr]) -> Result<std::process::Output> {
-    cost::record_net_subprocess(layr_objects::cost::net_op::s3::AWS_CLI, 0, 0);
+pub fn run_aws(args: &[&str], paths: &[&OsStr]) -> Result<Output> {
+    cost::record_net_subprocess(s3::AWS_CLI, 0, 0);
     let label = args.get(..2).unwrap_or(args).join(" ");
     #[expect(clippy::disallowed_methods)]
     Command::new("aws").args(args).args(paths).output().with_context(|| format!("invoke aws {label}"))
@@ -466,7 +474,7 @@ pub fn run_aws(args: &[&str], paths: &[&OsStr]) -> Result<std::process::Output> 
 
 /// Call `f` with the path of a temporary file for `aws s3 cp`, and remove the file afterwards.
 fn with_aws_tmp_file<T>(f: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
-    let tmp = std::env::temp_dir().join(format!("layr2-s3-{}-{}", std::process::id(), rand::random::<u32>()));
+    let tmp = env::temp_dir().join(format!("layr2-s3-{}-{}", process::id(), rand::random::<u32>()));
     let result = f(&tmp);
     let _ = fs::remove_file(&tmp);
     result
@@ -505,12 +513,19 @@ pub fn resolve_remote_policy(repo: &Repo, remote_name: &str) -> Result<(GlobalCo
     if let Some(p) = repo.global_cfg.remotes.get(remote_name) {
         return Ok((repo.global_cfg.clone(), p.clone()));
     }
-    if remote_name.contains("://") || layr_core::git_remotes::is_git_remote_url(remote_name) {
+    if remote_name.contains("://") || git_remotes::is_git_remote_url(remote_name) {
         bail!(
             "remote URL is not configured in layr.toml or ~/.layr/config.toml (add it first with `layr trust remote add --local <name> <url>`)"
         );
     }
     bail!("remote '{remote_name}' is not configured in layr.toml or ~/.layr/config.toml");
+}
+
+fn resolve_remote_transport(repo: &Repo, remote_name: &str) -> Result<(GlobalConfig, RemotePolicyConfig, RemoteTransport)> {
+    let (cfg, policy) = resolve_remote_policy(repo, remote_name)?;
+    let transport = RemoteTransport::parse(&policy.url)?;
+    transport.ensure_serves_project(remote_name, &repo.project)?;
+    Ok((cfg, policy, transport))
 }
 
 fn is_empty_git_remote_ref_error(err_text: &str) -> bool {
@@ -529,7 +544,7 @@ pub fn sync_push_git_layers_with_expect(
             if explicit_layers.is_none_or(|ls| ls.len() != 1) {
                 bail!("--expect with direct git-layer push requires exactly one --layer");
             }
-            Some(GitOid::from_hex(raw.trim()).with_context(|| format!("invalid --expect OID '{raw}'"))?)
+            Some(parse_oid(raw.trim()).with_context(|| format!("invalid --expect OID '{raw}'"))?)
         }
         None => None,
     };
@@ -572,11 +587,8 @@ pub fn sync_pull_git_layers(
     branch: &str,
     graceful_partial: bool,
 ) -> Result<GitLayerSyncReport> {
-    let line_path_buf = (line_name == layr_core::MAIN_LAYER)
-        .then(|| repo.get_line(line_name))
-        .transpose()?
-        .flatten()
-        .map(|l| PathBuf::from(&l.path));
+    let line_path_buf =
+        (line_name == MAIN_LAYER).then(|| repo.get_line(line_name)).transpose()?.flatten().map(|l| PathBuf::from(&l.path));
     let git_layers = repo.sync_declared_layers_with_remote_trust(line_path_buf.as_deref(), graceful_partial)?;
     let short_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
     let mut report = GitLayerSyncReport::default();
@@ -608,7 +620,7 @@ pub fn sync_pull_git_layers(
         repo.repair_pending_workspace_unlocked(line_name)?;
         if let Some(mut line) = repo.get_line(line_name)? {
             let old_heads = line.layer_heads.clone();
-            let mut applied: Vec<(String, String)> = Vec::new();
+            let mut applied: Vec<(String, String)> = vec![];
             for (lname, oid) in &report.synced {
                 let can_ff = match line.layer_heads.get(lname).map(String::as_str) {
                     None => true,
@@ -627,14 +639,14 @@ pub fn sync_pull_git_layers(
                 let updated_heads_map = repo.db.write(|tx| {
                     let cur_json: String = tx.query_row(
                         "SELECT layer_heads_json FROM lines WHERE name = ?1",
-                        rusqlite::params![line.name],
+                        params![line.name],
                         |r| r.get(0),
                     )?;
-                    let mut cur: BTreeMap<String, String> = serde_json::from_str(&cur_json).unwrap_or_default();
+                    let mut cur: BTreeMap<String, String> = from_str(&cur_json).unwrap_or_default();
                     for (lname, oid) in &applied { cur.insert(lname.clone(), oid.clone()); }
                     tx.execute(
                         "UPDATE lines SET layer_heads_json = ?1, pending_from_heads_json = COALESCE(pending_from_heads_json, ?2), write_activity_gen = write_activity_gen + 1 WHERE name = ?3",
-                        rusqlite::params![serde_json::to_string(&cur)?, cur_json, line.name],
+                        params![to_string(&cur)?, cur_json, line.name],
                     )?;
                     Ok(cur)
                 })?;
@@ -666,6 +678,8 @@ pub struct PushOptions<'a> {
     /// Additional commit OIDs preserved as push roots (e.g. unreferenced commits for remote
     /// `--on <peer>` runs or speculative merge-queue drains).
     pub extra_roots: &'a [String],
+    /// Push only commits/objects reachable from `extra_roots`, omitting branch refs and changes.
+    pub commits_only: bool,
 }
 
 /// Push local commits, refs, objects, and (per policy) warm caches to a configured remote.
@@ -677,15 +691,15 @@ pub(crate) fn sync_push(repo: &Repo, remote_name: &str, include_caches_override:
 /// Push tags. A non-Git remote gets `main`, without the refs of `held_lines`.
 pub fn sync_push_tags(repo: &Repo, remote_name: &str, held_lines: &BTreeSet<String>) -> Result<SyncReport> {
     let (_cfg, policy) = resolve_remote_policy(repo, remote_name)?;
-    if let RemoteTransport::Git { ref url } = RemoteTransport::parse(&policy.url)? {
+    if let Git { ref url } = RemoteTransport::parse(&policy.url)? {
         let (mut pushed_refs, mut transferred_git) = (0usize, 0usize);
         for r in repo
-            .list_refs(Some(layr_core::MAIN_LAYER), None)?
+            .list_refs(Some(MAIN_LAYER), None)?
             .into_iter()
-            .filter(|r| r.name.starts_with("refs/tags/") && layr_core::git::validate_strict_git_ref_name(&r.name).is_ok())
+            .filter(|r| r.name.starts_with("refs/tags/") && validate_strict_git_ref_name(&r.name).is_ok())
         {
             if let GitPushOutcome::Updated { pushed_objects, .. } =
-                git_push_public_outcome(&repo.pool, url, &GitOid::from_hex(&r.target_oid)?, &r.name)?
+                git_push_public_outcome(&repo.pool, url, &parse_oid(&r.target_oid)?, &r.name)?
             {
                 transferred_git += pushed_objects;
             }
@@ -697,7 +711,7 @@ pub fn sync_push_tags(repo: &Repo, remote_name: &str, held_lines: &BTreeSet<Stri
         repo,
         remote_name,
         PushOptions {
-            explicit_layers: Some(&[layr_core::MAIN_LAYER.to_string()]),
+            explicit_layers: Some(&[MAIN_LAYER.to_string()]),
             include_caches: Some(false),
             held_lines: Some(held_lines),
             ..Default::default()
@@ -709,9 +723,7 @@ pub fn sync_push_tags(repo: &Repo, remote_name: &str, held_lines: &BTreeSet<Stri
 /// native Git `HEAD` drifted from its Layr head has no single published state; holding its
 /// ref back leaves the remote's copy unchanged instead of publishing either side.
 fn hold_line_refs(snapshot: &mut ProjectMetaSnapshot, held_lines: &BTreeSet<String>) {
-    snapshot.refs.retain(|r| {
-        r.layer != layr_core::MAIN_LAYER || r.name.strip_prefix("refs/heads/").is_none_or(|l| !held_lines.contains(l))
-    });
+    snapshot.refs.retain(|r| r.layer != MAIN_LAYER || r.name.strip_prefix("refs/heads/").is_none_or(|l| !held_lines.contains(l)));
 }
 
 /// Metadata that a push sends: the allowed layers, without held line refs, unreachable commits,
@@ -722,10 +734,18 @@ fn read_push_snapshot(
     include_caches: bool,
     held_lines: &BTreeSet<String>,
     extra_roots: &[String],
+    commits_only: bool,
 ) -> Result<ProjectMetaSnapshot> {
     let mut snapshot = read_project_meta_snapshot(repo, Some(allowed_layers), include_caches)?;
-    hold_line_refs(&mut snapshot, held_lines);
-    negotiate::prune_unreachable_push_commits(repo, &mut snapshot, extra_roots);
+    if commits_only {
+        snapshot.refs.clear();
+        snapshot.changes.clear();
+        snapshot.attachments.clear();
+        snapshot.cache_entries.clear();
+    } else {
+        hold_line_refs(&mut snapshot, held_lines);
+    }
+    prune_unreachable_push_commits(repo, &mut snapshot, extra_roots);
     let keep_commits: HashSet<&str> = snapshot.commits.iter().map(|c| c.oid.as_str()).collect();
     snapshot.attachments.retain(|a| a.target_kind != "commit" || keep_commits.contains(a.target_id.as_str()));
     Ok(snapshot)
@@ -740,52 +760,52 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
         keep_cache_entries,
         held_lines,
         extra_roots,
+        commits_only,
     } = opts;
     let held_lines = held_lines.unwrap_or(&empty_held);
-    if held_lines.contains(layr_core::MAIN_LAYER) {
+    if held_lines.contains(MAIN_LAYER) {
         bail!("line 'main' cannot be held back from a push");
     }
-    let (cfg, policy) = resolve_remote_policy(repo, remote_name)?;
-    let transport = RemoteTransport::parse(&policy.url)?;
-    transport.ensure_serves_project(remote_name, &repo.project)?;
+    let (cfg, policy, transport) = resolve_remote_transport(repo, remote_name)?;
     let include_caches = effective_include_caches(&transport, &policy, include_caches_override);
     let expected_resolved = match expected_target_oid {
-        Some(exp) => Some(if let Ok(oid) = GitOid::from_hex(exp) {
+        Some(exp) => Some(if let Ok(oid) = parse_oid(exp) {
             oid.to_hex()
         } else {
-            repo.resolve_single_rev(None, layr_core::MAIN_LAYER, exp)?
-                .ok_or_else(|| anyhow!("cannot resolve expected target '{exp}'"))?
+            repo.resolve_single_rev(None, MAIN_LAYER, exp)?.ok_or_else(|| anyhow!("cannot resolve expected target '{exp}'"))?
         }),
         None => None,
     };
 
     match &transport {
-        RemoteTransport::Git { url } => {
+        Git { url } => {
+            if commits_only {
+                bail!("remote '{remote_name}' uses Git transport, which does not support commits-only push");
+            }
             if let Some(req_layers) = explicit_layers {
                 for l in req_layers {
-                    if l != layr_core::MAIN_LAYER {
+                    if l != MAIN_LAYER {
                         bail!(
                             "zero-leak violation: git remote '{remote_name}' strictly admits Layer(\"main\") only (refused layer '{l}')"
                         );
                     }
                 }
             }
-            let mut filtered: BTreeSet<String> =
-                policy.layers.iter().filter(|l| l.as_str() != layr_core::MAIN_LAYER).cloned().collect();
+            let mut filtered: BTreeSet<String> = policy.layers.iter().filter(|l| l.as_str() != MAIN_LAYER).cloned().collect();
             for l in repo.list_layers()? {
-                if l.name != layr_core::MAIN_LAYER || l.visibility.is_encrypted() {
+                if l.name != MAIN_LAYER || l.visibility.is_encrypted() {
                     filtered.insert(l.name);
                 }
             }
             let expected_git_oid = expected_resolved.as_deref().map(GitOid::from_hex).transpose()?;
             let (mut pushed_ref_oids, mut synced_commits, mut transferred_git) = (BTreeMap::new(), 0usize, 0usize);
-            for r in repo.list_refs(Some(layr_core::MAIN_LAYER), None)? {
+            for r in repo.list_refs(Some(MAIN_LAYER), None)? {
                 if (r.name != "refs/heads/main" && !r.name.starts_with("refs/tags/"))
-                    || layr_core::git::validate_strict_git_ref_name(&r.name).is_err()
+                    || validate_strict_git_ref_name(&r.name).is_err()
                 {
                     continue;
                 }
-                let oid = GitOid::from_hex(&r.target_oid)?;
+                let oid = parse_oid(&r.target_oid)?;
                 if r.name == "refs/heads/main" {
                     let outcome = repo.sync_git_branch(remote_name, "main", |lock| {
                         let mode = PushMode::FastForward(expected_git_oid.as_ref());
@@ -814,9 +834,10 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
                 ..SyncReport::new(remote_name, "git")
             })
         }
-        RemoteTransport::Peer { .. } | RemoteTransport::LayrCloud { .. } | RemoteTransport::S3 { .. } => {
+        Peer { .. } | LayrCloud { .. } | S3 { .. } => {
+            let _cur_lock = matches!(transport, S3 { .. }).then(|| repo.lock_sync_cursors()).transpose()?;
             let allowed_layers = compute_allowed_layers(&policy, explicit_layers);
-            let mut snapshot = read_push_snapshot(repo, &allowed_layers, include_caches, held_lines, extra_roots)?;
+            let mut snapshot = read_push_snapshot(repo, &allowed_layers, include_caches, held_lines, extra_roots, commits_only)?;
             let mut pushed_ref_oids: BTreeMap<String, String> =
                 main_head_ref(&snapshot).map(|r| (r.name.clone(), r.target_oid.clone())).into_iter().collect();
             let (objects, synced_commits, synced_refs, synced_caches) = match &transport {
@@ -833,10 +854,10 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
                     }
                     // Negotiate common history + protocol version (x-layr-proto: 2.2) in 1 compressed GET /meta.
                     let mut meta_layers: Vec<String> = allowed_layers.iter().cloned().collect();
-                    if expected_resolved.is_some() && !meta_layers.iter().any(|l| l == layr_core::MAIN_LAYER || l == "*") {
-                        meta_layers.push(layr_core::MAIN_LAYER.to_string());
+                    if expected_resolved.is_some() && !meta_layers.iter().any(|l| l == MAIN_LAYER || l == "*") {
+                        meta_layers.push(MAIN_LAYER.to_string());
                     }
-                    let have = negotiate::build_have_oids(repo, &allowed_layers).unwrap_or_default();
+                    let have = build_have_oids(repo, &allowed_layers).unwrap_or_default();
                     let existing = {
                         let (c, p, l, h) = (client.clone(), repo.project.clone(), meta_layers, have);
                         block_on_net(async move { c.get_project_meta_opt_with_have(&p, Some(&l), false, &h).await })?
@@ -852,7 +873,7 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
                     if snapshot.layers.iter().any(|l| l.visibility.is_encrypted()) {
                         prepare_push_snapshot(repo, remote_name, existing.as_ref(), &mut snapshot)?;
                     }
-                    let mut common = existing.as_ref().map(|m| m.common.clone()).unwrap_or_default();
+                    let mut common = existing.as_ref().map_or_default(|m| m.common.clone());
                     if !common.is_empty()
                         && let Some(ref remote_meta) = existing
                     {
@@ -861,9 +882,8 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
                             if seen.insert(r.target_oid.clone()) {
                                 common.push(r.target_oid.clone());
                             }
-                            if let Ok(go) = GitOid::from_hex(&r.target_oid)
-                                && let Ok(Some((_, tgt, layr_objects::GitObjKind::Commit))) =
-                                    repo.pool.peel_git_tag_chain(&go, false, false)
+                            if let Ok(go) = parse_oid(&r.target_oid)
+                                && let Ok(Some((_, tgt, GitObjKind::Commit))) = repo.pool.peel_git_tag_chain(&go, false, false)
                             {
                                 let th = tgt.to_hex();
                                 if seen.insert(th.clone()) {
@@ -878,20 +898,21 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
                         .into_iter()
                         .flat_map(|m| m.refs.iter().map(|r| (r.layer.as_str(), r.target_oid.as_str())))
                         .collect();
-                    let push_with_common = |common_oids: &[String], rrefs: &HashSet<(&str, &str)>| -> Result<(crate::transfer::TransferCount, crate::protocol::ProjectPushResponse)> {
-                        let (blobs, git_oids, delta_commits, pruned) =
-                            collect_push_objects(repo, &snapshot, include_caches, common_oids, rrefs)?;
-                        let skip_has = !common_oids.is_empty() && !include_caches;
-                        let mut objects =
-                            block_on_net(push_objects_peer(repo.pool.clone(), client.clone(), blobs, git_oids, skip_has))?;
-                        objects.skipped += pruned;
-                        let mut push_req = snapshot_to_push_req(snapshot.clone());
-                        push_req.commits = delta_commits;
-                        push_req.delta = !common_oids.is_empty();
-                        push_req.expected_main_oid = expected_resolved.clone();
-                        let push_resp = client.push_project_meta_blocking(&repo.project, &push_req)?;
-                        Ok((objects, push_resp))
-                    };
+                    let push_with_common =
+                        |common_oids: &[String], rrefs: &HashSet<(&str, &str)>| -> Result<(TransferCount, ProjectPushResponse)> {
+                            let (blobs, git_oids, delta_commits, pruned) =
+                                collect_push_objects(repo, &snapshot, include_caches, common_oids, rrefs)?;
+                            let skip_has = !common_oids.is_empty() && !include_caches;
+                            let mut objects =
+                                block_on_net(push_objects_peer(repo.pool.clone(), client.clone(), blobs, git_oids, skip_has))?;
+                            objects.skipped += pruned;
+                            let mut push_req = snapshot_to_push_req(snapshot.clone());
+                            push_req.commits = delta_commits;
+                            push_req.delta = !common_oids.is_empty();
+                            push_req.expected_main_oid = expected_resolved.clone();
+                            let push_resp = client.push_project_meta_blocking(&repo.project, &push_req)?;
+                            Ok((objects, push_resp))
+                        };
                     let (objects, push_resp) = match push_with_common(&common, &remote_refs) {
                         Ok(res) => res,
                         Err(e) if !common.is_empty() && e.to_string().contains("delta push parent commit") => {
@@ -908,7 +929,7 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
                     }
                     (objects, push_resp.accepted_commits, push_resp.accepted_refs, push_resp.accepted_caches)
                 }
-                RemoteTransport::S3 { .. } => {
+                S3 { .. } => {
                     if expected_resolved.is_some() {
                         bail!(
                             "push --expect requires atomic compare-and-swap, which S3 transport ('{remote_name}') does not support"
@@ -922,7 +943,7 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
                     prepare_push_snapshot(repo, remote_name, preflight_meta.as_ref(), &mut snapshot)?;
                     let (blobs, git_oids, _, _) = collect_push_objects(repo, &snapshot, include_caches, &[], &HashSet::new())?;
                     let objects = block_on_net(push_objects_s3(repo.pool.clone(), s3.clone(), blobs, git_oids))?;
-                    let mut cursor = negotiate::load_cursor(repo, remote_name, &policy.url).unwrap_or_default();
+                    let mut cursor = load_cursor(repo, remote_name, &policy.url)?.unwrap_or_default();
                     let mut final_merged = None;
                     for _ in 0..4 {
                         let (existing_meta, etag) =
@@ -940,8 +961,8 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
                         let mut attempt = snapshot.clone();
                         prepare_push_snapshot(repo, remote_name, existing_meta.as_ref(), &mut attempt)?;
                         let (mut merged, refused) = existing_meta.map_or_else(
-                            || (attempt.clone(), Vec::new()),
-                            |ex| crate::s3_sigv4::merge_meta_snapshots_checked(ex, &attempt, &cursor.synced_refs),
+                            || (attempt.clone(), vec![]),
+                            |ex| merge_meta_snapshots_checked(ex, &attempt, &cursor.synced_refs),
                         );
                         if !refused.is_empty() {
                             bail!(
@@ -961,17 +982,17 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
                         bail!("concurrent S3 metadata updates on '{remote_name}' conflicted after 4 retries; retry push");
                     };
                     pushed_ref_oids.retain(|name, oid| {
-                        merged.refs.iter().any(|r| r.layer == layr_core::MAIN_LAYER && r.name == *name && r.target_oid == *oid)
+                        merged.refs.iter().any(|r| r.layer == MAIN_LAYER && r.name == *name && r.target_oid == *oid)
                     });
                     for r in &merged.refs {
                         if snapshot.refs.iter().any(|s| s.layer == r.layer && s.name == r.name && s.target_oid == r.target_oid) {
-                            cursor.synced_refs.insert(negotiate::ref_key(&r.layer, &r.name), r.target_oid.clone());
+                            cursor.synced_refs.insert(ref_key(&r.layer, &r.name), r.target_oid.clone());
                         }
                     }
-                    negotiate::save_cursor(repo, remote_name, &policy.url, &cursor);
+                    save_cursor(repo, remote_name, &policy.url, &cursor)?;
                     (objects, snapshot.commits.len(), snapshot.refs.len(), snapshot.cache_entries.len())
                 }
-                RemoteTransport::Git { .. } => unreachable!(),
+                Git { .. } => unreachable!(),
             };
             Ok(SyncReport {
                 transferred_blobs: objects.blobs,
@@ -994,13 +1015,13 @@ pub fn sync_push_with_options(repo: &Repo, remote_name: &str, opts: PushOptions<
 pub fn push_snapshot_digest(repo: &Repo, remote_name: &str, held_lines: &BTreeSet<String>) -> Result<String> {
     let (_cfg, policy) = resolve_remote_policy(repo, remote_name)?;
     let transport = RemoteTransport::parse(&policy.url)?;
-    if !matches!(transport, RemoteTransport::Peer { .. } | RemoteTransport::LayrCloud { .. }) {
+    if !matches!(transport, Peer { .. } | LayrCloud { .. }) {
         bail!("push digest is only defined for peer:// and layr:// remotes");
     }
     transport.ensure_serves_project(remote_name, &repo.project)?;
     let include_caches = effective_include_caches(&transport, &policy, None);
     let allowed_layers = compute_allowed_layers(&policy, None);
-    let snapshot = read_push_snapshot(repo, &allowed_layers, include_caches, held_lines, &[])?;
+    let snapshot = read_push_snapshot(repo, &allowed_layers, include_caches, held_lines, &[], false)?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(policy.url.as_bytes());
     hasher.update(&[0, u8::from(include_caches)]);
@@ -1026,8 +1047,8 @@ fn sync_pull_unconditional(
     fetch_only: bool,
 ) -> Result<SyncReport> {
     match sync_pull_inner(repo, remote_name, include_caches_override, None, fetch_only, true)? {
-        (PullOutcome::Pulled { report, .. }, _) => Ok(*report),
-        (PullOutcome::NotModified, label) => Ok(SyncReport::new(remote_name, label)),
+        (Pulled { report, .. }, _) => Ok(*report),
+        (NotModified, label) => Ok(SyncReport::new(remote_name, label)),
     }
 }
 
@@ -1067,14 +1088,12 @@ fn sync_pull_inner(
     fetch_only: bool,
     use_saved_cursor: bool,
 ) -> Result<(PullOutcome, &'static str)> {
-    let (cfg, policy) = resolve_remote_policy(repo, remote_name)?;
-    let transport = RemoteTransport::parse(&policy.url)?;
-    transport.ensure_serves_project(remote_name, &repo.project)?;
+    let (cfg, policy, transport) = resolve_remote_transport(repo, remote_name)?;
     let label = transport.label();
     let fetch_cache_meta = !transport.is_git() && include_caches_override.unwrap_or(policy.caches != CacheSyncPolicy::Never);
     let eager_cache_blobs = effective_include_caches(&transport, &policy, include_caches_override);
     match &transport {
-        RemoteTransport::Git { url } => {
+        Git { url } => {
             let (_tip, transferred_git, synced_commits) = if fetch_only {
                 repo.fetch_only_from_git_remote_stats(remote_name, url, "main")?
             } else {
@@ -1088,9 +1107,9 @@ fn sync_pull_inner(
                 filtered_layers: filtered,
                 ..SyncReport::new(remote_name, "git")
             };
-            Ok((PullOutcome::Pulled { report: Box::new(report), etag: None }, label))
+            Ok((Pulled { report: Box::new(report), etag: None }, label))
         }
-        RemoteTransport::Peer { .. } | RemoteTransport::LayrCloud { .. } | RemoteTransport::S3 { .. } => {
+        Peer { .. } | LayrCloud { .. } | S3 { .. } => {
             let allowed_layers = compute_allowed_layers(&policy, None);
             let layers_vec: Vec<String> = allowed_layers.iter().cloned().collect();
             let backend = ObjectBackend::connect(&transport, cfg.peer, policy.auth_token.clone())?;
@@ -1101,21 +1120,22 @@ fn sync_pull_inner(
             } else {
                 "never"
             };
-            let now = layr_core::now_unix();
-            let cur_hash = negotiate::cursor_state_hash(repo, &policy.url, &allowed_layers, caches_mode)?;
-            let saved = negotiate::load_cursor(repo, remote_name, &policy.url);
-            let saved_ok = cur_hash.as_ref().is_some_and(|h| {
-                saved
-                    .as_ref()
-                    .is_some_and(|s| s.state_hash == *h && now.saturating_sub(s.full_at) < negotiate::CURSOR_FULL_SYNC_SECS)
-            });
+            let _cur_lock = repo.lock_sync_cursors()?;
+            let now = now_unix();
+            let cur_hash = cursor_state_hash(repo, &policy.url, &allowed_layers, caches_mode)?;
+            let saved = load_cursor(repo, remote_name, &policy.url)?;
+            let no_pending = !repo.has_pending_git_refs()?;
+            let saved_ok = no_pending
+                && cur_hash.as_ref().is_some_and(|h| {
+                    saved.as_ref().is_some_and(|s| s.state_hash == *h && now.saturating_sub(s.full_at) < CURSOR_FULL_SYNC_SECS)
+                });
             let cursor_hydrated = saved_ok && (explicit_etag.is_some() || use_saved_cursor);
             let can_use_saved_etag = cursor_hydrated && saved.as_ref().is_some_and(|s| s.fetch_only == fetch_only);
             let req_etag = explicit_etag
+                .filter(|_| no_pending)
                 .map(str::to_string)
                 .or_else(|| can_use_saved_etag.then(|| saved.as_ref().and_then(|s| s.etag.clone())).flatten());
-            let have =
-                if cursor_hydrated { negotiate::build_have_oids(repo, &allowed_layers).unwrap_or_default() } else { Vec::new() };
+            let have = if cursor_hydrated { build_have_oids(repo, &allowed_layers).unwrap_or_default() } else { vec![] };
             let (snap, etag) = match backend.get_meta_if_changed(
                 &repo.project,
                 remote_name,
@@ -1124,10 +1144,22 @@ fn sync_pull_inner(
                 req_etag.as_deref(),
                 &have,
             )? {
-                MetaFetch::NotModified => return Ok((PullOutcome::NotModified, label)),
+                MetaFetch::NotModified => return Ok((NotModified, label)),
                 MetaFetch::Changed { snapshot, etag } => (snapshot, etag),
             };
-            let (report, complete) = apply_pulled_snapshot(
+            let snap_layers: HashSet<&str> = snap.layers.iter().map(|l| l.name.as_str()).collect();
+            let matched = layer_matcher(&snap, &allowed_layers);
+            let in_scope =
+                |k: &str| k.split_once('\0').is_some_and(|(l, _)| matched(l) && (l == MAIN_LAYER || snap_layers.contains(l)));
+            let peer_backend = matches!(backend, ObjectBackend::Peer(_));
+            let track_cursor = !fetch_only || peer_backend || saved.is_some();
+            let mut cur = saved.unwrap_or_default();
+            if track_cursor {
+                save_cursor(repo, remote_name, &policy.url, &cur)?;
+            }
+            let prev_mirrors: BTreeMap<_, _> =
+                cur.mirror_refs.iter().filter(|(k, _)| in_scope(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let (report, complete, outcome) = apply_pulled_snapshot(
                 repo,
                 remote_name,
                 label,
@@ -1138,38 +1170,62 @@ fn sync_pull_inner(
                 fetch_only,
                 backend.clone(),
                 cursor_hydrated && !snap.common.is_empty(),
+                (!fetch_only).then_some(&prev_mirrors),
             )?;
-            if matches!(backend, ObjectBackend::Peer(_)) {
-                if complete
-                    && let Ok(Some(state_hash)) = negotiate::cursor_state_hash(repo, &policy.url, &allowed_layers, caches_mode)
-                {
-                    let full_at = if cursor_hydrated { saved.map_or(now, |s| s.full_at) } else { now };
-                    negotiate::save_cursor(
-                        repo,
-                        remote_name,
-                        &policy.url,
-                        &negotiate::SyncCursor {
-                            etag: etag.clone(),
-                            state_hash,
-                            full_at,
-                            fetch_only,
-                            synced_refs: BTreeMap::new(),
-                        },
-                    );
-                } else if !complete {
-                    negotiate::clear_cursor(repo, remote_name, &policy.url);
-                }
-            } else if complete && !fetch_only {
-                let mut cur = saved.unwrap_or_default();
-                for r in &snap.refs {
-                    if repo.get_ref(&r.layer, &r.name).ok().flatten().is_some_and(|loc| loc.target_oid == r.target_oid) {
-                        cur.synced_refs.insert(negotiate::ref_key(&r.layer, &r.name), r.target_oid.clone());
+            let mut git_err = None;
+            if !fetch_only {
+                if let Some(out) = outcome {
+                    git_err = publish_pulled_git_refs(repo);
+                    cur.mirror_refs.retain(|k, _| !in_scope(k));
+                    cur.mirror_refs.extend(out.rec.kept);
+                    if let Some((seq, op_id)) = out.sync_op {
+                        let moved = out.rec.updated_keys.into_iter().chain(
+                            out.created_mirrors.into_iter().chain(out.updated_mirrors).map(|(l, n, o)| (ref_key(&l, &n), o)),
+                        );
+                        cur.mirror_refs.extend(moved.map(|(k, o)| (k, (o, seq, op_id.clone()))));
                     }
                 }
-                negotiate::save_cursor(repo, remote_name, &policy.url, &cur);
+                if complete && !peer_backend {
+                    let allowed_refs: Vec<_> = snap
+                        .refs
+                        .iter()
+                        .filter(|r| matched(&r.layer) && (r.layer == MAIN_LAYER || snap_layers.contains(r.layer.as_str())))
+                        .collect();
+                    let prev = cur.synced_refs.clone();
+                    cur.synced_refs.retain(|k, _| !in_scope(k));
+                    for r in &allowed_refs {
+                        let k = ref_key(&r.layer, &r.name);
+                        if prev.get(&k) == Some(&r.target_oid)
+                            || repo.get_ref(&r.layer, &r.name).ok().flatten().is_some_and(|loc| loc.target_oid == r.target_oid)
+                        {
+                            cur.synced_refs.insert(k, r.target_oid.clone());
+                        }
+                    }
+                }
             }
-            let reusable_etag = complete.then_some(etag).flatten();
-            Ok((PullOutcome::Pulled { report: Box::new(report), etag: reusable_etag }, label))
+            let clean_git = !repo.has_pending_git_refs()?;
+            let reset = |cur| reset_cursor_hydration(repo, remote_name, &policy.url, cur);
+            if let Some(err) = git_err {
+                reset(cur)?;
+                bail!("pull updated Layr metadata but failed to publish Git refs: {err}");
+            }
+            if !complete {
+                if track_cursor {
+                    reset(cur)?;
+                }
+            } else if peer_backend {
+                if let Ok(Some(state_hash)) = cursor_state_hash(repo, &policy.url, &allowed_layers, caches_mode) {
+                    (cur.etag, cur.state_hash, cur.full_at, cur.fetch_only) =
+                        (etag.clone(), state_hash, if cursor_hydrated { cur.full_at } else { now }, fetch_only);
+                    save_cursor(repo, remote_name, &policy.url, &cur)?;
+                } else if !fetch_only {
+                    reset(cur)?;
+                }
+            } else if !fetch_only {
+                save_cursor(repo, remote_name, &policy.url, &cur)?;
+            }
+            let reusable_etag = (complete && clean_git).then_some(etag).flatten();
+            Ok((Pulled { report: Box::new(report), etag: reusable_etag }, label))
         }
     }
 }
@@ -1200,7 +1256,7 @@ pub fn lazy_clone_project(
     priority: u32,
 ) -> Result<LazyCloneReport> {
     let home = home.as_ref();
-    let clone_guard = layr_core::CloneProjectGuard::reserve(home, project)?;
+    let clone_guard = CloneProjectGuard::reserve(home, project)?;
     let cfg = GlobalConfig::load_or_init(home)?;
     let policy = if let Some(url) = remote_url_opt {
         let mut p = RemotePolicyConfig { url: url.to_string(), priority, layers: vec!["*".into()], ..Default::default() };
@@ -1211,7 +1267,7 @@ pub fn lazy_clone_project(
     };
     let transport = RemoteTransport::parse(&policy.url)?;
     transport.ensure_serves_project(remote_name, project)?;
-    if matches!(transport, RemoteTransport::Git { .. }) {
+    if matches!(transport, Git { .. }) {
         bail!("--lazy zero-blob clone requires a peer://, layr://, or s3:// remote (git:// transfers packs)");
     }
     let allowed_layers = compute_allowed_layers(&policy, None);
@@ -1230,12 +1286,31 @@ pub fn lazy_clone_project(
 
     let filtered = filter_snapshot_by_layers(&snap, &allowed_layers, true, None);
     let full_req = snapshot_to_push_req(filtered);
-    let applied = apply_project_meta_opts(&repo, &full_req, None, &format!("clone from {remote_name}"), true, true)
-        .map_err(|e| anyhow!("apply metadata during lazy clone: {}", e.message))?;
+    let empty_mirrors = BTreeMap::new();
+    let outcome = apply_project_meta_reconcile(
+        &repo,
+        &full_req,
+        None,
+        &format!("clone from {remote_name}"),
+        true,
+        true,
+        Some(&empty_mirrors),
+    )
+    .map_err(|e| anyhow!("apply metadata during lazy clone: {}", e.message))?;
+    let applied = outcome.resp;
+    let mut cur = SyncCursor::default();
+    if let Some((seq, op_id)) = outcome.sync_op {
+        for (layer, name, oid) in outcome.created_mirrors {
+            cur.mirror_refs.insert(ref_key(&layer, &name), (oid, seq, op_id.clone()));
+        }
+    }
+    if !cur.mirror_refs.is_empty() {
+        save_cursor(&repo, remote_name, &policy.url, &cur)?;
+    }
 
     // Point `main` line heads at the fetched remote refs WITHOUT downloading or materializing blobs!
     let main_oid = repo.get_ref("main", "refs/heads/main")?.map(|r| r.target_oid);
-    let mut layer_heads = std::collections::BTreeMap::new();
+    let mut layer_heads = BTreeMap::new();
     if let Some(ref oid) = main_oid {
         layer_heads.insert("main".to_string(), oid.clone());
     }
@@ -1251,7 +1326,7 @@ pub fn lazy_clone_project(
     repo.db.write(|tx| {
         tx.execute(
             "UPDATE lines SET layer_heads_json = ?1, mount_kind = 'lazy' WHERE name = 'main'",
-            rusqlite::params![serde_json::to_string(&layer_heads)?],
+            params![to_string(&layer_heads)?],
         )?;
         Ok(())
     })?;
@@ -1289,8 +1364,8 @@ fn snapshot_to_push_req(snap: ProjectMetaSnapshot) -> ProjectPushRequest {
     }
 }
 
-fn snapshot_layer_vis(repo: &Repo, snap: &ProjectMetaSnapshot) -> std::collections::BTreeMap<String, layr_core::LayerVisibility> {
-    let mut vis: std::collections::BTreeMap<String, layr_core::LayerVisibility> =
+fn snapshot_layer_vis(repo: &Repo, snap: &ProjectMetaSnapshot) -> BTreeMap<String, LayerVisibility> {
+    let mut vis: BTreeMap<String, LayerVisibility> =
         repo.list_layers().unwrap_or_default().into_iter().map(|l| (l.name, l.visibility)).collect();
     for l in &snap.layers {
         vis.entry(l.name.clone()).or_insert_with(|| l.visibility.clone());
@@ -1300,17 +1375,17 @@ fn snapshot_layer_vis(repo: &Repo, snap: &ProjectMetaSnapshot) -> std::collectio
 
 pub(crate) fn infer_and_validate_git_algo(
     declared: Option<&str>,
-    layer_vis: &BTreeMap<String, layr_core::LayerVisibility>,
-    commits: &[crate::protocol::WireCommitRecord],
-    refs: &[layr_core::RefRecord],
+    layer_vis: &BTreeMap<String, LayerVisibility>,
+    commits: &[WireCommitRecord],
+    refs: &[RefRecord],
     expected_main_oid: Option<&str>,
-) -> std::result::Result<Option<layr_objects::GitHashAlgo>, String> {
+) -> std::result::Result<Option<GitHashAlgo>, String> {
     let mut algo = match declared {
-        Some(s) => Some(layr_objects::GitHashAlgo::from_str_opt(s).ok_or_else(|| format!("unsupported git_hash_algo '{s}'"))?),
+        Some(s) => Some(GitHashAlgo::from_str_opt(s).ok_or_else(|| format!("unsupported git_hash_algo '{s}'"))?),
         None => None,
     };
     let mut note = |hex: &str, ctx: &str| -> std::result::Result<(), String> {
-        let oid = GitOid::from_hex(hex).map_err(|_| format!("invalid Git OID '{hex}' in {ctx}"))?;
+        let oid = parse_oid(hex).map_err(|_| format!("invalid Git OID '{hex}' in {ctx}"))?;
         if let Some(prev) = algo
             && prev != oid.algo()
         {
@@ -1319,9 +1394,7 @@ pub(crate) fn infer_and_validate_git_algo(
         algo = Some(oid.algo());
         Ok(())
     };
-    let is_git_layer = |layer: &str| {
-        layer == layr_core::MAIN_LAYER || layer_vis.get(layer).is_some_and(layr_core::LayerVisibility::is_git_backed)
-    };
+    let is_git_layer = |layer: &str| layer == MAIN_LAYER || layer_vis.get(layer).is_some_and(LayerVisibility::is_git_backed);
     if let Some(exp) = expected_main_oid {
         note(exp, "expected_main_oid")?;
     }
@@ -1361,7 +1434,7 @@ fn ensure_snapshot_matches_repo_algo(repo: &Repo, snap: &ProjectMetaSnapshot, re
     Ok(())
 }
 
-fn main_head_ref(snap: &ProjectMetaSnapshot) -> Option<&layr_core::RefRecord> {
+fn main_head_ref(snap: &ProjectMetaSnapshot) -> Option<&RefRecord> {
     snap.refs.iter().find(|r| r.layer == "main" && r.name == "refs/heads/main")
 }
 
@@ -1381,7 +1454,7 @@ fn filtered_local_layers(repo: &Repo, allowed_layers: &BTreeSet<String>) -> Resu
     Ok(repo
         .list_layers()?
         .into_iter()
-        .filter(|l| !allowed_layers.contains(&l.name) && !(allow_all && l.visibility != layr_core::LayerVisibility::Git))
+        .filter(|l| !allowed_layers.contains(&l.name) && !(allow_all && l.visibility != LayerVisibility::Git))
         .map(|l| l.name)
         .collect())
 }
@@ -1389,8 +1462,38 @@ fn filtered_local_layers(repo: &Repo, allowed_layers: &BTreeSet<String>) -> Resu
 fn layer_matcher<'a>(snap: &'a ProjectMetaSnapshot, allowed: &'a BTreeSet<String>) -> impl Fn(&str) -> bool + 'a {
     let allow_all = allowed.contains("*");
     let wild: HashSet<&str> =
-        snap.layers.iter().filter(|l| l.visibility != layr_core::LayerVisibility::Git).map(|l| l.name.as_str()).collect();
-    move |l: &str| allowed.contains(l) || (allow_all && (l == layr_core::MAIN_LAYER || wild.contains(l)))
+        snap.layers.iter().filter(|l| l.visibility != LayerVisibility::Git).map(|l| l.name.as_str()).collect();
+    move |l: &str| allowed.contains(l) || (allow_all && (l == MAIN_LAYER || wild.contains(l)))
+}
+
+fn publish_pulled_git_refs(repo: &Repo) -> Option<String> {
+    let (_, pending) = match repo.load_git_ref_state() {
+        Ok(s) => s,
+        Err(e) => return Some(format!("{e:#}")),
+    };
+    if pending.is_empty() {
+        return None;
+    }
+    let (mut names, mut removed, mut exp) = (vec![], vec![], HashMap::new());
+    for (n, o) in &pending {
+        match repo.get_ref(MAIN_LAYER, n) {
+            Ok(Some(r)) => {
+                if parse_oid(&r.target_oid).is_ok_and(|oid| repo.pool.has_git(&oid)) {
+                    names.push(n.as_str());
+                    exp.insert(n.as_str(), o.as_str());
+                }
+            }
+            Ok(None) => removed.push((n.clone(), HashSet::from([o.clone()]))),
+            Err(e) => return Some(format!("{e:#}")),
+        }
+    }
+    if names.is_empty() && removed.is_empty() {
+        return None;
+    }
+    match repo.sync_common_refs_checked(&names, &removed, &exp) {
+        Ok(res) => res.err,
+        Err(e) => Some(format!("{e:#}")),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1405,14 +1508,15 @@ fn apply_pulled_snapshot(
     fetch_only: bool,
     backend: ObjectBackend,
     cursor_hydrated: bool,
-) -> Result<(SyncReport, bool)> {
+    prev_mirrors: Option<&BTreeMap<String, (String, i64, String)>>,
+) -> Result<(SyncReport, bool, Option<ApplyMetaOutcome>)> {
     let known_commits: Option<HashSet<String>> = (!snap.common.is_empty()).then(|| {
         let ok = layer_matcher(snap, allowed_layers);
         repo.db
             .read(|c| {
                 Ok(c.prepare("SELECT oid, layer FROM commits")?
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?)
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<(String, String)>>>()?)
             })
             .unwrap_or_default()
             .into_iter()
@@ -1424,7 +1528,7 @@ fn apply_pulled_snapshot(
     if fetch_only {
         filtered_snap.refs.retain(|r| !r.name.starts_with("refs/remotes/"));
         for r in &mut filtered_snap.refs {
-            if r.layer == layr_core::MAIN_LAYER
+            if r.layer == MAIN_LAYER
                 && let Some(b) = r.name.strip_prefix("refs/heads/")
             {
                 r.name = format!("refs/remotes/{remote_name}/{b}");
@@ -1463,13 +1567,15 @@ fn apply_pulled_snapshot(
     let objects =
         pull_missing_objects_parallel(repo, &filtered_snap, eager_cache_blobs, backend, cursor_hydrated, &newly_unlocked)?;
 
-    let applied = apply_project_meta_opts(
+    let complete = objects.missing == 0;
+    let outcome = apply_project_meta_reconcile(
         repo,
         &snapshot_to_push_req(filtered_snap),
         None,
         &format!("pull from {remote_name}"),
         false,
         false,
+        prev_mirrors,
     )
     .map_err(|e| anyhow!("apply metadata on {transport_label} pull: {}", e.message))?;
     drop(gc_barrier);
@@ -1479,12 +1585,13 @@ fn apply_pulled_snapshot(
             transferred_blobs: objects.blobs,
             transferred_git: objects.git,
             skipped_existing_objects: objects.skipped,
-            synced_commits: applied.accepted_commits,
-            synced_refs: applied.accepted_refs,
-            synced_caches: applied.accepted_caches,
+            synced_commits: outcome.resp.accepted_commits,
+            synced_refs: outcome.resp.accepted_refs,
+            synced_caches: outcome.resp.accepted_caches,
             ..SyncReport::new(remote_name, transport_label)
         },
-        objects.missing == 0,
+        complete,
+        prev_mirrors.map(|_| outcome),
     ))
 }
 
@@ -1515,24 +1622,19 @@ fn filter_snapshot_by_layers(
         layers: snap.layers.iter().filter(|l| ok(&l.name)).cloned().collect(),
         refs: snap.refs.iter().filter(|r| ok(&r.layer)).cloned().collect(),
         commits: snap.commits.iter().filter(|c| ok(&c.layer)).cloned().collect(),
-        cache_entries: if include_caches { snap.cache_entries.clone() } else { Vec::new() },
-        action_cache: if include_caches { snap.action_cache.clone() } else { Vec::new() },
+        cache_entries: if include_caches { snap.cache_entries.clone() } else { vec![] },
+        action_cache: if include_caches { snap.action_cache.clone() } else { vec![] },
         changes: snap.changes.clone(),
         attachments: snap.attachments.clone(),
         common: snap.common.clone(),
         git_hash_algo: snap.git_hash_algo.clone(),
     };
     let disallowed_ref_names: HashSet<String> = snap.refs.iter().filter(|r| !ok(&r.layer)).map(|r| r.name.clone()).collect();
-    crate::protocol::filter_attachments_to_snapshot_with_known(
-        &mut filtered,
-        Some(allowed),
-        &disallowed_ref_names,
-        known_commits,
-    );
+    filter_attachments_to_snapshot_with_known(&mut filtered, Some(allowed), &disallowed_ref_names, known_commits);
     filtered
 }
 
-pub(crate) fn max_signed_epoch(l: &layr_core::LayerRecord) -> u64 {
+pub(crate) fn max_signed_epoch(l: &LayerRecord) -> u64 {
     l.wrapped_keys.iter().filter(|w| w.is_signed()).map(|w| w.key_epoch).max().unwrap_or(0)
 }
 
@@ -1549,8 +1651,7 @@ pub(crate) fn prepare_push_snapshot(
         return Ok(());
     };
     let (local_keys, my_id) = (repo.layer_keys().unwrap_or_default(), repo.global_cfg.peer.id.as_str());
-    let mut existing_oids: HashSet<&str> =
-        existing.map(|e| e.commits.iter().map(|c| c.oid.as_str()).collect()).unwrap_or_default();
+    let mut existing_oids: HashSet<&str> = existing.map_or_default(|e| e.commits.iter().map(|c| c.oid.as_str()).collect());
     if let Some(ex) = existing
         && !ex.common.is_empty()
     {
@@ -1563,18 +1664,18 @@ pub(crate) fn prepare_push_snapshot(
             continue;
         }
         let rem_l = existing.and_then(|e| e.layers.iter().find(|r| r.name == l.name));
-        let new_commits: Vec<&crate::protocol::WireCommitRecord> =
+        let new_commits: Vec<&WireCommitRecord> =
             snapshot.commits.iter().filter(|c| c.layer == l.name && !existing_oids.contains(c.oid.as_str())).collect();
         let local_key = local_keys.get(&l.name);
         let required_key = match rem_l {
             None => local_key.cloned(),
             Some(rem_l) => {
-                let rem_signed = rem_l.wrapped_keys.iter().any(layr_objects::WrappedLayerKey::is_signed);
+                let rem_signed = rem_l.wrapped_keys.iter().any(WrappedLayerKey::is_signed);
                 let rem_key = rem_l
                     .wrapped_keys
                     .iter()
                     .find(|w| w.peer_id == my_id)
-                    .and_then(|wk| layr_objects::unwrap_layer_key(wk, &l.name, &my_sec).ok());
+                    .and_then(|wk| unwrap_layer_key(wk, &l.name, &my_sec).ok());
                 if rem_signed {
                     if max_signed_epoch(l) > max_signed_epoch(rem_l) {
                         local_key.cloned()
@@ -1588,7 +1689,7 @@ pub(crate) fn prepare_push_snapshot(
                         }
                         active_rem
                     }
-                } else if l.wrapped_keys.iter().any(layr_objects::WrappedLayerKey::is_signed) {
+                } else if l.wrapped_keys.iter().any(WrappedLayerKey::is_signed) {
                     local_key.cloned()
                 } else if !rem_l.wrapped_keys.is_empty() && local_key.is_none_or(|lk| rem_key.as_ref().is_none_or(|rk| rk != lk))
                 {
@@ -1631,12 +1732,12 @@ pub(crate) fn prepare_push_snapshot(
                     anyhow!(
                         "refusing to push private layer '{}' commit '{}' sealed under retired/stale key {hint}",
                         l.name,
-                        layr_core::short_oid(&c.oid)
+                        short_oid(&c.oid)
                     )
                 };
                 repo.pool.get_private_object(&rk, &l.name, "commit", &cid).map_err(|_| stale())?;
                 let tree_raw = repo.pool.get_private_object(&rk, &l.name, "tree", &tid).map_err(|_| stale())?;
-                for oid in layr_objects::Tree::decode(&tree_raw)?.entries.values().filter_map(|e| e.object_id) {
+                for oid in Tree::decode(&tree_raw)?.entries.values().filter_map(|e| e.object_id) {
                     if repo.pool.get_private_object(&rk, &l.name, "blob", &oid).is_err() {
                         bail!("refusing to push private layer '{}' blob sealed under retired/stale key {hint}", l.name);
                     }

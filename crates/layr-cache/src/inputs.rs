@@ -108,7 +108,7 @@ fn read_regular_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
     if !f.metadata()?.is_file() {
         return Err(std::io::Error::from(ErrorKind::InvalidInput));
     }
-    let mut buf = Vec::new();
+    let mut buf = vec![];
     f.read_to_end(&mut buf)?;
     Ok(buf)
 }

@@ -4,8 +4,12 @@
 //! index per line. Legacy projects use standalone mirrors. Both read main
 //! objects from the canonical pool through objects/info/alternates.
 
+use ErrorKind::*;
+use GitHashAlgo::*;
+use GitPushOutcome::*;
 use anyhow::{Context, Result, anyhow, bail};
-use layr_objects::fsutil::{opt_io, write_file_atomic};
+use layr_objects::cost::{self, NetOp, net_op};
+use layr_objects::fsutil::{lossy, opt_io, write_file_atomic};
 use layr_objects::{GitHashAlgo, GitObjKind, GitOid, ObjectPool};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -13,6 +17,19 @@ use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+pub(crate) fn parse_oid(hex: &str) -> Result<GitOid> {
+    GitOid::from_hex(hex)
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_obj(hex: &str) -> Result<layr_objects::ObjectId> {
+    layr_objects::ObjectId::from_hex(hex)
+}
+
+pub(crate) fn new_v7() -> uuid::Uuid {
+    uuid::Uuid::now_v7()
+}
 
 /// Closed set of read-only local Git subcommands permitted outside `layr-core`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,9 +88,9 @@ fn git_in(git_dir: &Path) -> Command {
     cmd
 }
 
-fn git_net_cmd(git_dir: &Path, op: layr_objects::cost::NetOp, remote_url: &str) -> Command {
+fn git_net_cmd(git_dir: &Path, op: NetOp, remote_url: &str) -> Command {
     if is_network_git_url(remote_url) {
-        layr_objects::cost::record_net_subprocess(op, remote_url.len() as u64, 0);
+        cost::record_net_subprocess(op, remote_url.len() as u64, 0);
     }
     let mut cmd = git_in(git_dir);
     cmd.args(["-c", "protocol.ext.allow=never"]);
@@ -83,14 +100,14 @@ fn git_net_cmd(git_dir: &Path, op: layr_objects::cost::NetOp, remote_url: &str) 
 fn git_output_checked(cmd: &mut Command, label: &str) -> Result<Vec<u8>> {
     let out = cmd.output().with_context(|| format!("spawn {label}"))?;
     if !out.status.success() {
-        bail!("{label} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        bail!("{label} failed: {}", lossy(&out.stderr).trim());
     }
     Ok(out.stdout)
 }
 
 fn rev_parse_oid(git_dir: &Path, spec: &str, label: &str) -> Result<GitOid> {
     let stdout = git_output_checked(git_in(git_dir).args(["rev-parse", "--verify", spec]), &format!("git rev-parse {label}"))?;
-    GitOid::from_hex(std::str::from_utf8(&stdout)?)
+    parse_oid(std::str::from_utf8(&stdout)?)
 }
 
 pub(crate) const INDEX_SYNCED_MARKER: &str = "layr-index-synced";
@@ -183,7 +200,7 @@ pub fn mark_index_fsmonitor_valid(
             written.map_err(|_| anyhow!("git stdin writer panicked"))?.context("write git stdin")?;
         }
         if !out.status.success() {
-            bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+            bail!("git {} failed: {}", args.join(" "), lossy(&out.stderr).trim());
         }
         Ok(out.stdout)
     };
@@ -235,7 +252,7 @@ pub(crate) fn detect_git_hash_algo_from_config(git_dir: &Path) -> Result<GitHash
     let common = resolve_commondir(git_dir).ok_or_else(|| anyhow!("cannot resolve Git commondir for {}", git_dir.display()))?;
     let cfg_path = common.join("config");
     let raw = fs::read_to_string(&cfg_path).with_context(|| format!("read Git config {}", cfg_path.display()))?;
-    let mut algo = GitHashAlgo::Sha1;
+    let mut algo = Sha1;
     let mut unknown: Option<String> = None;
     let ok = crate::git_remotes::scan_simple_git_config(&raw, |sec, key, val| {
         if sec == "extensions" && key == "objectformat" {
@@ -262,7 +279,7 @@ pub(crate) fn detect_git_hash_algo_from_config(git_dir: &Path) -> Result<GitHash
         clean_git_in(git_dir).args(["rev-parse", "--show-object-format"]),
         &format!("git rev-parse --show-object-format in {}", git_dir.display()),
     )?;
-    let fmt = String::from_utf8_lossy(&stdout);
+    let fmt = lossy(&stdout);
     GitHashAlgo::from_str_opt(fmt.trim())
         .ok_or_else(|| anyhow!("unsupported Git objectFormat '{}' in {}", fmt.trim(), git_dir.display()))
 }
@@ -276,7 +293,7 @@ pub(crate) fn set_git_config_object_format(raw: &str, algo: GitHashAlgo) -> Stri
     for line in raw.split_inclusive('\n') {
         let trimmed = line.trim();
         if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            if in_ext && algo == GitHashAlgo::Sha256 && !inserted {
+            if in_ext && algo == Sha256 && !inserted {
                 out.push_str("\tobjectFormat = sha256\n");
                 inserted = true;
             }
@@ -293,7 +310,7 @@ pub(crate) fn set_git_config_object_format(raw: &str, algo: GitHashAlgo) -> Stri
         }
         out.push_str(line);
     }
-    if algo == GitHashAlgo::Sha256 && !inserted {
+    if algo == Sha256 && !inserted {
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
@@ -317,7 +334,7 @@ fn packed_ref_entries(raw: &str) -> impl Iterator<Item = (&str, &str)> {
 }
 
 fn parse_nonzero_oid(hex: &str) -> Option<String> {
-    GitOid::from_hex(hex).ok().filter(|o| !o.is_zero()).map(|o| o.to_hex())
+    parse_oid(hex).ok().filter(|o| !o.is_zero()).map(|o| o.to_hex())
 }
 
 /// Fast pure-Rust resolution for `HEAD` and plain `refs/...` in loose files and `packed-refs`,
@@ -346,7 +363,7 @@ fn resolve_loose_or_packed_ref(dot_git_dir: &Path, ref_name: &str) -> Option<Str
                 }
                 return parse_nonzero_oid(trimmed);
             }
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::IsADirectory) => {}
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory | IsADirectory) => {}
             Err(_) => return None,
         }
         if cur == "HEAD" {
@@ -393,7 +410,7 @@ pub(crate) fn list_loose_and_packed_refs(common: &Path, prefix: &str) -> Option<
 pub(crate) fn resolve_git_ref_oid(dot_git_dir: &Path, ref_name: &str) -> Option<String> {
     resolve_loose_or_packed_ref(dot_git_dir, ref_name).or_else(|| {
         let out = clean_git_in(dot_git_dir).args(["rev-parse", "--verify", "-q", ref_name]).output().ok()?;
-        let s = out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())?;
+        let s = out.status.success().then(|| lossy(&out.stdout).trim().to_string())?;
         (!s.is_empty()).then_some(s)
     })
 }
@@ -417,7 +434,7 @@ pub(crate) fn resolve_git_head_checked(
     if alt_ok
         && let Some(pool) = pool
         && let Some(oid_hex) = resolve_loose_or_packed_ref(dot_git_dir, "HEAD")
-        && let Ok(oid) = GitOid::from_hex(&oid_hex)
+        && let Ok(oid) = parse_oid(&oid_hex)
         && pool.get_git_commit(&oid).is_ok()
     {
         let _ = db;
@@ -428,8 +445,8 @@ pub(crate) fn resolve_git_head_checked(
         .output()
         .with_context(|| format!("failed to inspect Git HEAD in {}", dot_git_dir.display()))?;
     if out.status.success() {
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if GitOid::from_hex(&s).is_ok() {
+        let s = lossy(&out.stdout).trim().to_string();
+        if parse_oid(&s).is_ok() {
             return Ok(Some(s));
         }
         bail!("invalid Git HEAD OID '{s}' in {}", dot_git_dir.display());
@@ -444,7 +461,7 @@ pub(crate) fn resolve_git_head_checked(
             return Ok(None);
         }
     }
-    bail!("cannot resolve Git HEAD in {}: {}", dot_git_dir.display(), String::from_utf8_lossy(&out.stderr).trim());
+    bail!("cannot resolve Git HEAD in {}: {}", dot_git_dir.display(), lossy(&out.stderr).trim());
 }
 
 pub(crate) fn is_expected_detached_branch(dot_git_dir: &Path, branch_ref: &str) -> bool {
@@ -473,7 +490,7 @@ pub(crate) fn read_verified_index_sha(dot_git_dir: &Path, head_oid: &str) -> Opt
     let (h, sha, None) = (parts.next()?, parts.next()?, parts.next()) else {
         return None;
     };
-    (h == head_oid).then(|| GitOid::from_hex(sha).ok()).flatten()
+    (h == head_oid).then(|| parse_oid(sha).ok()).flatten()
 }
 
 /// Path-safety validation for Layr ref names stored in SQLite or synced over the wire.
@@ -521,7 +538,7 @@ fn update_branch_ref_cas(dot_git_dir: &Path, ref_name: &str, new_oid: &str, expe
     let mut cmd = clean_git_in(dot_git_dir);
     cmd.args(["-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", ref_name, new_oid]);
     if ref_name != "HEAD" || expected_old.is_some() {
-        let zero = GitOid::from_hex(new_oid).map_or(GitHashAlgo::Sha1, |o| o.algo()).zero();
+        let zero = parse_oid(new_oid).map_or(Sha1, |o| o.algo()).zero();
         cmd.arg(expected_old.map(str::to_string).unwrap_or_else(|| zero.to_string()));
     }
     git_output_checked(&mut cmd, &format!("git update-ref {ref_name} in {}", dot_git_dir.display()))?;
@@ -605,7 +622,7 @@ pub(crate) fn sync_line_dot_git_cas(
         None if dot_git_dir.join("config").is_file() || dot_git_dir.join("commondir").is_file() => {
             detect_git_hash_algo_from_config(dot_git_dir)?
         }
-        None => GitHashAlgo::Sha1,
+        None => Sha1,
     };
     let alt_path = dot_git_dir.join("objects/info/alternates");
     let primary = pool.git_objects_dir_for(algo);
@@ -746,7 +763,7 @@ pub(crate) fn sync_index(
             let cur_head = fs::read_to_string(&head_path).with_context(|| format!("read {}", head_path.display()))?;
             let trimmed = cur_head.trim();
             let valid_head = if detached {
-                if GitOid::from_hex(trimmed).is_ok() {
+                if parse_oid(trimmed).is_ok() {
                     if prev_now.is_none() {
                         prev_now = Some(trimmed.to_string());
                     }
@@ -823,7 +840,7 @@ pub(crate) fn sync_index(
                     "git diff-index --cached --quiet {oid_hex} failed in {} (exit {:?}): {}",
                     dot_git_dir.display(),
                     code,
-                    String::from_utf8_lossy(&diff_out.stderr).trim()
+                    lossy(&diff_out.stderr).trim()
                 ),
             }
         }
@@ -877,7 +894,7 @@ pub(crate) fn sync_index(
                         .output()
                         .with_context(|| format!("spawn git update-index --refresh in {}", line_dir.display()))?;
                     let code = ui_out.status.code();
-                    let (stdout, stderr) = (String::from_utf8_lossy(&ui_out.stdout), String::from_utf8_lossy(&ui_out.stderr));
+                    let (stdout, stderr) = (lossy(&ui_out.stdout), lossy(&ui_out.stderr));
                     let non_empty: Vec<&str> = stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
                     let stderr_ok = stderr
                         .lines()
@@ -973,7 +990,7 @@ fn validate_git_remote_args(remote_url: &str, remote_ref: &str) -> Result<()> {
 /// Query the current OID of `remote_ref` on a Git remote via `git ls-remote`.
 pub fn git_ls_remote_oid(_pool: &ObjectPool, remote_url: &str, remote_ref: &str) -> Result<Option<GitOid>> {
     validate_git_remote_args(remote_url, remote_ref)?;
-    let tmp = make_temp_git_bridge(GitHashAlgo::Sha1)?;
+    let tmp = make_temp_git_bridge(Sha1)?;
     let _guard = TempDirGuard(tmp.clone());
     git_ls_remote_oid_in_bridge(&tmp, remote_url, remote_ref)
 }
@@ -981,21 +998,15 @@ pub fn git_ls_remote_oid(_pool: &ObjectPool, remote_url: &str, remote_ref: &str)
 fn git_ls_remote_oid_in_bridge(git_dir: &Path, remote_url: &str, remote_ref: &str) -> Result<Option<GitOid>> {
     validate_git_remote_args(remote_url, remote_ref)?;
     let stdout = git_output_checked(
-        git_net_cmd(git_dir, layr_objects::cost::net_op::git::LS_REMOTE, remote_url).args([
-            "ls-remote",
-            "--refs",
-            "--",
-            remote_url,
-            remote_ref,
-        ]),
+        git_net_cmd(git_dir, net_op::git::LS_REMOTE, remote_url).args(["ls-remote", "--refs", "--", remote_url, remote_ref]),
         &format!("git ls-remote {remote_url} {remote_ref}"),
     )?;
-    for line in String::from_utf8_lossy(&stdout).lines() {
+    for line in lossy(&stdout).lines() {
         let mut parts = line.split_whitespace();
         if let (Some(oid_hex), Some(rname)) = (parts.next(), parts.next())
             && rname == remote_ref
         {
-            return Ok(Some(GitOid::from_hex(oid_hex)?));
+            return Ok(Some(parse_oid(oid_hex)?));
         }
     }
     Ok(None)
@@ -1111,7 +1122,7 @@ pub(crate) fn push_ref(
     }
 
     if is_network_git_url(remote_url) {
-        layr_objects::cost::record_net_subprocess(layr_objects::cost::net_op::git::PUSH, remote_url.len() as u64, 0);
+        cost::record_net_subprocess(net_op::git::PUSH, remote_url.len() as u64, 0);
     }
     let status = cmd
         .env("LC_ALL", "C")
@@ -1119,7 +1130,7 @@ pub(crate) fn push_ref(
         .output()
         .context("spawn git push")?;
     if !status.status.success() {
-        let stderr = String::from_utf8_lossy(&status.stderr)
+        let stderr = lossy(&status.stderr)
             .lines()
             .map(|l| l.rsplit('\r').next().unwrap_or(l).trim())
             .filter(|l| !l.is_empty())
@@ -1136,18 +1147,18 @@ pub(crate) fn push_ref(
         bail!("git push to {remote_url} failed: {stderr}");
     }
 
-    let porcelain = String::from_utf8_lossy(&status.stdout);
-    let pushed_objects = parse_git_pack_total(&String::from_utf8_lossy(&status.stderr)).unwrap_or(0);
+    let porcelain = lossy(&status.stdout);
+    let pushed_objects = parse_git_pack_total(&lossy(&status.stderr)).unwrap_or(0);
     let rev_count = |spec: &str| -> Option<usize> {
         let out = clean_git_in(&tmp).args(["rev-list", "--count", spec]).output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().parse().ok()).flatten()
+        out.status.success().then(|| lossy(&out.stdout).trim().parse().ok()).flatten()
     };
-    let mut outcome = GitPushOutcome::Updated { pushed_commits: usize::from(count_commits), pushed_objects };
+    let mut outcome = Updated { pushed_commits: usize::from(count_commits), pushed_objects };
     for line in porcelain.lines() {
         let cols: Vec<&str> = line.split('\t').collect();
         if cols.len() >= 3 && cols[1].ends_with(remote_ref) {
             outcome = if cols[0] == "=" {
-                GitPushOutcome::UpToDate
+                UpToDate
             } else {
                 let spec = if cols[0] == "*" {
                     Some(local_oid.to_hex())
@@ -1161,12 +1172,12 @@ pub(crate) fn push_ref(
                         .map(|old| format!("{old}^{{commit}}..{local_oid}"))
                 };
                 let pushed_commits = if count_commits { spec.as_deref().and_then(rev_count).unwrap_or(1) } else { 0 };
-                GitPushOutcome::Updated { pushed_commits, pushed_objects }
+                Updated { pushed_commits, pushed_objects }
             };
             break;
         }
     }
-    if expected.is_some_and(|e| e != local_oid) && outcome == GitPushOutcome::UpToDate {
+    if expected.is_some_and(|e| e != local_oid) && outcome == UpToDate {
         bail!(
             "git push lease mismatch on {remote_ref}: expected {}, actual {local_oid} (candidate already installed concurrently; remote was up-to-date)",
             expected.unwrap()
@@ -1201,7 +1212,7 @@ pub fn git_fetch_public_with_have(
     let algo = if let Some(first) = known_tips.first() {
         first.algo()
     } else {
-        git_ls_remote_oid(pool, remote_url, remote_ref)?.map_or(GitHashAlgo::Sha1, |o| o.algo())
+        git_ls_remote_oid(pool, remote_url, remote_ref)?.map_or(Sha1, |o| o.algo())
     };
     let tmp = make_temp_git_bridge(algo)?;
     let _guard = TempDirGuard(tmp.clone());
@@ -1230,7 +1241,7 @@ pub fn git_fetch_public_with_have(
     }
 
     git_output_checked(
-        git_net_cmd(&tmp, layr_objects::cost::net_op::git::FETCH, remote_url).args([
+        git_net_cmd(&tmp, net_op::git::FETCH, remote_url).args([
             "fetch",
             "--no-tags",
             "--",
@@ -1254,7 +1265,7 @@ pub struct GitImport {
     /// Imported blobs already found free of conflict markers while their bodies were in memory.
     pub clean_blobs: HashSet<GitOid>,
     /// [`ObjectPool::import_pin`]: keep it until a ref reaches `tip`, then drop it.
-    pub pin: Option<std::fs::File>,
+    pub pin: Option<fs::File>,
 }
 
 /// Import reachable canonical Git objects starting at `tip` from any existing `.git` directory
@@ -1289,11 +1300,8 @@ fn import_git_dir_objects_inner(
     }
     let stdout = git_output_checked(&mut cmd, "git rev-list --objects")?;
 
-    let oids: Vec<GitOid> = String::from_utf8_lossy(&stdout)
-        .lines()
-        .filter_map(|line| line.split_whitespace().next())
-        .map(GitOid::from_hex)
-        .collect::<Result<_>>()?;
+    let oids: Vec<GitOid> =
+        lossy(&stdout).lines().filter_map(|line| line.split_whitespace().next()).map(parse_oid).collect::<Result<_>>()?;
     let mut seen = HashSet::with_capacity(oids.len());
     let unique: Vec<GitOid> = oids.into_iter().filter(|oid| seen.insert(*oid)).collect();
     // Packs this import reuses must survive GC until the caller records a ref to `tip`.
@@ -1380,7 +1388,7 @@ pub fn import_git_objects_batch(git_dir: &Path, pool: &ObjectPool, oids: &[GitOi
     let unique: Vec<_> = oids.iter().copied().filter(|oid| seen.insert(*oid)).collect();
     let missing = pool.missing_git_for_transfer(&unique)?;
     if missing.is_empty() {
-        return Ok(Vec::new());
+        return Ok(vec![]);
     }
 
     let mut child = git_in(git_dir)
@@ -1403,13 +1411,13 @@ pub fn import_git_objects_batch(git_dir: &Path, pool: &ObjectPool, oids: &[GitOi
         w.flush()
     });
     let stderr_handle = std::thread::spawn(move || {
-        let mut b = Vec::new();
+        let mut b = vec![];
         let _ = stderr.read_to_end(&mut b);
         b
     });
 
     let mut reader = BufReader::new(stdout);
-    let (mut header, mut imported, mut batch, mut batch_bytes) = (String::new(), Vec::new(), Vec::with_capacity(256), 0usize);
+    let (mut header, mut imported, mut batch, mut batch_bytes) = (String::new(), vec![], Vec::with_capacity(256), 0usize);
     let flush_batch =
         |batch: &mut Vec<(GitOid, GitObjKind, Vec<u8>)>, batch_bytes: &mut usize, imported: &mut Vec<GitOid>| -> Result<()> {
             batch.par_iter().try_for_each(|(oid, kind, data)| -> Result<()> {
@@ -1441,7 +1449,7 @@ pub fn import_git_objects_batch(git_dir: &Path, pool: &ObjectPool, oids: &[GitOi
             let [oid_s, kind_s, size_s, ..] = parts.as_slice() else {
                 bail!("unexpected git cat-file --batch header: '{line}'");
             };
-            let oid = GitOid::from_hex(oid_s)?;
+            let oid = parse_oid(oid_s)?;
             let size: usize = size_s.parse().with_context(|| format!("parse size in git cat-file --batch header: '{line}'"))?;
             let mut obj_buf = vec![0u8; size];
             reader.read_exact(&mut obj_buf).with_context(|| format!("read {size} bytes for git object {oid}"))?;
@@ -1464,7 +1472,7 @@ pub fn import_git_objects_batch(git_dir: &Path, pool: &ObjectPool, oids: &[GitOi
     let stderr_bytes = stderr_handle.join().unwrap_or_default();
     parse_res?;
     if !status.success() {
-        bail!("git cat-file --batch failed: {}", String::from_utf8_lossy(&stderr_bytes).trim());
+        bail!("git cat-file --batch failed: {}", lossy(&stderr_bytes).trim());
     }
     writer_res
         .map_err(|_| anyhow!("git cat-file --batch stdin writer thread panicked"))?
@@ -1473,9 +1481,9 @@ pub fn import_git_objects_batch(git_dir: &Path, pool: &ObjectPool, oids: &[GitOi
 }
 
 fn git_config_body(algo: GitHashAlgo, bare: bool) -> String {
-    let ver = usize::from(algo == GitHashAlgo::Sha256);
+    let ver = usize::from(algo == Sha256);
     let body = if bare { "bare = true" } else { "filemode = true\n\tbare = false\n\tcheckStat = minimal\n\tsplitIndex = true" };
-    let ext = if algo == GitHashAlgo::Sha256 { "[extensions]\n\tobjectFormat = sha256\n" } else { "" };
+    let ext = if algo == Sha256 { "[extensions]\n\tobjectFormat = sha256\n" } else { "" };
     format!("[core]\n\trepositoryformatversion = {ver}\n\t{body}\n{ext}")
 }
 
@@ -1505,7 +1513,7 @@ pub(crate) fn update_refs<'a>(dg: &Path, edits: impl Iterator<Item = (&'a str, O
 pub(crate) fn detach_and_delete(dg: &Path, id: &str, branch: &str, old: &str) -> Result<()> {
     let head = format!("worktrees/{id}/HEAD");
     validate_git_ref_name(&head)?;
-    let oid = GitOid::from_hex(old)?;
+    let oid = parse_oid(old)?;
     update_refs_inner(dg, [(branch, None, old)].into_iter(), true, Some(format!("update {head} {oid} {oid}\n")))
 }
 
@@ -1513,7 +1521,7 @@ pub(crate) fn detach_head(dir: &Path, branch: &str, tip: &str, old: Option<&str>
     if old.is_some() {
         return update_branch_ref_cas(dir, "HEAD", tip, old);
     }
-    replace_symbolic_head(dir, branch, &GitOid::from_hex(tip)?.to_string())
+    replace_symbolic_head(dir, branch, &parse_oid(tip)?.to_string())
 }
 
 pub(crate) fn replace_symbolic_head(dir: &Path, branch: &str, value: &str) -> Result<()> {
@@ -1553,7 +1561,7 @@ pub(crate) fn reattach_head(dir: &Path, id: &str, branch: &str, oid: Option<&str
     check_ref_and_log_paths(common, branch)?;
     check_ref_and_log_paths(dir, "HEAD")?;
     let expected = match oid {
-        Some(oid) => GitOid::from_hex(oid)?.to_string(),
+        Some(oid) => parse_oid(oid)?.to_string(),
         None => format!("ref: refs/layr/unborn/{id}"),
     };
     let verify = || -> Result<()> {
@@ -1600,8 +1608,8 @@ fn update_refs_inner<'a>(
             bail!("symbolic ref {name}");
         }
         let zero = detect_git_hash_algo_from_config(dg)?.zero();
-        let old = if old.is_empty() && new.is_some() { zero } else { GitOid::from_hex(old)? };
-        let new = new.map(GitOid::from_hex).transpose()?.unwrap_or(zero);
+        let old = if old.is_empty() && new.is_some() { zero } else { parse_oid(old)? };
+        let new = new.map(parse_oid).transpose()?.unwrap_or(zero);
         Ok(format!("update {name} {new} {old}\n"))
     }
 
@@ -1622,7 +1630,7 @@ fn update_refs_inner<'a>(
         }
         // One contended or conflicting ref must not prevent unrelated updates.
         if atomic || commands.len() == 1 {
-            bail!("git update-ref failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+            bail!("git update-ref failed: {}", lossy(&out.stderr).trim());
         }
         let (left, right) = commands.split_at(commands.len() / 2);
         apply(dg, left, false).and(apply(dg, right, false))

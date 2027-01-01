@@ -9,6 +9,11 @@
 
 use crate::chunk_cache::{ChunkCache, ChunkCacheKey, DEFAULT_CHUNK_CACHE_BYTES};
 use crate::types::{VfsError, VfsResult};
+use EntryKind::*;
+use LowerTreeRef::*;
+use Ordering::*;
+use layr_objects::cost::{self, Cost};
+use layr_objects::fsutil::unpoison;
 use layr_objects::{EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, TreeEntry, decode_git_tree_with};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -109,21 +114,21 @@ impl TreeCache {
     pub fn get_tree(&self, pool: &ObjectPool, tree_ref: &LowerTreeRef) -> VfsResult<Arc<Tree>> {
         let key = tree_ref.cache_key();
         if let Some(hit) = self.trees.read().unwrap().get(&key).cloned() {
-            self.tree_hits.fetch_add(1, Ordering::Relaxed);
-            layr_objects::cost::inc(layr_objects::cost::Cost::TreeCacheHits);
+            self.tree_hits.fetch_add(1, Relaxed);
+            cost::inc(Cost::TreeCacheHits);
             return Ok(hit);
         }
 
-        self.tree_misses.fetch_add(1, Ordering::Relaxed);
-        layr_objects::cost::inc(layr_objects::cost::Cost::TreeCacheMisses);
+        self.tree_misses.fetch_add(1, Relaxed);
+        cost::inc(Cost::TreeCacheMisses);
         // Perform all disk I/O, decompression, and decryption OUTSIDE the write lock.
         let (decoded, virtual_subtrees) = match tree_ref {
-            LowerTreeRef::Git(oid) => (Self::decode_git_tree_from_pool(pool, oid)?, Vec::new()),
-            LowerTreeRef::Plain(id) => {
+            Git(oid) => (Self::decode_git_tree_from_pool(pool, oid)?, vec![]),
+            Plain(id) => {
                 let raw = pool.get_blob(id)?;
                 Self::expand_flat_layr_tree(Tree::decode(&raw)?, *id, None)
             }
-            LowerTreeRef::Encrypted { id, layer_name, key } => {
+            Encrypted { id, layer_name, key } => {
                 let raw = pool.get_private_object(key, layer_name, "tree", id)?;
                 Self::expand_flat_layr_tree(Tree::decode(&raw)?, *id, Some((layer_name, key)))
             }
@@ -144,7 +149,7 @@ impl TreeCache {
         enc: Option<(&String, &layr_objects::LayerKey)>,
     ) -> (Tree, Vec<(TreeKey, Arc<Tree>)>) {
         if !tree.entries.keys().any(|k| k.contains('/')) {
-            return (tree, Vec::new());
+            return (tree, vec![]);
         }
         let dir_id = |rel: &str| ObjectId::hash_tagged(b"layr-vdir", format!("{root_id}:{rel}").as_bytes());
         let mut dirs: BTreeMap<String, BTreeMap<String, TreeEntry>> = BTreeMap::from([(String::new(), BTreeMap::new())]);
@@ -158,7 +163,7 @@ impl TreeCache {
                 let child_rel = if prefix.is_empty() { (*seg).to_string() } else { format!("{prefix}/{seg}") };
                 dirs.entry(prefix.clone()).or_default().entry((*seg).to_string()).or_insert_with(|| TreeEntry {
                     name: (*seg).to_string(),
-                    kind: EntryKind::Dir,
+                    kind: Dir,
                     mode: 0o755,
                     size: 0,
                     mtime: te.mtime,
@@ -180,8 +185,8 @@ impl TreeCache {
             .map(|(rel, entries)| {
                 let id = dir_id(&rel);
                 let sub_ref = match enc {
-                    Some((layer_name, key)) => LowerTreeRef::Encrypted { id, layer_name: layer_name.clone(), key: key.clone() },
-                    None => LowerTreeRef::Plain(id),
+                    Some((layer_name, key)) => Encrypted { id, layer_name: layer_name.clone(), key: key.clone() },
+                    None => Plain(id),
                 };
                 (sub_ref.cache_key(), Arc::new(Tree { entries }))
             })
@@ -194,11 +199,11 @@ impl TreeCache {
         let mut entries = BTreeMap::new();
         for ge in git_entries {
             let (entry_kind, mode) = match ge.mode {
-                0o040000 => (EntryKind::Dir, 0o755),
-                0o100755 => (EntryKind::Executable, 0o755),
-                0o120000 => (EntryKind::Symlink, 0o777),
-                0o160000 => (EntryKind::Dir, 0o755),
-                _ => (EntryKind::File, 0o644),
+                0o040000 => (Dir, 0o755),
+                0o100755 => (Executable, 0o755),
+                0o120000 => (Symlink, 0o777),
+                0o160000 => (Dir, 0o755),
+                _ => (File, 0o644),
             };
             entries.insert(
                 ge.name.clone(),
@@ -259,19 +264,19 @@ impl TreeCache {
         if !self.chunk_cache.is_enabled() {
             return;
         }
-        let mut cur = self.prefetch_in_flight.load(Ordering::Acquire);
+        let mut cur = self.prefetch_in_flight.load(Acquire);
         loop {
             if cur >= MAX_PREFETCH_IN_FLIGHT {
                 return;
             }
-            match self.prefetch_in_flight.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            match self.prefetch_in_flight.compare_exchange_weak(cur, cur + 1, AcqRel, Acquire) {
                 Ok(_) => break,
                 Err(actual) => cur = actual,
             }
         }
         let missing: Vec<GitOid> = {
-            let mut pending = self.prefetch_pending.lock().unwrap_or_else(|e| e.into_inner());
-            let mut out = Vec::new();
+            let mut pending = unpoison(self.prefetch_pending.lock());
+            let mut out = vec![];
             for oid in oids {
                 if out.len() >= 64 || pending.len() >= MAX_PREFETCH_PENDING {
                     break;
@@ -283,7 +288,7 @@ impl TreeCache {
             out
         };
         if missing.is_empty() {
-            self.prefetch_in_flight.fetch_sub(1, Ordering::AcqRel);
+            self.prefetch_in_flight.fetch_sub(1, AcqRel);
             return;
         }
         struct PrefetchGuard {
@@ -293,11 +298,11 @@ impl TreeCache {
         }
         impl Drop for PrefetchGuard {
             fn drop(&mut self) {
-                let mut g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                let mut g = unpoison(self.pending.lock());
                 for oid in &self.oids {
                     g.remove(oid);
                 }
-                self.in_flight.fetch_sub(1, Ordering::AcqRel);
+                self.in_flight.fetch_sub(1, AcqRel);
             }
         }
         let guard = PrefetchGuard {
@@ -351,8 +356,8 @@ impl TreeCache {
         TreeCacheStats {
             cached_trees: self.trees.read().unwrap().len(),
             cached_git_blob_sizes: self.git_blob_sizes.read().unwrap().len(),
-            tree_hits: self.tree_hits.load(Ordering::Relaxed),
-            tree_misses: self.tree_misses.load(Ordering::Relaxed),
+            tree_hits: self.tree_hits.load(Relaxed),
+            tree_misses: self.tree_misses.load(Relaxed),
         }
     }
 }

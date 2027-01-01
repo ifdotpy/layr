@@ -1,6 +1,8 @@
 use layr_objects::{GitOid, ObjectId, WrappedLayerKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
+use std::time;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum LayerVisibility {
@@ -198,8 +200,8 @@ pub struct CommitOptions {
 #[derive(Clone, Debug)]
 pub struct AmendRefused(pub String);
 
-impl std::fmt::Display for AmendRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for AmendRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
@@ -237,8 +239,8 @@ impl ConflictStop {
     }
 }
 
-impl std::fmt::Display for ConflictStop {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for ConflictStop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} stopped at {}", self.operation, self.at)?;
         if !self.subject.is_empty() {
             write!(f, " \"{}\"", self.subject)?;
@@ -329,7 +331,7 @@ pub fn format_age(age_secs: i64) -> String {
 }
 
 pub fn now_unix() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    time::SystemTime::now().duration_since(time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 pub fn new_change_id() -> String {
@@ -340,6 +342,6 @@ pub fn new_change_id() -> String {
 /// and every path that differs from them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LiveLower {
-    pub trees: std::collections::BTreeMap<String, String>,
+    pub trees: BTreeMap<String, String>,
     pub dirty: std::collections::HashSet<String>,
 }

@@ -3,6 +3,7 @@
 use crate::util::run_blocking;
 use anyhow::Result;
 use layr_core::Repo;
+use layr_objects::fsutil::unpoison;
 use layr_objects::{DEFAULT_COMPACT_BUDGET_BYTES, DEFAULT_MIN_PACK_BLOBS, GcReport, GitOid, ObjectId, ObjectPool};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -101,7 +102,7 @@ impl GcCoordinator {
     /// Snapshot current live pins (pruning entries older than `pin_ttl`) along with `push_epoch`.
     pub fn snapshot_pins(&self, pin_ttl: Duration) -> (u64, HashSet<ObjectId>, HashSet<GitOid>) {
         let epoch = self.push_epoch.load(Ordering::Acquire);
-        let mut p = self.pins.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = unpoison(self.pins.lock());
         p.pin_ttl = pin_ttl.max(DEFAULT_PIN_TTL);
         p.prune(Instant::now(), pin_ttl);
         (epoch, p.blobs.keys().copied().collect(), p.git.keys().copied().collect())
@@ -113,7 +114,7 @@ impl GcCoordinator {
             return;
         }
         let now = Instant::now();
-        let mut pins = self.pins.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pins = unpoison(self.pins.lock());
         pins.last_activity = now;
         if now.saturating_duration_since(pins.last_prune) >= OPPORTUNISTIC_PRUNE_INTERVAL {
             let ttl = pins.pin_ttl;

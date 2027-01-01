@@ -98,7 +98,7 @@ fn control_reply(repo: &Repo, route: &'static str, body: serde_json::Value) -> R
     let listener = std::os::unix::net::UnixListener::bind(&sock)?;
     Ok(std::thread::spawn(move || {
         reply_json(listener.accept().unwrap().0, route, body);
-        fs::remove_file(sock).unwrap();
+        std::fs::remove_file(sock).unwrap();
     }))
 }
 
@@ -127,14 +127,14 @@ fn who_else_ignores_only_untrusted_predecessors() -> Result<()> {
         let (mut current, server) = host("new", true);
         let (old, predecessor) = host("old", tracks);
         current["predecessor"] = old;
-        fs::write(repo.home.join("host.json"), current.to_string())?;
+        std::fs::write(repo.home.join("host.json"), current.to_string())?;
         let live = host_try_who_else(&repo.home, "p", "a").unwrap();
         server.join().unwrap();
         predecessor.join().unwrap();
         assert_eq!(live.get("new"), Some(&true));
         assert_eq!(live.get("old"), tracks.then_some(&true));
     }
-    fs::remove_dir_all(&repo.home)?;
+    std::fs::remove_dir_all(&repo.home)?;
     Ok(())
 }
 
@@ -145,7 +145,7 @@ fn register_unmounted_line(repo: &Repo, name: &str) -> Result<layr_core::LineRec
     line.storage_id = Some(Repo::new_line_storage_id());
     line.mount_kind = "fuse".into();
     line.attached_ref = Some(format!("refs/heads/{name}"));
-    fs::create_dir(&line.path)?;
+    std::fs::create_dir(&line.path)?;
     repo.prepare_fuse_git(&line)?;
     repo.register_fuse_line(&line)?;
     Ok(line)
@@ -180,7 +180,7 @@ fn who_else_requires_writable_open_tracking_for_coverage() -> Result<()> {
             assert_eq!(report.uncovered_lines, ["live"]);
         }
     }
-    fs::remove_dir_all(&repo.home)?;
+    std::fs::remove_dir_all(&repo.home)?;
     Ok(())
 }
 
@@ -193,14 +193,14 @@ fn legacy_native_checkpoint_requires_writable_open_tracking() -> Result<()> {
     let result = cmd_vcs::execute_checkpoint_save(&ctx, None);
     server.join().unwrap();
     assert!(result.unwrap_err().to_string().contains("does not track files open for writing"));
-    fs::remove_dir_all(&repo.home)?;
+    std::fs::remove_dir_all(&repo.home)?;
     Ok(())
 }
 
 #[test]
 fn stale_project_control_does_not_block_independent_native_lines() -> Result<()> {
     let (repo, ctx, req) = setup()?;
-    fs::write(repo.project_dir.join("layrfs2.ctl"), b"stale")?;
+    std::fs::write(repo.project_dir.join("layrfs2.ctl"), b"stale")?;
     cmd_vcs::query_status(&ctx, false)?;
     cmd_vcs::execute_checkpoint_save(&ctx, None)?;
     cmd_vcs::fork_line(&repo, "copy".into(), "old".into(), &[])?;
@@ -208,13 +208,13 @@ fn stale_project_control_does_not_block_independent_native_lines() -> Result<()>
     write_macos_fskit_manifest(&repo.home, &req, || Ok(()))?;
     cmd_vcs::query_status(&ctx, false)?;
     let files = Path::new(&req.state_dir).join("epochs/0/files");
-    fs::create_dir_all(&files)?;
-    fs::write(files.join("edited"), b"keep")?;
+    std::fs::create_dir_all(&files)?;
+    std::fs::write(files.join("edited"), b"keep")?;
     assert!(cmd_vcs::execute_checkpoint_save(&ctx, None).is_err());
     assert!(cmd_vcs::close_line_checked(&ctx, &repo, "old", false).is_err());
     assert!(repo.get_line("old")?.is_some());
     cmd_vcs::close_line_checked(&ctx, &repo, "old", true)?;
-    fs::remove_dir_all(&repo.home)?;
+    std::fs::remove_dir_all(&repo.home)?;
     Ok(())
 }
 
@@ -222,7 +222,7 @@ fn stale_project_control_does_not_block_independent_native_lines() -> Result<()>
 fn crashed_linux_host_does_not_prevent_forced_close() -> Result<()> {
     let (repo, ctx, _) = setup()?;
     register_unmounted_line(&repo, "offline")?;
-    fs::write(
+    std::fs::write(
         repo.home.join("host.json"),
         serde_json::json!({
             "pid": 1, "listen_addr": "127.0.0.1:0", "control_addr": "127.0.0.1:0",
@@ -234,7 +234,7 @@ fn crashed_linux_host_does_not_prevent_forced_close() -> Result<()> {
     assert!(cmd_vcs::close_line_checked(&ctx, &repo, "offline", false).is_err());
     cmd_vcs::close_line_checked(&ctx, &repo, "offline", true)?;
     assert!(repo.get_line("offline")?.is_none());
-    fs::remove_dir_all(&repo.home)?;
+    std::fs::remove_dir_all(&repo.home)?;
     Ok(())
 }
 
@@ -263,7 +263,7 @@ fn legacy_native_line_cannot_drop_volume_edits_live_or_offline() -> Result<()> {
     assert!(Path::new(&req.state_dir).join("journal.bin").exists());
     cmd_vcs::close_line_checked(&ctx, &repo, "old", true)?;
     assert!(repo.get_line("old")?.is_none());
-    fs::remove_dir_all(&repo.home)?;
+    std::fs::remove_dir_all(&repo.home)?;
     Ok(())
 }
 
@@ -298,7 +298,7 @@ fn live_fork_and_remount_keep_policy_and_child_links() -> Result<()> {
     assert_eq!(volume.create("child", "build"), 0);
     drop(volume);
 
-    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(repo.project_dir.join("layrfs2-project.json"))?)?;
+    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(repo.project_dir.join("layrfs2-project.json"))?)?;
     let child = &manifest["lines"][0];
     assert!(child.get("managedLinks").is_none());
     assert_eq!(child["baselineMtime"], 43);
@@ -316,6 +316,6 @@ fn live_fork_and_remount_keep_policy_and_child_links() -> Result<()> {
     let token = fskit_monitor(&repo, "child")?.unwrap().token;
     assert_eq!(host_unmount_checked(&repo.home, "p", "child", Some(&token))?, Detach::Checked);
     drop(volume);
-    fs::remove_dir_all(&repo.home)?;
+    std::fs::remove_dir_all(&repo.home)?;
     Ok(())
 }

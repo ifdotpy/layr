@@ -6,7 +6,7 @@ mod flat_tree;
 pub mod git;
 mod git_index;
 mod git_store;
-pub use git_store::resolve_line_git_dir;
+pub use git_store::{MirrorReconcile, SyncRefsOutcome, resolve_line_git_dir};
 pub mod git_remotes;
 pub mod history;
 pub mod layer;
@@ -3202,6 +3202,44 @@ url = "git://example.com/repo.git"
             let gc_locked = Repo::gc_all_projects(&lock_home, std::time::Duration::ZERO).unwrap();
             assert_eq!(gc_locked.deleted_objects, 0, "GC must fail-closed when any Layr DB is locked");
             let _ = locker.execute_batch("ROLLBACK;");
+        }
+        // (2b) Nonempty WAL + missing SHM, and truncated 0-byte WAL + missing SHM under
+        // `locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;`, must both stay fail-closed (`None`),
+        // while an unlocked 0-byte WAL + missing SHM probes as `Some(true)`.
+        {
+            let db_p = lock_dir.join("meta.sqlite");
+            let wal_p = lock_dir.join("meta.sqlite-wal");
+            let shm_p = lock_dir.join("meta.sqlite-shm");
+            let reader = rusqlite::Connection::open(&db_p).unwrap();
+            reader.execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM refs;").unwrap();
+            let w = rusqlite::Connection::open(&db_p).unwrap();
+            w.execute_batch("PRAGMA wal_autocheckpoint = 0; UPDATE refs SET updated_at = updated_at + 1;").unwrap();
+            let saved_wal = fs::read(&wal_p).unwrap();
+            assert!(!saved_wal.is_empty(), "WAL must be nonempty before removing SHM");
+            drop(w);
+            drop(reader);
+            fs::write(&wal_p, &saved_wal).unwrap();
+            let _ = fs::remove_file(&shm_p);
+            assert!(wal_p.metadata().unwrap().len() > 0 && !shm_p.exists());
+            assert_eq!(ProjectDb::probe_layr_project_db(&db_p), None, "nonempty WAL + missing SHM must fail closed");
+            // Exclusive writer truncates WAL to 0 bytes and holds EXCLUSIVE lock with no -shm:
+            let locker = rusqlite::Connection::open(&db_p).unwrap();
+            locker.execute_batch("PRAGMA locking_mode=EXCLUSIVE; PRAGMA wal_checkpoint(TRUNCATE); BEGIN EXCLUSIVE;").unwrap();
+            let _: i64 = locker.query_row("SELECT COUNT(*) FROM commits", [], |r| r.get(0)).unwrap();
+            let _ = fs::remove_file(&shm_p);
+            assert_eq!(wal_p.metadata().unwrap().len(), 0);
+            assert_eq!(
+                ProjectDb::probe_layr_project_db(&db_p),
+                None,
+                "0-byte WAL + missing SHM under exclusive lock must stay fail-closed"
+            );
+            let _ = locker.execute_batch("ROLLBACK;");
+            drop(locker);
+            // Unlocked 0-byte WAL + missing SHM must still succeed read-only without creating -shm:
+            fs::write(&wal_p, b"").unwrap();
+            let _ = fs::remove_file(&shm_p);
+            assert_eq!(ProjectDb::probe_layr_project_db(&db_p), Some(true));
+            assert!(!shm_p.exists(), "read-only probe must not create -shm");
         }
         assert!(lock_pool.get_git_object(&layr_objects::GitOid::from_hex(&live_head).unwrap()).is_ok());
 

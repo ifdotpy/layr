@@ -1,17 +1,24 @@
 //! Local line lifecycle (`line new/list/delete/attach/fork`) (ADR-0004).
 
-use crate::db::ProjectDb;
+use crate::db::{CURRENT_SCHEMA_VERSION, ProjectDb};
+use crate::history::split_parent_suffix;
 use crate::layer::{LayerRouter, MAIN_LAYER};
 use crate::model::*;
 use crate::repo::{
-    MAIN_REF, NestedHazard, Repo, find_nested_git_or_project_db, resolve_path_with_symlinks, same_fs_dev, short_oid,
+    LineWorkspaceGuard, MAIN_REF, NestedHazard, Repo, find_nested_git_or_project_db, resolve_path_with_symlinks, same_fs_dev,
+    short_oid,
 };
-use crate::repo_merge::GitTreeLeaf;
+use crate::repo_merge::{GitTreeLeaf, WorkspaceProbe};
 use crate::stat_cache::{StatEntry, StatFence};
-use crate::{git, git_index, repo_gc};
+use crate::{
+    git::{self, clean_git_in, parse_oid, read_synced_index_head_checked, resolve_git_head_checked},
+    git_index, repo_gc,
+};
+use ErrorKind::*;
 use anyhow::{Context, Result, anyhow, bail};
-use layr_objects::{GitObjKind, GitOid, ObjectPool};
+use layr_objects::{GitObjKind, GitOid, ObjectPool, fsutil::lossy};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use serde_json::{from_str, to_string};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
@@ -169,14 +176,14 @@ impl Repo {
             name: r.get(0)?,
             path: r.get(1)?,
             mount_kind: r.get(2)?,
-            layer_heads: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
+            layer_heads: from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
             active_epoch: r.get::<_, i64>(4)?.max(0) as u64,
             attached_ref: r.get(5)?,
             change_id: r.get(6)?,
-            dirty_paths: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
-            unlanded_paths: Vec::new(),
+            dirty_paths: from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+            unlanded_paths: vec![],
             storage_id: r.get(8)?,
-            is_attached: r.get::<_, i64>(9)? != 0,
+            is_attached: r.get(9)?,
             created_at: r.get(10)?,
             write_activity: WriteActivity::from_db(r.get(11)?),
             write_activity_gen: r.get(12)?,
@@ -187,7 +194,7 @@ impl Repo {
     /// The write activity of `dirty`, a native line's uncommitted paths against its heads: their
     /// newest write time (`0` for none), or untrusted.
     pub(crate) fn dirty_write_activity<'a>(root: &Path, dirty: impl IntoIterator<Item = &'a String>) -> WriteActivity {
-        let mut probe = crate::repo_merge::WorkspaceProbe::default();
+        let mut probe = WorkspaceProbe::default();
         for rel in dirty {
             // A symlinked parent would lead the stat out of the workspace, to an unrelated time.
             if Self::ensure_no_symlink_ancestors(root, rel).is_err() {
@@ -197,9 +204,7 @@ impl Repo {
             let full = root.join(rel);
             match full.symlink_metadata() {
                 Ok(m) => probe.note_meta(root, &m),
-                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                    probe.note_closest_ancestor(root, &full)
-                }
+                Err(e) if matches!(e.kind(), NotFound | NotADirectory) => probe.note_closest_ancestor(root, &full),
                 Err(_) => probe.uncertain_dirty = true,
             }
         }
@@ -212,7 +217,7 @@ impl Repo {
     pub fn record_write_activity_tx(tx: &Transaction<'_>, line: &LineRecord, at: WriteActivity) -> Result<()> {
         tx.execute("UPDATE lines SET write_activity_at = ?1, write_activity_gen = write_activity_gen + 1 WHERE name = ?2
                     AND write_activity_gen = ?3 AND layer_heads_json = ?4 AND write_activity_at IS ?5 AND pending_from_heads_json IS NULL",
-            params![at.to_db(), line.name, line.write_activity_gen, serde_json::to_string(&line.layer_heads)?, line.write_activity.to_db()])?;
+            params![at.to_db(), line.name, line.write_activity_gen, to_string(&line.layer_heads)?, line.write_activity.to_db()])?;
         Ok(())
     }
 
@@ -371,7 +376,7 @@ impl Repo {
                 let db_path = proj_dir.join("meta.sqlite");
                 match db_path.symlink_metadata() {
                     Ok(_) => {}
-                    Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => continue,
+                    Err(e) if matches!(e.kind(), NotFound | NotADirectory) => continue,
                     Err(e) => {
                         return Err(e).with_context(|| {
                             format!("inspect project '{proj}' ({}) to verify non-overlapping workspace path", db_path.display())
@@ -383,9 +388,7 @@ impl Repo {
                 })?;
                 let rows: Vec<(String, String, Option<String>, bool)> = conn
                     .prepare("SELECT name, path, storage_id, is_attached FROM lines")
-                    .and_then(|mut s| {
-                        s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)))?.collect()
-                    })
+                    .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect())
                     .or_else(|_| {
                         conn.prepare("SELECT name, path FROM lines")
                             .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, None, false)))?.collect())
@@ -409,7 +412,7 @@ impl Repo {
         let abs_raw =
             if attach_path.is_absolute() { attach_path.to_path_buf() } else { std::env::current_dir()?.join(attach_path) };
         let abs_norm = resolve_path_with_symlinks(&abs_raw)?;
-        let (mut cur, mut tail) = (abs_norm.as_path(), Vec::new());
+        let (mut cur, mut tail) = (abs_norm.as_path(), vec![]);
         while cur.symlink_metadata().is_err() {
             let (Some(name), Some(par)) = (cur.file_name(), cur.parent()) else {
                 break;
@@ -507,7 +510,7 @@ impl Repo {
             None => self.get_ref(MAIN_LAYER, MAIN_REF)?.map(|r| r.target_oid),
         };
         if self.get_line(MAIN_LAYER)?.is_some_and(|m| m.mount_kind == "lazy")
-            || main_oid.as_ref().is_some_and(|o| GitOid::from_hex(o).ok().is_some_and(|go| !self.pool.has_git(&go)))
+            || main_oid.as_ref().is_some_and(|o| parse_oid(o).ok().is_some_and(|go| !self.pool.has_git(&go)))
         {
             bail!("cannot create line '{name}' from lazy (unmaterialized) clone; run `layr pull` to hydrate first");
         }
@@ -516,7 +519,7 @@ impl Repo {
     }
 
     /// Serialize creation and source changes in the same order as multi-line operations.
-    pub fn lock_line_creation(&self, name: &str, source: Option<&LineRecord>) -> Result<Vec<crate::repo::LineWorkspaceGuard>> {
+    pub fn lock_line_creation(&self, name: &str, source: Option<&LineRecord>) -> Result<Vec<LineWorkspaceGuard>> {
         let mut names = vec![name];
         if let Some(src) = source {
             names.push(&src.name);
@@ -702,8 +705,8 @@ impl Repo {
             active_epoch: source.map_or(0, |s| s.active_epoch),
             attached_ref: Some(format!("refs/heads/{name}")),
             change_id: new_change_id(),
-            dirty_paths: Vec::new(),
-            unlanded_paths: Vec::new(),
+            dirty_paths: vec![],
+            unlanded_paths: vec![],
             storage_id: Some(Self::new_line_storage_id()),
             is_attached: attach.is_some(),
             created_at: now_unix(),
@@ -734,7 +737,7 @@ impl Repo {
                     None,
                     true,
                 )?;
-                ("line_fork", format!("fork {} -> {name}", src.name), Some((src, files, links)), Vec::new(), None)
+                ("line_fork", format!("fork {} -> {name}", src.name), Some((src, files, links)), vec![], None)
             } else {
                 let (raw_seeds, main_tree) = self.populate_line(&rec, true)?;
                 ("line_new", format!("create line {name}"), None, raw_seeds, main_tree)
@@ -749,12 +752,12 @@ impl Repo {
             let mut lowered = HashMap::new();
             let prepared = prepare(&rec, &mut lowered)?;
             // External editors do not take our locks. Verify the copy before publishing it.
-            let mut seeds = Vec::new();
+            let mut seeds = vec![];
             if let Some((src, mut before, links)) = original {
                 if self.fork_files(src, &[])? != before {
                     bail!("input_changed: source changed while forking");
                 }
-                let mut isolated = Vec::new();
+                let mut isolated = vec![];
                 for (path, target) in links {
                     let path = crate::path_to_repo_rel(&path);
                     if let Some(link) = before.remove(&path)
@@ -884,7 +887,7 @@ impl Repo {
         }
         self.sync_git_alternates_if_stale();
         if !dg.join("HEAD").try_exists()? {
-            if git::read_synced_index_head_checked(dg)?.is_some() || dg.join("index").symlink_metadata().is_ok() {
+            if read_synced_index_head_checked(dg)?.is_some() || dg.join("index").symlink_metadata().is_ok() {
                 bail!("line '{}' is missing .git/HEAD while Git state exists; fix .git or pass --force", line.name);
             }
             return Ok(());
@@ -893,8 +896,8 @@ impl Repo {
             return Ok(());
         }
         let compare_oid = if require_synced {
-            let synced = git::read_synced_index_head_checked(dg)?;
-            let git_head = git::resolve_git_head_checked(dg, Some(&self.pool), Some(&self.db))?;
+            let synced = read_synced_index_head_checked(dg)?;
+            let git_head = resolve_git_head_checked(dg, Some(&self.pool), Some(&self.db))?;
             if allow_target.is_some() && git_head.as_deref() == allow_target {
                 allow_target.map(str::to_string)
             } else if synced.as_deref() == head_oid || git_head.as_deref() == head_oid {
@@ -933,16 +936,12 @@ impl Repo {
             if decoded.as_ref().is_some_and(|d| matches_oid(d, target)) {
                 return Ok(());
             }
-            if git::clean_git_in(dg)
-                .args(["diff-index", "--cached", "--quiet", target])
-                .status()
-                .is_ok_and(|s| s.code() == Some(0))
-            {
+            if clean_git_in(dg).args(["diff-index", "--cached", "--quiet", target]).status().is_ok_and(|s| s.code() == Some(0)) {
                 return Ok(());
             }
         }
         let staged = if let Some(head) = compare_oid.as_deref() {
-            match git::clean_git_in(dg).args(["diff-index", "--cached", "--quiet", head]).status().ok().and_then(|s| s.code()) {
+            match clean_git_in(dg).args(["diff-index", "--cached", "--quiet", head]).status().ok().and_then(|s| s.code()) {
                 Some(0) => Some(false),
                 Some(1) => Some(true),
                 _ => None,
@@ -950,7 +949,7 @@ impl Repo {
         } else if decoded.as_ref().is_some_and(|d| d.entries.is_empty()) {
             Some(false)
         } else {
-            match git::clean_git_in(dg).args(["ls-files", "--cached"]).output() {
+            match clean_git_in(dg).args(["ls-files", "--cached"]).output() {
                 Ok(o) if o.status.success() => Some(!o.stdout.is_empty()),
                 _ => None,
             }
@@ -974,9 +973,9 @@ impl Repo {
         if !dg.is_dir() || !idx_path.is_file() {
             return Ok(None);
         }
-        let synced = match git::read_synced_index_head_checked(&dg)? {
+        let synced = match read_synced_index_head_checked(&dg)? {
             Some(m) => Some(m.as_str()) == head_oid,
-            None => git::resolve_git_head_checked(&dg, Some(&self.pool), Some(&self.db))?.as_deref() == head_oid,
+            None => resolve_git_head_checked(&dg, Some(&self.pool), Some(&self.db))?.as_deref() == head_oid,
         };
         if !synced {
             return Ok(None);
@@ -994,15 +993,15 @@ impl Repo {
             None => {
                 let out = git::clean_git_cmd().arg("--git-dir").arg(&dg).args(["ls-files", "-s", "-z"]).output()?;
                 if !out.status.success() {
-                    bail!("cannot read Git index: {}", String::from_utf8_lossy(&out.stderr).trim());
+                    bail!("cannot read Git index: {}", lossy(&out.stderr).trim());
                 }
-                String::from_utf8_lossy(&out.stdout)
+                lossy(&out.stdout)
                     .split('\0')
                     .filter_map(|row| row.strip_prefix("160000 "))
                     .filter_map(|l| {
                         let (meta, path) = l.split_once('\t')?;
                         let mut parts = meta.split_whitespace();
-                        let oid = GitOid::from_hex(parts.next()?).ok()?;
+                        let oid = parse_oid(parts.next()?).ok()?;
                         Some((path.to_owned(), oid, parts.next().unwrap_or("0").parse().unwrap_or(u8::MAX)))
                     })
                     .collect()
@@ -1044,10 +1043,10 @@ impl Repo {
                     pending_from_heads_json = ?4, pending_git_only = ?5, write_activity_gen = write_activity_gen + 1
                  WHERE name = ?2 AND pending_from_heads_json IS NULL",
                 params![
-                    serde_json::to_string(&line.layer_heads)?,
+                    to_string(&line.layer_heads)?,
                     line.name,
                     materialize,
-                    refresh.then(|| serde_json::to_string(old_heads)).transpose()?,
+                    refresh.then(|| to_string(old_heads)).transpose()?,
                     refresh
                 ],
             )?;
@@ -1093,7 +1092,7 @@ impl Repo {
 
     pub fn rev_line_name<'a>(line_context: Option<&'a str>, rev: &'a str) -> &'a str {
         let mut base = rev.trim();
-        while let Some((b, _)) = crate::history::split_parent_suffix(base) {
+        while let Some((b, _)) = split_parent_suffix(base) {
             base = b.trim();
         }
         if matches!(base, "@" | "HEAD" | "head") {
@@ -1129,11 +1128,11 @@ impl Repo {
         match fs::metadata(dg) {
             Ok(m) if m.is_dir() => {}
             Ok(_) => return Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == NotFound => return Ok(()),
             Err(e) => return Err(e).with_context(|| format!("cannot inspect {}", dg.display())),
         }
         self.sync_git_alternates_if_stale();
-        let synced_head = git::read_synced_index_head_checked(dg)?;
+        let synced_head = read_synced_index_head_checked(dg)?;
         if !dg.join("HEAD").try_exists()? {
             if synced_head.is_some() || dg.join("index").symlink_metadata().is_ok() {
                 bail!(
@@ -1148,8 +1147,7 @@ impl Repo {
         let raw_head = fs::read_to_string(dg.join("HEAD")).with_context(|| format!("read {}", dg.join("HEAD").display()))?;
         let trimmed = raw_head.trim();
         let expect_detached = layr_head.is_some() && git::is_expected_detached_branch(dg, &branch_ref);
-        let valid_head =
-            if expect_detached { GitOid::from_hex(trimmed).is_ok() } else { trimmed == format!("ref: {branch_ref}") };
+        let valid_head = if expect_detached { parse_oid(trimmed).is_ok() } else { trimmed == format!("ref: {branch_ref}") };
         if !valid_head {
             let (expected, fix) = if expect_detached {
                 ("detached HEAD", "detach HEAD".into())
@@ -1163,7 +1161,7 @@ impl Repo {
             );
         }
         self.check_branch_owner(&branch_ref, Some(dg))?;
-        let git_head = git::resolve_git_head_checked(dg, Some(&self.pool), Some(&self.db))?;
+        let git_head = resolve_git_head_checked(dg, Some(&self.pool), Some(&self.db))?;
         if git_head.as_deref() == layr_head {
             if let Some(ref sh) = synced_head
                 && Some(sh.as_str()) != layr_head
@@ -1187,10 +1185,7 @@ impl Repo {
         let show = |o: Option<&str>| o.map_or_else(|| "<unborn>".into(), short_oid);
         let relation = match (git_head.as_deref(), layr_head) {
             (Some(g), Some(l))
-                if git::clean_git_in(dg)
-                    .args(["merge-base", "--is-ancestor", l, g])
-                    .output()
-                    .is_ok_and(|o| o.status.success()) =>
+                if clean_git_in(dg).args(["merge-base", "--is-ancestor", l, g]).output().is_ok_and(|o| o.status.success()) =>
             {
                 "ahead of"
             }
@@ -1277,7 +1272,7 @@ impl Repo {
         let home = Self::abs_home_path(home)?;
         let (project_dir, probe) = Self::open_project_db_readonly(&home, project)?;
         let version: i32 = probe.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version > crate::db::CURRENT_SCHEMA_VERSION {
+        if version > CURRENT_SCHEMA_VERSION {
             bail!("newer schema version {version}, upgrade Layr first");
         }
         Self::require_common_git_dir(&project_dir, project)?;
@@ -1295,7 +1290,7 @@ impl Repo {
         let (home, project_dir, mut probe, pool) = Self::open_readonly_native_scan(home.as_ref(), project)?;
         let db = probe.transaction()?;
         let (active, archived) = Self::load_lines_for_native_scan(&home, &project_dir, &db)?;
-        let mut out = Vec::new();
+        let mut out = vec![];
         let mut seen_shared = HashSet::new();
         let scan_set: Vec<(LineRecord, bool)> = match line_name {
             Some(target) => {
@@ -1399,13 +1394,13 @@ impl Repo {
         }
 
         let mut by_dir: BTreeMap<PathBuf, Vec<GitOid>> = BTreeMap::new();
-        let mut commit_tips = Vec::new();
+        let mut commit_tips = vec![];
         let mut commit_seen = HashSet::new();
         for item in &chosen {
-            let oid = GitOid::from_hex(&item.info.oid)?;
+            let oid = parse_oid(&item.info.oid)?;
             by_dir.entry(item.git_dir.clone()).or_default().push(oid);
             if item.info.peeled_kind == "commit" {
-                let peeled = GitOid::from_hex(&item.info.peeled_oid)?;
+                let peeled = parse_oid(&item.info.peeled_oid)?;
                 if commit_seen.insert(peeled) {
                     commit_tips.push(peeled);
                 }
@@ -1488,7 +1483,7 @@ impl Repo {
         let chosen: Vec<ScannedNativeRef> = if selected.is_empty() {
             native
         } else {
-            let mut picked = Vec::new();
+            let mut picked = vec![];
             let mut picked_names = HashSet::new();
             for req in selected {
                 let matches: Vec<&ScannedNativeRef> = native
@@ -1595,7 +1590,7 @@ impl Repo {
         if !out_cmd.status.success() {
             bail!("failed to inspect native Git refs in line '{line_name}'");
         }
-        let mut rows = Vec::new();
+        let mut rows = vec![];
         for raw_row in out_cmd.stdout.split(|&b| b == b'\n') {
             let raw_row = raw_row.strip_suffix(b"\r").unwrap_or(raw_row);
             if raw_row.is_empty() {
@@ -1608,7 +1603,7 @@ impl Repo {
             let rname = std::str::from_utf8(cols[0]).map_err(|_| {
                 anyhow!(
                     "line '{line_name}' contains non-UTF-8 Git ref name '{}'; rename or delete it with native git",
-                    String::from_utf8_lossy(cols[0])
+                    lossy(cols[0])
                 )
             })?;
             let col = |i: usize, what: &str| {
@@ -1639,7 +1634,7 @@ impl Repo {
         allow_repair_alternates: bool,
     ) -> Result<Vec<ScannedNativeRef>> {
         let name = &line.name;
-        let mut out = Vec::new();
+        let mut out = vec![];
         let git_obj_dir = pool.git_objects_dir_for(git::detect_git_hash_algo_from_config(&project_dir.join("common.git"))?);
         let dg = Self::validated_line_git_dir_for_scan(project_dir, &git_obj_dir, line, archived, allow_repair_alternates)?;
         let own_ref = Self::line_attached_ref(line);
@@ -1649,8 +1644,8 @@ impl Repo {
             if r.name.starts_with("refs/remotes/") {
                 continue;
             }
-            let actual_git = GitOid::from_hex(&r.oid)?;
-            let peeled_git = GitOid::from_hex(&r.peeled_oid)?;
+            let actual_git = parse_oid(&r.oid)?;
+            let peeled_git = parse_oid(&r.peeled_oid)?;
             let target_known = if r.peeled_kind == "commit" {
                 commit_stmt.query_row([&r.peeled_oid], |_| Ok(())).optional()?.is_some() && pool.has_git(&actual_git)
             } else {
@@ -1784,7 +1779,7 @@ impl Repo {
         let managed_opt = self.validated_project_subdir("lines").map(|d| (d.clone(), d.join(name)));
         if let Some((ref lines_dir, ref managed)) = managed_opt {
             match managed.symlink_metadata() {
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) if e.kind() == NotFound => {}
                 Err(e) if force => {
                     bail!("line '{name}' mount point '{}' is unreadable ({e}); unmount it before deleting", managed.display())
                 }

@@ -15,6 +15,7 @@
 //! - Any degraded-mode peer diagnostic emitted inside the daemon is forwarded back to `layr-cc` so
 //!   it always surfaces on the caller's stderr.
 
+use layr_objects::fsutil::sha256_hex;
 use std::path::{Path, PathBuf};
 
 /// The daemon writes cache hits before replying. Select the same Layr release
@@ -24,10 +25,7 @@ pub fn cc_socket_path(home: &Path) -> PathBuf {
     if direct.as_os_str().len() <= 96 {
         return direct;
     }
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(direct.as_os_str().as_encoded_bytes());
-    let tag = hex::encode(&h.finalize()[..8]);
+    let tag = &sha256_hex(direct.as_os_str().as_encoded_bytes())[..16];
     std::env::temp_dir().join(format!("layr-cc-{tag}.sock"))
 }
 
@@ -37,6 +35,7 @@ mod imp {
     use layr_cache::{ActionCache, ActionCacheRemote, ActionExecCtx, ActionLookupOutcome, PreparedCompileMiss};
     use layr_core::Repo;
     use layr_net::PeerActionCache;
+    use layr_objects::fsutil::unpoison;
     use serde::{Deserialize, Serialize};
     use serde_json::{from_str, to_vec};
     use std::collections::HashMap;
@@ -65,6 +64,9 @@ mod imp {
         Lookup { project: String, args: Vec<String>, ctx: ActionExecCtx, local_only: bool },
         Store { project: String, prepared: Box<PreparedCompileMiss>, local_only: bool },
     }
+
+    use CcReq::*;
+    use CcResp::*;
 
     #[derive(Debug, Serialize, Deserialize)]
     #[serde(tag = "status", rename_all = "snake_case")]
@@ -116,7 +118,7 @@ mod imp {
 
         fn get_or_open(&self, project: &str) -> Result<Arc<CachedProject>> {
             {
-                let guard = self.projects.lock().unwrap_or_else(|e| e.into_inner());
+                let guard = unpoison(self.projects.lock());
                 if let Some(entry) = guard.get(project)
                     && entry.loaded_at.elapsed() < PROJECT_CACHE_TTL
                 {
@@ -126,7 +128,7 @@ mod imp {
             let repo = Repo::open(&self.home, project)?;
             let remote = PeerActionCache::from_repo_ignoring_env(&repo).ok().flatten().map(Arc::new);
             let entry = Arc::new(CachedProject { repo, remote, loaded_at: Instant::now() });
-            let mut guard = self.projects.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = unpoison(self.projects.lock());
             guard.insert(project.to_string(), entry.clone());
             Ok(entry)
         }
@@ -134,27 +136,27 @@ mod imp {
 
     fn handle_request(state: &Arc<CcDaemonState>, req: CcReq) -> CcResp {
         let project = match &req {
-            CcReq::Lookup { project, .. } | CcReq::Store { project, .. } => project.as_str(),
+            Lookup { project, .. } | Store { project, .. } => project.as_str(),
         };
         let entry = match state.get_or_open(project) {
             Ok(e) => e,
-            Err(e) => return CcResp::Error { message: e.to_string() },
+            Err(e) => return Error { message: e.to_string() },
         };
         let remote_for = |local_only: bool| (!local_only).then(|| entry.remote.as_deref()).flatten();
         let take_degraded = |local_only: bool| remote_for(local_only).and_then(|r| r.take_degraded_notice());
         match req {
-            CcReq::Lookup { args, ctx, local_only, .. } => {
+            Lookup { args, ctx, local_only, .. } => {
                 let remote_ref = remote_for(local_only).map(|r| r as &dyn ActionCacheRemote);
                 let outcome = ActionCache::lookup_in_ctx(&entry.repo.pool, &entry.repo.db, &args, &ctx, remote_ref);
                 let degraded = take_degraded(local_only);
                 match outcome {
-                    Ok(ActionLookupOutcome::Hit { .. }) => CcResp::Hit { degraded },
-                    Ok(ActionLookupOutcome::Miss(prepared)) => CcResp::Miss { prepared, degraded },
-                    Ok(ActionLookupOutcome::Passthrough { reason }) => CcResp::Passthrough { degraded, reason },
-                    Err(e) => CcResp::Error { message: e.to_string() },
+                    Ok(ActionLookupOutcome::Hit { .. }) => Hit { degraded },
+                    Ok(ActionLookupOutcome::Miss(prepared)) => Miss { prepared, degraded },
+                    Ok(ActionLookupOutcome::Passthrough { reason }) => Passthrough { degraded, reason },
+                    Err(e) => Error { message: e.to_string() },
                 }
             }
-            CcReq::Store { prepared, local_only, .. } => {
+            Store { prepared, local_only, .. } => {
                 match ActionCache::store_prepared(&entry.repo.pool, &entry.repo.db, &prepared) {
                     Ok(Some((key, oid, payload))) => {
                         let degraded = take_degraded(local_only);
@@ -168,10 +170,10 @@ mod imp {
                                 ActionCache::record_remote_errors(&entry_bg.repo.db, &rem.put_action(&key, &oid, &payload));
                             });
                         }
-                        CcResp::Stored { degraded }
+                        Stored { degraded }
                     }
-                    Ok(None) => CcResp::Stored { degraded: None },
-                    Err(e) => CcResp::Error { message: e.to_string() },
+                    Ok(None) => Stored { degraded: None },
+                    Err(e) => Error { message: e.to_string() },
                 }
             }
         }
@@ -231,9 +233,9 @@ mod imp {
                                         let st_blk = st.clone();
                                         spawn_blocking(move || handle_request(&st_blk, req))
                                             .await
-                                            .unwrap_or_else(|e| CcResp::Error { message: format!("daemon worker panic: {e}") })
+                                            .unwrap_or_else(|e| Error { message: format!("daemon worker panic: {e}") })
                                     }
-                                    Err(e) => CcResp::Error { message: format!("invalid request json: {e}") },
+                                    Err(e) => Error { message: format!("invalid request json: {e}") },
                                 };
                                 line.clear();
                                 if let Ok(mut out) = to_vec(&resp) {
@@ -271,7 +273,7 @@ mod imp {
         if args.is_empty() {
             return 1;
         }
-        layr_objects::fsutil::user_exec_cmd(&args[0]).args(&args[1..]).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
+        layr_objects::fsutil::user_exec_cmd(&args[0]).args(&args[1..]).status().map_or(1, |s| s.code().unwrap_or(1))
     }
 
     /// Connect to the local compiler socket only after verifying the socket is owned by the current
@@ -333,12 +335,8 @@ mod imp {
         let mut reader = BufReader::new(stream.try_clone().ok()?);
 
         let local_only = layr_cache::env_flag("LAYR_CC_LOCAL_ONLY");
-        let lookup = CcReq::Lookup {
-            project: project.to_string(),
-            args: args.to_vec(),
-            ctx: ActionExecCtx::from_current_process(),
-            local_only,
-        };
+        let lookup =
+            Lookup { project: project.to_string(), args: args.to_vec(), ctx: ActionExecCtx::from_current_process(), local_only };
         let resp = send_req(&mut stream, &mut reader, &lookup)?;
         let emit_deg = |deg: Option<String>| {
             if let Some(msg) = deg {
@@ -347,24 +345,30 @@ mod imp {
         };
 
         let store_req = match resp {
-            CcResp::Hit { degraded } => {
+            Hit { degraded } => {
                 emit_deg(degraded);
                 return Some(0);
             }
-            CcResp::Passthrough { degraded, reason } => {
+            Passthrough { degraded, reason } => {
                 emit_deg(degraded);
                 layr_cache::explain_passthrough(&reason);
                 return Some(run_real_compiler(args));
             }
-            CcResp::Miss { prepared, degraded } => {
+            Miss { prepared, degraded } => {
                 emit_deg(degraded);
+<<<<<<< ours
                 CcReq::Store { project: project.to_string(), prepared, local_only }
+||||||| base
+                CcReq::Store { project: project.to_string(), prepared: *prepared, local_only }
+=======
+                Store { project: project.to_string(), prepared: *prepared, local_only }
+>>>>>>> theirs
             }
             _ => return None,
         };
         let exit_code = run_real_compiler(args);
         if exit_code == 0
-            && let Some(CcResp::Stored { degraded }) = send_req(&mut stream, &mut reader, &store_req)
+            && let Some(Stored { degraded }) = send_req(&mut stream, &mut reader, &store_req)
         {
             emit_deg(degraded);
         }

@@ -18,6 +18,7 @@ use layr_vfs_core::{
     SetAttr, StatFs, TreeCache, VfsError, VfsResult, WritePolicy, XattrPolicy,
 };
 use libc::{c_char, c_int};
+use serde_json::{Value, from_str};
 use std::ffi::CStr;
 use std::mem::MaybeUninit;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -362,16 +363,16 @@ unsafe fn copy_out<B: AsRef<[u8]>>(
 pub(crate) fn parse_layers_json(json_str: &str, default_mtime: i64) -> Result<Vec<LayerSpec>, Errno> {
     let json = json_str.trim();
     if json.is_empty() {
-        return Ok(Vec::new());
+        return Ok(vec![]);
     }
-    parse_layers_value(&serde_json::from_str(json).map_err(|_| EINVAL)?, default_mtime)
+    parse_layers_value(&from_str(json).map_err(|_| EINVAL)?, default_mtime)
 }
 
-pub(crate) fn parse_layers_value(val: &serde_json::Value, default_mtime: i64) -> Result<Vec<LayerSpec>, Errno> {
+pub(crate) fn parse_layers_value(val: &Value, default_mtime: i64) -> Result<Vec<LayerSpec>, Errno> {
     val.as_array().ok_or(EINVAL)?.iter().map(|layer| parse_layer(layer, default_mtime)).collect()
 }
 
-fn parse_layer(layer: &serde_json::Value, default_mtime: i64) -> Result<LayerSpec, Errno> {
+fn parse_layer(layer: &Value, default_mtime: i64) -> Result<LayerSpec, Errno> {
     let text = |field: &str| layer.get(field).and_then(|v| v.as_str()).ok_or(EINVAL);
     let object_id = |hex: &str| ObjectId::from_hex(hex).map_err(|_| EINVAL);
     let (kind, name, root_tree) = (text("kind")?, text("name")?, text("root_tree")?);
@@ -486,10 +487,10 @@ pub unsafe extern "C" fn layr_vfs_add_line(
             let (layers, policy) = if json.trim_start().starts_with('{') {
                 #[derive(serde::Deserialize)]
                 struct RestrictedLine {
-                    layers: serde_json::Value,
+                    layers: Value,
                     write_policy: WritePolicy,
                 }
-                let line: RestrictedLine = serde_json::from_str(json).map_err(|_| EINVAL)?;
+                let line: RestrictedLine = from_str(json).map_err(|_| EINVAL)?;
                 if line.write_policy.is_unrestricted() {
                     return Err(EINVAL);
                 }
@@ -603,7 +604,7 @@ pub unsafe extern "C" fn layr_vfs_readdir_v3(
                 return Err(EINVAL);
             }
             let (page, attrs) = if out_attrs.is_null() {
-                (h.project.readdir(dir_ino, cookie, max_entries)?, Vec::new())
+                (h.project.readdir(dir_ino, cookie, max_entries)?, vec![])
             } else {
                 h.project.readdir_with_attrs(dir_ino, cookie, max_entries)?
             };
@@ -612,7 +613,7 @@ pub unsafe extern "C" fn layr_vfs_readdir_v3(
                 out_entries.add(idx).write(dir_entry_to_c(entry)?);
             }
             for (idx, attr) in attrs.into_iter().take(count).enumerate() {
-                out_attrs.add(idx).write(attr.map(LayrVfsAttr::from).unwrap_or_default());
+                out_attrs.add(idx).write(attr.map_or_default(LayrVfsAttr::from));
             }
             *out_count = count;
             *out_eof = u8::from(page.eof && count == page.entries.len());
@@ -831,7 +832,7 @@ pub unsafe extern "C" fn layr_vfs_listxattr(
     unsafe {
         with_state(handle, |h| {
             copy_out(buf, buf_len, out_len, || {
-                let mut packed = Vec::new();
+                let mut packed = vec![];
                 for n in h.project.listxattr(ino)? {
                     packed.extend_from_slice(n.as_bytes());
                     packed.push(0);

@@ -52,8 +52,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use cmd_surface::*;
 use context::CliCtx;
+use layr_core::{AmendRefused, Repo, git::set_layr_exe, layr_home, layr_home_env, shell_quote_arg};
 use layr_node::client::DEFAULT_NODE_SOCKET;
+use layr_objects::cost::{self, Cost};
+use layr_run::LeaseMode;
 use std::env;
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -121,22 +125,7 @@ enum Cmd {
     Fork(ForkOptions),
     /// Remove a workspace (pass `--reason` to record rejected approach for `why`)
     #[command(aliases = ["rm", "delete", "drop", "remove"])]
-    Close {
-        name: Option<String>,
-        /// Force close with dirty files
-        #[arg(long)]
-        force: bool,
-        /// Rejection reason recorded for `layr why`
-        #[arg(long)]
-        reason: Option<String>,
-        /// Close only if the line's `main` head matches this full commit OID
-        #[arg(long = "expect-tip")]
-        expect_tip: Option<String>,
-        #[arg(long, hide_short_help = true, help_heading = "Advanced")]
-        pod_id: Option<String>,
-        #[arg(long, default_value = DEFAULT_NODE_SOCKET, hide_short_help = true, help_heading = "Advanced")]
-        socket: PathBuf,
-    },
+    Close(cmd_surface::CloseArgs),
     /// Commit code (`-m`), save 1ms checkpoint (`--checkpoint`), or snapshot `--artifact`
     #[command(visible_alias = "commit")]
     Snap(SnapOptions),
@@ -206,7 +195,7 @@ Jobs
 
 Execution
   --sandbox  --no-net  --no-private  --keep  --save-caches  --freeze-on-fail
-  --exclusive  --slots N  --no-lease  --on PEER  --remote NAME  --socket PATH
+  --exclusive  --slots N  --no-lease  --on PEER  --remote URL  --socket PATH
   --memo KEY  --workspace DIR  --env-key KEY  --exclude PATH  --input PATH  --cache-failures  --no-cache
 
 Global
@@ -420,18 +409,6 @@ struct AttachArgs {
 }
 
 #[derive(Args, Debug, Clone)]
-struct PairArgs {
-    #[arg(long, default_value = "0.0.0.0:7420")]
-    listen: String,
-    #[arg(long = "layer", value_delimiter = ',')]
-    layers: Vec<String>,
-    #[arg(long, default_value_t = 600)]
-    ttl: u64,
-    #[arg(long)]
-    pair_project: Option<String>,
-}
-
-#[derive(Args, Debug, Clone)]
 struct SweepArgs {
     /// Deprecated positional cache name (no-op; run state is swept project-wide)
     name: Option<String>,
@@ -458,13 +435,7 @@ struct ConflictStopArgs {
 
 impl ConflictStopArgs {
     fn choice(&self) -> Option<bool> {
-        if self.stop_on_conflicts {
-            Some(true)
-        } else if self.no_stop_on_conflicts {
-            Some(false)
-        } else {
-            None
-        }
+        self.stop_on_conflicts.then_some(true).or(self.no_stop_on_conflicts.then_some(false))
     }
 }
 
@@ -531,10 +502,10 @@ enum TrustCmd {
         #[arg(long, default_value = "contributor")]
         role: String,
         #[command(flatten)]
-        pair: PairArgs,
+        pair: cmd_net::PairArgs,
     },
     /// Start a one-time LAN pairing session (`peer serve --pair`)
-    Pair(PairArgs),
+    Pair(cmd_net::PairArgs),
     /// Join a remote peer using its one-time pairing code
     Join {
         addr: String,
@@ -1028,10 +999,10 @@ layr sys stats      shows the top passthrough reasons of the project"
 
     // Fast path: resolve `(home, project)` without opening SQLite when both home and `LAYR_PROJECT` are explicit,
     // and try the local compiler socket before opening the cache in this process.
-    let (home, project_opt) = if layr_core::layr_home_env().is_some()
+    let (home, project_opt) = if layr_home_env().is_some()
         && let Some(p) = env::var("LAYR_PROJECT").ok().filter(|s| !s.trim().is_empty())
     {
-        (layr_core::layr_home(), Some(p))
+        (layr_home(), Some(p))
     } else {
         match CliCtx::resolve(None, None, None, false) {
             Ok(c) => {
@@ -1039,7 +1010,7 @@ layr sys stats      shows the top passthrough reasons of the project"
                 (c.home, p)
             }
             // Never break builds if project discovery hits an unreadable/corrupt DB: pass through cleanly.
-            Err(_) => (layr_core::layr_home(), None),
+            Err(_) => (layr_home(), None),
         }
     };
 
@@ -1099,24 +1070,23 @@ fn refuse_git_commit(argv: &[String]) {
     }
 }
 
+fn next_subcmd(argv: &[String], from: usize, help: &mut bool) -> Option<usize> {
+    let i = skip_global_flags(argv, from)?;
+    if argv[i] != "help" {
+        return Some(i);
+    }
+    *help = true;
+    skip_global_flags(argv, i + 1)
+}
+
 /// Rewrite 1:1 legacy aliases into their canonical v2.3 subcommand paths before clap parses.
 /// Keeps 100% backwards compatibility without duplicating subcommand trees in `enum Cmd`.
 /// `help <alias>` names the same path, without the flags that an alias implies.
 fn normalize_legacy_argv(mut argv: Vec<String>) -> Vec<String> {
     let mut help = false;
-    let mut next = |argv: &[String], from| {
-        let i = skip_global_flags(argv, from)?;
-        if argv[i] != "help" {
-            return Some(i);
-        }
-        help = true;
-        skip_global_flags(argv, i + 1)
-    };
-    let Some(i) = next(&argv, 1) else {
-        return argv;
-    };
+    let Some(i) = next_subcmd(&argv, 1, &mut help) else { return argv };
     let sub = argv[i].as_str();
-    // Normalize Git-style `layr log -5` -> `layr log -n 5` so numeric short limits work seamlessly.
+    // Normalize Git-style `layr log -5` -> `layr log -n 5`.
     if sub == "log" {
         for j in (i + 1..argv.len()).rev() {
             if let Some(digits) = argv[j].strip_prefix('-')
@@ -1141,7 +1111,7 @@ fn normalize_legacy_argv(mut argv: Vec<String>) -> Vec<String> {
         "update" | "self-update" | "upgrade" => &["sys", "update"],
         "watch" | "version" | "doctor" | "gc" | "config" => &["sys", sub],
         "fetch" => &["pull", "--fetch-only"],
-        "ls" | "lines" => &["fork", "--list"],
+        "ls" | "list" | "lines" => &["fork", "--list"],
         "comment" => &["review", "comment"],
         "screenshot" => &["review", "attach"],
         _ => &[],
@@ -1151,7 +1121,7 @@ fn normalize_legacy_argv(mut argv: Vec<String>) -> Vec<String> {
         return argv;
     }
     if matches!(sub, "op" | "change" | "peer" | "host" | "node" | "line" | "checkpoint" | "queue") {
-        let next_j = next(&argv, i + 1);
+        let next_j = next_subcmd(&argv, i + 1, &mut help);
         let help_req = help || argv[i + 1..].iter().any(|a| a == "-h" || a == "--help");
         let Some(j) = next_j else {
             return argv;
@@ -1221,8 +1191,7 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
     let base = orig_cwd.clone().unwrap_or_else(|| PathBuf::from("."));
     let cwd = if let Some(dir) = cli.cwd {
         let abs = if dir.is_absolute() { dir } else { base.join(dir) };
-        let canon =
-            std::fs::canonicalize(&abs).map_err(|e| anyhow!("cannot change directory (-C) to '{}': {e}", abs.display()))?;
+        let canon = fs::canonicalize(&abs).map_err(|e| anyhow!("cannot change directory (-C) to '{}': {e}", abs.display()))?;
         if !canon.is_dir() {
             bail!("-C path '{}' is not a directory", canon.display());
         }
@@ -1232,16 +1201,20 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
         base
     };
     // Accept explicit `-l <name>` as the workspace name for `close` and `fork` (never `LAYR_LINE`/cwd).
+    use Cmd::*;
     match &mut cli.cmd {
-        Cmd::Close { pod_id: None, name, .. } if cli.line.is_some() => {
+        Close(c) if c.merged && cli.line.is_some() => {
+            bail!("--merged cannot be combined with --line");
+        }
+        Close(c) if c.pod_id.is_none() && !c.merged && cli.line.is_some() => {
             let flag = cli.line.take().unwrap();
-            match name {
+            match &mut c.name {
                 Some(pos) if *pos != flag => bail!("conflicting workspace names: '{pos}' and --line '{flag}'"),
-                None => *name = Some(flag),
+                None => c.name = Some(flag),
                 _ => {}
             }
         }
-        Cmd::Fork(opts) if !opts.list && opts.name.is_none() && opts.pod_id.is_none() && !opts.restores_crash() => {
+        Fork(opts) if !opts.list && opts.name.is_none() && opts.pod_id.is_none() && !opts.restores_crash() => {
             if let Some(flag) = cli.line.take() {
                 opts.name = Some(flag);
             }
@@ -1251,12 +1224,11 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
     let home_unset = cli.home.is_none();
     let mut ctx = CliCtx::explicit(cli.home, cli.project, cli.line, cli.json, cwd)?;
     let discover_mode = match &cli.cmd {
-        Cmd::Daemon { sub: DaemonCmd::Status { .. } }
-        | Cmd::Sys { sub: SysCmd::Doctor | SysCmd::Version }
-        | Cmd::New { .. }
-        | Cmd::Clone { .. } => None,
-        Cmd::Daemon { .. } | Cmd::Peer { .. } | Cmd::Sys { sub: SysCmd::Update(_) | SysCmd::Gc { .. } } => Some((false, true)),
-        Cmd::Trust { sub }
+        Daemon { sub: DaemonCmd::Status { .. } } | Sys { sub: SysCmd::Doctor | SysCmd::Version } | New { .. } | Clone { .. } => {
+            None
+        }
+        Daemon { .. } | Peer { .. } | Sys { sub: SysCmd::Update(_) | SysCmd::Gc { .. } } => Some((false, true)),
+        Trust { sub }
             if !matches!(
                 sub,
                 TrustCmd::Gate { .. }
@@ -1269,12 +1241,12 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
         {
             Some((false, true))
         }
-        Cmd::Sys { sub: SysCmd::Config { sub: ConfigCmd::Get { key } | ConfigCmd::Set { key, .. } } }
+        Sys { sub: SysCmd::Config { sub: ConfigCmd::Get { key } | ConfigCmd::Set { key, .. } } }
             if cmd_vcs::author_config_field(key).is_some() =>
         {
             Some((false, true))
         }
-        _ => Some((home_unset && layr_core::layr_home_env().is_none(), false)),
+        _ => Some((home_unset && layr_home_env().is_none(), false)),
     };
     if let Some((allow_infer, ignore_err)) = discover_mode {
         let res = ctx.discover_from_cwd(allow_infer);
@@ -1290,7 +1262,6 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
         use crate::cmd_node::*;
         use crate::cmd_release::{cmd_release_publish, self_update_install};
         use crate::cmd_vcs::*;
-        use Cmd::*;
         let ctx = &ctx;
         match cli.cmd {
             // Primary v2.3 Surface
@@ -1298,11 +1269,7 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
                 cmd_new(ctx, src, name, from_git, full, remote_name, priority)?
             }
             Fork(opts) => cmd_fork(ctx, opts)?,
-            Close { pod_id: Some(pid), socket, .. } => cmd_node_unmount(ctx, socket, pid)?,
-            Close { name, force, reason, expect_tip, .. } => {
-                let name = name.context("specify a workspace name: `layr close <name>`")?;
-                cmd_line_delete(ctx, orig_cwd.as_deref(), name, force, reason.as_deref(), expect_tip.as_deref())?;
-            }
+            Close(args) => cmd_close(ctx, orig_cwd.as_deref(), args)?,
             Snap(opts) => return cmd_snap(ctx, opts),
             Status { all_overlaps, paths } => cmd_status(ctx, paths, all_overlaps)?,
             Diff(opts) => {
@@ -1361,23 +1328,14 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
                     bail!("--no-local requires --public-url");
                 }
             }
-            Pull { remote, caches, fetch_only } => {
-                if fetch_only {
-                    cmd_fetch(ctx, remote, caches)?;
-                } else {
-                    cmd_pull(ctx, remote, caches)?;
-                }
-            }
+            Pull { remote, caches, fetch_only } => (if fetch_only { cmd_fetch } else { cmd_pull })(ctx, remote, caches)?,
             Push(opts) => cmd_push_unified(ctx, opts)?,
             Trust { sub } => {
                 use TrustCmd::*;
                 match sub {
                     Id => cmd_peer_id(ctx)?,
-                    Invite { role, pair } => cmd_trust_invite(ctx, role, pair.listen, pair.layers, pair.ttl, pair.pair_project)?,
-                    Pair(pair) => cmd_peer_serve(
-                        ctx,
-                        PeerServeOptions::for_pairing(pair.listen, None, pair.layers, pair.ttl, pair.pair_project),
-                    )?,
+                    Invite { role, pair } => cmd_trust_invite(ctx, role, pair)?,
+                    Pair(pair) => cmd_peer_serve(ctx, PeerServeOptions::for_pairing(pair, None))?,
                     Join { addr, code, layers } => cmd_peer_join(ctx, addr, code, layers)?,
                     Peers => cmd_peer_list(ctx)?,
                     Grant { peer_id, caps } => cmd_peer_grant(ctx, peer_id, caps)?,
@@ -1457,11 +1415,9 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
                     }
                     Rebase { onto, stop } => cmd_rebase(ctx, onto, stop.choice())?,
                     CherryPick { rev, stop } => {
-                        run_single_commit_op(ctx, &rev, "Cherry-picked", stop.choice(), layr_core::Repo::cherry_pick_with)?
+                        run_single_commit_op(ctx, &rev, "Cherry-picked", stop.choice(), Repo::cherry_pick_with)?
                     }
-                    Revert { rev, stop } => {
-                        run_single_commit_op(ctx, &rev, "Reverted", stop.choice(), layr_core::Repo::revert_with)?
-                    }
+                    Revert { rev, stop } => run_single_commit_op(ctx, &rev, "Reverted", stop.choice(), Repo::revert_with)?,
                 }
             }
             Why { path, rev, lines, layer } => cmd_why(ctx, path, rev, lines, layer)?,
@@ -1512,7 +1468,7 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
                 cmd_snapshotter_serve(socket, root, node_socket, peer)?
             }
             Memo { sub: MemoCmd::Run { name, options, remote, command } } => {
-                return cmd_memo_run(ctx, name, options, remote, layr_run::LeaseMode::Disabled, command);
+                return cmd_memo_run(ctx, name, options, remote, LeaseMode::Disabled, command);
             }
             Debug { sub } => match sub {
                 DebugCmd::Freeze(args) => cmd_debug_freeze(ctx, args)?,
@@ -1538,7 +1494,7 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
     })()?;
     if !ctx.json && orig_cwd.as_ref().is_some_and(|p| !p.exists()) {
         let dest = ctx.open_repo().map(|r| cmd_vcs::main_line_dir(&r)).unwrap_or_else(|_| "..".into());
-        eprintln!("note: your shell's previous directory no longer exists; run `cd {}`", layr_core::shell_quote_arg(&dest));
+        eprintln!("note: your shell's previous directory no longer exists; run `cd {}`", shell_quote_arg(&dest));
     }
     Ok(code)
 }
@@ -1557,7 +1513,7 @@ fn main() -> ExitCode {
         return code;
     }
     if let Ok(exe) = env::current_exe() {
-        layr_core::git::set_layr_exe(exe);
+        set_layr_exe(exe);
     }
     let argv = normalize_legacy_argv(env::args().collect());
     refuse_git_commit(&argv);
@@ -1568,8 +1524,8 @@ fn main() -> ExitCode {
     JSON_MODE.store(json_mode, Ordering::Relaxed);
     let cost_out = cli.cost_out.take();
     if cost_out.is_some() {
-        layr_objects::cost::enable();
-        layr_objects::cost::inc(layr_objects::cost::Cost::CliInvocations);
+        cost::enable();
+        cost::inc(Cost::CliInvocations);
     }
     let res = run_cli(cli).and_then(|code| {
         if let Some(err) = OUTPUT_ERROR.get()
@@ -1580,7 +1536,7 @@ fn main() -> ExitCode {
         Ok(code)
     });
     if let Some(ref path) = cost_out
-        && let Err(e) = layr_objects::cost::write_report(path, &matched_cmd)
+        && let Err(e) = cost::write_report(path, &matched_cmd)
     {
         eprintln!("error: write --cost-out {}: {e:#}", path.display());
         return ExitCode::from(1);
@@ -1593,7 +1549,7 @@ fn main() -> ExitCode {
             } else {
                 eprintln!("error: {err:#}");
             }
-            ExitCode::from(if err.downcast_ref::<layr_core::AmendRefused>().is_some() { 2 } else { 1 })
+            ExitCode::from(if err.downcast_ref::<AmendRefused>().is_some() { 2 } else { 1 })
         }
     }
 }
@@ -1742,7 +1698,7 @@ mod surface_tests {
 
         // Positive: valid legacy forms still parse into their exact canonical commands.
         assert!(
-            matches!(parse(&["layr", "node", "unmount", "--pod-id", "p1"]).unwrap().cmd, Cmd::Close { pod_id: Some(ref p), .. } if p == "p1")
+            matches!(parse(&["layr", "node", "unmount", "--pod-id", "p1"]).unwrap().cmd, Cmd::Close(ref c) if c.pod_id.as_deref() == Some("p1"))
         );
         assert!(
             matches!(parse(&["layr", "node", "mount", "--pod-id", "p1"]).unwrap().cmd, Cmd::Fork(ref o) if o.pod_id.as_deref() == Some("p1"))
@@ -1755,7 +1711,7 @@ mod surface_tests {
         );
         assert!(matches!(parse(&["layr", "line", "list"]).unwrap().cmd, Cmd::Fork(ref o) if o.list));
         assert!(
-            matches!(parse(&["layr", "line", "delete", "feat"]).unwrap().cmd, Cmd::Close { name: Some(ref n), .. } if n == "feat")
+            matches!(parse(&["layr", "line", "delete", "feat"]).unwrap().cmd, Cmd::Close(ref c) if c.name.as_deref() == Some("feat"))
         );
         assert!(matches!(parse(&["layr", "host", "start"]).unwrap().cmd, Cmd::Daemon { sub: DaemonCmd::Start(_) }));
         assert!(matches!(parse(&["layr", "host", "stop"]).unwrap().cmd, Cmd::Daemon { sub: DaemonCmd::Stop }));
@@ -1779,7 +1735,7 @@ mod surface_tests {
         assert_eq!(parse(&["layr", "help", "init"]).unwrap_err().kind(), clap::error::ErrorKind::DisplayHelp);
         for alias in ["rm", "delete", "drop", "remove"] {
             assert!(
-                matches!(parse(&["layr", alias, "feat", "--force"]).unwrap().cmd, Cmd::Close { name: Some(ref n), force: true, .. } if n == "feat")
+                matches!(parse(&["layr", alias, "feat", "--force"]).unwrap().cmd, Cmd::Close(ref c) if c.name.as_deref() == Some("feat") && c.force)
             );
             assert_eq!(parse(&["layr", alias, "-l", "feat"]).unwrap().line.as_deref(), Some("feat"));
             for help_args in [&["layr", "help", alias][..], &["layr", alias, "--help"]] {
@@ -1792,6 +1748,57 @@ mod surface_tests {
         assert!(matches!(parse(&["layr", "land", "--into", "main"]).unwrap().cmd, Cmd::Land(_)));
         assert_eq!(parse(&["layr", "close", "-l", "feat"]).unwrap().line.as_deref(), Some("feat"));
         assert_eq!(parse(&["layr", "fork", "-l", "feat", "--from", "main"]).unwrap().line.as_deref(), Some("feat"));
+        // UX uniformity & guardrails: `list`, `run --rev`, `run --remote` hint, `run --mount` hint, `fork --mode`, `close --merged`.
+        assert!(matches!(parse(&["layr", "list"]).unwrap().cmd, Cmd::Fork(ref o) if o.list));
+        assert!(
+            matches!(parse(&["layr", "run", "--rev", "main", "--", "echo", "--rev", "x"]).unwrap().cmd, Cmd::Run(ref o) if o.rev_flag.as_deref() == Some("main") && o.command == ["echo", "--rev", "x"])
+        );
+        assert!(
+            matches!(parse(&["layr", "-p", "demo", "--json", "run", "--rev=main", "--", "true"]).unwrap().cmd, Cmd::Run(ref o) if o.rev_flag.as_deref() == Some("main"))
+        );
+        for bad in [
+            &["layr", "run", "--rev", "--check", "fast"][..],
+            &["layr", "run", "--rev", "--", "true"],
+            &["layr", "run", "foo", "--rev", "bar", "--", "true"],
+            &["layr", "run", "--rev=a", "--rev=b", "--", "true"],
+            &["layr", "close", "--merged", "feat"],
+            &["layr", "close", "--merged", "--force"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?} must be rejected");
+        }
+        let Cmd::Run(remote_run) = parse(&["layr", "run", "--remote", "hub", "--", "true"]).unwrap().cmd else { unreachable!() };
+        assert!(remote_run.validate().unwrap_err().to_string().contains("--on <peer>"));
+        for ok_remote in [
+            &["layr", "run", "--memo", "k", "--remote", "peer://h:1", "--", "true"][..],
+            &["layr", "run", "--freeze-on-fail", "--remote", "peer://h:1", "--", "true"],
+        ] {
+            let Cmd::Run(r) = parse(ok_remote).unwrap().cmd else { unreachable!() };
+            assert!(r.validate().is_ok(), "{ok_remote:?} must validate");
+        }
+        let Cmd::Run(bad_bisect) =
+            parse(&["layr", "run", "--bisect", "a..b", "--freeze-on-fail", "--remote", "hub", "--", "true"]).unwrap().cmd
+        else {
+            unreachable!()
+        };
+        assert!(bad_bisect.validate().is_err());
+        for m in [
+            &["layr", "run", "--mount", "cargo", "--", "true"][..],
+            &["layr", "run", "--mount=cargo", "--", "true"],
+            &["layr", "run", "--mount", "--", "true"],
+        ] {
+            let Cmd::Run(mr) = parse(m).unwrap().cmd else { unreachable!() };
+            assert!(mr.validate().unwrap_err().to_string().contains("auto-mounts"), "{m:?}");
+        }
+        let Cmd::Fork(bad_mode) = parse(&["layr", "fork", "w1", "--mode", "native"]).unwrap().cmd else { unreachable!() };
+        let mode_err = bad_mode.validate().unwrap_err().to_string();
+        assert!(mode_err.contains("--pod-id") && !mode_err.contains("crash:<id>"), "{mode_err}");
+        let Cmd::Fork(bad_pod) = parse(&["layr", "fork", "w1", "--pod-id", "p1"]).unwrap().cmd else { unreachable!() };
+        assert!(bad_pod.validate().is_err());
+        let Cmd::Fork(bad_crash) = parse(&["layr", "fork", "--from", "crash:abc", "--mode", "native"]).unwrap().cmd else {
+            unreachable!()
+        };
+        assert!(bad_crash.validate().unwrap_err().to_string().contains("--pod-id"));
+        assert!(matches!(parse(&["layr", "close", "--merged"]).unwrap().cmd, Cmd::Close(ref c) if c.merged));
     }
 
     #[test]

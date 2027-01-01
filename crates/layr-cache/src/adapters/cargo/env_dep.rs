@@ -1,5 +1,7 @@
 //! Cargo compile-time `env-dep` detection and single-pass multi-prefix path relocation.
 
+use Cow::*;
+use DepRelocate::*;
 use anyhow::Result;
 use std::borrow::Cow;
 use std::fs;
@@ -11,7 +13,7 @@ use crate::cache_common::for_each_makefile_prereq;
 use super::{read_with_mtime, write_relocated};
 
 fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
-    let (mut cur, mut tail) = (path, Vec::new());
+    let (mut cur, mut tail) = (path, vec![]);
     while !cur.exists() {
         tail.push(cur.file_name()?);
         cur = cur.parent()?;
@@ -28,16 +30,16 @@ fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
 pub(super) fn relocation_pairs(old_root: Option<&Path>, new_root: &Path) -> Vec<(String, String)> {
     let new_prefix = normalize_prefix(new_root);
     let Some(old_path) = old_root else {
-        return Vec::new();
+        return vec![];
     };
     let old_prefix = normalize_prefix(old_path);
     if old_prefix.is_empty() || old_prefix == new_prefix {
-        return Vec::new();
+        return vec![];
     }
     let canon_old = canonicalize_existing_prefix(old_path).map(|p| normalize_prefix(&p));
     let canon_new = canonicalize_existing_prefix(new_root).map(|p| normalize_prefix(&p));
     if canon_old.is_some() && canon_old == canon_new {
-        return Vec::new();
+        return vec![];
     }
     let mut pairs = vec![(old_prefix.clone(), new_prefix)];
     if let (Some(co), Some(cn)) = (canon_old, canon_new)
@@ -54,7 +56,7 @@ pub(super) fn relocation_pairs(old_root: Option<&Path>, new_root: &Path) -> Vec<
 /// Single-pass left-to-right replacement across `(old, new)` pairs in O(K*L) time.
 pub(super) fn replace_pairs<'a>(text: &'a str, pairs: &[(String, String)]) -> Cow<'a, str> {
     if pairs.is_empty() {
-        return Cow::Borrowed(text);
+        return Borrowed(text);
     }
     let mut next: Vec<Option<usize>> =
         pairs.iter().map(|(old, _)| (!old.is_empty()).then(|| text.find(old.as_str())).flatten()).collect();
@@ -82,15 +84,15 @@ pub(super) fn replace_pairs<'a>(text: &'a str, pairs: &[(String, String)]) -> Co
     match out {
         Some(mut buf) => {
             buf.push_str(&text[cursor..]);
-            Cow::Owned(buf)
+            Owned(buf)
         }
-        None => Cow::Borrowed(text),
+        None => Borrowed(text),
     }
 }
 
 fn unescape_env_dep_val(raw: &str) -> Cow<'_, str> {
     if !raw.contains('\\') {
-        return Cow::Borrowed(raw);
+        return Borrowed(raw);
     }
     let (mut out, mut chars) = (String::with_capacity(raw.len()), raw.chars());
     while let Some(c) = chars.next() {
@@ -110,7 +112,7 @@ fn unescape_env_dep_val(raw: &str) -> Cow<'_, str> {
             out.push(c);
         }
     }
-    Cow::Owned(out)
+    Owned(out)
 }
 
 pub(super) fn norm_win_for_match(s: &str) -> String {
@@ -159,7 +161,7 @@ pub(super) fn env_val_references_root(val: &str, old: &str) -> bool {
 
 fn dep_info_has_prereq_under(text: &str, dir: &str) -> bool {
     fn norm(s: &str) -> Cow<'_, str> {
-        if cfg!(windows) { Cow::Owned(norm_win_for_match(s)) } else { Cow::Borrowed(s) }
+        if cfg!(windows) { Owned(norm_win_for_match(s)) } else { Borrowed(s) }
     }
     let dir = norm(dir.trim_end_matches(['/', '\\']));
     if dir.is_empty() {
@@ -197,7 +199,7 @@ pub(super) fn relocate_dep_info_file(path: &Path, pairs: &[(String, String)]) ->
         return Ok(Err("corrupted Cargo dep-info (missing ':' separator)".into()));
     }
     if pairs.is_empty() {
-        return Ok(Ok(DepRelocate::Unchanged));
+        return Ok(Ok(Unchanged));
     }
 
     let mut dep_pairs: Vec<(String, String)> = Vec::with_capacity(pairs.len() * 2);
@@ -234,10 +236,10 @@ pub(super) fn relocate_dep_info_file(path: &Path, pairs: &[(String, String)]) ->
     }
     let rewritten = if updated != text { write_relocated(path, updated.as_bytes(), orig_mtime)? } else { false };
     Ok(Ok(if stale_env_dep {
-        DepRelocate::StaleEnvDep { rewritten }
+        StaleEnvDep { rewritten }
     } else if rewritten {
-        DepRelocate::Rewritten
+        Rewritten
     } else {
-        DepRelocate::Unchanged
+        Unchanged
     }))
 }

@@ -16,12 +16,17 @@ use layr_objects::{
     fsutil::{lstat_opt, opt_io},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
-use std::io::ErrorKind;
+use std::io::{Error as IoError, ErrorKind::*};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
+use std::{fs, str};
 
+use crate::git::parse_oid;
+use FileChangeKind::*;
+use GitObjKind::*;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -50,12 +55,7 @@ pub(crate) struct WorkspaceScan {
 
 impl GitTreeLeaf {
     /// A reusable stat-cache entry carries only a hash. Verify the bytes on a later read.
-    pub(crate) fn disk_bytes<'a>(
-        &self,
-        root: &Path,
-        path: &str,
-        bytes: &'a Option<Vec<u8>>,
-    ) -> Result<std::borrow::Cow<'a, [u8]>> {
+    pub(crate) fn disk_bytes<'a>(&self, root: &Path, path: &str, bytes: &'a Option<Vec<u8>>) -> Result<Cow<'a, [u8]>> {
         if let Some(bytes) = bytes {
             return Ok(bytes.as_slice().into());
         }
@@ -65,7 +65,7 @@ impl GitTreeLeaf {
         } else {
             fs::read(root.join(path))?
         };
-        if layr_objects::git_hash_with(self.oid.algo(), GitObjKind::Blob, &disk) != self.oid {
+        if layr_objects::git_hash_with(self.oid.algo(), Blob, &disk) != self.oid {
             bail!("input_changed: {path}");
         }
         Ok(disk.into())
@@ -132,7 +132,7 @@ fn classify_layer_changes<B, C>(
     changes_by_layer: &mut BTreeMap<String, Vec<FileStatus>>,
     all_dirty: &mut Vec<String>,
 ) {
-    let mut layer_changes = Vec::new();
+    let mut layer_changes = vec![];
     let mut push = |p: &str, kind: FileChangeKind| {
         layer_changes.push(FileStatus { path: p.to_string(), layer: layer_name.to_string(), kind });
         all_dirty.push(p.to_string());
@@ -140,14 +140,14 @@ fn classify_layer_changes<B, C>(
     for p in cur.keys().chain(base.keys()).collect::<BTreeSet<_>>() {
         match (base.get(p), cur.get(p)) {
             (None, Some(c)) => {
-                push(p, if has_cm_fn(p, c) { FileChangeKind::Conflicted } else { FileChangeKind::Added });
+                push(p, if has_cm_fn(p, c) { Conflicted } else { Added });
             }
-            (Some(_), None) => push(p, FileChangeKind::Deleted),
+            (Some(_), None) => push(p, Deleted),
             (Some(b), Some(c)) if !same_fn(b, c) => {
-                push(p, if has_cm_fn(p, c) { FileChangeKind::Conflicted } else { FileChangeKind::Modified });
+                push(p, if has_cm_fn(p, c) { Conflicted } else { Modified });
             }
             (Some(_), Some(c)) if head_has_conflicts && has_cm_fn(p, c) => {
-                push(p, FileChangeKind::Conflicted);
+                push(p, Conflicted);
             }
             _ => {}
         }
@@ -160,8 +160,8 @@ fn classify_layer_changes<B, C>(
 /// Per-sibling inputs reused across all paths in a single overlap query.
 #[derive(Default)]
 pub(crate) struct WorkspaceProbe {
-    device: std::cell::OnceCell<Option<i64>>,
-    filter: std::cell::OnceCell<WorkspaceFilter>,
+    device: OnceCell<Option<i64>>,
+    filter: OnceCell<WorkspaceFilter>,
     gitlinks: Option<BTreeMap<String, GitOid>>,
     pub(crate) latest_dirty_mtime: i64,
     pub(crate) uncertain_dirty: bool,
@@ -169,7 +169,7 @@ pub(crate) struct WorkspaceProbe {
 
 impl WorkspaceProbe {
     pub(crate) fn note_meta(&mut self, root: &Path, meta: &fs::Metadata) {
-        if let Ok(d) = meta.modified().and_then(|t| t.duration_since(UNIX_EPOCH).map_err(std::io::Error::other)) {
+        if let Ok(d) = meta.modified().and_then(|t| t.duration_since(UNIX_EPOCH).map_err(IoError::other)) {
             self.latest_dirty_mtime = self.latest_dirty_mtime.max(d.as_secs() as i64);
         }
         #[cfg(unix)] // A ctime counts only on the trusted root's own device, not on a nested mount.
@@ -193,7 +193,7 @@ impl WorkspaceProbe {
             }
             match dir.symlink_metadata() {
                 Ok(meta) => return self.note_meta(root, &meta),
-                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => cur = dir.parent(),
+                Err(e) if matches!(e.kind(), NotFound | NotADirectory) => cur = dir.parent(),
                 Err(_) => break,
             }
         }
@@ -221,7 +221,7 @@ impl WorkspaceProbe {
         }
         let meta = match path.symlink_metadata() {
             Ok(m) => m,
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => {
                 if leaf.is_some() {
                     self.note_closest_ancestor(root, &path);
                 }
@@ -303,13 +303,13 @@ impl Repo {
     pub(crate) fn read_git_tree_entries_from_pool(pool: &ObjectPool, tree_oid: &GitOid) -> Result<GitTreeEntries> {
         fn walk(pool: &ObjectPool, oid: &GitOid, prefix: &mut String, out: &mut GitTreeEntries) -> Result<()> {
             let (kind, raw) = pool.get_git_object(oid)?;
-            if kind != GitObjKind::Tree {
+            if kind != Tree {
                 bail!("expected git tree at {oid}, got {kind:?}");
             }
             let base_len = prefix.len();
             for entry in layr_objects::git_tree_entries_with(oid.algo(), &raw) {
                 let (name, oid, mode) = entry?;
-                let name = std::str::from_utf8(name).context("non-UTF-8 Git tree entry name")?;
+                let name = str::from_utf8(name).context("non-UTF-8 Git tree entry name")?;
                 if base_len != 0 {
                     prefix.push('/');
                 }
@@ -330,7 +330,7 @@ impl Repo {
     }
 
     pub(crate) fn read_commit_git_entries(&self, commit_oid: &str) -> Result<GitTreeEntries> {
-        self.read_git_tree_entries(&GitOid::from_hex(&self.require_commit(commit_oid)?.tree_id)?)
+        self.read_git_tree_entries(&parse_oid(&self.require_commit(commit_oid)?.tree_id)?)
     }
 
     /// Splice path-level changes (`Some(leaf)` = add/update, `None` = delete) onto an optional
@@ -356,13 +356,13 @@ impl Repo {
             let mut entries: BTreeMap<String, (u32, GitOid)> = BTreeMap::new();
             if let Some(oid) = base {
                 let (kind, raw) = pool.get_git_object(&oid)?;
-                if kind != GitObjKind::Tree {
+                if kind != Tree {
                     bail!("expected git tree at {oid}, got {kind:?}");
                 }
                 for e in layr_objects::git_tree_entries_with(oid.algo(), &raw) {
                     let (name, id, mode) = e?;
                     let norm = if (mode & 0o170000) == 0o040000 { 0o040000 } else { GitTreeLeaf::from_git_mode(mode, id).mode };
-                    entries.insert(std::str::from_utf8(name)?.to_owned(), (norm, id));
+                    entries.insert(str::from_utf8(name)?.to_owned(), (norm, id));
                 }
             }
             for (&name, &leaf_opt) in &patch.files {
@@ -401,7 +401,7 @@ impl Repo {
             }
             let list: Vec<GitTreeEntry> =
                 entries.into_iter().map(|(name, (mode, oid))| GitTreeEntry { mode, name, oid }).collect();
-            Ok(Some(pool.put_git_object_with(algo, GitObjKind::Tree, &encode_git_tree(&list))?))
+            Ok(Some(pool.put_git_object_with(algo, Tree, &encode_git_tree(&list))?))
         }
         let algo = base_tree.map_or_else(|| self.git_hash_algo(), |id| id.algo());
         let (mut root, mut any) = (Patch::default(), false);
@@ -461,7 +461,7 @@ impl Repo {
         theirs: &GitTreeEntries,
     ) -> Result<(GitTreeEntries, Vec<String>, Vec<layr_api::ConflictHunk>, Vec<String>, Vec<UnionMerge>)> {
         let (mut out, mut conflicted, mut hunks, mut auto_resolved, mut union_merged) =
-            (BTreeMap::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            (BTreeMap::new(), vec![], vec![], vec![], vec![]);
         let mut union_attrs: Option<UnionAttrs> = None;
         let mut try_union = |p: &str, bb: &[u8], ob: &[u8], tb: &[u8]| -> Result<Option<Vec<u8>>> {
             if union_attrs.is_none() {
@@ -515,7 +515,7 @@ impl Repo {
                             } else if res.auto_resolved {
                                 auto_resolved.push(p.clone());
                             }
-                            self.pool.put_git_object_with(self.git_hash_algo(), GitObjKind::Blob, &res.content)?
+                            self.pool.put_git_object_with(self.git_hash_algo(), Blob, &res.content)?
                         };
                         out.insert(p.clone(), GitTreeLeaf { mode, oid: new_oid });
                     }
@@ -554,7 +554,7 @@ impl Repo {
                             p.clone(),
                             GitTreeLeaf {
                                 mode: keep.mode,
-                                oid: self.pool.put_git_object_with(self.git_hash_algo(), GitObjKind::Blob, &content)?,
+                                oid: self.pool.put_git_object_with(self.git_hash_algo(), Blob, &content)?,
                             },
                         );
                     }
@@ -563,7 +563,7 @@ impl Repo {
             }
         }
         // Detect file/directory prefix conflicts in O(N * depth) via ancestor lookups on `out`.
-        let mut to_remove = Vec::new();
+        let mut to_remove = vec![];
         for child in out.keys() {
             let mut cur = child.as_str();
             while let Some((anc, _)) = cur.rsplit_once('/') {
@@ -695,7 +695,7 @@ impl Repo {
         let head_oid = line.layer_heads.get("main").cloned().ok_or_else(|| anyhow!("line '{line_name}' has no commits"))?;
         let head_c = self.require_commit(&head_oid)?;
         let old_heads = line.layer_heads.clone();
-        let head_entries = self.read_git_tree_entries(&GitOid::from_hex(&head_c.tree_id)?)?;
+        let head_entries = self.read_git_tree_entries(&parse_oid(&head_c.tree_id)?)?;
         let (merged, mut conflicted, conflict_hunks, auto_resolved_paths, union_merged) =
             self.merge_git_tree_entries(base_entries, &head_entries, theirs_entries)?;
         // Like rebase: only conflicts this merge creates stop it, not inherited ones.
@@ -724,11 +724,11 @@ impl Repo {
             parse_author_name_email(a, &fallback_name, &fallback_email)
         });
         let has_conflicts = !conflicted.is_empty() || carried_markers;
-        let tree_oid = self.splice_git_tree_diff(GitOid::from_hex(&head_c.tree_id)?, &head_entries, &merged)?;
+        let tree_oid = self.splice_git_tree_diff(parse_oid(&head_c.tree_id)?, &head_entries, &merged)?;
         let rec = self.create_git_commit_record(
             "main",
             tree_oid,
-            vec![GitOid::from_hex(&head_oid)?],
+            vec![parse_oid(&head_oid)?],
             None,
             commit_message,
             &author_name,
@@ -751,7 +751,7 @@ impl Repo {
             conflict_hunks,
             auto_resolved_paths,
             union_merged,
-            dropped_commits: Vec::new(),
+            dropped_commits: vec![],
         })
     }
 
@@ -774,11 +774,8 @@ impl Repo {
     fn entry_matches_leaf(dst: &Path, meta: &fs::Metadata, expected: &GitTreeLeaf) -> Result<bool> {
         if expected.is_symlink() {
             return Ok(meta.is_symlink()
-                && layr_objects::git_hash_with(
-                    expected.oid.algo(),
-                    GitObjKind::Blob,
-                    fs::read_link(dst)?.as_os_str().as_encoded_bytes(),
-                ) == expected.oid);
+                && layr_objects::git_hash_with(expected.oid.algo(), Blob, fs::read_link(dst)?.as_os_str().as_encoded_bytes())
+                    == expected.oid);
         }
         if expected.is_gitlink() || !meta.is_file() {
             return Ok(false);
@@ -824,7 +821,7 @@ impl Repo {
         new_oid: Option<&str>,
         router_override: Option<&LayerRouter>,
     ) -> Result<Vec<(String, Option<GitTreeLeaf>, Option<GitTreeLeaf>)>> {
-        let tree_of = |oid: Option<&str>| oid.map(|o| GitOid::from_hex(&self.require_commit(o)?.tree_id)).transpose();
+        let tree_of = |oid: Option<&str>| oid.map(|o| parse_oid(&self.require_commit(o)?.tree_id)).transpose();
         let (old_tree, new_tree) = (tree_of(old_oid)?, tree_of(new_oid)?);
         let owned_router = router_override
             .is_none()
@@ -836,7 +833,7 @@ impl Repo {
             let pending = self.read_pending_workspace_json(&line.name)?.and(new_oid);
             self.check_no_staged_git_index_edits(line, old_oid, true, pending)?;
         }
-        let mut diff = Vec::new();
+        let mut diff = vec![];
         let mut idx_diff = BTreeMap::new();
         self.diff_git_tree_entries(b"", old_tree, new_tree, &mut |path, a, b| {
             let (ol, nl) = (a.map(|(o, m)| GitTreeLeaf::from_git_mode(m, o)), b.map(|(o, m)| GitTreeLeaf::from_git_mode(m, o)));
@@ -1007,7 +1004,7 @@ impl Repo {
                 && let Some(c) = self.get_commit(oid)?
             {
                 out.extend(
-                    self.read_git_tree_entries(&GitOid::from_hex(&c.tree_id)?)?
+                    self.read_git_tree_entries(&parse_oid(&c.tree_id)?)?
                         .into_iter()
                         .filter(|(_, l)| l.is_gitlink())
                         .map(|(p, _)| p),
@@ -1073,7 +1070,7 @@ impl Repo {
                 Some(entries)
             } else if let Some(c) = self.get_commit(oid)? {
                 if lname == "main" || self.layer_uses_git_objects(lname) {
-                    owned_entries = self.read_git_tree_entries(&GitOid::from_hex(&c.tree_id)?)?;
+                    owned_entries = self.read_git_tree_entries(&parse_oid(&c.tree_id)?)?;
                     Some(&owned_entries)
                 } else {
                     for p in self.read_commit_files(&c).unwrap_or_default().into_keys() {
@@ -1149,7 +1146,7 @@ impl Repo {
             layers.iter().filter(|l| l.name == MAIN_LAYER || l.visibility.is_git_backed()).map(|l| l.name.as_str()).collect();
         let fence = StatFence::read(root, fresh);
         let stat_map = if fresh { HashMap::new() } else { self.load_stat_cache(&line.name, fence) };
-        let mut pending = Vec::new();
+        let mut pending = vec![];
         let (links, _) = self.walk_workspace(line, &layers, isolated, None, None, |rel, owner, path, meta| {
             pending.push((rel, git_backed.contains(owner.as_str()), path.to_path_buf(), meta.clone()));
             Ok(())
@@ -1162,7 +1159,7 @@ impl Repo {
                 Ok((rel.clone(), (mode, oid), update.filter(|_| *cacheable)))
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut seeds = Vec::new();
+        let mut seeds = vec![];
         let mut files = BTreeMap::new();
         for (rel, file, update) in hashed {
             if let Some(u) = update {
@@ -1248,13 +1245,13 @@ impl Repo {
                 Ok((
                     l.clone(),
                     match line.layer_heads.get(l).map(|o| self.get_commit(o)).transpose()?.flatten() {
-                        Some(c) => (self.read_git_tree_entries(&GitOid::from_hex(&c.tree_id)?)?, c.has_conflicts),
+                        Some(c) => (self.read_git_tree_entries(&parse_oid(&c.tree_id)?)?, c.has_conflicts),
                         None => Default::default(),
                     },
                 ))
             })
             .collect::<Result<_>>()?;
-        let mut stat_updates = Vec::new();
+        let mut stat_updates = vec![];
         let mut seen_git_paths = HashSet::new();
         let under = |dirty: &HashSet<String>, rel: &str| {
             std::iter::successors(Some(rel), |p| p.rsplit_once('/').map(|(d, _)| d)).any(|p| dirty.contains(p))
@@ -1310,7 +1307,7 @@ impl Repo {
                 cur_with_gl.entry(p.clone()).or_insert_with(|| (leaf.clone(), None));
             }
             let (base_entries, head_has_conflicts) = match base.filter(|c| &c.layer == layer_name && head != Some(&c.oid)) {
-                Some(c) => (self.read_git_tree_entries(&GitOid::from_hex(&c.tree_id)?)?, c.has_conflicts),
+                Some(c) => (self.read_git_tree_entries(&parse_oid(&c.tree_id)?)?, c.has_conflicts),
                 None => (base_entries, head_has_conflicts),
             };
             classify_layer_changes(
@@ -1380,7 +1377,7 @@ impl UnionAttrs {
             })
             .collect();
         files.sort_by_key(|(p, _)| (p.matches('/').count(), p.to_string()));
-        let mut rules = Vec::new();
+        let mut rules = vec![];
         for (path, leaf) in files {
             let dir = path.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
             let bytes = repo.read_blob_bytes(&leaf.oid)?;

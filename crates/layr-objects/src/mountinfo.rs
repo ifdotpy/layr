@@ -1,6 +1,8 @@
 //! Single `/proc/self/mountinfo` parser shared by `layr-core`, `layr-vfs-fuse`, and `layr-cli`.
 
+use std::io;
 use std::path::PathBuf;
+use std::str;
 
 /// One parsed `/proc/self/mountinfo` entry with octal-unescaped paths and source.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,7 +62,7 @@ fn bytes_to_path(bytes: Vec<u8>) -> PathBuf {
 }
 
 fn parse_dev(raw: &[u8]) -> Option<u64> {
-    let s = std::str::from_utf8(raw).ok()?;
+    let s = str::from_utf8(raw).ok()?;
     let (maj, min) = s.split_once(':')?;
     let (maj, min): (u32, u32) = (maj.parse().ok()?, min.parse().ok()?);
     #[cfg(target_os = "linux")]
@@ -77,7 +79,7 @@ fn parse_row(line: &[u8]) -> Option<MountRow> {
     let sep = line.windows(3).position(|w| w == b" - ")?;
     let mut left = line[..sep].split(|&b| b == b' ').filter(|c| !c.is_empty());
     let mut right = line[sep + 3..].split(|&b| b == b' ').filter(|c| !c.is_empty());
-    let number = |col: &[u8]| std::str::from_utf8(col).ok()?.parse().ok();
+    let number = |col: &[u8]| str::from_utf8(col).ok()?.parse().ok();
     let (mount_id, parent_id, dev) = (number(left.next()?)?, number(left.next()?)?, parse_dev(left.next()?)?);
     let (_root, mp) = (left.next()?, left.next()?);
     Some(MountRow {
@@ -85,7 +87,7 @@ fn parse_row(line: &[u8]) -> Option<MountRow> {
         parent_id,
         dev,
         mount_point: bytes_to_path(unescape_octal(mp)),
-        fstype: std::str::from_utf8(right.next()?).ok()?.to_owned(),
+        fstype: str::from_utf8(right.next()?).ok()?.to_owned(),
         source: String::from_utf8_lossy(&unescape_octal(right.next()?)).into_owned(),
     })
 }
@@ -96,14 +98,14 @@ pub fn parse(raw: &[u8]) -> Vec<MountRow> {
 }
 
 /// Read and parse `/proc/self/mountinfo` on Linux; returns an empty list on other OSes.
-pub fn read() -> std::io::Result<Vec<MountRow>> {
+pub fn read() -> io::Result<Vec<MountRow>> {
     #[cfg(target_os = "linux")]
     {
         Ok(parse(&std::fs::read("/proc/self/mountinfo")?))
     }
     #[cfg(not(target_os = "linux"))]
     {
-        Ok(Vec::new())
+        Ok(vec![])
     }
 }
 

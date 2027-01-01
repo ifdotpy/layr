@@ -20,9 +20,14 @@ use crate::proc_paths;
 use crate::repo::{Repo, same_fs_dev};
 use anyhow::{Context, Result, anyhow, bail};
 use layr_objects::fsutil::{lstat_opt, opt_io};
+use rusqlite::Result as SqlResult;
+use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Number;
 use serde_json::Value as JsonValue;
+use serde_json::{from_str, to_string};
 use std::collections::{BTreeMap, HashSet};
+use std::ffi;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -56,23 +61,23 @@ pub struct ArchiveCandidate {
     pub blocked: Option<String>,
 }
 
-fn value_to_json(v: rusqlite::types::ValueRef<'_>) -> Result<JsonValue> {
-    use rusqlite::types::ValueRef;
+fn value_to_json(v: ValueRef<'_>) -> Result<JsonValue> {
+    use ValueRef::*;
     Ok(match v {
-        ValueRef::Null => JsonValue::Null,
-        ValueRef::Integer(i) => JsonValue::from(i),
-        ValueRef::Real(f) => serde_json::Number::from_f64(f).map(JsonValue::Number).context("non-finite REAL in lines row")?,
-        ValueRef::Text(t) => JsonValue::String(std::str::from_utf8(t).context("non-UTF-8 TEXT in lines row")?.to_owned()),
-        ValueRef::Blob(_) => bail!("BLOB column in lines row is not supported by archive"),
+        Null => JsonValue::Null,
+        Integer(i) => JsonValue::from(i),
+        Real(f) => Number::from_f64(f).map(JsonValue::Number).context("non-finite REAL in lines row")?,
+        Text(t) => JsonValue::String(str::from_utf8(t).context("non-UTF-8 TEXT in lines row")?.to_owned()),
+        Blob(_) => bail!("BLOB column in lines row is not supported by archive"),
     })
 }
 
-fn json_to_value(v: &JsonValue) -> Result<rusqlite::types::Value> {
-    use rusqlite::types::Value;
+fn json_to_value(v: &JsonValue) -> Result<Value> {
+    use JsonValue::*;
     Ok(match v {
-        JsonValue::Null => Value::Null,
-        JsonValue::String(s) => Value::Text(s.clone()),
-        JsonValue::Number(n) => match n.as_i64() {
+        Null => Value::Null,
+        String(s) => Value::Text(s.clone()),
+        Number(n) => match n.as_i64() {
             Some(i) => Value::Integer(i),
             None => Value::Real(n.as_f64().context("bad number in archived row")?),
         },
@@ -105,7 +110,7 @@ fn req_int(row: &Row, col: &str) -> Result<i64> {
 /// True when `s` is exactly one normal path component (no separator, `.`, `..` or root).
 fn single_component(s: &str) -> bool {
     let mut c = Path::new(s).components();
-    matches!(c.next(), Some(Component::Normal(n)) if n == std::ffi::OsStr::new(s)) && c.next().is_none()
+    matches!(c.next(), Some(Component::Normal(n)) if n == ffi::OsStr::new(s)) && c.next().is_none()
 }
 
 /// Every mount point on this machine. Fails where the platform gives no mount table.
@@ -116,7 +121,7 @@ fn mount_points() -> Result<Vec<PathBuf>> {
     }
     #[cfg(target_os = "macos")]
     {
-        use std::ffi::CStr;
+        use ffi::CStr;
         use std::os::unix::ffi::OsStrExt;
         // SAFETY: getfsstat fills at most `bufsize` bytes of plain statfs records.
         unsafe {
@@ -133,7 +138,7 @@ fn mount_points() -> Result<Vec<PathBuf>> {
             buf.truncate(n as usize);
             Ok(buf
                 .iter()
-                .map(|s| PathBuf::from(std::ffi::OsStr::from_bytes(CStr::from_ptr(s.f_mntonname.as_ptr()).to_bytes())))
+                .map(|s| PathBuf::from(ffi::OsStr::from_bytes(CStr::from_ptr(s.f_mntonname.as_ptr()).to_bytes())))
                 .collect())
         }
     }
@@ -175,17 +180,16 @@ impl Repo {
         (name, row_json, archive_rel, archived_at, last_activity, dirty_paths): ArchivedRow,
     ) -> Result<ArchivedLine> {
         (|| -> Result<ArchivedLine> {
-            let row: Row = serde_json::from_str(&row_json).context("row_json is not a JSON object")?;
+            let row: Row = from_str(&row_json).context("row_json is not a JSON object")?;
             Self::validate_line_name(&name)?;
             if req_str(&row, "name")? != name {
                 bail!("row name does not match");
             }
             let layer_heads: BTreeMap<String, String> =
-                serde_json::from_str(&req_str(&row, "layer_heads_json")?).context("layer_heads_json")?;
-            let pending_heads: Option<BTreeMap<String, String>> = opt_str(&row, "pending_from_heads_json")?
-                .map(|s| serde_json::from_str(&s).context("pending_from_heads_json"))
-                .transpose()?;
-            let dirty: Vec<String> = serde_json::from_str(&req_str(&row, "dirty_paths_json")?).context("dirty_paths_json")?;
+                from_str(&req_str(&row, "layer_heads_json")?).context("layer_heads_json")?;
+            let pending_heads: Option<BTreeMap<String, String>> =
+                opt_str(&row, "pending_from_heads_json")?.map(|s| from_str(&s).context("pending_from_heads_json")).transpose()?;
+            let dirty: Vec<String> = from_str(&req_str(&row, "dirty_paths_json")?).context("dirty_paths_json")?;
             let storage_id = opt_str(&row, "storage_id")?;
             if storage_id.as_deref().is_some_and(|s| !single_component(s)) {
                 bail!("storage_id is not one path component");
@@ -216,7 +220,7 @@ impl Repo {
                 is_attached: false,
                 storage_id,
                 dirty_paths: dirty,
-                unlanded_paths: Vec::new(),
+                unlanded_paths: vec![],
                 pending_workspace_op: pending_heads.is_some(),
                 write_activity: WriteActivity::from_db(at),
                 write_activity_gen: req_int(&row, "write_activity_gen")?,
@@ -243,7 +247,7 @@ impl Repo {
 
     pub(crate) fn read_archive(project_dir: &Path, conn: &Connection) -> Result<Vec<ArchivedLine>> {
         let mut stmt = conn.prepare(&format!("SELECT {} FROM archived_lines ORDER BY name", Self::ARCHIVED_COLS))?;
-        let rows: Vec<ArchivedRow> = stmt.query_map([], |r| r.try_into())?.collect::<rusqlite::Result<_>>()?;
+        let rows: Vec<ArchivedRow> = stmt.query_map([], |r| r.try_into())?.collect::<SqlResult<_>>()?;
         rows.into_iter().map(|row| Self::decode_archived(project_dir, row)).collect()
     }
 
@@ -421,7 +425,7 @@ impl Repo {
     pub fn archive_candidates(&self, inactive_secs: i64, current_line: Option<&str>) -> Result<(i64, Vec<ArchiveCandidate>)> {
         let cutoff = now_unix() - inactive_secs;
         let held = proc_paths::held_paths();
-        let mut out = Vec::new();
+        let mut out = vec![];
         for line in self.list_lines()? {
             if line.name == MAIN_LAYER || line.mount_kind != "native" || line.is_attached {
                 continue;
@@ -493,13 +497,13 @@ impl Repo {
         let barrier = self.pool.lock_gc_shared()?;
         self.db.write(|tx| {
             let row = Self::raw_line_row_tx(tx, name)?.context("line vanished")?;
-            let heads: BTreeMap<String, String> = serde_json::from_str(&req_str(&row, "layer_heads_json")?)?;
+            let heads: BTreeMap<String, String> = from_str(&req_str(&row, "layer_heads_json")?)?;
             if heads != line.layer_heads || req_int(&row, "write_activity_gen")? != line.write_activity_gen { bail!("input_changed: line moved"); }
             if opt_str(&row, "pending_from_heads_json")?.is_some() { bail!("input_changed: a workspace update is pending"); }
             if req_str(&row, "mount_kind")? != "native" || req_int(&row, "is_attached")? != 0 { bail!("input_changed: line is no longer a managed native line"); }
             tx.execute(
                 "INSERT INTO archived_lines(name, row_json, archive_dir, archived_at, last_activity, dirty_paths) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-                params![name, serde_json::to_string(&row)?, archive_rel.to_string_lossy(), archived_at, activity.at, activity.dirty as i64],
+                params![name, to_string(&row)?, archive_rel.to_string_lossy(), archived_at, activity.at, activity.dirty as i64],
             )?;
             tx.execute("DELETE FROM lines WHERE name = ?1", params![name])?;
             Ok(())
@@ -532,7 +536,7 @@ impl Repo {
             .query_row("SELECT row_json FROM archived_lines WHERE name = ?1", params![name], |r| r.get(0))
             .optional()?
             .ok_or_else(|| anyhow!("line '{name}' is not archived"))?;
-        let mut row: Row = serde_json::from_str(&row_json)?;
+        let mut row: Row = from_str(&row_json)?;
         if req_str(&row, "name")? != name {
             bail!("archived row of '{name}' names another line");
         }
@@ -547,7 +551,7 @@ impl Repo {
         let live_cols: HashSet<String> = tx
             .prepare("SELECT name FROM pragma_table_info('lines')")?
             .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<_>>()?;
+            .collect::<SqlResult<_>>()?;
         if let Some(c) = row.keys().find(|c| !live_cols.contains(*c)) {
             bail!("archived row has column '{c}' that table lines no longer has");
         }

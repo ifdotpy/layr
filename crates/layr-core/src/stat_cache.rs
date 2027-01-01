@@ -5,13 +5,16 @@
 use crate::model::{LineRecord, WriteActivity, now_unix};
 use crate::repo::{FlatFile, Repo};
 use anyhow::Result;
-use layr_objects::fsutil::FileStatKey;
-use layr_objects::{GitObjKind, GitOid};
+use layr_objects::cost::{self, Cost};
+use layr_objects::fsutil::{self, FileStatKey};
+use layr_objects::{GitHashAlgo, GitObjKind, GitOid, git_hash_with, hash_git_blob_file_with};
 use rusqlite::{Connection, Transaction, params};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{File, Metadata};
 use std::path::Path;
 
+use serde_json::to_string;
+use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -60,7 +63,7 @@ impl StatEntry {
         }
     }
 
-    pub(crate) fn from_meta(meta: &fs::Metadata, git_oid: String) -> Self {
+    pub(crate) fn from_meta(meta: &Metadata, git_oid: String) -> Self {
         #[cfg(unix)]
         let mode = meta.permissions().mode() & 0o777;
         #[cfg(not(unix))]
@@ -127,13 +130,13 @@ impl StatFence {
 pub(crate) fn clock_marker(root: &Path, dev: i64, advance: bool) -> Option<(i64, i64)> {
     #[cfg(unix)]
     {
+        use io::Error;
+        use libc::{
+            EEXIST, ENOENT, O_CLOEXEC, O_CREAT, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_WRONLY, c_uint, close, openat,
+        };
         use std::os::fd::{AsRawFd, FromRawFd};
         use std::os::unix::fs::OpenOptionsExt;
-        let dir = fs::File::options()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(root.join(".git"))
-            .ok()?;
+        let dir = File::options().read(true).custom_flags(O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC).open(root.join(".git")).ok()?;
         let meta = dir.metadata().ok()?;
         let file = if meta.is_file() && meta.nlink() == 1 {
             dir
@@ -143,22 +146,16 @@ pub(crate) fn clock_marker(root: &Path, dev: i64, advance: bool) -> Option<(i64,
             }
             let name = c"layr-clock";
             // SAFETY: `dir` is an open directory descriptor and `name` is NUL-terminated.
-            let open_ro = || unsafe {
-                libc::openat(
-                    dir.as_raw_fd(),
-                    name.as_ptr(),
-                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-                )
-            };
+            let open_ro = || unsafe { openat(dir.as_raw_fd(), name.as_ptr(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) };
             let mut fd = open_ro();
-            if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
-                let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+            if fd < 0 && Error::last_os_error().raw_os_error() == Some(ENOENT) {
+                let flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
                 // SAFETY: as above; the mode is passed as the variadic `c_uint` that `openat` expects.
-                let created = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, 0o644 as libc::c_uint) };
+                let created = unsafe { openat(dir.as_raw_fd(), name.as_ptr(), flags, 0o644 as c_uint) };
                 if created >= 0 {
                     // SAFETY: `created` is a descriptor this call owns.
-                    unsafe { libc::close(created) };
-                } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+                    unsafe { close(created) };
+                } else if Error::last_os_error().raw_os_error() != Some(EEXIST) {
                     return None;
                 }
                 fd = open_ro();
@@ -167,14 +164,14 @@ pub(crate) fn clock_marker(root: &Path, dev: i64, advance: bool) -> Option<(i64,
                 return None;
             }
             // SAFETY: `fd` is a fresh descriptor that nothing else owns.
-            unsafe { fs::File::from_raw_fd(fd) }
+            unsafe { File::from_raw_fd(fd) }
         };
         let fm = file.metadata().ok()?;
         if !fm.is_file() || fm.dev() as i64 != dev {
             return None;
         }
         let read = || {
-            layr_objects::fsutil::ctime_marker(&file)
+            fsutil::ctime_marker(&file)
                 .filter(|m| m.dev as i64 == dev && (0..1_000_000_000).contains(&m.ctime_nanos))
                 .map(|m| (m.ctime_secs, m.ctime_nanos))
         };
@@ -200,7 +197,7 @@ pub(crate) fn clock_marker(root: &Path, dev: i64, advance: bool) -> Option<(i64,
 
 pub(crate) fn trusted_device(root: &Path) -> Option<i64> {
     #[cfg(unix)]
-    if layr_objects::fsutil::path_has_trusted_ctime(root) {
+    if fsutil::path_has_trusted_ctime(root) {
         return Some(root.metadata().ok()?.dev() as i64);
     }
     let _ = root;
@@ -228,9 +225,9 @@ impl Repo {
     /// Hash one workspace file, or take its hash from a settled cache entry. Returns the entry to
     /// store when the stat is settled and the bytes read have the size the stat reported.
     pub(crate) fn stat_hash_file_with(
-        algo: layr_objects::GitHashAlgo,
+        algo: GitHashAlgo,
         path: &Path,
-        meta: &fs::Metadata,
+        meta: &Metadata,
         rel: &str,
         stat_map: &HashMap<String, StatEntry>,
         fence: Option<StatFence>,
@@ -243,35 +240,35 @@ impl Repo {
             && let Ok(oid) = GitOid::from_hex(&e.git_oid)
             && oid.algo() == algo
         {
-            layr_objects::cost::inc(layr_objects::cost::Cost::StatCacheHits);
+            cost::inc(Cost::StatCacheHits);
             return Ok((stat.mode(), oid, None, None));
         }
         let update =
             |oid: &GitOid, len: u64| (settled && len == meta.len()).then(|| StatEntry { git_oid: oid.to_hex(), ..stat.clone() });
         if !keep_bytes && meta.is_file() {
-            let (oid, len) = layr_objects::hash_git_blob_file_with(algo, path, meta.len())?;
-            layr_objects::cost::inc(layr_objects::cost::Cost::FilesHashed);
-            layr_objects::cost::add(layr_objects::cost::Cost::BytesHashed, len);
+            let (oid, len) = hash_git_blob_file_with(algo, path, meta.len())?;
+            cost::inc(Cost::FilesHashed);
+            cost::add(Cost::BytesHashed, len);
             return Ok((FlatFile::mode(meta), oid, None, update(&oid, len)));
         }
         let file = FlatFile::read(path, meta)?;
         let len = file.bytes.len() as u64;
-        layr_objects::cost::inc(layr_objects::cost::Cost::FilesHashed);
-        layr_objects::cost::add(layr_objects::cost::Cost::BytesHashed, len);
-        let oid = layr_objects::git_hash_with(algo, GitObjKind::Blob, &file.bytes);
+        cost::inc(Cost::FilesHashed);
+        cost::add(Cost::BytesHashed, len);
+        let oid = git_hash_with(algo, GitObjKind::Blob, &file.bytes);
         Ok((file.mode, oid, keep_bytes.then_some(file.bytes), update(&oid, len)))
     }
 
     #[cfg(test)]
     pub(crate) fn stat_hash_file(
         path: &Path,
-        meta: &fs::Metadata,
+        meta: &Metadata,
         rel: &str,
         stat_map: &HashMap<String, StatEntry>,
         fence: Option<StatFence>,
         keep_bytes: bool,
     ) -> Result<(u32, GitOid, Option<Vec<u8>>, Option<StatEntry>)> {
-        Self::stat_hash_file_with(layr_objects::GitHashAlgo::Sha1, path, meta, rel, stat_map, fence, keep_bytes)
+        Self::stat_hash_file_with(GitHashAlgo::Sha1, path, meta, rel, stat_map, fence, keep_bytes)
     }
 
     pub(crate) fn insert_stat_entries_tx(
@@ -375,7 +372,7 @@ impl Repo {
             if let Some(dirty) = dirty_paths {
                 tx.execute(
                     "UPDATE lines SET dirty_paths_json = ?1 WHERE name = ?2 AND layer_heads_json = ?3",
-                    params![serde_json::to_string(dirty)?, line.name, serde_json::to_string(&line.layer_heads)?],
+                    params![to_string(dirty)?, line.name, to_string(&line.layer_heads)?],
                 )?;
             }
             activity.map_or(Ok(()), |at| Self::record_write_activity_tx(tx, line, at))
@@ -421,6 +418,7 @@ impl Repo {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn tmp(label: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("layr-stat-cache-{label}-{}", std::process::id()));

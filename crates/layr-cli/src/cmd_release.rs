@@ -7,6 +7,7 @@ use layr_core::{GlobalConfig, LocalPeerConfig};
 use layr_net::MeteredHttpClient;
 use layr_net::peer::{HEADER_PEER, HEADER_SIG, HEADER_TS, sign_request};
 use layr_objects::cost::net_op::release;
+use layr_objects::fsutil::lossy;
 use layr_objects::fsutil::{sha256_hex, user_exec_cmd};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -128,7 +129,7 @@ pub fn extract_tar_gz_member(tar_gz: &[u8], member_basename: &str) -> Result<Vec
             continue;
         }
         if typeflag == b'L' {
-            gnu_longname = Some(String::from_utf8_lossy(data).trim_end_matches('\0').to_string());
+            gnu_longname = Some(lossy(data).trim_end_matches('\0').to_string());
             continue;
         }
         let name = if let Some(p) = pax_path.take() {
@@ -432,13 +433,9 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
         let out =
             user_exec_cmd(&tmp_path).arg("version").output().context("executing downloaded layr binary for verification")?;
         if !out.status.success() {
-            bail!(
-                "downloaded binary failed self-check (exit {:?}): {}",
-                out.status.code(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+            bail!("downloaded binary failed self-check (exit {:?}): {}", out.status.code(), lossy(&out.stderr).trim());
         }
-        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stdout = lossy(&out.stdout);
         if !stdout.contains(remote_ver) {
             bail!("downloaded binary reported unexpected version: {}", stdout.trim());
         }

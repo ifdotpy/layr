@@ -71,11 +71,11 @@ impl Checkout {
         let root = std::env::temp_dir().join(format!("layr-cc-flags-{name}-{}", rand::random::<u64>()));
         let repo = Repo::init(root.join("home"), "chromium").unwrap();
         for dir in [".git", "src", "build/config", "out/A/obj", "out/B/obj"] {
-            fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::create_dir_all(root.join(dir)).unwrap();
         }
-        fs::write(root.join("src/a.h"), "#define VALUE 7\n").unwrap();
-        fs::write(root.join("src/a.cc"), "#include \"a.h\"\nint value() { return VALUE; }\n").unwrap();
-        fs::write(root.join("build/config/warning_suppression.txt"), "[unused-variable]\nsrc:*/third_party/*\n").unwrap();
+        std::fs::write(root.join("src/a.h"), "#define VALUE 7\n").unwrap();
+        std::fs::write(root.join("src/a.cc"), "#include \"a.h\"\nint value() { return VALUE; }\n").unwrap();
+        std::fs::write(root.join("build/config/warning_suppression.txt"), "[unused-variable]\nsrc:*/third_party/*\n").unwrap();
         Self { repo, root }
     }
 
@@ -108,7 +108,7 @@ impl Checkout {
 
 impl Drop for Checkout {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
@@ -138,7 +138,7 @@ fn without(flags: &[&str], index: usize) -> Vec<String> {
 fn stub_compiler(dir: &Path) -> String {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join("clang++");
-    fs::write(
+    std::fs::write(
         &path,
         r#"#!/bin/sh
 mode=; out=; mf=; src=; supp=; tgt=; prev=; md=
@@ -171,7 +171,7 @@ esac
 "#,
     )
     .unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path.display().to_string()
 }
 
@@ -186,7 +186,7 @@ fn chromium_flags_are_accepted_and_keyed_verbatim() {
     let parsed = checkout.parse(&args).unwrap();
     // -mllvm and -Xclang values are flag arguments, never inputs.
     assert_eq!(parsed.input_file, Path::new("../../src/a.cc"));
-    let digest = blake3::hash(&fs::read(checkout.out("A").join(SUPPRESSIONS)).unwrap()).to_hex();
+    let digest = blake3::hash(&std::fs::read(checkout.out("A").join(SUPPRESSIONS)).unwrap()).to_hex();
     let mut expected: Vec<String> = CHROMIUM_FLAGS.iter().map(|f| f.to_string()).collect();
     let mapping = expected.iter().position(|f| f.starts_with("--warning-suppression-mappings=")).unwrap();
     expected[mapping] = format!("--warning-suppression-mappings=blake3:{digest}");
@@ -221,7 +221,7 @@ fn chromium_flags_are_accepted_and_keyed_verbatim() {
     // A direct hit replays a depfile that names the file, so its spelling is in the
     // direct key. The object depends only on the contents and stays shared.
     let copy = checkout.root.join("build/config/copy.txt");
-    fs::copy(checkout.out("A").join(SUPPRESSIONS), &copy).unwrap();
+    std::fs::copy(checkout.out("A").join(SUPPRESSIONS), &copy).unwrap();
     let spelled = |path: &str| command("clang++", &[&format!("--warning-suppression-mappings={path}")]);
     let (original, copied) = (spelled(SUPPRESSIONS), spelled("../../build/config/copy.txt"));
     assert_ne!(key(&original), key(&copied));
@@ -316,15 +316,15 @@ fn chromium_command_hits_and_keys_the_suppression_file_contents() {
     *reference.last_mut().unwrap() = "obj/reference.o".into();
     compile(&a, &reference);
     assert_eq!(checkout.build(&a, &args), Ok("miss"));
-    fs::remove_file(a.join("obj/a.o")).unwrap();
+    std::fs::remove_file(a.join("obj/a.o")).unwrap();
     assert_eq!(checkout.build(&a, &args), Ok("hit"));
-    let object = fs::read(a.join("obj/a.o")).unwrap();
-    assert_eq!(object, fs::read(a.join("obj/reference.o")).unwrap());
+    let object = std::fs::read(a.join("obj/a.o")).unwrap();
+    assert_eq!(object, std::fs::read(a.join("obj/reference.o")).unwrap());
 
     // Other suppression contents, same path: a miss and a new object.
-    fs::write(a.join(SUPPRESSIONS), "[unused-variable]\nsrc:*/v8/*\n").unwrap();
+    std::fs::write(a.join(SUPPRESSIONS), "[unused-variable]\nsrc:*/v8/*\n").unwrap();
     assert_eq!(checkout.build(&a, &args), Ok("miss"));
-    assert_ne!(fs::read(a.join("obj/a.o")).unwrap(), object);
+    assert_ne!(std::fs::read(a.join("obj/a.o")).unwrap(), object);
     assert_eq!(checkout.build(&a, &args), Ok("hit"));
 }
 
@@ -376,10 +376,10 @@ fn second_out_dir_hits_with_its_own_depfile() {
     // Relative paths make the two depfiles equal, so this compares only content.
     assert_eq!(checkout.build(&a, &args), Ok("miss"));
     assert_eq!(checkout.build(&b, &args), Ok("hit"));
-    let restored = (fs::read(b.join("obj/a.o")).unwrap(), fs::read_to_string(b.join("obj/a.o.d")).unwrap());
+    let restored = (std::fs::read(b.join("obj/a.o")).unwrap(), std::fs::read_to_string(b.join("obj/a.o.d")).unwrap());
     assert!(restored.1.contains("../../src/a.h"), "{}", restored.1);
     compile(&b, &args);
-    let uncached = (fs::read(b.join("obj/a.o")).unwrap(), fs::read_to_string(b.join("obj/a.o.d")).unwrap());
+    let uncached = (std::fs::read(b.join("obj/a.o")).unwrap(), std::fs::read_to_string(b.join("obj/a.o.d")).unwrap());
     assert_eq!(restored, uncached);
     let stats = ActionCache::stats(&checkout.repo.db).unwrap();
     assert_eq!((stats.hits, stats.misses, stats.passthroughs), (1, 1, 0));
@@ -392,11 +392,11 @@ fn sysroot_and_isystem_header_edits_miss() {
     }
     let checkout = Checkout::new("headers");
     let root = &checkout.root;
-    fs::create_dir_all(root.join("sdk/usr/include")).unwrap();
-    fs::create_dir_all(root.join("sys")).unwrap();
-    fs::write(root.join("sdk/usr/include/sdk_value.h"), "#define SDK_VALUE 1\n").unwrap();
-    fs::write(root.join("sys/sys_value.h"), "#define SYS_VALUE 2\n").unwrap();
-    fs::write(
+    std::fs::create_dir_all(root.join("sdk/usr/include")).unwrap();
+    std::fs::create_dir_all(root.join("sys")).unwrap();
+    std::fs::write(root.join("sdk/usr/include/sdk_value.h"), "#define SDK_VALUE 1\n").unwrap();
+    std::fs::write(root.join("sys/sys_value.h"), "#define SYS_VALUE 2\n").unwrap();
+    std::fs::write(
         root.join("src/a.c"),
         "#include <sdk_value.h>\n#include <sys_value.h>\nint value(void) { return SDK_VALUE + SYS_VALUE; }\n",
     )
@@ -407,17 +407,17 @@ fn sysroot_and_isystem_header_edits_miss() {
     let input = args.iter().position(|a| a == "../../src/a.cc").unwrap();
     args[input] = "../../src/a.c".into();
     let a = checkout.out("A");
-    let object = || fs::read(a.join("obj/a.o")).unwrap();
+    let object = || std::fs::read(a.join("obj/a.o")).unwrap();
 
     assert_eq!(checkout.build(&a, &args), Ok("miss"));
     assert_eq!(checkout.build(&a, &args), Ok("hit"));
     let first = object();
-    fs::write(root.join("sdk/usr/include/sdk_value.h"), "#define SDK_VALUE 100\n").unwrap();
+    std::fs::write(root.join("sdk/usr/include/sdk_value.h"), "#define SDK_VALUE 100\n").unwrap();
     assert_eq!(checkout.build(&a, &args), Ok("miss"));
     let second = object();
     assert_ne!(first, second);
     assert_eq!(checkout.build(&a, &args), Ok("hit"));
-    fs::write(root.join("sys/sys_value.h"), "#define SYS_VALUE 200\n").unwrap();
+    std::fs::write(root.join("sys/sys_value.h"), "#define SYS_VALUE 200\n").unwrap();
     assert_eq!(checkout.build(&a, &args), Ok("miss"));
     assert_ne!(object(), second);
     assert_eq!(checkout.build(&a, &args), Ok("hit"));
@@ -432,10 +432,13 @@ fn sys_header_deps_depfile_is_cached_and_keyed() {
     }
     let checkout = Checkout::new("sysdeps");
     let root = &checkout.root;
-    fs::create_dir_all(root.join("sys")).unwrap();
-    fs::write(root.join("sys/sys_value.h"), "#define SYS_VALUE 2\n").unwrap();
-    fs::write(root.join("src/a.c"), "#include <sys_value.h>\n#include \"a.h\"\nint value(void) { return SYS_VALUE + VALUE; }\n")
-        .unwrap();
+    std::fs::create_dir_all(root.join("sys")).unwrap();
+    std::fs::write(root.join("sys/sys_value.h"), "#define SYS_VALUE 2\n").unwrap();
+    std::fs::write(
+        root.join("src/a.c"),
+        "#include <sys_value.h>\n#include \"a.h\"\nint value(void) { return SYS_VALUE + VALUE; }\n",
+    )
+    .unwrap();
     let c_command = |flags: &[&str]| {
         let mut args = command("clang", &[&["-isystem", "../../sys", "-fno-ident", "-ffile-compilation-dir=."], flags].concat());
         let input = args.iter().position(|a| a == "../../src/a.cc").unwrap();
@@ -444,7 +447,8 @@ fn sys_header_deps_depfile_is_cached_and_keyed() {
     };
     let with = c_command(&["-Xclang", "-sys-header-deps"]);
     let (a, b) = (checkout.out("A"), checkout.out("B"));
-    let outputs = |dir: &Path| (fs::read(dir.join("obj/a.o")).unwrap(), fs::read_to_string(dir.join("obj/a.o.d")).unwrap());
+    let outputs =
+        |dir: &Path| (std::fs::read(dir.join("obj/a.o")).unwrap(), std::fs::read_to_string(dir.join("obj/a.o.d")).unwrap());
 
     assert_eq!(checkout.build(&a, &with), Ok("miss"));
     assert_eq!(checkout.build(&b, &with), Ok("hit"));
@@ -453,7 +457,7 @@ fn sys_header_deps_depfile_is_cached_and_keyed() {
     compile(&b, &with);
     assert_eq!(restored, outputs(&b));
     // An edit of the system header misses, then hits again.
-    fs::write(root.join("sys/sys_value.h"), "#define SYS_VALUE 20\n").unwrap();
+    std::fs::write(root.join("sys/sys_value.h"), "#define SYS_VALUE 20\n").unwrap();
     assert_eq!(checkout.build(&a, &with), Ok("miss"));
     assert_ne!(outputs(&a).0, restored.0);
     assert_eq!(checkout.build(&b, &with), Ok("hit"));
@@ -480,7 +484,7 @@ fn objc_command(compiler: &str, flags: &[&str]) -> Vec<String> {
 #[test]
 fn objective_c_flags_are_cached_and_keyed() {
     let checkout = Checkout::new("objc");
-    fs::write(
+    std::fs::write(
         checkout.root.join("src/a.m"),
         r#"#include "a.h"
 __attribute__((objc_root_class)) @interface Box { id item; } - (int)value; @end
@@ -512,10 +516,10 @@ __attribute__((objc_root_class)) @interface Box { id item; } - (int)value; @end
     }
     let a = checkout.out("A");
     assert_eq!(checkout.build(&a, &args), Ok("miss"));
-    let object = fs::read(a.join("obj/a.o")).unwrap();
-    fs::remove_file(a.join("obj/a.o")).unwrap();
+    let object = std::fs::read(a.join("obj/a.o")).unwrap();
+    std::fs::remove_file(a.join("obj/a.o")).unwrap();
     assert_eq!(checkout.build(&a, &args), Ok("hit"));
-    assert_eq!(fs::read(a.join("obj/a.o")).unwrap(), object);
+    assert_eq!(std::fs::read(a.join("obj/a.o")).unwrap(), object);
     let stats = ActionCache::stats(&checkout.repo.db).unwrap();
     assert_eq!((stats.hits, stats.misses, stats.passthroughs), (1, 1, 0));
 }
@@ -562,10 +566,10 @@ fn chromium_rtti_and_exception_targets_miss_then_hit() {
         let a = checkout.out("A");
         let args = command(&compiler, &flags.split_whitespace().collect::<Vec<_>>());
         assert_eq!(checkout.build(&a, &args), Ok("miss"), "{name}");
-        let object = fs::read(a.join("obj/a.o")).unwrap();
-        fs::remove_file(a.join("obj/a.o")).unwrap();
+        let object = std::fs::read(a.join("obj/a.o")).unwrap();
+        std::fs::remove_file(a.join("obj/a.o")).unwrap();
         assert_eq!(checkout.build(&a, &args), Ok("hit"), "{name}");
-        assert_eq!(fs::read(a.join("obj/a.o")).unwrap(), object);
+        assert_eq!(std::fs::read(a.join("obj/a.o")).unwrap(), object);
     }
 }
 
@@ -621,14 +625,14 @@ fn opposite_flags_are_accepted_and_keyed_in_command_order() {
         return;
     }
     // A real compiler: each order has its own object, and a hit returns that object.
-    fs::write(checkout.root.join("src/a.cc"), "long value() { return __cplusplus; }\n").unwrap();
+    std::fs::write(checkout.root.join("src/a.cc"), "long value() { return __cplusplus; }\n").unwrap();
     let a = checkout.out("A");
     let old_last = command("clang++", &["-std=c++20", "-std=c++17"]);
     let new_last = command("clang++", &["-std=c++17", "-std=c++20"]);
     let build = |args: &[String], want: &'static str| {
         assert_eq!(checkout.build(&a, args), Ok(want));
-        let object = fs::read(a.join("obj/a.o")).unwrap();
-        fs::remove_file(a.join("obj/a.o")).unwrap();
+        let object = std::fs::read(a.join("obj/a.o")).unwrap();
+        std::fs::remove_file(a.join("obj/a.o")).unwrap();
         object
     };
     let (old, new) = (build(&old_last, "miss"), build(&new_last, "miss"));
@@ -656,10 +660,10 @@ fn chromium_x86_isa_signed_zeros_and_ext_tsp_flags_cache_and_distinguish_keys() 
     ];
     let args = command(&compiler, &flags);
     assert_eq!(checkout.build(&a, &args), Ok("miss"));
-    let obj = fs::read(a.join("obj/a.o")).unwrap();
-    fs::remove_file(a.join("obj/a.o")).unwrap();
+    let obj = std::fs::read(a.join("obj/a.o")).unwrap();
+    std::fs::remove_file(a.join("obj/a.o")).unwrap();
     assert_eq!(checkout.build(&a, &args), Ok("hit"));
-    assert_eq!(fs::read(a.join("obj/a.o")).unwrap(), obj);
+    assert_eq!(std::fs::read(a.join("obj/a.o")).unwrap(), obj);
 
     // Opposite/variant values must produce distinct keys and unknown flags must still pass through.
     let ctx = ActionExecCtx { cwd: a.clone(), ..ActionExecCtx::from_current_process() };
@@ -693,8 +697,8 @@ fn chromium_x86_isa_signed_zeros_and_ext_tsp_flags_cache_and_distinguish_keys() 
     }
     // Real clang++: -mavx2 defines __AVX2__ during -E, compiles a distinct object from -mno-avx2,
     // and invalidates when a conditionally included `#ifdef __AVX2__` header changes.
-    fs::write(checkout.root.join("src/avx2_only.h"), "#define AVX2_LANE 256\n").unwrap();
-    fs::write(
+    std::fs::write(checkout.root.join("src/avx2_only.h"), "#define AVX2_LANE 256\n").unwrap();
+    std::fs::write(
         checkout.root.join("src/a.cc"),
         "#ifdef __AVX2__\n#include \"avx2_only.h\"\nint lane_width() { return AVX2_LANE; }\n#else\nint lane_width() { return 128; }\n#endif\n",
     ).unwrap();
@@ -702,8 +706,8 @@ fn chromium_x86_isa_signed_zeros_and_ext_tsp_flags_cache_and_distinguish_keys() 
     let avx = command("clang++", &["-mllvm", "-enable-ext-tsp-block-placement=1", "-fno-signed-zeros", "-msse2", "-mavx2"]);
     let compile_and_read = |cmd: &[String], want: &'static str| {
         assert_eq!(checkout.build(&a, cmd), Ok(want));
-        let bytes = fs::read(a.join("obj/a.o")).unwrap();
-        fs::remove_file(a.join("obj/a.o")).unwrap();
+        let bytes = std::fs::read(a.join("obj/a.o")).unwrap();
+        std::fs::remove_file(a.join("obj/a.o")).unwrap();
         bytes
     };
     let (sse_obj, avx_obj) = (compile_and_read(&sse, "miss"), compile_and_read(&avx, "miss"));
@@ -711,7 +715,7 @@ fn chromium_x86_isa_signed_zeros_and_ext_tsp_flags_cache_and_distinguish_keys() 
     assert_eq!((compile_and_read(&sse, "hit"), compile_and_read(&avx, "hit")), (sse_obj.clone(), avx_obj));
 
     // Editing avx2_only.h must invalidate -mavx2 while keeping -mno-avx2 warm.
-    fs::write(checkout.root.join("src/avx2_only.h"), "#define AVX2_LANE 512\n").unwrap();
+    std::fs::write(checkout.root.join("src/avx2_only.h"), "#define AVX2_LANE 512\n").unwrap();
     assert_eq!(compile_and_read(&sse, "hit"), sse_obj);
     let avx_v2 = compile_and_read(&avx, "miss");
     assert_eq!(compile_and_read(&avx, "hit"), avx_v2);
@@ -753,10 +757,10 @@ fn chromium_linux_crel_and_vectorize_flags_cache_and_distinguish_keys() {
     ];
     let args = command(&compiler, &linux_flags);
     assert_eq!(checkout.build(&a, &args), Ok("miss"));
-    let obj = fs::read(a.join("obj/a.o")).unwrap();
-    fs::remove_file(a.join("obj/a.o")).unwrap();
+    let obj = std::fs::read(a.join("obj/a.o")).unwrap();
+    std::fs::remove_file(a.join("obj/a.o")).unwrap();
     assert_eq!(checkout.build(&a, &args), Ok("hit"));
-    assert_eq!(fs::read(a.join("obj/a.o")).unwrap(), obj);
+    assert_eq!(std::fs::read(a.join("obj/a.o")).unwrap(), obj);
     let stats = ActionCache::stats(&checkout.repo.db).unwrap();
     assert_eq!((stats.hits, stats.misses, stats.passthroughs), (1, 1, 0));
 
@@ -778,22 +782,22 @@ fn chromium_linux_crel_and_vectorize_flags_cache_and_distinguish_keys() {
     if !system_clang() || !cfg!(target_os = "linux") {
         return;
     }
-    fs::write(checkout.root.join("src/a.cc"), "extern int ext_fn(int);\nint crel_sum(int x) { return ext_fn(x) + 1; }\n")
+    std::fs::write(checkout.root.join("src/a.cc"), "extern int ext_fn(int);\nint crel_sum(int x) { return ext_fn(x) + 1; }\n")
         .unwrap();
     let plain = command("clang++", &["-O2", "-Werror", "-fno-tree-vectorize"]);
     let crel = command("clang++", &["-O2", "-Werror", "-fno-tree-vectorize", "-Wa,--crel,--allow-experimental-crel"]);
     let compile_read = |cmd: &[String], want: &'static str| {
         assert_eq!(checkout.build(&a, cmd), Ok(want));
-        let bytes = fs::read(a.join("obj/a.o")).unwrap();
-        fs::remove_file(a.join("obj/a.o")).unwrap();
+        let bytes = std::fs::read(a.join("obj/a.o")).unwrap();
+        std::fs::remove_file(a.join("obj/a.o")).unwrap();
         bytes
     };
     let plain_obj = compile_read(&plain, "miss");
     assert_eq!(compile_read(&plain, "hit"), plain_obj);
     // Supported older toolchains (e.g. Clang 18) predate LLVM CREL; probe exact flags before asserting CREL objects.
     let crel_supported = Command::new(&crel[0]).current_dir(&a).args(&crel[1..]).output().is_ok_and(|o| o.status.success());
-    let _ = fs::remove_file(a.join("obj/a.o"));
-    let _ = fs::remove_file(a.join("obj/a.o.d"));
+    let _ = std::fs::remove_file(a.join("obj/a.o"));
+    let _ = std::fs::remove_file(a.join("obj/a.o.d"));
     if !crel_supported {
         return;
     }
@@ -809,8 +813,8 @@ fn universal_section_addrsig_gcc_toolchain_and_declared_clang_plugins_cache_soun
     let a = checkout.out("A");
     let rules = checkout.root.join("build/config/rules.txt");
     let cfg = checkout.root.join("build/config/plugin_cfg.yaml");
-    fs::write(&rules, "+src/\n-vendor/\n").unwrap();
-    fs::write(&cfg, "strict: true\n").unwrap();
+    std::fs::write(&rules, "+src/\n-vendor/\n").unwrap();
+    std::fs::write(&cfg, "strict: true\n").unwrap();
 
     // Without layr.toml declaration, any -Xclang -add-plugin fails closed.
     let plugin_flags = [
@@ -845,25 +849,25 @@ fn universal_section_addrsig_gcc_toolchain_and_declared_clang_plugins_cache_soun
     assert!(checkout.parse(&command("clang++", &plugin_flags)).is_err());
 
     // Declare plugins generically via layr.toml: tracked line config + project-local config both work.
-    fs::write(checkout.root.join("layr.toml"), "[action_cache]\nclang_plugins = [\"my-check\"]\n").unwrap();
-    fs::write(checkout.repo.project_dir.join("layr.toml"), "[action_cache]\nclang_plugins = [\"path-audit\"]\n").unwrap();
+    std::fs::write(checkout.root.join("layr.toml"), "[action_cache]\nclang_plugins = [\"my-check\"]\n").unwrap();
+    std::fs::write(checkout.repo.project_dir.join("layr.toml"), "[action_cache]\nclang_plugins = [\"path-audit\"]\n").unwrap();
 
     let args = command(&compiler, &plugin_flags);
     assert_eq!(checkout.build(&a, &args), Ok("miss"));
-    let obj = fs::read(a.join("obj/a.o")).unwrap();
-    fs::remove_file(a.join("obj/a.o")).unwrap();
+    let obj = std::fs::read(a.join("obj/a.o")).unwrap();
+    std::fs::remove_file(a.join("obj/a.o")).unwrap();
     assert_eq!(checkout.build(&a, &args), Ok("hit"));
-    assert_eq!(fs::read(a.join("obj/a.o")).unwrap(), obj);
+    assert_eq!(std::fs::read(a.join("obj/a.o")).unwrap(), obj);
 
     // Editing, creating, or deleting any file-valued plugin argument invalidates immediately.
-    fs::write(&rules, "+src/\n+lib/\n").unwrap();
+    std::fs::write(&rules, "+src/\n+lib/\n").unwrap();
     assert_eq!(checkout.build(&a, &args), Ok("miss"));
     assert_eq!(checkout.build(&a, &args), Ok("hit"));
-    fs::write(&cfg, "strict: false\n").unwrap();
+    std::fs::write(&cfg, "strict: false\n").unwrap();
     assert_eq!(checkout.build(&a, &args), Ok("miss"));
-    fs::remove_file(&cfg).unwrap();
+    std::fs::remove_file(&cfg).unwrap();
     assert_eq!(checkout.build(&a, &args), Ok("miss"));
-    fs::write(&cfg, "strict: true\n").unwrap();
+    std::fs::write(&cfg, "strict: true\n").unwrap();
 
     // Plugin flags stay out of both preprocess_args and canonical_args, while --gcc-toolchain reaches -E
     // and disables direct mode so newer sibling GCC installations cannot cause stale direct hits.
@@ -899,13 +903,13 @@ fn universal_section_addrsig_gcc_toolchain_and_declared_clang_plugins_cache_soun
     let eq_file = a.join("rules=2026");
     let rules_dir = a.join("rules_dir");
     let hidden_dir = a.join("hidden");
-    fs::write(&strict, "").unwrap();
-    fs::write(&relaxed, "").unwrap();
-    fs::write(&eq_file, "v1\n").unwrap();
-    fs::create_dir_all(&rules_dir).unwrap();
-    fs::write(rules_dir.join("child.txt"), "x").unwrap();
-    fs::create_dir_all(&hidden_dir).unwrap();
-    fs::write(hidden_dir.join("rules"), "secret").unwrap();
+    std::fs::write(&strict, "").unwrap();
+    std::fs::write(&relaxed, "").unwrap();
+    std::fs::write(&eq_file, "v1\n").unwrap();
+    std::fs::create_dir_all(&rules_dir).unwrap();
+    std::fs::write(rules_dir.join("child.txt"), "x").unwrap();
+    std::fs::create_dir_all(&hidden_dir).unwrap();
+    std::fs::write(hidden_dir.join("rules"), "secret").unwrap();
     let empty_digest = format!("blake3:{}", blake3::hash(b"").to_hex());
     assert_ne!(
         key(&["-Xclang", "-plugin-arg-my-check", "-Xclang", "strict"]),
@@ -920,7 +924,7 @@ fn universal_section_addrsig_gcc_toolchain_and_declared_clang_plugins_cache_soun
         key(&["-Xclang", "-plugin-arg-my-check", "-Xclang", &empty_digest]),
     );
     let eq_k1 = key(&["-Xclang", "-plugin-arg-my-check", "-Xclang", "rules=2026"]);
-    fs::write(&eq_file, "v2\n").unwrap();
+    std::fs::write(&eq_file, "v2\n").unwrap();
     let eq_k2 = key(&["-Xclang", "-plugin-arg-my-check", "-Xclang", "rules=2026"]);
     assert_ne!(eq_k1, eq_k2, "editing file literally named 'rules=2026' must invalidate key");
 
@@ -930,13 +934,13 @@ fn universal_section_addrsig_gcc_toolchain_and_declared_clang_plugins_cache_soun
 
     // Mode-000 parent directory must bypass caching (not silently treat as absent).
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&hidden_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::set_permissions(&hidden_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
     let hidden_res = checkout.parse(&command("clang++", &["-Xclang", "-plugin-arg-my-check", "-Xclang", "hidden/rules"]));
-    fs::set_permissions(&hidden_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&hidden_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(hidden_res.is_err(), "mode-000 parent dir must fail closed");
 
     // Empty plugin names in layr.toml must be ignored so -plugin-arg- cannot be accepted.
-    fs::write(checkout.root.join("layr.toml"), "[action_cache]\nclang_plugins = [\"\", \"my-check\"]\n").unwrap();
+    std::fs::write(checkout.root.join("layr.toml"), "[action_cache]\nclang_plugins = [\"\", \"my-check\"]\n").unwrap();
     assert!(checkout.parse(&command("clang++", &["-Xclang", "-plugin-arg-", "-Xclang", "x"])).is_err());
     assert!(checkout.parse(&command("clang++", &["-Xclang", "-add-plugin", "-Xclang", ""])).is_err());
 
@@ -955,8 +959,8 @@ fn universal_section_addrsig_gcc_toolchain_and_declared_clang_plugins_cache_soun
 
     // Rule-dependent shim: editing a plugin rule file changes compiler exit code / object bytes.
     let shim = checkout.root.join("rule-shim-dir/clang++");
-    fs::create_dir_all(shim.parent().unwrap()).unwrap();
-    fs::write(
+    std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+    std::fs::write(
         &shim,
         r#"#!/bin/sh
 mode=; out=; mf=; src=; prev=; rule=
@@ -986,33 +990,33 @@ fi
 "#,
     )
     .unwrap();
-    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
     let rule_file = a.join("shim.rules");
-    fs::write(&rule_file, "allow-v1").unwrap();
+    std::fs::write(&rule_file, "allow-v1").unwrap();
     let shim_args = command(shim.to_str().unwrap(), &["-Xclang", "-plugin-arg-my-check", "-Xclang", "rule=shim.rules"]);
     assert_eq!(checkout.build(&a, &shim_args), Ok("miss"));
-    assert_eq!(fs::read_to_string(a.join("obj/a.o")).unwrap(), "OBJ:allow-v1\n");
+    assert_eq!(std::fs::read_to_string(a.join("obj/a.o")).unwrap(), "OBJ:allow-v1\n");
     assert_eq!(checkout.build(&a, &shim_args), Ok("hit"));
-    fs::write(&rule_file, "allow-v2").unwrap();
+    std::fs::write(&rule_file, "allow-v2").unwrap();
     assert_eq!(checkout.build(&a, &shim_args), Ok("miss"));
-    assert_eq!(fs::read_to_string(a.join("obj/a.o")).unwrap(), "OBJ:allow-v2\n");
+    assert_eq!(std::fs::read_to_string(a.join("obj/a.o")).unwrap(), "OBJ:allow-v2\n");
 
     // Finding 1 (TOCTOU): mutating a plugin rule between lookup and store must skip caching
     // so a failing rule ("deny") can never permanently cache a succeeding object.
-    fs::write(&rule_file, "deny").unwrap();
+    std::fs::write(&rule_file, "deny").unwrap();
     let miss_ctx = ActionExecCtx { cwd: a.clone(), ..ActionExecCtx::from_current_process() };
     let miss = match ActionCache::lookup_in_ctx(&checkout.repo.pool, &checkout.repo.db, &shim_args, &miss_ctx, None).unwrap() {
         ActionLookupOutcome::Miss(m) => m,
         other => panic!("expected miss for deny rule, got {other:?}"),
     };
-    fs::write(&rule_file, "allow-race").unwrap();
+    std::fs::write(&rule_file, "allow-race").unwrap();
     compile(&a, &shim_args);
     assert!(
         ActionCache::store_prepared(&checkout.repo.pool, &checkout.repo.db, &miss).unwrap().is_none(),
         "changed plugin rule must prevent storing prepared miss"
     );
-    fs::write(&rule_file, "deny").unwrap();
-    let _ = fs::remove_file(a.join("obj/a.o"));
+    std::fs::write(&rule_file, "deny").unwrap();
+    let _ = std::fs::remove_file(a.join("obj/a.o"));
     assert!(
         matches!(
             ActionCache::lookup_in_ctx(&checkout.repo.pool, &checkout.repo.db, &shim_args, &miss_ctx, None).unwrap(),
@@ -1031,14 +1035,14 @@ fi
 
     // Also catch absence followed by creation between lookup and store.
     let late_rule = a.join("late.rules");
-    let _ = fs::remove_file(&late_rule);
+    let _ = std::fs::remove_file(&late_rule);
     let late_args = command(shim.to_str().unwrap(), &["-Xclang", "-plugin-arg-my-check", "-Xclang", "rule=late.rules"]);
     let late_miss = match ActionCache::lookup_in_ctx(&checkout.repo.pool, &checkout.repo.db, &late_args, &miss_ctx, None).unwrap()
     {
         ActionLookupOutcome::Miss(m) => m,
         other => panic!("expected miss for absent late rule, got {other:?}"),
     };
-    fs::write(&late_rule, "allow-late").unwrap();
+    std::fs::write(&late_rule, "allow-late").unwrap();
     compile(&a, &late_args);
     assert!(
         ActionCache::store_prepared(&checkout.repo.pool, &checkout.repo.db, &late_miss).unwrap().is_none(),
@@ -1064,7 +1068,7 @@ fi
     // Finding 3: pre-existing oversized last_remote_error in stats JSON is normalized on next counter write.
     let stats_path = checkout.repo.db.path().with_file_name(STATS_FILE_NAME);
     let huge = "E".repeat(16_384);
-    fs::write(
+    std::fs::write(
         &stats_path,
         serde_json::to_vec(&PersistedCounters {
             remote_errors: 1,
@@ -1075,7 +1079,7 @@ fi
     )
     .unwrap();
     bump_counter(&checkout.repo.db, CounterKind::Hit { direct: false, remote: None }).unwrap();
-    let raw_after = fs::read_to_string(&stats_path).unwrap();
+    let raw_after = std::fs::read_to_string(&stats_path).unwrap();
     assert!(raw_after.len() < 1024, "oversized last_remote_error must be truncated on write, got {} bytes", raw_after.len());
     let persisted: PersistedCounters = serde_json::from_str(&raw_after).unwrap();
     assert!(persisted.last_remote_error.as_deref().unwrap().len() <= MAX_REMOTE_ERROR_BYTES);
@@ -1083,13 +1087,13 @@ fi
     if !system_clang() || !cfg!(target_os = "linux") {
         return;
     }
-    fs::write(checkout.root.join("src/a.cc"), "int sec_a() { return 1; }\nint sec_b() { return 2; }\n").unwrap();
+    std::fs::write(checkout.root.join("src/a.cc"), "int sec_a() { return 1; }\nint sec_b() { return 2; }\n").unwrap();
     let unique = command("clang++", &["-O2", "-ffunction-sections", "-funique-section-names", "-fno-addrsig"]);
     let non_unique = command("clang++", &["-O2", "-ffunction-sections", "-fno-unique-section-names", "-faddrsig"]);
     let compile_read = |cmd: &[String], want: &'static str| {
         assert_eq!(checkout.build(&a, cmd), Ok(want));
-        let bytes = fs::read(a.join("obj/a.o")).unwrap();
-        fs::remove_file(a.join("obj/a.o")).unwrap();
+        let bytes = std::fs::read(a.join("obj/a.o")).unwrap();
+        std::fs::remove_file(a.join("obj/a.o")).unwrap();
         bytes
     };
     let (u_obj, nu_obj) = (compile_read(&unique, "miss"), compile_read(&non_unique, "miss"));
@@ -1104,52 +1108,52 @@ fn real_clang_gcc_toolchain_and_plugin_payload_isolation() {
         return;
     }
     let checkout = Checkout::new("clang-s5-regressions");
-    fs::write(checkout.root.join("layr.toml"), "[action_cache]\nclang_plugins = [\"audit\"]\n").unwrap();
+    std::fs::write(checkout.root.join("layr.toml"), "[action_cache]\nclang_plugins = [\"audit\"]\n").unwrap();
     let a = checkout.out("A");
 
     // Finding 1: adding a newer GCC installation under --gcc-toolchain= must not return stale direct hits.
     let triple = if cfg!(target_arch = "aarch64") { "aarch64-linux-gnu" } else { "x86_64-pc-linux-gnu" };
-    fs::create_dir_all(a.join(format!("sdk/lib/gcc/{triple}/13"))).unwrap();
-    fs::write(a.join(format!("sdk/lib/gcc/{triple}/13/crtbegin.o")), []).unwrap();
-    fs::create_dir_all(a.join("sdk/include/c++/13")).unwrap();
-    fs::write(a.join("sdk/include/c++/13/num.h"), "#define NUM 13\n").unwrap();
-    fs::write(a.join("tc.cc"), "#include <num.h>\nint num = NUM;\n").unwrap();
+    std::fs::create_dir_all(a.join(format!("sdk/lib/gcc/{triple}/13"))).unwrap();
+    std::fs::write(a.join(format!("sdk/lib/gcc/{triple}/13/crtbegin.o")), []).unwrap();
+    std::fs::create_dir_all(a.join("sdk/include/c++/13")).unwrap();
+    std::fs::write(a.join("sdk/include/c++/13/num.h"), "#define NUM 13\n").unwrap();
+    std::fs::write(a.join("tc.cc"), "#include <num.h>\nint num = NUM;\n").unwrap();
     let tc_args: Vec<String> =
         ["clang++", "--gcc-toolchain=sdk", "-c", "tc.cc", "-o", "tc.o"].into_iter().map(String::from).collect();
     ActionCache::zero_stats(&checkout.repo.db).unwrap();
     assert_eq!(checkout.build(&a, &tc_args), Ok("miss"));
-    let obj13 = fs::read(a.join("tc.o")).unwrap();
+    let obj13 = std::fs::read(a.join("tc.o")).unwrap();
     assert_eq!(checkout.build(&a, &tc_args), Ok("hit"));
     let st = ActionCache::stats(&checkout.repo.db).unwrap();
     assert_eq!((st.hits, st.direct_hits), (1, 0), "--gcc-toolchain= must use preprocessed hits, not direct mode");
-    fs::create_dir_all(a.join(format!("sdk/lib/gcc/{triple}/14"))).unwrap();
-    fs::write(a.join(format!("sdk/lib/gcc/{triple}/14/crtbegin.o")), []).unwrap();
-    fs::create_dir_all(a.join("sdk/include/c++/14")).unwrap();
-    fs::write(a.join("sdk/include/c++/14/num.h"), "#define NUM 14\n").unwrap();
+    std::fs::create_dir_all(a.join(format!("sdk/lib/gcc/{triple}/14"))).unwrap();
+    std::fs::write(a.join(format!("sdk/lib/gcc/{triple}/14/crtbegin.o")), []).unwrap();
+    std::fs::create_dir_all(a.join("sdk/include/c++/14")).unwrap();
+    std::fs::write(a.join("sdk/include/c++/14/num.h"), "#define NUM 14\n").unwrap();
     assert_eq!(checkout.build(&a, &tc_args), Ok("miss"), "newer GCC version under --gcc-toolchain= must invalidate");
-    let obj14 = fs::read(a.join("tc.o")).unwrap();
+    let obj14 = std::fs::read(a.join("tc.o")).unwrap();
     assert_ne!(obj13, obj14, "recompiled object must reflect GCC 14 header");
 
     // Finding 2: plugin payload `-I` must not consume the following `-Ifirst` include dir.
-    fs::create_dir_all(a.join("first")).unwrap();
-    fs::create_dir_all(a.join("second")).unwrap();
-    fs::write(a.join("second/n.h"), "#define K 2\n").unwrap();
-    fs::write(a.join("inc.cc"), "#include <n.h>\nint k = K;\n").unwrap();
+    std::fs::create_dir_all(a.join("first")).unwrap();
+    std::fs::create_dir_all(a.join("second")).unwrap();
+    std::fs::write(a.join("second/n.h"), "#define K 2\n").unwrap();
+    std::fs::write(a.join("inc.cc"), "#include <n.h>\nint k = K;\n").unwrap();
     let inc_args: Vec<String> =
         ["clang++", "-c", "inc.cc", "-o", "inc.o", "-Xclang", "-plugin-arg-audit", "-Xclang", "-I", "-Ifirst", "-Isecond"]
             .into_iter()
             .map(String::from)
             .collect();
     assert_eq!(checkout.build(&a, &inc_args), Ok("miss"));
-    let obj_k2 = fs::read(a.join("inc.o")).unwrap();
+    let obj_k2 = std::fs::read(a.join("inc.o")).unwrap();
     assert_eq!(checkout.build(&a, &inc_args), Ok("hit"));
-    fs::write(a.join("first/n.h"), "#define K 1\n").unwrap();
+    std::fs::write(a.join("first/n.h"), "#define K 1\n").unwrap();
     assert_eq!(checkout.build(&a, &inc_args), Ok("miss"), "shadowing header in -Ifirst must invalidate direct hit");
-    let obj_k1 = fs::read(a.join("inc.o")).unwrap();
+    let obj_k1 = std::fs::read(a.join("inc.o")).unwrap();
     assert_ne!(obj_k2, obj_k1);
 
     // Finding 3: plugin payload `-gno-record-command-line` must not disable `-grecord-command-line`.
-    fs::write(a.join("rec.cc"), "int x = 1;\n").unwrap();
+    std::fs::write(a.join("rec.cc"), "int x = 1;\n").unwrap();
     let rec1: Vec<String> = [
         "clang++",
         "-g",
@@ -1184,7 +1188,7 @@ fn real_clang_gcc_toolchain_and_plugin_payload_isolation() {
     .collect();
     assert_eq!(checkout.build(&a, &rec1), Ok("miss"));
     assert_eq!(checkout.build(&a, &rec2), Ok("miss"), "changing -o with -grecord-command-line must miss despite plugin payload");
-    assert_ne!(fs::read(a.join("first.o")).unwrap(), fs::read(a.join("second.o")).unwrap());
+    assert_ne!(std::fs::read(a.join("first.o")).unwrap(), std::fs::read(a.join("second.o")).unwrap());
 }
 
 #[test]
@@ -1389,18 +1393,18 @@ fn clang_keys_ignore_path_while_gcc_keeps_path() {
         }
         other => panic!("expected miss, got {other:?}"),
     }
-    let obj1 = fs::read(a.join("obj/a.o")).unwrap();
-    fs::remove_file(a.join("obj/a.o")).unwrap();
+    let obj1 = std::fs::read(a.join("obj/a.o")).unwrap();
+    std::fs::remove_file(a.join("obj/a.o")).unwrap();
 
     // Build #2 with completely different PATH #2 -> Direct Mode hit!
     match ActionCache::lookup_in_ctx(&checkout.repo.pool, &checkout.repo.db, &args, &ctx2, None).unwrap() {
         ActionLookupOutcome::Hit { .. } => {}
         other => panic!("expected direct hit across PATH change, got {other:?}"),
     }
-    assert_eq!(fs::read(a.join("obj/a.o")).unwrap(), obj1);
+    assert_eq!(std::fs::read(a.join("obj/a.o")).unwrap(), obj1);
     let st_direct = ActionCache::stats(&checkout.repo.db).unwrap();
     assert_eq!(st_direct.direct_hits, 1);
-    fs::remove_file(a.join("obj/a.o")).unwrap();
+    std::fs::remove_file(a.join("obj/a.o")).unwrap();
 
     // Build #3 with PATH #2 and disable_direct=true -> Preprocessed hit!
     let pp_ctx2 = ActionExecCtx { disable_direct: true, ..ctx2 };
@@ -1408,7 +1412,7 @@ fn clang_keys_ignore_path_while_gcc_keeps_path() {
         ActionLookupOutcome::Hit { .. } => {}
         other => panic!("expected preprocessed hit across PATH change, got {other:?}"),
     }
-    assert_eq!(fs::read(a.join("obj/a.o")).unwrap(), obj1);
+    assert_eq!(std::fs::read(a.join("obj/a.o")).unwrap(), obj1);
     let st_pp = ActionCache::stats(&checkout.repo.db).unwrap();
     assert_eq!(st_pp.hits, 2);
     assert_eq!(st_pp.direct_hits, 1);
@@ -1420,7 +1424,8 @@ fn sys_header_deps_uses_single_pass_preprocessor_with_identical_deps() {
         return;
     }
     let checkout = Checkout::new("sys-header-deps");
-    fs::write(checkout.root.join("src/a.cc"), "#include <stddef.h>\n#include \"a.h\"\nsize_t v() { return VALUE; }\n").unwrap();
+    std::fs::write(checkout.root.join("src/a.cc"), "#include <stddef.h>\n#include \"a.h\"\nsize_t v() { return VALUE; }\n")
+        .unwrap();
     let a = checkout.out("A");
     let ctx = ActionExecCtx { cwd: a.clone(), ..ActionExecCtx::from_current_process() };
 
@@ -1439,7 +1444,7 @@ fn sys_header_deps_uses_single_pass_preprocessor_with_identical_deps() {
     use std::os::unix::fs::PermissionsExt;
     let count_file = checkout.root.join("e_count.txt");
     let wrapper = checkout.root.join("clang++");
-    fs::write(
+    std::fs::write(
         &wrapper,
         format!(
             "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"-E\" ] && echo 1 >> \"{}\"; done\nexec clang++ \"$@\"\n",
@@ -1447,18 +1452,18 @@ fn sys_header_deps_uses_single_pass_preprocessor_with_identical_deps() {
         ),
     )
     .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
     let args = command(wrapper.to_str().unwrap(), &["-Xclang", "-sys-header-deps"]);
     let parsed = checkout.parse(&args).unwrap();
     let _ = run_preprocessor(wrapper.to_str().unwrap(), &parsed, &ctx, false, true).unwrap();
-    let invocations = fs::read_to_string(&count_file).unwrap().lines().count();
+    let invocations = std::fs::read_to_string(&count_file).unwrap().lines().count();
     assert_eq!(invocations, 1, "expected single -E pass with -Xclang -sys-header-deps, got {invocations}");
 }
 
 #[test]
 fn allow_flags_accepts_safe_custom_tokens_and_rejects_denied_hazards() {
     let checkout = Checkout::new("allow-flags");
-    fs::write(
+    std::fs::write(
         checkout.root.join("layr.toml"),
         "[action_cache]\nallow_flags = [\"-fcustom-safe-opt\", \"-ftime-trace\", \"-ftime-report\", \"-fproc-stat-report\", \"-gsplit-dwarf\", \"-fprofile-generate\", \"-fthinlto-index=a.bc\", \"-Xclang\", \"-mllvm\"]\n",
     ).unwrap();
@@ -1483,13 +1488,13 @@ fn corpora_directories_are_all_cacheable() {
     let checkout = Checkout::new("corpora");
     let corpora_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/action_cache/corpora");
     let mut seen = 0usize;
-    for entry in fs::read_dir(&corpora_dir).expect("read corpora dir") {
+    for entry in std::fs::read_dir(&corpora_dir).expect("read corpora dir") {
         let dir = entry.unwrap().path();
         if !dir.is_dir() {
             continue;
         }
         let args_path = dir.join("args.txt");
-        let raw = fs::read_to_string(&args_path).unwrap_or_else(|e| panic!("read {}: {e}", args_path.display()));
+        let raw = std::fs::read_to_string(&args_path).unwrap_or_else(|e| panic!("read {}: {e}", args_path.display()));
         let args: Vec<String> =
             raw.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string).collect();
         checkout.parse_all(&args).unwrap_or_else(|errs| panic!("corpus {} failed: {errs:?}", dir.display()));
@@ -1544,8 +1549,8 @@ fn thinlto_and_pgo_cold_opt_cache_real_clang_bitcode() {
     }
     // `-mllvm -pgo-cold-func-opt=` requires LLVM 19+; probe on older host Clangs (e.g. Ubuntu 24.04 Clang 18, Apple Clang).
     let probe = Command::new(&pgo_cmd[0]).current_dir(&a).args(&pgo_cmd[1..]).output().unwrap();
-    let _ = fs::remove_file(a.join("obj/a.o"));
-    let _ = fs::remove_file(a.join("obj/a.o.d"));
+    let _ = std::fs::remove_file(a.join("obj/a.o"));
+    let _ = std::fs::remove_file(a.join("obj/a.o.d"));
     let args = if probe.status.success() {
         pgo_cmd
     } else {
@@ -1554,9 +1559,9 @@ fn thinlto_and_pgo_cold_opt_cache_real_clang_bitcode() {
         command("clang++", lto_flags)
     };
     assert_eq!(checkout.build(&a, &args), Ok("miss"));
-    let obj_a = fs::read(a.join("obj/a.o")).unwrap();
+    let obj_a = std::fs::read(a.join("obj/a.o")).unwrap();
     assert_eq!(checkout.build(&b, &args), Ok("hit"));
-    assert_eq!(fs::read(b.join("obj/a.o")).unwrap(), obj_a, "ThinLTO bitcode must replay identically across dirs");
+    assert_eq!(std::fs::read(b.join("obj/a.o")).unwrap(), obj_a, "ThinLTO bitcode must replay identically across dirs");
 }
 
 #[test]
@@ -1726,11 +1731,11 @@ fn clang_triple_oracle_validates_flag_tables() {
 
     let root = std::env::temp_dir().join(format!("layr-flag-oracle-{}", rand::random::<u64>()));
     let (d1, d2) = (root.join("dir_alpha"), root.join("dir_beta"));
-    fs::create_dir_all(&d1).unwrap();
-    fs::create_dir_all(&d2).unwrap();
+    std::fs::create_dir_all(&d1).unwrap();
+    std::fs::create_dir_all(&d2).unwrap();
     let src = "int oracle_fn(int x) { return x + 1; }\n";
-    fs::write(d1.join("a.c"), src).unwrap();
-    fs::write(d2.join("a.c"), src).unwrap();
+    std::fs::write(d1.join("a.c"), src).unwrap();
+    std::fs::write(d2.join("a.c"), src).unwrap();
 
     let mut verified = 0usize;
     let mut skipped_unsupported = Vec::new();
@@ -1759,7 +1764,7 @@ fn clang_triple_oracle_validates_flag_tables() {
         // 2 & 3. Compile in two directories: empty stdout/stderr, ONLY {a.c, a.o} in dir, identical bytes!
         let mut unsupported_in_cc1 = false;
         for (idx, dir) in [&d1, &d2].into_iter().enumerate() {
-            let _ = fs::remove_file(dir.join("a.o"));
+            let _ = std::fs::remove_file(dir.join("a.o"));
             let out = Command::new("clang")
                 .current_dir(dir)
                 .args(["-c", "a.c", "-o", "a.o", "-ffile-compilation-dir=.", "-w"])
@@ -1769,7 +1774,7 @@ fn clang_triple_oracle_validates_flag_tables() {
             if !out.status.success() {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 if idx == 0 && is_unsupported_by_host_clang(&stderr) {
-                    let _ = fs::remove_file(dir.join("a.o"));
+                    let _ = std::fs::remove_file(dir.join("a.o"));
                     skipped_unsupported.push(extra.clone());
                     unsupported_in_cc1 = true;
                     break;
@@ -1779,7 +1784,7 @@ fn clang_triple_oracle_validates_flag_tables() {
             assert!(out.stdout.is_empty(), "flag {extra:?} wrote unexpected stdout: {}", String::from_utf8_lossy(&out.stdout));
             assert!(out.stderr.is_empty(), "flag {extra:?} wrote unexpected stderr: {}", String::from_utf8_lossy(&out.stderr));
             let mut entries: Vec<String> =
-                fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+                std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
             entries.sort();
             assert_eq!(entries, vec!["a.c", "a.o"], "flag {extra:?} wrote extra sidecar files: {entries:?}");
         }
@@ -1787,8 +1792,8 @@ fn clang_triple_oracle_validates_flag_tables() {
             continue;
         }
         assert_eq!(
-            fs::read(d1.join("a.o")).unwrap(),
-            fs::read(d2.join("a.o")).unwrap(),
+            std::fs::read(d1.join("a.o")).unwrap(),
+            std::fs::read(d2.join("a.o")).unwrap(),
             "flag {extra:?} produced directory-dependent object bytes"
         );
         verified += 1;
@@ -1798,7 +1803,7 @@ fn clang_triple_oracle_validates_flag_tables() {
         "oracle verified only {verified} cases (skipped {} unsupported: {skipped_unsupported:?})",
         skipped_unsupported.len(),
     );
-    let _ = fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -1806,8 +1811,8 @@ fn allow_flags_denies_config_coverage_native_and_link_does_not_flood_reasons() {
     let home = std::env::temp_dir().join(format!("layr-ac-hazard-{}", rand::random::<u64>()));
     let repo = Repo::init(&home, "app").unwrap();
     let main_dir = PathBuf::from(&repo.get_line("main").unwrap().unwrap().path);
-    fs::write(main_dir.join("a.c"), "int f(void) { return 1; }\n").unwrap();
-    fs::write(
+    std::fs::write(main_dir.join("a.c"), "int f(void) { return 1; }\n").unwrap();
+    std::fs::write(
         main_dir.join("layr.toml"),
         "[action_cache]\nallow_flags = [\"--config=./x.cfg\", \"--coverage\", \"-march=native\", \"-fplugin=bad.so\", \"-fcustom-safe\"]\n",
     ).unwrap();
@@ -1833,7 +1838,7 @@ fn allow_flags_denies_config_coverage_native_and_link_does_not_flood_reasons() {
     assert_eq!(link_err, vec!["no -c".to_string()]);
     // u64::MAX cap must not overflow hysteresis calculation.
     enforce_action_cache_budget(&repo.db, &main_dir, Some(u64::MAX), &[]);
-    let _ = fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]

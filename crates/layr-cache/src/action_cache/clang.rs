@@ -168,7 +168,15 @@ impl Search {
                 ok = false;
             }
         }
+<<<<<<< ours
         let (mut res, mut quote_only) = (Vec::new(), true);
+||||||| base
+        let mut roots = Vec::new();
+        let mut quote_only = true;
+=======
+        let mut roots = vec![];
+        let mut quote_only = true;
+>>>>>>> theirs
         for line in lines {
             match line {
                 "#include <...> search starts here:" if quote_only => quote_only = false,

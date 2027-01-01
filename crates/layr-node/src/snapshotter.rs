@@ -87,7 +87,7 @@ impl SnapshotterState {
     }
 
     fn build_mounts(&self, store: &SnapshotMetaStore, rec: &SnapshotRecord) -> Vec<PbMount> {
-        let mut lowers: Vec<String> = Vec::new();
+        let mut lowers: Vec<String> = vec![];
         lowers.extend(rec.layr_ro_dir.clone());
         let mut cur_parent = &rec.parent;
         while !cur_parent.is_empty()
@@ -251,7 +251,7 @@ pub async fn run_snapshotter_server_with_engine(cfg: SnapshotterConfig, engine: 
 fn grpc_res<T>(res: Result<T>, err_code: u32, enc: impl FnOnce(T) -> Vec<u8>) -> (u32, String, Vec<u8>) {
     match res {
         Ok(v) => (0, String::new(), enc(v)),
-        Err(e) => (err_code, format!("{e:#}"), Vec::new()),
+        Err(e) => (err_code, format!("{e:#}"), vec![]),
     }
 }
 
@@ -277,9 +277,9 @@ async fn handle_grpc(
         "Mounts" => grpc_res(state.mounts(&decode_single_key_req(msg)), 5, |m| encode_mounts_resp(&m)),
         "Commit" => {
             let (name, key, labels) = decode_key_pair_labels_req(msg);
-            grpc_res(state.commit(name, key, labels), 13, |()| Vec::new())
+            grpc_res(state.commit(name, key, labels), 13, |()| vec![])
         }
-        "Remove" => grpc_res(state.remove(&decode_single_key_req(msg)), 13, |()| Vec::new()),
+        "Remove" => grpc_res(state.remove(&decode_single_key_req(msg)), 13, |()| vec![]),
         "Stat" => {
             let key = decode_single_key_req(msg);
             grpc_res(state.stat(&key).ok_or_else(|| anyhow!("snapshot {key} not found")), 5, |r| encode_stat_resp(&r))
@@ -289,9 +289,9 @@ async fn handle_grpc(
             grpc_res(state.stat(&key).ok_or_else(|| anyhow!("snapshot {key} not found")), 5, |_| encode_usage_resp(4096, 1))
         }
         "List" => (0, String::new(), encode_list_resp(&state.list())),
-        "Cleanup" => (0, String::new(), Vec::new()),
-        "Update" => (0, String::new(), state.stat(&decode_single_key_req(msg)).map(|r| encode_stat_resp(&r)).unwrap_or_default()),
-        _ => (12, format!("unimplemented method {path}"), Vec::new()),
+        "Cleanup" => (0, String::new(), vec![]),
+        "Update" => (0, String::new(), state.stat(&decode_single_key_req(msg)).map_or_default(|r| encode_stat_resp(&r))),
+        _ => (12, format!("unimplemented method {path}"), vec![]),
     };
 
     let mut builder = Response::builder()
@@ -397,7 +397,7 @@ fn write_pb_varint(out: &mut Vec<u8>, field_num: u32, v: u64) {
 }
 
 fn decode_pb_fields(buf: &[u8]) -> Vec<(u32, Vec<u8>)> {
-    let mut out = Vec::new();
+    let mut out = vec![];
     let mut pos = 0usize;
     while pos < buf.len() {
         let Some(tag) = read_varint(buf, &mut pos) else {
@@ -461,11 +461,11 @@ fn decode_key_pair_labels_req(buf: &[u8]) -> (String, String, BTreeMap<String, S
 
 /// Stat/Mounts/Remove/Usage requests all carry `key` in field 2!
 fn decode_single_key_req(buf: &[u8]) -> String {
-    decode_pb_fields(buf).iter().find(|(f, _)| *f == 2).map(|(_, bytes)| pb_string(bytes)).unwrap_or_default()
+    decode_pb_fields(buf).iter().find(|(f, _)| *f == 2).map_or_default(|(_, bytes)| pb_string(bytes))
 }
 
 fn encode_mount(m: &PbMount) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = vec![];
     write_pb_string(&mut out, 1, &m.mtype);
     write_pb_string(&mut out, 2, &m.source);
     write_pb_string(&mut out, 3, &m.target);
@@ -476,7 +476,7 @@ fn encode_mount(m: &PbMount) -> Vec<u8> {
 }
 
 pub fn encode_mounts_resp(mounts: &[PbMount]) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = vec![];
     for m in mounts {
         write_pb_bytes(&mut out, 1, &encode_mount(m));
     }
@@ -484,17 +484,17 @@ pub fn encode_mounts_resp(mounts: &[PbMount]) -> Vec<u8> {
 }
 
 fn encode_info(rec: &SnapshotRecord) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = vec![];
     write_pb_string(&mut out, 1, &rec.name);
     write_pb_string(&mut out, 2, &rec.parent);
     write_pb_varint(&mut out, 3, rec.kind as u64);
     // created_at (field 4) & updated_at (field 5): google.protobuf.Timestamp { seconds = 1 }
-    let mut ts = Vec::new();
+    let mut ts = vec![];
     write_pb_varint(&mut ts, 1, rec.created_at_sec.max(0) as u64);
     write_pb_bytes(&mut out, 4, &ts);
     write_pb_bytes(&mut out, 5, &ts);
     for (k, v) in &rec.labels {
-        let mut entry = Vec::new();
+        let mut entry = vec![];
         write_pb_string(&mut entry, 1, k);
         write_pb_string(&mut entry, 2, v);
         write_pb_bytes(&mut out, 6, &entry);
@@ -508,7 +508,7 @@ fn encode_stat_resp(rec: &SnapshotRecord) -> Vec<u8> {
 }
 
 fn encode_list_resp(recs: &[SnapshotRecord]) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = vec![];
     for r in recs {
         write_pb_bytes(&mut out, 1, &encode_info(r));
     }
@@ -516,7 +516,7 @@ fn encode_list_resp(recs: &[SnapshotRecord]) -> Vec<u8> {
 }
 
 fn encode_usage_resp(size: i64, inodes: i64) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = vec![];
     write_pb_varint(&mut out, 1, size.max(0) as u64);
     write_pb_varint(&mut out, 2, inodes.max(0) as u64);
     out

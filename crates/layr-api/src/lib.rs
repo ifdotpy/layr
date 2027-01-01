@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ops::Not;
 
 /// Monotonic major schema version for `layr-api` DTOs.
 pub const API_MAJOR: u32 = 1;
@@ -88,7 +89,7 @@ pub struct StatusReport {
     pub unrecorded_overlap_lines: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uncovered_lines: Vec<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "Not::not")]
     pub head_has_conflicts: bool,
     /// Public paths committed on this line ahead of `main` (not yet landed).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -142,7 +143,7 @@ pub struct FileAtRev {
     #[serde(default)]
     pub is_symlink: bool,
     /// True when content was capped by `max_bytes` / range limits.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "Not::not")]
     pub truncated: bool,
 }
 
@@ -155,7 +156,7 @@ pub struct BlameRow {
     pub line: usize,
     pub text: String,
     /// True if history stopped before this line's origin could be established.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "Not::not")]
     pub unresolved: bool,
 }
 
@@ -299,7 +300,7 @@ pub struct WhyCheckEvidence {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WhyOrigin {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "Not::not")]
     pub merge: bool,
     pub oid: String,
     pub change_id: String,
@@ -308,11 +309,11 @@ pub struct WhyOrigin {
     pub timestamp: i64,
     pub spans: Vec<WhySpan>,
     /// True if blame history stopped early and these spans could not be attributed.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "Not::not")]
     pub unresolved: bool,
     /// True if a merged change landed on this commit and its original pre-landing source head
     /// is not separately recorded (`basis: unrecorded`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "Not::not")]
     pub source_head_unrecorded: bool,
     pub changes: Vec<WhyChangeLink>,
     /// Sibling commits sharing the same `change_id` (e.g. earlier pre-rebase revisions).
@@ -366,7 +367,7 @@ pub struct RunInfo {
     pub fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comparison_fingerprint: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "Not::not")]
     pub cache_save_skipped: bool,
 }
 
@@ -380,7 +381,7 @@ pub struct RunDigest {
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_oid: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "Not::not")]
     pub skipped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reused_from_commit: Option<String>,

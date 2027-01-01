@@ -3,6 +3,7 @@
 //! All requests are dispatched in process. Only a detached background attempt
 //! outlives the session and gets its own worker.
 
+use crate::cmd_collab::{check_cache_source, execute_bisect_range};
 use crate::cmd_surface;
 use crate::cmd_vcs::{
     DiffArgs, LandExtra, LandOutcome, LogFilter, close_line_checked, compact_attachments_json, discard,
@@ -11,18 +12,20 @@ use crate::cmd_vcs::{
     refuse_close_if_cwd_inside, resolve_cli_paths, resolve_cli_repo_path, undo_with_fuse_sync,
 };
 use crate::context::CliCtx;
-use anyhow::{Result, anyhow, bail};
+use crate::jobs;
+use anyhow::{Error as AnyError, Result, anyhow, bail};
 use layr_api::{API_MAJOR, FileEncoding, RELEASE};
-use layr_cache::{ActionCache, CacheManager, PlatformKey, SaveOutcome};
+use layr_cache::{ActionCache, CacheManager, PlatformKey, SaveOutcome, nothing_to_save};
 use layr_collab::{ChangeStatus, get_change, list_attachments, list_changes};
 use layr_core::{CommitOptions, short_oid};
 use layr_objects::ObjectId;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value, from_str, json, to_string};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::sync::LazyLock;
+use std::{env, error, fmt};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -149,7 +152,7 @@ static TOOLS: LazyLock<Value> = LazyLock::new(|| {
 });
 
 fn to_json(v: impl Serialize) -> Result<String> {
-    Ok(serde_json::to_string(&v)?)
+    Ok(to_string(&v)?)
 }
 
 fn non_empty(s: Option<String>) -> Option<String> {
@@ -173,16 +176,16 @@ fn parse_range(start_line: Option<usize>, end_line: Option<usize>) -> Result<Opt
 #[derive(Debug)]
 struct InvalidParamsError(String);
 
-impl std::fmt::Display for InvalidParamsError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for InvalidParamsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for InvalidParamsError {}
+impl error::Error for InvalidParamsError {}
 
 fn de_args<T: DeserializeOwned>(args: &Value) -> Result<T> {
-    T::deserialize(args).map_err(|e| anyhow::Error::new(InvalidParamsError(format!("invalid parameters: {e}"))))
+    T::deserialize(args).map_err(|e| AnyError::new(InvalidParamsError(format!("invalid parameters: {e}"))))
 }
 
 macro_rules! mcp_args {
@@ -439,10 +442,10 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                     let root = Path::new(&line_rec.path);
                     let cfg = repo.load_effective_config(Some(root))?;
                     let decl = cfg.caches.get(artifact).ok_or_else(|| anyhow!("cache '{artifact}' not declared in layr.toml"))?;
-                    crate::cmd_collab::check_cache_source(&repo, root, Some(&line), &cfg, Some(artifact))?;
+                    check_cache_source(&repo, root, Some(&line), &cfg, Some(artifact))?;
                     let platform = PlatformKey::for_workspace(&decl.adapter, root);
                     let dir = CacheManager::declared_dir(&repo, root, Some(&line), artifact, decl)?;
-                    if layr_cache::nothing_to_save(&decl.adapter, &dir)? {
+                    if nothing_to_save(&decl.adapter, &dir)? {
                         bail!("cache '{artifact}' directory '{}' is missing or empty", decl.path);
                     }
                     return match CacheManager::save_declared(
@@ -514,7 +517,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                 let mut opts: cmd_surface::UnifiedRunOptions = de_args(args)?;
                 opts.validate()?;
                 if let Some(range) = opts.bisect {
-                    return to_json(crate::cmd_collab::execute_bisect_range(&req_ctx, &range, opts.on_peer, opts.command)?);
+                    return to_json(execute_bisect_range(&req_ctx, &range, opts.on_peer, opts.command)?);
                 }
                 if let Some(name) = opts.memo {
                     let lease = layr_run::resolve_lease_mode(opts.exclusive, opts.slots, opts.no_lease)?;
@@ -522,7 +525,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                     req_ctx.project.get_or_insert_with(|| "default".into());
                     return to_json(opts.memo_options.execute(&req_ctx, name, opts.command, None, lease)?);
                 }
-                Ok(crate::jobs::dispatch(&req_ctx, opts)?.to_string())
+                Ok(jobs::dispatch(&req_ctx, opts)?.to_string())
             }
             "layr_land" => {
                 let a: LandArgs = de_args(args)?;
@@ -546,7 +549,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                 let a: CloseArgs = de_args(args)?;
                 let reason = opt_str(&a.reason);
                 let repo = req_ctx.open_repo()?;
-                refuse_close_if_cwd_inside(&repo, std::env::current_dir().ok().as_deref(), &a.name)?;
+                refuse_close_if_cwd_inside(&repo, env::current_dir().ok().as_deref(), &a.name)?;
                 refuse_close_if_cwd_inside(&repo, Some(&req_ctx.cwd), &a.name)?;
                 let (_, warning) = discard(&repo, &a.name, reason, || close_line_checked(&req_ctx, &repo, &a.name, a.force))?;
                 let note_warning = warning.map(|e| format!("line closed, but failed to record reason note: {e}"));
@@ -604,7 +607,7 @@ pub fn handle_mcp_line(ctx: &CliCtx, raw_line: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let mut req: JsonRpcReq = match serde_json::from_str(trimmed) {
+    let mut req: JsonRpcReq = match from_str(trimmed) {
         Ok(r) => r,
         Err(e) => return to_json(JsonRpcResp::err(None, -32700, format!("parse error: {e}"))).ok(),
     };

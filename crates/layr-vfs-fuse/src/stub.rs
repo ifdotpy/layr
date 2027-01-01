@@ -60,7 +60,7 @@ impl FuseHub {
     }
 
     pub fn list_mounted(&self) -> Vec<String> {
-        Vec::new()
+        vec![]
     }
 
     pub fn get_line(&self, _name: &str) -> Option<Arc<LineVfs>> {

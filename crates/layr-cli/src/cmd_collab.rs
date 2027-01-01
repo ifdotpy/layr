@@ -3,6 +3,7 @@ use crate::cmd_vcs::{check_batch_failures, print_archive_plan, print_union_merge
 use crate::context::{CliCtx, GIB, mib, open_lock_file, preview};
 use crate::host_vfs::{MountLineRequest, host_health, host_try_fsmonitor, host_try_mount_line, host_try_unmount_line};
 use anyhow::{Result, anyhow, bail};
+use layr_cache::adapters;
 use layr_cache::store::RestoreBatch;
 use layr_cache::{
     ActionCache, ActionCacheRemote, CacheManager, CacheOriginMeta, Evidence, FuseWarmCaches, InstallChecks, MaterializeReport,
@@ -13,9 +14,11 @@ use layr_collab::{
     AttachmentRecord, ChangeStatus, QueueDrainOutcome, add_comment, add_review, attach_release_files, attach_screenshot,
     get_change, list_attachments, list_changes, open_change_with_expect, queue_change_with_expect, set_change_status,
 };
+use layr_core::git::{LocalGitSubcmd, local_git_cmd};
 use layr_core::{LineRecord, MAIN_LAYER, ProtectDecl, Repo, RepoConfig, RunStateSweep, normalize_repo_path, short_oid};
+use layr_objects::fsutil::lossy;
 use layr_run::{
-    BisectResult, Job, RunHost, RunResult, RunSpec, SandboxPolicy, SpeculativeQueueOptions, bisect, drain_merge_queue,
+    BisectResult, Job, RunHost, RunResult, RunSpec, SandboxPolicy, SpeculativeQueueOptions, bisect_with_host, drain_merge_queue,
     drain_merge_queue_speculative, resolve_lease_mode,
 };
 use serde_json::{from_str, json, to_value};
@@ -181,7 +184,7 @@ pub fn execute_bisect(
     repo.check_rev_git_head_synced(Some(&line), good)?;
     repo.check_rev_git_head_synced(Some(&line), bad)?;
     let resolve = |rev: &str| repo.resolve_exact_rev(Some(&line), MAIN_LAYER, rev);
-    bisect(&repo, &resolve(good)?, &resolve(bad)?, command, on_peer)
+    bisect_with_host(&repo, &resolve(good)?, &resolve(bad)?, command, on_peer, run_host(&repo))
 }
 
 pub fn execute_bisect_range(ctx: &CliCtx, range: &str, on_peer: Option<String>, command: Vec<String>) -> Result<BisectResult> {
@@ -352,7 +355,7 @@ pub fn cmd_protect(ctx: &CliCtx, ref_name: Option<String>, checks: Vec<String>, 
             ctx.emit_or(&json!({ "ref_name": full, "checks": checks, "require_review": rev }), || println!("{msg}"))
         };
         if checks.is_empty() && !require_review && !clear {
-            let (cur_checks, cur_rev) = repo.get_protection(&full)?.map(|p| (p.checks, p.require_approval)).unwrap_or_default();
+            let (cur_checks, cur_rev) = repo.get_protection(&full)?.map_or_default(|p| (p.checks, p.require_approval));
             let msg = format!("{full:<28} checks={cur_checks:?}  require_review={cur_rev}");
             return emit_one(&cur_checks, cur_rev, msg);
         }
@@ -372,7 +375,7 @@ pub fn cmd_protect(ctx: &CliCtx, ref_name: Option<String>, checks: Vec<String>, 
     }
     let rows: Vec<(String, String, bool)> =
         repo.db.query_vec("SELECT ref_name, checks_json, require_approval FROM protections ORDER BY ref_name", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?;
     let items: Vec<_> = rows
         .iter()
@@ -410,17 +413,16 @@ pub(crate) fn check_cache_source(
     } else {
         // A saved build is addressed by the checkout's HEAD, even when
         // another project below it has a cache with the same name.
-        let prefix =
-            layr_core::git::local_git_cmd(Some(root), layr_core::git::LocalGitSubcmd::RevParse).arg("--show-prefix").output()?;
+        let prefix = local_git_cmd(Some(root), LocalGitSubcmd::RevParse).arg("--show-prefix").output()?;
         if !prefix.status.success() || !matches!(prefix.stdout.as_slice(), b"\n" | b"\r\n") {
             bail!("pass the Git root to --workspace and declare the build path relative to it");
         }
-        let status = layr_core::git::local_git_cmd(Some(root), layr_core::git::LocalGitSubcmd::Status)
+        let status = local_git_cmd(Some(root), LocalGitSubcmd::Status)
             .args(["--porcelain", "--untracked-files=normal", "--"])
             .args(cfg.caches.values().map(|d| format!(":(exclude,literal){}", d.path)))
             .output()?;
         if !status.status.success() {
-            bail!("cannot verify Git workspace: {}", String::from_utf8_lossy(&status.stderr));
+            bail!("cannot verify Git workspace: {}", lossy(&status.stderr));
         }
         if !status.stdout.is_empty() {
             bail!("cannot save a build for HEAD with uncommitted changes; commit, then rebuild and save");
@@ -433,14 +435,14 @@ pub(crate) fn check_cache_source(
 pub(crate) fn open_external_workspace(ctx: &CliCtx, root: &Path) -> Result<(Repo, String)> {
     let project = ctx.project_for_workspace(Some(root))?;
     let repo = Repo::open(&ctx.home, &project).or_else(|_| Repo::init(&ctx.home, &project))?;
-    let rev = layr_core::git::local_git_cmd(Some(root), layr_core::git::LocalGitSubcmd::RevParse)
+    let rev = local_git_cmd(Some(root), LocalGitSubcmd::RevParse)
         .arg("HEAD")
         .output()
         .map_err(|e| anyhow!("git rev-parse HEAD in {}: {e}", root.display()))?;
     if !rev.status.success() {
-        bail!("git rev-parse HEAD failed in {}: {}", root.display(), String::from_utf8_lossy(&rev.stderr).trim());
+        bail!("git rev-parse HEAD failed in {}: {}", root.display(), lossy(&rev.stderr).trim());
     }
-    Ok((repo, String::from_utf8_lossy(&rev.stdout).trim().to_string()))
+    Ok((repo, lossy(&rev.stdout).trim().to_string()))
 }
 
 pub fn cmd_cache_save(
@@ -463,7 +465,7 @@ pub fn cmd_cache_save(
 
     let mut rcfg = repo.load_effective_config(Some(&root))?;
     if rcfg.caches.is_empty() && external {
-        let decl = layr_cache::adapters::workspace_cache(name.as_deref());
+        let decl = adapters::workspace_cache(name.as_deref());
         rcfg.caches.insert(decl.path.clone(), decl);
     }
     if let Some(n) = &name
@@ -521,7 +523,7 @@ pub fn cmd_cache_save(
         };
         if let Some(skip) = skip {
             if !ctx.json {
-                let d = skip.detail.as_deref().map(|s| format!(" ({s})")).unwrap_or_default();
+                let d = skip.detail.as_deref().map_or_default(|s| format!(" ({s})"));
                 println!("Skipped cache '{cname}': {}{d}", skip.reason);
             }
             skipped.push(skip);
@@ -643,7 +645,7 @@ pub fn cmd_cache_fetch_warm(ctx: &CliCtx, args: FetchWarmArgs) -> Result<()> {
     let cname = name.unwrap_or_else(|| {
         (rcfg.caches.len() == 1).then(|| rcfg.caches.keys().next().cloned()).flatten().unwrap_or_else(|| "target".into())
     });
-    let decl = rcfg.caches.get(&cname).cloned().unwrap_or_else(|| layr_cache::adapters::workspace_cache(None));
+    let decl = rcfg.caches.get(&cname).cloned().unwrap_or_else(|| adapters::workspace_cache(None));
     let eff_path = match cache_path {
         Some(p) => {
             if p.contains('\\') {

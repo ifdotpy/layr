@@ -6,6 +6,8 @@
 //! zero polling and removes the socket file cleanly.
 
 use crate::{Errno, ProjectState, parse_layers_json, parse_layers_value};
+use Ordering::*;
+use VfsError::*;
 use layr_objects::fsutil::parse_query_form;
 use layr_vfs_core::overlap::{collect_line_overlaps, collect_line_who_else};
 use layr_vfs_core::{LayerSpec, LineVfs, VfsError, VfsResult, WritePolicy};
@@ -133,7 +135,7 @@ impl ControlServer {
 impl Drop for ControlServer {
     /// Stop accepting, wait for the requests in flight, and remove the socket files.
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
+        self.shutdown.store(true, SeqCst);
         // The only write to this pipe, so it always has room and cannot block.
         let _ = self.wake.1.write_all(&[1]);
         if let Some(thread) = self.thread.take() {
@@ -169,7 +171,7 @@ fn accept_loop(
     in_flight: InFlight,
 ) {
     let listener_fd = listener.raw_fd();
-    while !shutdown.load(Ordering::Acquire) {
+    while !shutdown.load(Acquire) {
         let mut fds = [
             libc::pollfd { fd: listener_fd, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: wake_rx.as_raw_fd(), events: libc::POLLIN, revents: 0 },
@@ -180,14 +182,14 @@ fn accept_loop(
             }
             break;
         }
-        if shutdown.load(Ordering::Acquire) || (fds[1].revents & libc::POLLIN) != 0 {
+        if shutdown.load(Acquire) || (fds[1].revents & libc::POLLIN) != 0 {
             break;
         }
         if (fds[0].revents & libc::POLLIN) == 0 {
             continue;
         }
         loop {
-            if shutdown.load(Ordering::Acquire) {
+            if shutdown.load(Acquire) {
                 return;
             }
             let res = match &listener {
@@ -229,7 +231,7 @@ fn spawn_conn<S: Read + Write + Send + 'static>(
             let _ = catch_unwind(AssertUnwindSafe(|| handle_connection(stream, required_token.as_deref(), &st)));
         });
     } else {
-        let _ = write_http_response(&mut stream, &HttpResponse::error(503, "control server busy"));
+        let _ = write_http_response(&mut stream, &http_err(503, "control server busy"));
     }
 }
 
@@ -263,10 +265,10 @@ impl HttpResponse {
 impl From<VfsError> for HttpResponse {
     fn from(err: VfsError) -> Self {
         let status = match &err {
-            VfsError::NotFound => 404,
-            VfsError::AlreadyExists | VfsError::Stale => 409,
-            VfsError::InvalidInput(_) | VfsError::InvalidCookie => 400,
-            VfsError::ReadOnly | VfsError::PermissionDenied => 403,
+            NotFound => 404,
+            AlreadyExists | Stale => 409,
+            InvalidInput(_) | InvalidCookie => 400,
+            ReadOnly | PermissionDenied => 403,
             _ => 500,
         };
         Self::error(status, err)
@@ -292,7 +294,7 @@ fn handle_connection<S: Read + Write>(stream: S, required_token: Option<&str>, s
     let mut reader = BufReader::new(stream);
     let resp = match parse_http_request(&mut reader) {
         Ok(Some(req)) if required_token.is_some_and(|token| req.auth_token.as_deref() != Some(token)) => {
-            HttpResponse::error(403, "invalid or missing control bearer token")
+            http_err(403, "invalid or missing control bearer token")
         }
         Ok(Some(req)) => dispatch_request(state, &req).unwrap_or_else(|error| error),
         Ok(None) => return, // Peer closed before sending a request
@@ -304,12 +306,12 @@ fn handle_connection<S: Read + Write>(stream: S, required_token: Option<&str>, s
 
 fn read_line_capped<R: BufRead>(reader: &mut R, max_remaining: &mut usize) -> Result<Option<String>, HttpResponse> {
     let mut line = String::new();
-    let n = reader.read_line(&mut line).map_err(|e| HttpResponse::error(400, format!("read error: {e}")))?;
+    let n = reader.read_line(&mut line).map_err(|e| http_err(400, format!("read error: {e}")))?;
     if n == 0 {
         return Ok(None);
     }
     if n > *max_remaining {
-        return Err(HttpResponse::error(413, "HTTP headers too large"));
+        return Err(http_err(413, "HTTP headers too large"));
     }
     *max_remaining -= n;
     Ok(Some(line))
@@ -321,15 +323,15 @@ fn parse_http_request<R: BufRead>(reader: &mut R) -> Result<Option<HttpRequest>,
         return Ok(None);
     };
     let mut parts = req_line.trim_end_matches(['\r', '\n']).split_whitespace();
-    let method = parts.next().ok_or_else(|| HttpResponse::error(400, "missing HTTP method"))?.to_string();
-    let target = parts.next().ok_or_else(|| HttpResponse::error(400, "missing HTTP request target"))?;
-    parts.next().filter(|s| s.starts_with("HTTP/")).ok_or_else(|| HttpResponse::error(400, "invalid HTTP version"))?;
+    let method = parts.next().ok_or_else(|| http_err(400, "missing HTTP method"))?.to_string();
+    let target = parts.next().ok_or_else(|| http_err(400, "missing HTTP request target"))?;
+    parts.next().filter(|s| s.starts_with("HTTP/")).ok_or_else(|| http_err(400, "invalid HTTP version"))?;
     let (path, query) =
         target.split_once('?').map_or((target.to_string(), String::new()), |(p, q)| (p.to_string(), q.to_string()));
     let (mut content_length, mut chunked, mut auth_token) = (None, false, None);
     loop {
         let Some(hdr_line) = read_line_capped(reader, &mut budget)? else {
-            return Err(HttpResponse::error(400, "unexpected EOF in HTTP headers"));
+            return Err(http_err(400, "unexpected EOF in HTTP headers"));
         };
         let trimmed = hdr_line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
@@ -339,9 +341,9 @@ fn parse_http_request<R: BufRead>(reader: &mut R) -> Result<Option<HttpRequest>,
             let (lname, val) = (name.trim().to_ascii_lowercase(), val.trim());
             match lname.as_str() {
                 "content-length" => {
-                    let len = val.parse::<usize>().map_err(|_| HttpResponse::error(400, "invalid Content-Length"))?;
+                    let len = val.parse::<usize>().map_err(|_| http_err(400, "invalid Content-Length"))?;
                     if len > MAX_BODY_BYTES {
-                        return Err(HttpResponse::error(413, "request body too large"));
+                        return Err(http_err(413, "request body too large"));
                     }
                     content_length = Some(len);
                 }
@@ -360,23 +362,23 @@ fn parse_http_request<R: BufRead>(reader: &mut R) -> Result<Option<HttpRequest>,
         read_chunked_body(reader)?
     } else if let Some(len) = content_length {
         let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf).map_err(|e| HttpResponse::error(400, format!("short HTTP body: {e}")))?;
+        reader.read_exact(&mut buf).map_err(|e| http_err(400, format!("short HTTP body: {e}")))?;
         buf
     } else {
-        Vec::new()
+        vec![]
     };
     Ok(Some(HttpRequest { method, path, query, auth_token, body }))
 }
 
 fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, HttpResponse> {
-    let (mut out, mut size_line) = (Vec::new(), String::new());
+    let (mut out, mut size_line) = (vec![], String::new());
     loop {
         size_line.clear();
-        if reader.read_line(&mut size_line).map_err(|e| HttpResponse::error(400, format!("chunk size read error: {e}")))? == 0 {
-            return Err(HttpResponse::error(400, "unexpected EOF in chunked body"));
+        if reader.read_line(&mut size_line).map_err(|e| http_err(400, format!("chunk size read error: {e}")))? == 0 {
+            return Err(http_err(400, "unexpected EOF in chunked body"));
         }
         let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| HttpResponse::error(400, "invalid chunk size"))?;
+        let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| http_err(400, "invalid chunk size"))?;
         if chunk_len == 0 {
             loop {
                 size_line.clear();
@@ -387,11 +389,11 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, HttpResponse
             break;
         }
         if out.len().saturating_add(chunk_len) > MAX_BODY_BYTES {
-            return Err(HttpResponse::error(413, "chunked body too large"));
+            return Err(http_err(413, "chunked body too large"));
         }
         let start = out.len();
         out.resize(start + chunk_len, 0);
-        reader.read_exact(&mut out[start..]).map_err(|e| HttpResponse::error(400, format!("short chunk body: {e}")))?;
+        reader.read_exact(&mut out[start..]).map_err(|e| http_err(400, format!("short chunk body: {e}")))?;
         size_line.clear();
         let _ = reader.read_line(&mut size_line);
     }
@@ -493,13 +495,9 @@ fn default_true() -> bool {
 
 fn parse_optional_layers(val: Option<&Value>, default_mtime: i64) -> Result<Vec<LayerSpec>, HttpResponse> {
     match val {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::String(s)) => {
-            parse_layers_json(s, default_mtime).map_err(|_| HttpResponse::error(400, "invalid layers_json string"))
-        }
-        Some(other) => {
-            parse_layers_value(other, default_mtime).map_err(|_| HttpResponse::error(400, "invalid layers_json array"))
-        }
+        None | Some(Value::Null) => Ok(vec![]),
+        Some(Value::String(s)) => parse_layers_json(s, default_mtime).map_err(|_| http_err(400, "invalid layers_json string")),
+        Some(other) => parse_layers_value(other, default_mtime).map_err(|_| http_err(400, "invalid layers_json array")),
     }
 }
 
@@ -510,8 +508,12 @@ fn set_managed_links(vfs: &LineVfs, links: &BTreeMap<String, String>) -> VfsResu
     Ok(())
 }
 
+fn http_err(status: u16, msg: impl std::fmt::Display) -> HttpResponse {
+    HttpResponse::error(status, msg)
+}
+
 fn not_mounted(kind: &str, name: &str) -> HttpResponse {
-    HttpResponse::error(404, format!("{kind} '{name}' not mounted"))
+    http_err(404, format!("{kind} '{name}' not mounted"))
 }
 
 fn mounted_line(state: &ProjectState, name: &str) -> Result<Arc<LineVfs>, HttpResponse> {
@@ -523,13 +525,13 @@ fn mounted_lines(state: &ProjectState) -> impl Iterator<Item = (String, Arc<Line
 }
 
 fn parse_body<T: DeserializeOwned>(req: &HttpRequest) -> Result<T, HttpResponse> {
-    serde_json::from_slice(&req.body).map_err(|e| HttpResponse::error(400, e))
+    serde_json::from_slice(&req.body).map_err(|e| http_err(400, e))
 }
 
 fn add_mount(state: &ProjectState, is_run: bool, name: &str, m: MountCommon) -> Result<Value, HttpResponse> {
     let field = if is_run { "run_name" } else { "line_name" };
     if name.is_empty() || m.state_dir.is_empty() {
-        return Err(HttpResponse::error(400, format!("{field} and state_dir are required")));
+        return Err(http_err(400, format!("{field} and state_dir are required")));
     }
     let bm = state.effective_baseline(m.baseline_mtime);
     let layers = parse_optional_layers(m.layers_json.as_ref(), bm)?;
@@ -567,7 +569,7 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> Result<HttpRespo
         ("POST", "/_host/fork-line") => {
             let r: ForkLineRequest = parse_body(req)?;
             if r.src_line.is_empty() || r.dst_line.is_empty() || r.dst_state_dir.is_empty() {
-                return Err(HttpResponse::error(400, "src_line, dst_line, and dst_state_dir are required"));
+                return Err(http_err(400, "src_line, dst_line, and dst_state_dir are required"));
             }
             let forked = state.project.fork_line(&r.src_line, &r.dst_line, Path::new(&r.dst_state_dir))?;
             if let Err(e) = set_managed_links(&forked, &r.managed_links) {
@@ -595,7 +597,7 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> Result<HttpRespo
             let target = r
                 .epoch
                 .or_else(|| vfs.epochs().iter().rev().find(|e| e.frozen).map(|e| e.epoch_id))
-                .ok_or_else(|| HttpResponse::error(400, "no checkpoints saved on live mount"))?;
+                .ok_or_else(|| http_err(400, "no checkpoints saved on live mount"))?;
             vfs.rollback(target)?;
             json!({ "epoch": target })
         }
@@ -611,7 +613,7 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> Result<HttpRespo
             let line = parse_query_form(&req.query)
                 .remove("line")
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| HttpResponse::error(400, "missing 'line' query param"))?;
+                .ok_or_else(|| http_err(400, "missing 'line' query param"))?;
             let siblings = mounted_lines(state).filter(|(name, _)| *name != line).collect();
             json!({ "overlaps": collect_line_overlaps(state.project.line(&line).as_deref(), siblings) })
         }
@@ -637,10 +639,8 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> Result<HttpRespo
         }
         ("GET", "/_host/fsmonitor") => {
             let mut params = parse_query_form(&req.query);
-            let line = params
-                .remove("line")
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| HttpResponse::error(400, "missing 'line' query parameter"))?;
+            let line =
+                params.remove("line").filter(|s| !s.is_empty()).ok_or_else(|| http_err(400, "missing 'line' query parameter"))?;
             let vfs = mounted_line(state, &line)?;
             let (token, paths) = vfs.fsmonitor_query_v2(params.get("token").map_or("0", String::as_str));
             let (lower, dirty_paths) = vfs.dirty_against_lower();
@@ -649,7 +649,7 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> Result<HttpRespo
                 "tracks_writable_opens": false, "write_dirty_tracking": true,
             })
         }
-        _ => return Err(HttpResponse::error(404, format!("unknown control route {} {}", req.method, req.path))),
+        _ => return Err(http_err(404, format!("unknown control route {} {}", req.method, req.path))),
     };
     Ok(HttpResponse::json(200, &reply))
 }

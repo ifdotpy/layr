@@ -8,9 +8,11 @@
 //! fall back cleanly to [`crate::nbd::NbdServer`].
 
 use crate::block_store::BlockBackend;
+use BlockBackendMode::*;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -69,8 +71,8 @@ pub fn resolve_block_backend(requested: BlockBackendMode) -> BlockBackendMode {
 
 pub(crate) fn resolve_block_backend_with(requested: BlockBackendMode, has_ublk: bool) -> BlockBackendMode {
     match requested {
-        BlockBackendMode::Auto if has_ublk => BlockBackendMode::Ublk,
-        BlockBackendMode::Auto => BlockBackendMode::Nbd,
+        Auto if has_ublk => Ublk,
+        Auto => Nbd,
         concrete => concrete,
     }
 }
@@ -79,7 +81,7 @@ pub(crate) fn resolve_block_backend_with(requested: BlockBackendMode, has_ublk: 
 /// (`ENOSYS`, `EPERM`, `EACCES`, `ENOENT`, `ENODEV`) and the daemon should fall back to NBD.
 pub fn is_ublk_fallback_error(err: &anyhow::Error) -> bool {
     use std::io::ErrorKind;
-    err.chain().filter_map(|cause| cause.downcast_ref::<std::io::Error>()).any(|e| {
+    err.chain().filter_map(|cause| cause.downcast_ref::<io::Error>()).any(|e| {
         matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM | libc::EACCES | libc::ENOENT | libc::ENODEV))
             || matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::Unsupported)
     })
@@ -313,10 +315,13 @@ impl UblkServer {
 mod linux_ublk {
     use super::*;
     use anyhow::{Context, anyhow};
+    use layr_objects::fsutil::unpoison;
     use std::fs::{self, File, OpenOptions};
+    use std::io::Error;
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
     use std::sync::mpsc;
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
@@ -445,7 +450,7 @@ mod linux_ublk {
             let ptr =
                 unsafe { libc::mmap(ptr::null_mut(), len, prot, libc::MAP_SHARED | libc::MAP_POPULATE, fd.as_raw_fd(), off) };
             if ptr == libc::MAP_FAILED {
-                return Err(std::io::Error::last_os_error()).context(what);
+                return Err(Error::last_os_error()).context(what);
             }
             Ok(Self { ptr: ptr.cast(), len })
         }
@@ -479,7 +484,6 @@ mod linux_ublk {
     impl RawRing {
         /// `big_entries` selects the 128-byte SQE / 32-byte CQE layout required by control commands.
         fn new(entries: u32, big_entries: bool) -> Result<Self> {
-            use std::mem::size_of;
             let mut params = IoUringParams::default();
             let (sqe_stride, cqe_stride) = if big_entries {
                 params.flags = IORING_SETUP_SQE128 | IORING_SETUP_CQE32;
@@ -489,7 +493,7 @@ mod linux_ublk {
             };
             let fd_raw = unsafe { libc::syscall(SYS_IO_URING_SETUP, entries as libc::c_uint, &mut params as *mut IoUringParams) };
             if fd_raw < 0 {
-                return Err(std::io::Error::last_os_error()).context("io_uring_setup failed");
+                return Err(Error::last_os_error()).context("io_uring_setup failed");
             }
             let fd = unsafe { OwnedFd::from_raw_fd(fd_raw as i32) };
 
@@ -507,8 +511,8 @@ mod linux_ublk {
             let head_ptr = self.sq.at::<AtomicU32>(self.sq_off.head as usize);
             let mask = unsafe { *self.sq.at::<u32>(self.sq_off.ring_mask as usize) };
             let entries = unsafe { *self.sq.at::<u32>(self.sq_off.ring_entries as usize) };
-            let tail = unsafe { (*tail_ptr).load(Ordering::Relaxed) };
-            let head = unsafe { (*head_ptr).load(Ordering::Acquire) };
+            let tail = unsafe { (*tail_ptr).load(Relaxed) };
+            let head = unsafe { (*head_ptr).load(Acquire) };
             if tail.wrapping_sub(head) >= entries {
                 bail!("io_uring submission queue full");
             }
@@ -518,7 +522,7 @@ mod linux_ublk {
                 ptr::write_bytes(sqe_slot, 0, self.sqe_stride);
                 fill(sqe_slot, &mut *(sqe_slot as *mut IoUringSqe64));
                 *self.sq.at::<u32>(self.sq_off.array as usize).add(idx) = idx as u32;
-                (*tail_ptr).store(tail.wrapping_add(1), Ordering::Release);
+                (*tail_ptr).store(tail.wrapping_add(1), Release);
             }
             Ok(())
         }
@@ -562,7 +566,7 @@ mod linux_ublk {
                 if rc >= 0 {
                     return Ok(rc as u32);
                 }
-                let err = std::io::Error::last_os_error();
+                let err = Error::last_os_error();
                 if err.raw_os_error() == Some(libc::EINTR) {
                     continue;
                 }
@@ -575,15 +579,15 @@ mod linux_ublk {
             let tail_ptr = self.cq.at::<AtomicU32>(self.cq_off.tail as usize);
             let mask = unsafe { *self.cq.at::<u32>(self.cq_off.ring_mask as usize) };
 
-            let head = unsafe { (*head_ptr).load(Ordering::Relaxed) };
-            let tail = unsafe { (*tail_ptr).load(Ordering::Acquire) };
+            let head = unsafe { (*head_ptr).load(Relaxed) };
+            let tail = unsafe { (*tail_ptr).load(Acquire) };
             if head == tail {
                 return None;
             }
             let idx = (head & mask) as usize;
             let cqe = unsafe { *self.cq.at::<IoUringCqe16>(self.cq_off.cqes as usize + idx * self.cqe_stride) };
             unsafe {
-                (*head_ptr).store(head.wrapping_add(1), Ordering::Release);
+                (*head_ptr).store(head.wrapping_add(1), Release);
             }
             Some(cqe)
         }
@@ -591,7 +595,7 @@ mod linux_ublk {
 
     fn pod_bytes<T: Copy>(value: &T) -> &[u8] {
         // The kernel command structs are padding-free `repr(C)` values, so every byte is initialized.
-        unsafe { std::slice::from_raw_parts((value as *const T).cast(), std::mem::size_of::<T>()) }
+        unsafe { std::slice::from_raw_parts((value as *const T).cast(), size_of::<T>()) }
     }
 
     /// Command opcodes in one of the two encodings the driver accepts.
@@ -684,7 +688,7 @@ mod linux_ublk {
 
     /// Control command whose payload is the in/out kernel struct `value`.
     fn payload_cmd<T>(value: &mut T) -> UblksrvCtrlCmd {
-        UblksrvCtrlCmd { len: std::mem::size_of::<T>() as u16, addr: value as *mut T as u64, ..UblksrvCtrlCmd::default() }
+        UblksrvCtrlCmd { len: size_of::<T>() as u16, addr: value as *mut T as u64, ..UblksrvCtrlCmd::default() }
     }
 
     fn open_rw(path: &str) -> Result<File> {
@@ -706,7 +710,7 @@ mod linux_ublk {
         fn open(char_file: File, fetch_op: u32) -> Result<Self> {
             let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
             let depth = DEFAULT_QUEUE_DEPTH as usize;
-            let desc_len = (depth * std::mem::size_of::<UblksrvIoDesc>()).next_multiple_of(page_size);
+            let desc_len = (depth * size_of::<UblksrvIoDesc>()).next_multiple_of(page_size);
             let descs = Mapping::new(
                 &char_file,
                 desc_len,
@@ -760,7 +764,7 @@ mod linux_ublk {
             );
             let (wref, dref, efd_fd) = (&work, &done, efd.as_ref().map(AsRawFd::as_raw_fd));
             fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-                m.lock().unwrap_or_else(|e| e.into_inner())
+                unpoison(m.lock())
             }
             thread::scope(|sc| {
                 struct StopWorkers<'a>(&'a (Mutex<(VecDeque<(usize, UblksrvIoDesc, usize, usize)>, bool)>, Condvar));
@@ -778,7 +782,7 @@ mod linux_ublk {
                                 let job = {
                                     let mut g = lock(&wref.0);
                                     while g.0.is_empty() && !g.1 {
-                                        g = wref.1.wait(g).unwrap_or_else(|e| e.into_inner());
+                                        g = unpoison(wref.1.wait(g));
                                     }
                                     match g.0.pop_front() {
                                         Some(j) => j,
@@ -787,7 +791,7 @@ mod linux_ublk {
                                 };
                                 let (tag, desc, addr, len) = job;
                                 // SAFETY: each in-flight tag exclusively owns its fixed buffer until committed.
-                                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let res = catch_unwind(AssertUnwindSafe(|| {
                                     handle_ublk_io_request(backend, &desc, unsafe {
                                         std::slice::from_raw_parts_mut(addr as *mut u8, len)
                                     })
@@ -814,7 +818,7 @@ mod linux_ublk {
                     let mut g = lock(&done.0);
                     if wait {
                         while g.is_empty() {
-                            g = done.1.wait(g).unwrap_or_else(|e| e.into_inner());
+                            g = unpoison(done.1.wait(g));
                         }
                     }
                     for (dt, res) in std::mem::take(&mut *g) {
@@ -837,7 +841,7 @@ mod linux_ublk {
                             drain_done(self, &mut worker_inflight, &mut to_submit, false);
                             if let Some(rfd) = efd_fd
                                 && (cqe.res >= 0 || cqe.res == -libc::EINTR)
-                                && (worker_inflight > 0 || !stop.load(Ordering::Relaxed))
+                                && (worker_inflight > 0 || !stop.load(Relaxed))
                                 && self.ring.push_read(rfd, efd_ptr, 8, EVENTFD_TAG).is_ok()
                             {
                                 to_submit += 1;
@@ -851,7 +855,7 @@ mod linux_ublk {
                             }
                             continue;
                         }
-                        if cqe.res < 0 || stop.load(Ordering::Relaxed) {
+                        if cqe.res < 0 || stop.load(Relaxed) {
                             aborted = true;
                             continue;
                         }
@@ -869,10 +873,9 @@ mod linux_ublk {
                         while worker_inflight > 0 {
                             drain_done(self, &mut worker_inflight, &mut to_submit, true);
                         }
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            handle_ublk_io_request(backend, &desc, &mut self.bufs[tag])
-                        }))
-                        .unwrap_or(-libc::EIO);
+                        let result =
+                            catch_unwind(AssertUnwindSafe(|| handle_ublk_io_request(backend, &desc, &mut self.bufs[tag])))
+                                .unwrap_or(-libc::EIO);
                         if self.push(commit_op, tag, result).is_ok() {
                             to_submit += 1;
                         }
@@ -901,7 +904,7 @@ mod linux_ublk {
 
     impl LinuxUblkInner {
         pub(super) fn stop(&mut self) {
-            self.stop_flag.store(true, Ordering::SeqCst);
+            self.stop_flag.store(true, SeqCst);
             let _ = self.ctrl.send(self.ctrl.ops.stop, UblksrvCtrlCmd::default());
             self.join_io_thread();
             self.ctrl.delete_device();
@@ -909,7 +912,7 @@ mod linux_ublk {
 
         /// Undo a failed start: deleting the device makes a running IO thread exit.
         fn abort_start(&mut self) {
-            self.stop_flag.store(true, Ordering::SeqCst);
+            self.stop_flag.store(true, SeqCst);
             self.ctrl.delete_device();
             self.join_io_thread();
         }
@@ -1035,7 +1038,7 @@ mod linux_ublk {
             let (tx, rx) = mpsc::channel();
             thread::spawn(move || {
                 let stop = AtomicBool::new(false);
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let res = catch_unwind(AssertUnwindSafe(|| {
                     q.serve(&PanicBackend(panic_on_read), UBLK_U_IO_COMMIT_AND_FETCH_REQ, &stop)
                 }));
                 let _ = tx.send(res.is_ok());

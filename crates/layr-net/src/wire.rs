@@ -237,13 +237,13 @@ pub fn encode_action_bundle(oid: &ObjectId, payload: &[u8]) -> Result<Vec<u8>> {
     if payload.len() <= CHUNK {
         return Ok(encode_batch_frames(&[(BATCH_KIND_BLOB, oid.to_hex(), encode_blob_frame(b"RAW1", payload)?)]));
     }
-    let (mut chunks, mut items) = (Vec::new(), vec![(BATCH_KIND_BLOB, oid.to_hex(), Vec::new())]);
+    let (mut chunks, mut items) = (vec![], vec![(BATCH_KIND_BLOB, oid.to_hex(), vec![])]);
     for part in payload.chunks(CHUNK) {
         let cid = ObjectId::hash_tagged(b"RAW1", part);
         chunks.push(cid);
         items.push((BATCH_KIND_BLOB, cid.to_hex(), encode_blob_frame(b"RAW1", part)?));
     }
-    let m = ChunkManifest { total_len: payload.len() as u64, chunks, chunk_lens: Vec::new() };
+    let m = ChunkManifest { total_len: payload.len() as u64, chunks, chunk_lens: vec![] };
     items[0].2 = encode_blob_frame(b"CHK1", &serde_json::to_vec(&m)?)?;
     Ok(encode_batch_frames(&items))
 }
@@ -261,10 +261,10 @@ pub fn parse_action_bundle(oid: &ObjectId, raw: &[u8], assemble: bool) -> Result
         .collect::<Result<_>>()?;
     let root = parsed.iter().find(|(id, _)| id == oid).context("action bundle missing root")?;
     let (len, assembled) = match decode_and_verify_blob_frame(oid, &root.1)? {
-        DecodedBlobFrame::Raw(b) => (b.len() as u64, if assemble { b } else { Vec::new() }),
+        DecodedBlobFrame::Raw(b) => (b.len() as u64, if assemble { b } else { vec![] }),
         DecodedBlobFrame::Chunked(m) => {
             let map: HashMap<_, _> = parsed.iter().map(|(id, d)| (*id, d.as_slice())).collect();
-            let mut out = if assemble { Vec::with_capacity((m.total_len as usize).min(4 << 20)) } else { Vec::new() };
+            let mut out = if assemble { Vec::with_capacity((m.total_len as usize).min(4 << 20)) } else { vec![] };
             let mut sum = 0u64;
             for c in &m.chunks {
                 let DecodedBlobFrame::Raw(p) = decode_and_verify_blob_frame(c, map.get(c).context("missing action chunk")?)?

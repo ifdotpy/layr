@@ -5,6 +5,9 @@
 pub mod recovery;
 
 use crate::context::open_lock_file;
+use crate::sync_loop::{SyncCoordinator, SyncStatusSnapshot};
+use Detach::*;
+use Ordering::*;
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
@@ -22,14 +25,15 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_slice, from_str, from_value, json, to_string, to_vec, to_vec_pretty};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
+use std::result::Result as StdResult;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
 use std::time::Duration;
+use std::{env, fmt, fs, thread};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::spawn_blocking;
@@ -119,7 +123,7 @@ dto! {
         pub uring_available: bool,
         pub mounted_lines: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub sync: Option<crate::sync_loop::SyncStatusSnapshot>,
+        pub sync: Option<SyncStatusSnapshot>,
         #[serde(default)]
         pub partial_switch_base: bool,
         #[serde(default)]
@@ -216,7 +220,7 @@ impl FsMonitorResponse {
     }
 
     /// The host's lower trees and dirty paths, or why they do not say what changed.
-    pub fn live_lower(self) -> std::result::Result<(BTreeMap<String, String>, Vec<String>), String> {
+    pub fn live_lower(self) -> StdResult<(BTreeMap<String, String>, Vec<String>), String> {
         self.require_writable_open_tracking().map_err(|e| e.to_string())?;
         match (self.lower, self.dirty_paths) {
             (Some(lower), Some(dirty)) => Ok((lower, dirty)),
@@ -297,7 +301,7 @@ pub struct TrashReaperSignal {
 
 impl TrashReaperSignal {
     pub fn is_active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
+        self.active.load(Acquire)
     }
 
     pub fn notify(&self) {
@@ -307,7 +311,7 @@ impl TrashReaperSignal {
 
     fn shutdown(&self) {
         let _g = self.woken.lock().unwrap();
-        self.stop.store(true, Ordering::Release);
+        self.stop.store(true, Release);
         self.cvar.notify_all();
     }
 }
@@ -317,14 +321,14 @@ pub struct VfsHostState {
     pub home: PathBuf,
     pub hub: Arc<FuseHub>,
     pub vfs_backend: String,
-    pub sync: Arc<crate::sync_loop::SyncCoordinator>,
+    pub sync: Arc<SyncCoordinator>,
     pub trash_reaper: Arc<TrashReaperSignal>,
 }
 
 impl VfsHostState {
     pub fn new(home: PathBuf) -> Self {
         let hub = Arc::new(FuseHub::new(Arc::new(TreeCache::new()), Arc::new(OverlapRegistry::new())));
-        let sync = Arc::new(crate::sync_loop::SyncCoordinator::new(home.clone()));
+        let sync = Arc::new(SyncCoordinator::new(home.clone()));
         sync.attach_overlap_registry(hub.overlap_registry());
         let vfs_backend =
             if cfg!(target_os = "linux") && Path::new("/dev/fuse").exists() && layr_vfs_fuse::fuse_direct_io_mmap_available() {
@@ -375,14 +379,14 @@ pub async fn bind_host_control_server(state: Arc<VfsHostState>) -> Result<(Socke
     // Dedicated low-priority OS thread draining `<project>/.layr-trash/*` (never touches Tokio
     // worker threads and cancels cleanly without blocking host shutdown).
     let (r_home, r_sig) = (state.home.clone(), state.trash_reaper.clone());
-    state.trash_reaper.active.store(true, Ordering::Release);
+    state.trash_reaper.active.store(true, Release);
     if thread::Builder::new()
         .name("trash-reaper".into())
         .spawn(move || {
             struct ActiveGuard(Arc<TrashReaperSignal>);
             impl Drop for ActiveGuard {
                 fn drop(&mut self) {
-                    self.0.active.store(false, Ordering::Release);
+                    self.0.active.store(false, Release);
                 }
             }
             let _guard = ActiveGuard(r_sig.clone());
@@ -390,10 +394,10 @@ pub async fn bind_host_control_server(state: Arc<VfsHostState>) -> Result<(Socke
             let mut failed = HashSet::new();
             loop {
                 let mut woken = r_sig.woken.lock().unwrap();
-                if !*woken && !r_sig.stop.load(Ordering::Acquire) {
+                if !*woken && !r_sig.stop.load(Acquire) {
                     (woken, _) = r_sig.cvar.wait_timeout(woken, Duration::from_secs(5)).unwrap();
                 }
-                if r_sig.stop.load(Ordering::Acquire) {
+                if r_sig.stop.load(Acquire) {
                     break;
                 }
                 let was_woken = *woken;
@@ -410,7 +414,7 @@ pub async fn bind_host_control_server(state: Arc<VfsHostState>) -> Result<(Socke
         })
         .is_err()
     {
-        state.trash_reaper.active.store(false, Ordering::Release);
+        state.trash_reaper.active.store(false, Release);
     }
 
     tokio::spawn(async move {
@@ -429,7 +433,7 @@ pub async fn bind_host_control_server(state: Arc<VfsHostState>) -> Result<(Socke
                         let svc = service_fn(move |req: Request<Incoming>| {
                             let st = st.clone();
                             async move {
-                                Ok::<_, std::convert::Infallible>(handle_control_req(st, req).await)
+                                Ok::<_, Infallible>(handle_control_req(st, req).await)
                             }
                         });
                         let _ = hyper::server::conn::http1::Builder::new()
@@ -457,7 +461,7 @@ fn err_resp(status: StatusCode, msg: impl ToString) -> Response<Full<Bytes>> {
     json_resp(status, &json!({ "error": msg.to_string() }))
 }
 
-fn ok_or_500<T: Serialize, E: std::fmt::Display>(res: std::result::Result<T, E>) -> Response<Full<Bytes>> {
+fn ok_or_500<T: Serialize, E: fmt::Display>(res: StdResult<T, E>) -> Response<Full<Bytes>> {
     match res {
         Ok(v) => ok_resp(&v),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -916,7 +920,7 @@ pub fn host_try_mount_line(home: &Path, req: &MountLineRequest) -> Result<bool> 
 }
 
 pub fn host_try_unmount_line(home: &Path, project: &str, line_name: &str) -> Result<bool> {
-    Ok(matches!(host_unmount_checked(home, project, line_name, None)?, Detach::Unchecked | Detach::Checked))
+    Ok(matches!(host_unmount_checked(home, project, line_name, None)?, Unchecked | Checked))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -929,9 +933,9 @@ pub enum Detach {
 
 fn map_detach_reply(line_name: &str, status: u16, body: Option<&Value>) -> Result<Detach> {
     match (status, body) {
-        (200, Some(v)) if v["ok"] == true => Ok(if v["token_checked"] == true { Detach::Checked } else { Detach::Unchecked }),
-        (404, _) => Ok(Detach::Absent),
-        (409, _) => Ok(Detach::Stale),
+        (200, Some(v)) if v["ok"] == true => Ok(if v["token_checked"] == true { Checked } else { Unchecked }),
+        (404, _) => Ok(Absent),
+        (409, _) => Ok(Stale),
         _ => {
             let detail = body.and_then(|v| v["error"].as_str()).unwrap_or("unmount failed");
             bail!("could not safely detach LayrFS line '{line_name}': {detail}")
@@ -949,7 +953,7 @@ fn reconcile_timeout_health(mounted_lines: Option<&[String]>, key: &str, line_na
     // Absence from `mounted_lines` after a timeout does not prove our token-checked request
     // performed the unmount (a concurrent unchecked detach or shutdown could have removed it).
     // Fail closed by reporting `Unchecked` so non-forced close refuses without verification.
-    Ok(Detach::Unchecked)
+    Ok(Unchecked)
 }
 
 pub fn host_unmount_checked(home: &Path, project: &str, line_name: &str, expected_token: Option<&str>) -> Result<Detach> {
@@ -1049,7 +1053,7 @@ pub fn trigger_trash_reap(home: &Path) {
     if host_notify_reap(home) {
         return;
     }
-    let Ok(exe) = std::env::current_exe() else {
+    let Ok(exe) = env::current_exe() else {
         return;
     };
     let mut cmd = layr_objects::fsutil::user_exec_cmd(exe);

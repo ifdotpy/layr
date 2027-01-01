@@ -1,36 +1,20 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
+use std::result::Result as StdResult;
 use std::str::FromStr;
 
-macro_rules! impl_hex_id {
-    ($name:ident, $len:literal, $short:literal) => {
+macro_rules! impl_hex_traits {
+    ($name:ident, $short:literal) => {
         impl $name {
-            pub const LEN: usize = $len;
-            pub const ZERO: Self = Self([0u8; $len]);
             pub fn to_hex(&self) -> String {
-                hex::encode(self.0)
+                hex::encode(self.as_bytes())
             }
             pub fn short(&self) -> String {
                 self.to_hex()[..$short].to_string()
             }
             pub fn bucket(&self) -> String {
-                format!("{:02x}", self.0[0])
-            }
-            pub fn from_hex(s: &str) -> Result<Self> {
-                let s = s.trim();
-                let mut out = [0u8; $len];
-                if s.len() != $len * 2 {
-                    anyhow::bail!(
-                        "invalid {} hex length: expected {} hex chars ({} bytes), got {} ('{s}')",
-                        stringify!($name),
-                        $len * 2,
-                        $len,
-                        s.len()
-                    );
-                }
-                hex::decode_to_slice(s, &mut out).map_err(|e| anyhow!("invalid {} hex '{s}': {e}", stringify!($name)))?;
-                Ok(Self(out))
+                format!("{:02x}", self.as_bytes()[0])
             }
         }
         impl fmt::Display for $name {
@@ -50,12 +34,12 @@ macro_rules! impl_hex_id {
             }
         }
         impl Serialize for $name {
-            fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+            fn serialize<S: Serializer>(&self, s: S) -> StdResult<S::Ok, S::Error> {
                 s.serialize_str(&self.to_hex())
             }
         }
         impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> StdResult<Self, D::Error> {
                 Self::from_hex(&String::deserialize(d)?).map_err(serde::de::Error::custom)
             }
         }
@@ -66,9 +50,26 @@ macro_rules! impl_hex_id {
 /// encrypted private layer objects, caches, and attachments.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ObjectId(pub [u8; 32]);
-impl_hex_id!(ObjectId, 32, 12);
+impl_hex_traits!(ObjectId, 12);
 
 impl ObjectId {
+    pub const LEN: usize = 32;
+    pub const ZERO: Self = Self([0u8; 32]);
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn from_hex(s: &str) -> Result<Self> {
+        let s = s.trim();
+        let mut out = [0u8; 32];
+        if s.len() != 64 {
+            bail!("invalid ObjectId hex length: expected 64 hex chars (32 bytes), got {} ('{s}')", s.len());
+        }
+        hex::decode_to_slice(s, &mut out).map_err(|e| anyhow!("invalid ObjectId hex '{s}': {e}"))?;
+        Ok(Self(out))
+    }
+
     pub fn hash_bytes(data: &[u8]) -> Self {
         Self(*blake3::hash(data).as_bytes())
     }
@@ -140,6 +141,7 @@ pub enum GitOid {
     Sha1([u8; 20]),
     Sha256([u8; 32]),
 }
+impl_hex_traits!(GitOid, 10);
 
 impl GitOid {
     pub const ZERO: Self = Self::Sha1([0u8; 20]);
@@ -175,20 +177,8 @@ impl GitOid {
         match bytes.len() {
             20 => Ok(Self::Sha1(bytes.try_into().unwrap())),
             32 => Ok(Self::Sha256(bytes.try_into().unwrap())),
-            n => anyhow::bail!("invalid GitOid byte length: expected 20 (SHA-1) or 32 (SHA-256), got {n}"),
+            n => bail!("invalid GitOid byte length: expected 20 (SHA-1) or 32 (SHA-256), got {n}"),
         }
-    }
-
-    pub fn to_hex(&self) -> String {
-        hex::encode(self.as_bytes())
-    }
-
-    pub fn short(&self) -> String {
-        self.to_hex()[..10].to_string()
-    }
-
-    pub fn bucket(&self) -> String {
-        format!("{:02x}", self.as_bytes()[0])
     }
 
     pub fn from_hex(s: &str) -> Result<Self> {
@@ -204,38 +194,7 @@ impl GitOid {
                 hex::decode_to_slice(s, &mut out).map_err(|e| anyhow!("invalid GitOid hex '{s}': {e}"))?;
                 Ok(Self::Sha256(out))
             }
-            n => anyhow::bail!("invalid GitOid hex length: expected 40 (SHA-1) or 64 (SHA-256) hex chars, got {n} ('{s}')"),
+            n => bail!("invalid GitOid hex length: expected 40 (SHA-1) or 64 (SHA-256) hex chars, got {n} ('{s}')"),
         }
-    }
-}
-
-impl fmt::Display for GitOid {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_hex())
-    }
-}
-
-impl fmt::Debug for GitOid {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "GitOid({})", &self.to_hex()[..10])
-    }
-}
-
-impl FromStr for GitOid {
-    type Err = anyhow::Error;
-    fn from_str(s: &str) -> Result<Self> {
-        Self::from_hex(s)
-    }
-}
-
-impl Serialize for GitOid {
-    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        s.serialize_str(&self.to_hex())
-    }
-}
-
-impl<'de> Deserialize<'de> for GitOid {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        Self::from_hex(&String::deserialize(d)?).map_err(serde::de::Error::custom)
     }
 }

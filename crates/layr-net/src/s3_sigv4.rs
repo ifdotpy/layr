@@ -9,12 +9,20 @@
 //! over a single pooled HTTP/2 `MeteredHttpClient`.
 
 use crate::http_client::{MeteredHttpClient, MeteredResponse};
+use crate::protocol::{ProjectMetaSnapshot, merge_change_record, sanitize_wire_change};
 use anyhow::{Result, bail};
 use http::{Method, StatusCode};
 use jiff::Timestamp;
-use layr_objects::cost::{NetOp, net_op};
-use layr_objects::fsutil::sha256_hex;
+use layr_cache::raw_toolchain;
+use layr_core::{git::validate_git_ref_name, layer::strictly_widens_paths, now_unix, short_oid};
+use layr_objects::fsutil::lossy;
+use layr_objects::{
+    GitOid, ObjectPool, WrappedLayerKey,
+    cost::{NetOp, net_op},
+    fsutil::{percent_encode, sha256_hex},
+};
 use sha2::{Digest, Sha256};
+use std::env;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -41,8 +49,8 @@ impl SigV4S3Client {
         let creds = resolve_aws_credentials(custom_endpoint)?;
         let endpoint = custom_endpoint
             .map(str::to_string)
-            .or_else(|| std::env::var("AWS_ENDPOINT_URL_S3").ok())
-            .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok())
+            .or_else(|| env::var("AWS_ENDPOINT_URL_S3").ok())
+            .or_else(|| env::var("AWS_ENDPOINT_URL").ok())
             .filter(|s| !s.trim().is_empty());
         let client = MeteredHttpClient::new(Duration::from_secs(120), Some(Duration::from_secs(10))).ok()?;
         Some(Self {
@@ -150,7 +158,7 @@ impl SigV4S3Client {
     }
 
     pub async fn head_object(&self, key: &str) -> Result<bool> {
-        let resp = self.send_signed(net_op::s3::HEAD, Method::HEAD, key, Vec::new(), &[]).await?;
+        let resp = self.send_signed(net_op::s3::HEAD, Method::HEAD, key, vec![], &[]).await?;
         let status = resp.status();
         resp.drain_body().await;
         if status == StatusCode::NOT_FOUND {
@@ -163,7 +171,7 @@ impl SigV4S3Client {
     }
 
     pub async fn get_object_with_etag(&self, key: &str) -> Result<Option<(Vec<u8>, Option<String>)>> {
-        let resp = self.send_signed(net_op::s3::GET, Method::GET, key, Vec::new(), &[]).await?;
+        let resp = self.send_signed(net_op::s3::GET, Method::GET, key, vec![], &[]).await?;
         if resp.status() == StatusCode::NOT_FOUND {
             resp.drain_body().await;
             return Ok(None);
@@ -204,7 +212,7 @@ impl SigV4S3Client {
 }
 
 fn resolve_aws_credentials(custom_endpoint: Option<&str>) -> Option<AwsCredentials> {
-    let env = |k| std::env::var(k).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let env = |k| env::var(k).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     if let (Some(access_key_id), Some(secret_access_key)) = (env("AWS_ACCESS_KEY_ID"), env("AWS_SECRET_ACCESS_KEY")) {
         return Some(AwsCredentials { access_key_id, secret_access_key, session_token: env("AWS_SESSION_TOKEN") });
     }
@@ -218,7 +226,7 @@ fn resolve_aws_credentials(custom_endpoint: Option<&str>) -> Option<AwsCredentia
         return None;
     }
     let (mut ak, mut sk, mut st) = (None, None, None);
-    for (k, v) in String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split_once('=')) {
+    for (k, v) in lossy(&out.stdout).lines().filter_map(|l| l.split_once('=')) {
         let v = v.trim();
         if v.is_empty() {
             continue;
@@ -236,10 +244,10 @@ fn resolve_aws_credentials(custom_endpoint: Option<&str>) -> Option<AwsCredentia
 fn resolve_aws_region() -> String {
     ["AWS_REGION", "AWS_DEFAULT_REGION"]
         .into_iter()
-        .find_map(|k| std::env::var(k).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        .find_map(|k| env::var(k).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
         .or_else(|| {
             let o = crate::remote::run_aws_local(crate::remote::AwsLocalConfig::GetRegion).ok().filter(|o| o.status.success())?;
-            let r = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let r = lossy(&o.stdout).trim().to_string();
             (!r.is_empty()).then_some(r)
         })
         .unwrap_or_else(|| "us-east-1".into())
@@ -264,31 +272,26 @@ pub(crate) fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
 }
 
 fn encode_s3_path(key: &str) -> String {
-    key.trim_start_matches('/').split('/').map(layr_objects::fsutil::percent_encode).collect::<Vec<_>>().join("/")
+    key.trim_start_matches('/').split('/').map(percent_encode).collect::<Vec<_>>().join("/")
 }
 
 #[cfg(test)]
-pub(crate) fn merge_meta_snapshots(
-    base: crate::protocol::ProjectMetaSnapshot,
-    incoming: &crate::protocol::ProjectMetaSnapshot,
-) -> crate::protocol::ProjectMetaSnapshot {
+pub(crate) fn merge_meta_snapshots(base: ProjectMetaSnapshot, incoming: &ProjectMetaSnapshot) -> ProjectMetaSnapshot {
     merge_meta_snapshots_checked(base, incoming, &std::collections::BTreeMap::new()).0
 }
 
 pub(crate) fn merge_meta_snapshots_checked(
-    mut base: crate::protocol::ProjectMetaSnapshot,
-    incoming: &crate::protocol::ProjectMetaSnapshot,
+    mut base: ProjectMetaSnapshot,
+    incoming: &ProjectMetaSnapshot,
     synced_refs: &std::collections::BTreeMap<String, String>,
-) -> (crate::protocol::ProjectMetaSnapshot, Vec<String>) {
+) -> (ProjectMetaSnapshot, Vec<String>) {
     use crate::negotiate;
     use crate::remote::max_signed_epoch;
     use std::collections::HashSet;
     for inc in &incoming.layers {
         if let Some(ex) = base.layers.iter_mut().find(|l| l.name == inc.name) {
-            let (ex_has_signed, inc_has_signed) = (
-                ex.wrapped_keys.iter().any(layr_objects::WrappedLayerKey::is_signed),
-                inc.wrapped_keys.iter().any(layr_objects::WrappedLayerKey::is_signed),
-            );
+            let (ex_has_signed, inc_has_signed) =
+                (ex.wrapped_keys.iter().any(WrappedLayerKey::is_signed), inc.wrapped_keys.iter().any(WrappedLayerKey::is_signed));
             let (ex_epoch, inc_epoch) = (max_signed_epoch(ex), max_signed_epoch(inc));
             if inc_epoch > ex_epoch && inc.key_id.is_some() {
                 ex.key_id = inc.key_id.clone();
@@ -309,7 +312,7 @@ pub(crate) fn merge_meta_snapshots_checked(
                                     && (ew.key_epoch > wk.key_epoch
                                         || (ew.key_epoch == wk.key_epoch
                                             && match (&ew.signed_paths, &wk.signed_paths) {
-                                                (Some(ep), Some(wp)) => layr_core::layer::strictly_widens_paths(ep, wp),
+                                                (Some(ep), Some(wp)) => strictly_widens_paths(ep, wp),
                                                 _ => false,
                                             })))
                         });
@@ -325,7 +328,7 @@ pub(crate) fn merge_meta_snapshots_checked(
                             .wrapped_keys
                             .iter()
                             .any(|w| w.is_signed() && w.signed_paths.as_deref() == Some(inc.paths.as_slice())));
-                if (ex.paths.is_empty() || inc_signs_paths) && layr_core::layer::strictly_widens_paths(&inc.paths, &ex.paths) {
+                if (ex.paths.is_empty() || inc_signs_paths) && strictly_widens_paths(&inc.paths, &ex.paths) {
                     ex.paths = inc.paths.clone();
                 }
             }
@@ -347,7 +350,7 @@ pub(crate) fn merge_meta_snapshots_checked(
     }
     // Refs: fast-forward, preserve newer remote heads, allow intentional local rewrites when
     // the remote tip matches this device's last synced tip, and refuse unmerged divergence.
-    let mut refused = Vec::new();
+    let mut refused = vec![];
     for r in &incoming.refs {
         if let Some(ex) = base.refs.iter_mut().find(|x| x.layer == r.layer && x.name == r.name) {
             if ex.target_oid == r.target_oid {
@@ -370,8 +373,8 @@ pub(crate) fn merge_meta_snapshots_checked(
                 refused.push(format!(
                     "{} diverged (remote {}, local {})",
                     r.name,
-                    layr_core::short_oid(&ex.target_oid),
-                    layr_core::short_oid(&r.target_oid)
+                    short_oid(&ex.target_oid),
+                    short_oid(&r.target_oid)
                 ));
             }
         } else {
@@ -379,13 +382,13 @@ pub(crate) fn merge_meta_snapshots_checked(
         }
     }
     for ce in &incoming.cache_entries {
-        let raw = layr_cache::raw_toolchain(&ce.toolchain);
+        let raw = raw_toolchain(&ce.toolchain);
         let same = |x: &crate::protocol::CacheEntryRecord| {
             x.commit_oid == ce.commit_oid
                 && x.cache_name == ce.cache_name
                 && x.os == ce.os
                 && x.arch == ce.arch
-                && layr_cache::raw_toolchain(&x.toolchain) == raw
+                && raw_toolchain(&x.toolchain) == raw
         };
         if base.cache_entries.iter().any(|x| same(x) && (x.created_at, x.toolchain == raw) > (ce.created_at, ce.toolchain == raw))
         {
@@ -403,15 +406,15 @@ pub(crate) fn merge_meta_snapshots_checked(
             base.action_cache.push(ac.clone());
         }
     }
-    let now_s = layr_core::now_unix();
+    let now_s = now_unix();
     for ch in &incoming.changes {
-        if layr_core::git::validate_git_ref_name(&ch.target_ref).is_err() {
+        if validate_git_ref_name(&ch.target_ref).is_err() {
             continue;
         }
-        let inc = crate::protocol::sanitize_wire_change(ch.clone(), now_s);
+        let inc = sanitize_wire_change(ch.clone(), now_s);
         if let Some(ex) = base.changes.iter_mut().find(|x| x.id == inc.id) {
-            let cur = crate::protocol::sanitize_wire_change(ex.clone(), now_s);
-            *ex = crate::protocol::merge_change_record(&cur, &inc);
+            let cur = sanitize_wire_change(ex.clone(), now_s);
+            *ex = merge_change_record(&cur, &inc);
         } else {
             base.changes.push(inc);
         }
@@ -427,21 +430,17 @@ pub(crate) fn merge_meta_snapshots_checked(
 
 /// Trim `meta.cache_entries` to at most `max_keep` newest entries per `(cache_name, os, arch,
 /// toolchain)` and drop commits that are no longer referenced by any ref or retained cache entry.
-pub(crate) fn prune_meta_snapshot_caches(
-    meta: &mut crate::protocol::ProjectMetaSnapshot,
-    max_keep: usize,
-    pool: Option<&layr_objects::ObjectPool>,
-) {
+pub(crate) fn prune_meta_snapshot_caches(meta: &mut ProjectMetaSnapshot, max_keep: usize, pool: Option<&ObjectPool>) {
     use std::collections::{BTreeMap, HashSet};
     if max_keep == 0 {
         return;
     }
     let mut groups: BTreeMap<(String, String, String, String), Vec<crate::protocol::CacheEntryRecord>> = BTreeMap::new();
     for ce in meta.cache_entries.drain(..) {
-        let key = (ce.cache_name.clone(), ce.os.clone(), ce.arch.clone(), layr_cache::raw_toolchain(&ce.toolchain).to_owned());
+        let key = (ce.cache_name.clone(), ce.os.clone(), ce.arch.clone(), raw_toolchain(&ce.toolchain).to_owned());
         groups.entry(key).or_default().push(ce);
     }
-    let mut kept_entries = Vec::new();
+    let mut kept_entries = vec![];
     for (_key, mut entries) in groups {
         entries.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.commit_oid.cmp(&a.commit_oid)));
         entries.truncate(max_keep);
@@ -454,9 +453,7 @@ pub(crate) fn prune_meta_snapshot_caches(
     let mut uncertain = false;
     for r in meta.refs.iter().filter(|r| !known_commits.contains(r.target_oid.as_str())) {
         match pool.and_then(|p| {
-            layr_objects::GitOid::from_hex(&r.target_oid)
-                .ok()
-                .and_then(|go| p.peel_git_tag_chain(&go, false, false).ok().flatten())
+            GitOid::from_hex(&r.target_oid).ok().and_then(|go| p.peel_git_tag_chain(&go, false, false).ok().flatten())
         }) {
             Some((_, target, _)) => {
                 keep_oids.insert(target.to_hex());

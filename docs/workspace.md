@@ -88,6 +88,11 @@ Implementation of the Layr v2 architecture ([`docs/adr/0001`–`0009`](adr/READM
   and `layr fork` materializes it via reflink without copying. For one-off copies
   into a live line, use `cp -rP` (portable) or GNU `cp -a --no-preserve=links`
   (keeps modes and timestamps without calling `link(2)`).
+- When exporting a Layr line with `rsync`, omit trailing slashes on exclusions
+  (e.g. `--exclude='.git' --exclude='target' --exclude='node_modules'` rather than
+  `--exclude='.git/'`): inside Layr lines, `.git` is a gitfile or managed symlink
+  and warm build caches are managed symlinks, so directory-only trailing-slash
+  patterns do not match them (or use `git archive` for a clean tracked tree export).
 - A failed local `run --freeze-on-fail --json` returns the executed workspace's
   `state_id`. Inspect it with `debug restore <state_id> --out <directory>`.
   The snapshot includes recent outputs in managed caches, selected by file
