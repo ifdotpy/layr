@@ -20,6 +20,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, to_vec};
+#[cfg(unix)]
 use std::fs::Permissions;
 use std::str::from_utf8;
 use std::{

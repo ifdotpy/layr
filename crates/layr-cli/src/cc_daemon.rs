@@ -228,8 +228,7 @@ fn run_cc_client<S: Read + Write>(s: &mut S, r: &mut BufReader<S>, project: &str
         Hit { degraded, show_includes } => {
             deg(degraded);
             if let Some(t) = show_includes {
-                let mut o = io::stdout();
-                let _ = o.write_all(t.as_bytes()).and_then(|()| o.flush());
+                layr_cache::emit_show_includes(&t);
             }
             return Some(0);
         }
@@ -307,7 +306,13 @@ mod unix_imp {
             use std::os::unix::io::AsRawFd;
             let (mut c, mut l) = (libc::ucred { pid: 0, uid: u32::MAX, gid: u32::MAX }, size_of::<libc::ucred>() as _);
             unsafe {
-                libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut c as *mut _).cast(), &mut l) == 0
+                libc::getsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERCRED,
+                    (&mut c as *mut libc::ucred).cast(),
+                    &mut l,
+                ) == 0
                     && c.uid == uid
             }
         }

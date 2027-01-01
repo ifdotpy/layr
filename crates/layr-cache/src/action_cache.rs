@@ -142,6 +142,12 @@ pub fn env_flag(name: &str) -> bool {
     env::var(name).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+/// Write captured `clang-cl /showIncludes[:user]` lines to stdout.
+pub fn emit_show_includes(text: &str) {
+    let mut out = std::io::stdout();
+    let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+}
+
 /// Print the passthrough reason when `LAYR_CC_EXPLAIN=1` is set in the compiler's environment.
 pub fn explain_passthrough(reason: &str) {
     if env_flag(EXPLAIN_ENV) {
@@ -471,8 +477,7 @@ impl ActionCache {
         match Self::lookup_in_ctx(pool, db, args, &ctx, remote)? {
             L::Hit { key, object_id, show_includes } => {
                 if let Some(text) = show_includes {
-                    let mut out = std::io::stdout();
-                    let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+                    emit_show_includes(&text);
                 }
                 Ok(E::Hit { key, object_id })
             }
