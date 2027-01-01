@@ -502,6 +502,7 @@ impl DaemonState {
             if manifest.kind != BlockImageKind::Erofs {
                 bail!("from_state tree {tree_id} has unsupported block image kind {:?}", manifest.kind);
             }
+            crate::erofs::validate_block_image_manifest(&manifest, chunks.len(), Some(512 << 20))?;
             self.engine.ensure_blobs_batch_local(&chunks, fetcher)?;
             let mut img_bytes = vec![0u8; manifest.total_bytes as usize];
             self.engine.open_chunked_device(manifest, chunks, fetcher.clone()).read_at(0, &mut img_bytes)?;
@@ -607,6 +608,9 @@ impl DaemonState {
 
     fn handle_mount(&self, req: MountRequest) -> Result<MountResponse> {
         Self::validate_pod_id(&req.pod_id)?;
+        if !req.project.is_empty() {
+            layr_core::Repo::validate_open_project_name(&req.project)?;
+        }
         if self.is_draining() {
             bail!("node daemon is draining; refusing new mount for '{}'", req.pod_id);
         }
@@ -745,7 +749,12 @@ impl DaemonState {
         if lower_dirs.iter().any(|d| d.contains([',', ':'])) || upper_s.contains([',', ':']) || work_s.contains([',', ':']) {
             bail!("overlayfs mount path must not contain ',' or ':'");
         }
-        let opts = format!("lowerdir={},upperdir={},workdir={},index=off,metacopy=off", lower_dirs.join(":"), upper_s, work_s,);
+        let opts = format!(
+            "lowerdir={},upperdir={},workdir={},index=off,metacopy=off,nosuid,nodev",
+            lower_dirs.join(":"),
+            upper_s,
+            work_s
+        );
         mount_fs("overlay", Path::new("overlay"), &merged_path, &opts)?;
 
         Ok(finish_mount(merged_path, Some(upper_dir), pod_dir, devices, ro_keys, None, &base_ro.manifest, ro_hit, prefetched))

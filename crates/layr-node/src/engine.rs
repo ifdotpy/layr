@@ -327,6 +327,7 @@ impl NodeImageEngine {
             BlockImageKind::Ext4 => IMAGE_ENTRY_EXT4,
         };
         let chunks = self.pool.get_chunk_manifest(&fetch_entry(image_entry)?)?.chunks;
+        crate::erofs::validate_block_image_manifest(&manifest, chunks.len(), None)?;
         Ok((manifest, chunks))
     }
 
@@ -440,7 +441,7 @@ impl NodeImageEngine {
         let mount_point = self.mount_root.join("ro").join(&key);
         create_dir_all(&mount_point)?;
         let block_dev = self.attach_block_device(dev.clone())?;
-        mount_fs("erofs", block_dev.dev_path(), &mount_point, "ro")?;
+        mount_fs("erofs", block_dev.dev_path(), &mount_point, "ro,nosuid,nodev")?;
         let _ = dev.prefetch_hot_chunks();
 
         let shared = Arc::new(SharedRoMount {

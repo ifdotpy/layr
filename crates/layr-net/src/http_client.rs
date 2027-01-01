@@ -286,6 +286,9 @@ impl MeteredResponse {
     pub async fn text(self) -> Result<String> {
         Ok(lossy(&self.bytes().await?).into_owned())
     }
+    pub async fn text_bounded(self, max_len: usize) -> Result<String> {
+        Ok(lossy(&self.bytes_bounded(max_len).await?).into_owned())
+    }
     pub async fn json<T: DeserializeOwned>(self) -> Result<T> {
         Ok(from_slice(&self.bytes().await?)?)
     }
@@ -294,7 +297,7 @@ impl MeteredResponse {
         if status.is_success() {
             return Ok(self);
         }
-        let body = self.text().await.unwrap_or_default();
+        let body = self.text_bounded(64 * 1024).await.unwrap_or_default();
         let hint = if body.contains("unknown v2 endpoint") {
             "; a Layr Cloud remote URL must name this project: <origin>/v2/p/<project>"
         } else {

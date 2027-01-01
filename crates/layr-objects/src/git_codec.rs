@@ -2,7 +2,7 @@ use crate::{
     cost::{Cost, add},
     id::{GitHashAlgo, GitOid},
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
@@ -121,27 +121,31 @@ pub fn encode_loose_git_with(algo: GitHashAlgo, kind: GitObjKind, body: &[u8]) -
     Ok((oid, enc.finish()?))
 }
 
+const MAX_LOOSE_GIT_OBJECT_BYTES: u64 = 256 << 20;
+
 /// Decode a canonical loose Git object, verifying header length, compressed stream completeness, and `algo` digest.
 pub fn decode_loose_git_with(algo: GitHashAlgo, compressed: &[u8]) -> Result<(GitObjKind, GitOid, Vec<u8>)> {
-    let mut raw = vec![];
     let mut dec = ZlibDecoder::new(compressed);
-    dec.read_to_end(&mut raw)?;
-    if dec.total_in() as usize != compressed.len() {
-        bail!("trailing bytes after zlib stream in git object");
-    }
-    let (header_bytes, body) = raw.split_once(|&b| b == 0).context("missing NUL in git object")?;
-    let nul = header_bytes.len();
-    let header = str::from_utf8(header_bytes)?;
+    let mut raw = Vec::with_capacity(64);
+    dec.by_ref().take(64).read_to_end(&mut raw)?;
+    let nul = raw.iter().position(|&b| b == 0).context("missing NUL in git object")?;
+    let header = str::from_utf8(&raw[..nul])?;
     let (kind_str, len_str) = header.split_once(' ').ok_or_else(|| anyhow!("malformed git object header '{header}'"))?;
     let kind = GitObjKind::from_str(kind_str)?;
-    if len_str.is_empty() || (len_str.len() > 1 && len_str.starts_with('0')) || !len_str.bytes().all(|b| b.is_ascii_digit()) {
-        bail!("noncanonical git object length '{len_str}'");
-    }
-    let expected_len: usize = len_str.parse()?;
-    let actual_len = body.len();
-    if actual_len != expected_len {
-        bail!("git object length mismatch: header={expected_len}, actual={actual_len}");
-    }
+    ensure!(
+        !len_str.is_empty() && (len_str.len() == 1 || !len_str.starts_with('0')) && len_str.bytes().all(|b| b.is_ascii_digit()),
+        "noncanonical git object length '{len_str}'"
+    );
+    let expected_len: u64 = len_str.parse()?;
+    ensure!(expected_len <= MAX_LOOSE_GIT_OBJECT_BYTES, "git object length {expected_len} exceeds limit");
+    let already = (raw.len() - (nul + 1)) as u64;
+    ensure!(already <= expected_len, "git object length mismatch: header={expected_len}, actual>{already}");
+    let rem = expected_len - already;
+    raw.try_reserve((rem as usize).min(4 << 20)).ok();
+    dec.by_ref().take(rem + 1).read_to_end(&mut raw)?;
+    let actual_len = raw.len() - (nul + 1);
+    ensure!(actual_len as u64 == expected_len, "git object length mismatch: header={expected_len}, actual={actual_len}");
+    ensure!(dec.total_in() as usize == compressed.len(), "trailing bytes after zlib stream in git object");
     add(Cost::ObjectBytesTranscoded, actual_len as u64);
     add(Cost::ObjectBytesHashed, raw.len() as u64);
     let oid = git_digest(algo, &raw);
@@ -246,9 +250,10 @@ pub fn git_tree_entries_with(algo: GitHashAlgo, mut raw: &[u8]) -> impl Iterator
             let (mode_bytes, rest) = entry.split_once(|&b| b == b' ').context("malformed git tree: missing space")?;
             let mode = u32::from_str_radix(str::from_utf8(mode_bytes)?, 8)?;
             let (name, after_nul) = rest.split_once(|&b| b == 0).context("malformed git tree: missing NUL")?;
-            if matches!(name, b"" | b"." | b"..") || name.eq_ignore_ascii_case(b".git") || name.contains(&b'/') {
-                bail!("malformed git tree: unsafe entry name");
-            }
+            ensure!(
+                !matches!(name, b"" | b"." | b"..") && !name.eq_ignore_ascii_case(b".git") && !name.contains(&b'/'),
+                "malformed git tree: unsafe entry name"
+            );
             let (oid, tail) = after_nul.split_at_checked(oid_len).context("truncated git tree entry oid")?;
             raw = tail;
             Ok((name, GitOid::from_slice(oid)?, mode))
@@ -403,4 +408,20 @@ fn git_commit_keeps_graph_strict_and_text_fallible() {
     let raw = b"tree 1111111111111111111111111111111111111111\nextra \xff\n\n\xff";
     assert_eq!(decode_git_commit(raw).unwrap().message, "�");
     assert!(decode_git_commit(b"tree 1111111111111111111111111111111111111111\nparent \xff\n\n").is_err());
+}
+
+#[test]
+fn decode_loose_git_rejects_oversized_header_and_trailing_bomb() {
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write;
+    let compress = |raw: &[u8]| -> Vec<u8> {
+        let mut e = ZlibEncoder::new(Vec::new(), Compression::fast());
+        e.write_all(raw).unwrap();
+        e.finish().unwrap()
+    };
+    assert!(decode_loose_git_with(GitHashAlgo::Sha1, &compress(b"blob 999999999999\0hello")).is_err());
+    assert!(decode_loose_git_with(GitHashAlgo::Sha1, &compress(b"blob 5\0helloworld")).is_err());
+    let (oid, good) = encode_loose_git_with(GitHashAlgo::Sha1, GitObjKind::Blob, b"hello").unwrap();
+    let (k, got_oid, b) = decode_loose_git_with(GitHashAlgo::Sha1, &good).unwrap();
+    assert_eq!((k, got_oid, b.as_slice()), (GitObjKind::Blob, oid, b"hello".as_slice()));
 }

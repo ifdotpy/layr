@@ -824,3 +824,20 @@ fn phase2_b011_b016_b061_live_dirty_scoped_floor_and_empty_cache_reject() {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[cfg(unix)]
+#[test]
+fn verify_dir_symlinks_contained_rejects_escape_and_allows_internal() {
+    let root = tmp_ws("cache-sym-contained");
+    let outside = tmp_ws("cache-sym-outside");
+    std::fs::write(outside.join("secret"), b"x").unwrap();
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/ok.txt"), b"ok").unwrap();
+    std::os::unix::fs::symlink("sub/ok.txt", root.join("good_link")).unwrap();
+    crate::promote::verify_dir_symlinks_contained(&root).unwrap();
+
+    std::os::unix::fs::symlink(outside.join("secret"), root.join("bad_link")).unwrap();
+    assert!(crate::promote::verify_dir_symlinks_contained(&root).is_err(), "escaping symlink must be rejected");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&outside);
+}

@@ -1066,6 +1066,9 @@ impl Repo {
         let plain = self.get_private_object_any_key(&commit.layer, "tree", &tid, key)?;
         let mut out = BTreeMap::new();
         for (path, e) in Tree::decode(&plain)?.entries {
+            if path.split('/').any(|s| s.eq_ignore_ascii_case(".git")) {
+                bail!("refusing unsafe '.git' path '{path}' in private tree");
+            }
             let oid = e.object_id.ok_or_else(|| anyhow!("missing blob id in private tree for {path}"))?;
             let bytes = self.get_private_object_any_key(&commit.layer, "blob", &oid, key)?;
             out.insert(path, FlatFile { mode: e.mode, bytes, symlink: e.kind == EntryKind::Symlink, mtime: e.mtime });
@@ -1967,10 +1970,13 @@ impl Repo {
     }
 
     /// Validate that `rel` is strictly workspace-relative (normal path components only, no `..`,
-    /// no leading `/`) and has no symlinked ancestor directories under `root`.
+    /// no leading `/`), has no `.git` component, and has no symlinked ancestor directories under `root`.
     pub fn validate_workspace_rel_path(root: &Path, rel: &str) -> Result<()> {
         let p = Path::new(rel);
-        if rel.is_empty() || p.is_absolute() || !p.components().all(|c| matches!(c, Normal(_))) {
+        if rel.is_empty()
+            || p.is_absolute()
+            || !p.components().all(|c| matches!(c, Normal(seg) if !seg.to_string_lossy().eq_ignore_ascii_case(".git")))
+        {
             bail!("invalid workspace-relative path '{rel}'");
         }
         Self::ensure_no_symlink_ancestors(root, rel)
@@ -1979,6 +1985,7 @@ impl Repo {
     /// Publish complete files on native lines. The VFS authorizes the final path.
     pub fn write_flat_file(&self, line: &LineRecord, rel: &str, f: &FlatFile) -> Result<()> {
         let root = line.root();
+        Self::validate_workspace_rel_path(root, rel)?;
         let dst = root.join(rel);
         if Self::disk_matches_flat_file(&dst, f) {
             return Ok(());
@@ -2421,18 +2428,40 @@ impl Repo {
                 Ok((rel, leaf.oid, FlatFile { mode: leaf.mode & 0o777, bytes, symlink: leaf.is_symlink(), mtime: 0 }))
             })
             .collect::<Result<Vec<_>>>()?;
-        for (rel, oid, f) in &git_vec {
-            if !fresh {
-                self.write_flat_file(line, rel, f)?;
-            } else if let Some(meta) = f.write_to_meta(&root.join(rel), true)? {
-                raw_seeds.push((rel.clone(), StatEntry::from_meta(&meta, oid.to_hex())));
+        // Write regular files before symlinks and validate every path so a symlink entry cannot
+        // redirect a subsequent file write (case-insensitive or cross-layer) outside `root`.
+        for write_symlinks in [false, true] {
+            for (rel, oid, f) in &git_vec {
+                if f.symlink != write_symlinks {
+                    continue;
+                }
+                Self::validate_workspace_rel_path(root, rel)?;
+                if !fresh {
+                    self.write_flat_file(line, rel, f)?;
+                } else {
+                    let dst = root.join(rel);
+                    if write_symlinks && dst.symlink_metadata().is_ok() {
+                        bail!("refusing to overwrite existing path with symlink '{rel}'");
+                    }
+                    if let Some(meta) = f.write_to_meta(&dst, true)? {
+                        raw_seeds.push((rel.clone(), StatEntry::from_meta(&meta, oid.to_hex())));
+                    }
+                }
             }
-        }
-        for (rel, f) in &private_files {
-            if !fresh {
-                self.write_flat_file(line, rel, f)?;
-            } else {
-                f.write_to(&root.join(rel), true)?;
+            for (rel, f) in &private_files {
+                if f.symlink != write_symlinks {
+                    continue;
+                }
+                Self::validate_workspace_rel_path(root, rel)?;
+                if !fresh {
+                    self.write_flat_file(line, rel, f)?;
+                } else {
+                    let dst = root.join(rel);
+                    if write_symlinks && dst.symlink_metadata().is_ok() {
+                        bail!("refusing to overwrite existing path with symlink '{rel}'");
+                    }
+                    f.write_to(&dst, true)?;
+                }
             }
         }
         for gl in gitlinks {
@@ -4559,7 +4588,9 @@ impl Repo {
     /// before any file is written, and the stash is kept.
     pub fn stash_pop_with(&self, line_name: &str, stash_ref: Option<&str>, stop_on_conflicts: bool) -> Result<MergeResult> {
         let _ws_lock = self.lock_line_workspace(line_name)?;
+        self.repair_pending_workspace_unlocked(line_name)?;
         let line = self.require_line(line_name)?;
+        self.check_line_git_head_synced(&line)?;
         let line_prefix = format!("refs/stash/{line_name}/");
         let stashes = match stash_ref {
             Some(_) => self.list_refs(Some("main"), Some("refs/stash/"))?,
@@ -4642,6 +4673,12 @@ impl Repo {
                     bail!("untracked file '{rel}' in line '{line_name}' would be overwritten by stash pop");
                 }
             }
+            if let Some(leaf) = merged.get(rel)
+                && !leaf.is_gitlink()
+                && !self.pool.has_git(&leaf.oid)
+            {
+                self.pool.get_git_object(&leaf.oid)?;
+            }
         }
         self.db.write(|tx| Self::note_workspace_write_tx(tx, line_name))?;
         for rel in &stash_changed {
@@ -4651,8 +4688,12 @@ impl Repo {
         }
         for rel in &stash_changed {
             if let Some(leaf) = merged.get(rel) {
-                Self::ensure_no_symlink_ancestors(root, rel)?;
-                self.write_flat_file(&line, rel, &self.leaf_to_flat_file(leaf)?)?;
+                Self::validate_workspace_rel_path(root, rel)?;
+                if leaf.is_gitlink() {
+                    create_dir_all(root.join(rel))?;
+                } else {
+                    self.write_flat_file(&line, rel, &self.leaf_to_flat_file(leaf)?)?;
+                }
             }
         }
         if conflicted.is_empty() {

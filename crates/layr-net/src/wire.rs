@@ -1,7 +1,7 @@
 //! Layr v2.2 wire framing: `LBP1` (Kinds 1–3), `LID1` binary ID lists, bitmasks, and zstd bodies.
 
 use crate::protocol::ObjectsHasRequest;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use http_body_util::Full;
@@ -54,36 +54,27 @@ pub fn encode_batch_frames(items: &[BatchFrame]) -> Vec<u8> {
 }
 
 pub fn decode_batch_frames(bytes: &[u8]) -> Result<Vec<BatchFrame>> {
-    if bytes.get(..4) != Some(BATCH_MAGIC) {
-        bail!("invalid LBP1 magic");
-    }
+    ensure!(bytes.get(..4) == Some(BATCH_MAGIC), "invalid LBP1 magic");
     let count = u32_be(bytes, 4)?;
-    if count > MAX_BATCH_GET_IDS {
-        bail!("too many LBP1 items ({count})");
-    }
+    ensure!(count <= MAX_BATCH_GET_IDS, "too many LBP1 items ({count})");
     let (mut pos, mut out) = (8usize, Vec::with_capacity(count));
     for _ in 0..count {
-        let (&kind, &id_len) = (bytes.get(pos).context("truncated LBP1")?, bytes.get(pos + 1).context("truncated LBP1")?);
-        let id = std::str::from_utf8(bytes.get(pos + 2..pos + 2 + id_len as usize).context("truncated LBP1 id")?)?.into();
-        pos += 2 + id_len as usize;
+        let [kind, id_len]: [u8; 2] = bytes.get(pos..pos + 2).context("truncated LBP1")?.try_into()?;
+        pos += 2;
+        let id = std::str::from_utf8(bytes.get(pos..pos + id_len as usize).context("truncated LBP1 id")?)?.into();
+        pos += id_len as usize;
         let len = u32_be(bytes, pos)?;
         pos += 4;
         out.push((kind, id, bytes.get(pos..pos + len).context("truncated LBP1 payload")?.to_vec()));
         pos += len;
     }
-    if pos != bytes.len() {
-        bail!("trailing LBP1 bytes");
-    }
+    ensure!(pos == bytes.len(), "trailing LBP1 bytes");
     Ok(out)
 }
 
 pub fn validate_raw_blob_frame(frame: &[u8]) -> Result<()> {
-    if frame.len() < 12 || !matches!(&frame[..4], b"RAW1" | b"CHK1") {
-        bail!("invalid blob frame header");
-    }
-    if u64::from_le_bytes(frame[4..12].try_into()?) > MAX_NETWORK_FRAME_RAW_LEN {
-        bail!("blob raw_len exceeds limit");
-    }
+    ensure!(frame.len() >= 12 && matches!(&frame[..4], b"RAW1" | b"CHK1"), "invalid blob frame header");
+    ensure!(u64::from_le_bytes(frame[4..12].try_into()?) <= MAX_NETWORK_FRAME_RAW_LEN, "blob raw_len exceeds limit");
     Ok(())
 }
 
@@ -113,30 +104,21 @@ pub fn decode_lid1(bytes: &[u8], max_ids: usize) -> Result<(Vec<ObjectId>, Vec<G
         _ => bail!("invalid LID1 magic"),
     };
     let (n_blobs, n_git) = (u32_be(bytes, 4)?, u32_be(bytes, 8)?);
-    if n_blobs.saturating_add(n_git) > max_ids {
-        bail!("LID1 exceeds {max_ids} ids");
-    }
+    ensure!(n_blobs.saturating_add(n_git) <= max_ids, "LID1 exceeds {max_ids} ids");
     let end = 12 + n_blobs * 32;
-    if bytes.len() < end {
-        bail!("LID1 length mismatch");
-    }
+    ensure!(bytes.len() >= end, "LID1 length mismatch");
     let blobs = bytes[12..end].as_chunks::<32>().0.iter().copied().map(ObjectId).collect();
     if !v2 {
-        if bytes.len() != end + n_git * 20 {
-            bail!("LID1 length mismatch");
-        }
+        ensure!(bytes.len() == end + n_git * 20, "LID1 length mismatch");
         return Ok((blobs, bytes[end..].as_chunks::<20>().0.iter().copied().map(GitOid::Sha1).collect()));
     }
     let (mut pos, mut git) = (end, Vec::with_capacity(n_git));
     for _ in 0..n_git {
         let len = *bytes.get(pos).context("truncated LID2")? as usize;
-        let slice = bytes.get(pos + 1..pos + 1 + len).context("truncated LID2")?;
+        git.push(GitOid::from_slice(bytes.get(pos + 1..pos + 1 + len).context("truncated LID2")?)?);
         pos += 1 + len;
-        git.push(GitOid::from_slice(slice)?);
     }
-    if pos != bytes.len() {
-        bail!("LID2 trailing bytes");
-    }
+    ensure!(pos == bytes.len(), "LID2 trailing bytes");
     Ok((blobs, git))
 }
 
@@ -255,9 +237,7 @@ pub fn parse_action_bundle(oid: &ObjectId, raw: &[u8], assemble: bool) -> Result
     let parsed: Vec<_> = decode_batch_frames(raw)?
         .into_iter()
         .map(|(k, h, d)| {
-            if k != BATCH_KIND_BLOB {
-                bail!("action bundle requires blobs");
-            }
+            ensure!(k == BATCH_KIND_BLOB, "action bundle requires blobs");
             validate_raw_blob_frame(&d)?;
             Ok((ObjectId::from_hex(&h)?, d))
         })
@@ -266,22 +246,26 @@ pub fn parse_action_bundle(oid: &ObjectId, raw: &[u8], assemble: bool) -> Result
     let (len, assembled) = match decode_and_verify_blob_frame(oid, &root.1)? {
         DecodedBlobFrame::Raw(b) => (b.len() as u64, if assemble { b } else { vec![] }),
         DecodedBlobFrame::Chunked(m) => {
+            let max = MAX_REQUEST_BODY_BYTES as u64;
+            ensure!(m.total_len <= max, "action bundle exceeds size limit");
             let map: HashMap<_, _> = parsed.iter().map(|(id, d)| (*id, d.as_slice())).collect();
-            let mut out = if assemble { Vec::with_capacity((m.total_len as usize).min(4 << 20)) } else { vec![] };
-            let mut sum = 0u64;
+            let (mut decoded, mut out, mut sum) = (HashMap::new(), Vec::new(), 0u64);
             for c in &m.chunks {
-                let DecodedBlobFrame::Raw(p) = decode_and_verify_blob_frame(c, map.get(c).context("missing action chunk")?)?
-                else {
-                    bail!("nested chunk {c}");
-                };
-                sum = sum.saturating_add(p.len() as u64);
+                if !decoded.contains_key(c) {
+                    let DecodedBlobFrame::Raw(p) = decode_and_verify_blob_frame(c, map.get(c).context("missing action chunk")?)?
+                    else {
+                        bail!("nested chunk {c}");
+                    };
+                    decoded.insert(*c, (p.len() as u64, if assemble { p } else { vec![] }));
+                }
+                let (clen, bytes) = &decoded[c];
+                sum = sum.saturating_add(*clen);
+                ensure!(sum <= max, "action bundle exceeds size limit");
                 if assemble {
-                    out.extend_from_slice(&p);
+                    out.extend_from_slice(bytes);
                 }
             }
-            if sum != m.total_len {
-                bail!("action bundle length mismatch: manifest={}, actual={sum}", m.total_len);
-            }
+            ensure!(sum == m.total_len, "action bundle length mismatch: manifest={}, actual={sum}", m.total_len);
             (sum, out)
         }
     };
@@ -325,5 +309,29 @@ mod tests {
         bad_len.push(19); // invalid Git OID length (neither 20 nor 32)
         bad_len.extend_from_slice(&[0xaa; 19]);
         assert!(decode_lid1(&bad_len, 16).is_err(), "must reject invalid OID byte length");
+    }
+
+    #[test]
+    fn parse_action_bundle_rejects_amplification_and_reuses_unique_chunks() {
+        let chunk = vec![0x42u8; 1 << 20];
+        let cid = ObjectId::hash_tagged(b"RAW1", &chunk);
+        let cframe = encode_blob_frame(b"RAW1", &chunk).unwrap();
+        // Repeat the same 1 MiB chunk 200 times (> MAX_REQUEST_BODY_BYTES = 128 MiB) -> must fail.
+        let bomb = ChunkManifest { total_len: 200 * (1 << 20), chunks: vec![cid; 200], chunk_lens: vec![] };
+        let bjson = serde_json::to_vec(&bomb).unwrap();
+        let root_id = ObjectId::hash_tagged(b"CHK1", &bjson);
+        let rframe = encode_blob_frame(b"CHK1", &bjson).unwrap();
+        let wire =
+            encode_batch_frames(&[(BATCH_KIND_BLOB, root_id.to_hex(), rframe), (BATCH_KIND_BLOB, cid.to_hex(), cframe.clone())]);
+        assert!(parse_action_bundle(&root_id, &wire, false).is_err());
+
+        // Lie about total_len (claim 1 MiB while referencing 200 MiB of chunks) -> must also fail.
+        let liar = ChunkManifest { total_len: 1 << 20, chunks: vec![cid; 200], chunk_lens: vec![] };
+        let ljson = serde_json::to_vec(&liar).unwrap();
+        let liar_id = ObjectId::hash_tagged(b"CHK1", &ljson);
+        let lframe = encode_blob_frame(b"CHK1", &ljson).unwrap();
+        let liar_wire =
+            encode_batch_frames(&[(BATCH_KIND_BLOB, liar_id.to_hex(), lframe), (BATCH_KIND_BLOB, cid.to_hex(), cframe)]);
+        assert!(parse_action_bundle(&liar_id, &liar_wire, false).is_err());
     }
 }

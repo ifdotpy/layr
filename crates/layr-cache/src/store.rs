@@ -1606,6 +1606,9 @@ impl CacheManager {
         let backing = validated_backing_dir(repo, scope, name, &decl.path)?;
         let mut rep = MaterializeReport::empty(scope, name, dir.into(), to.join(&decl.path));
         let res = (|| {
+            if handler.evidence() != Install {
+                crate::promote::verify_dir_symlinks_contained(dir)?;
+            }
             let loaded = load_origin(dir)?;
             let unmarked = loaded.is_none();
             let mut meta = loaded.unwrap_or_default();
@@ -2189,6 +2192,9 @@ fn stage_warm_entry(
             reflink_dir(&unpacked, &staging, adapter_is_mtime_based(&decl.adapter))
                 .with_context(|| format!("reflink_dir {} -> {}", unpacked.display(), staging.display()))?;
         }
+        if adapter_for_name(&decl.adapter).evidence() != Install {
+            crate::promote::verify_dir_symlinks_contained(&staging)?;
+        }
         let origin = check_row(
             &staging,
             workspace_root,
@@ -2336,6 +2342,9 @@ pub fn install_git_cache(
     validate_rel(root, &path_norm)?;
     let norm_decl = CacheDecl { path: path_norm.clone(), ..decl.clone() };
     let adapter = norm_decl.adapter.as_str();
+    if adapter_for_name(adapter).evidence() != Install {
+        crate::promote::verify_dir_symlinks_contained(staged)?;
+    }
     let origin = check_row(staged, root, Git(root), warm, platform, &norm_decl)?;
     let dst = root.join(&path_norm);
     let _mtime_lock = (adapter_is_mtime_based(adapter) && root.is_dir()).then(|| lock_git_cache(root)).transpose()?;

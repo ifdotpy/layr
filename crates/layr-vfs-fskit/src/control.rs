@@ -21,7 +21,7 @@ use std::{
     io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read, Write},
     net::TcpListener,
     os::fd::{AsRawFd, RawFd},
-    os::unix::fs::{FileTypeExt, PermissionsExt},
+    os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
     os::unix::net::UnixListener,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
@@ -53,12 +53,11 @@ impl ControlListener {
     }
 }
 
-fn generate_hex_token() -> String {
+fn generate_hex_token() -> Result<String, Errno> {
     let mut buf = [0u8; 32];
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut buf);
-    }
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+    let mut f = fs::File::open("/dev/urandom")?;
+    f.read_exact(&mut buf)?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn cleanup_control_files(sock_path: &Path, ctl_path: Option<&Path>) {
@@ -106,10 +105,12 @@ impl ControlServer {
                 let tl = TcpListener::bind("127.0.0.1:0")?;
                 let addr = tl.local_addr()?.to_string();
                 tl.set_nonblocking(true)?;
-                let token = generate_hex_token();
+                let token = generate_hex_token()?;
                 let ctl = sock_path.with_extension("ctl");
-                fs::write(&ctl, json!({ "addr": addr, "token": token }).to_string())?;
-                let _ = set_permissions(&ctl, Permissions::from_mode(0o600));
+                let _ = remove_file(&ctl);
+                let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&ctl)?;
+                f.write_all(json!({ "addr": addr, "token": token }).to_string().as_bytes())?;
+                f.set_permissions(Permissions::from_mode(0o600))?;
                 (ControlListener::Tcp { listener: tl, token }, Some(ctl))
             }
             Err(e) => return Err(e.into()),
@@ -304,7 +305,8 @@ fn handle_connection<S: Read + Write>(stream: S, required_token: Option<&str>, s
 
 fn read_line_capped<R: BufRead>(reader: &mut R, max_remaining: &mut usize) -> Result<Option<String>, HttpResponse> {
     let mut line = String::new();
-    let n = reader.read_line(&mut line).map_err(|e| http_err(400, format!("read error: {e}")))?;
+    let cap = (*max_remaining).saturating_add(1) as u64;
+    let n = reader.by_ref().take(cap).read_line(&mut line).map_err(|e| http_err(400, format!("read error: {e}")))?;
     if n == 0 {
         return Ok(None);
     }
@@ -369,18 +371,18 @@ fn parse_http_request<R: BufRead>(reader: &mut R) -> Result<Option<HttpRequest>,
 }
 
 fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, HttpResponse> {
-    let (mut out, mut size_line) = (vec![], String::new());
+    let mut out = vec![];
     loop {
-        size_line.clear();
-        if reader.read_line(&mut size_line).map_err(|e| http_err(400, format!("chunk size read error: {e}")))? == 0 {
+        let mut line_cap = 1024usize;
+        let Some(size_line) = read_line_capped(reader, &mut line_cap)? else {
             return Err(http_err(400, "unexpected EOF in chunked body"));
-        }
+        };
         let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| http_err(400, "invalid chunk size"))?;
         if chunk_len == 0 {
-            loop {
-                size_line.clear();
-                if reader.read_line(&mut size_line).unwrap_or(0) == 0 || size_line.trim_end_matches(['\r', '\n']).is_empty() {
+            let mut trailer_budget = MAX_HEADER_BYTES;
+            while let Some(tl) = read_line_capped(reader, &mut trailer_budget)? {
+                if tl.trim_end_matches(['\r', '\n']).is_empty() {
                     break;
                 }
             }
@@ -392,8 +394,8 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, HttpResponse
         let start = out.len();
         out.resize(start + chunk_len, 0);
         reader.read_exact(&mut out[start..]).map_err(|e| http_err(400, format!("short chunk body: {e}")))?;
-        size_line.clear();
-        let _ = reader.read_line(&mut size_line);
+        let mut crlf_cap = 16usize;
+        let _ = read_line_capped(reader, &mut crlf_cap)?;
     }
     Ok(out)
 }
@@ -651,4 +653,30 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> Result<HttpRespo
         _ => return Err(http_err(404, format!("unknown control route {} {}", req.method, req.path))),
     };
     Ok(HttpResponse::json(200, &reply))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_token_and_bounded_line_reader() {
+        let tok = generate_hex_token().ok().expect("generate_hex_token");
+        assert_eq!(tok.len(), 64);
+        assert!(tok.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(tok, "0".repeat(64));
+
+        // Oversized line without newline must be rejected cleanly without unbounded buffering.
+        let big = vec![b'A'; 2048];
+        let mut rdr = BufReader::new(big.as_slice());
+        let mut rem = 128usize;
+        assert!(read_line_capped(&mut rdr, &mut rem).is_err());
+
+        // Short line within cap succeeds.
+        let ok = b"GET /_host/health HTTP/1.1\r\n";
+        let mut rdr2 = BufReader::new(ok.as_slice());
+        let mut rem2 = 128usize;
+        let line = read_line_capped(&mut rdr2, &mut rem2).ok().flatten();
+        assert_eq!(line.as_deref(), Some("GET /_host/health HTTP/1.1\r\n"));
+    }
 }

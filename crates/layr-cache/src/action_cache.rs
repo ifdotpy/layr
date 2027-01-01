@@ -1167,7 +1167,6 @@ fn flag_takes_separate_arg(f: &str) -> bool {
         "-F",
         "-L",
         "-l",
-        "-B",
         "--sysroot",
     ]
     .contains(&f)
@@ -2439,10 +2438,18 @@ fn compiler_version_fingerprint(db: &ProjectDb, compiler: &str, cwd: &Path, env:
     let res = canonicalize(path).ok()?;
     let mut f = File::open(&res).ok()?;
     let sk = FileStatKey::of(&f.metadata().ok()?);
-    let safe = sk.settled(now_unix());
-    let native = is_native_executable_binary(&res);
+    let safe = sk.trusted(&f, now_unix());
+    // macOS `/usr/bin/{cc,c++,clang,clang++}` are Mach-O `xcrun` shims whose bytes/stat never
+    // change across `xcode-select -s` or in-place Xcode upgrades; always probe them live.
+    let is_macos_shim = cfg!(target_os = "macos") && res.starts_with("/usr/bin");
+    let native = !is_macos_shim && is_native_executable_binary(&res);
     let cp = db.path().with_file_name(COMPILER_DIGESTS_FILE_NAME);
-    let pk = format!("{compiler}\0{}", res.display());
+    let env_tag = ["DEVELOPER_DIR", "SDKROOT", "GCC_EXEC_PREFIX", "COMPILER_PATH"]
+        .into_iter()
+        .map(|k| env.get(k).map(String::as_str).unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\0");
+    let pk = format!("{compiler}\0{}\0{env_tag}", res.display());
     let mut map: DigestMap = read_json_file(&cp);
     let hit = safe.then(|| map.get(&pk).filter(|e| e.key == sk)).flatten();
     if native

@@ -16,9 +16,15 @@ use crate::{
         extract_erofs_bytes,
     },
 };
+<<<<<<< ours
 #[cfg(unix)]
 use crate::{client::node_mount, daemon::MountRequest};
 use anyhow::{Context, Result, anyhow, bail};
+||||||| base
+use anyhow::{Context, Result, anyhow, bail};
+=======
+use anyhow::{Context, Result, anyhow, bail, ensure};
+>>>>>>> theirs
 use layr_core::{
     GlobalConfig,
     git::{LocalGitSubcmd, local_git_cmd},
@@ -216,30 +222,33 @@ pub fn debug_restore(
     use_mount: bool,
 ) -> Result<DebugRestoreReport> {
     let t0 = Instant::now();
+    let expected_oid = ObjectId::from_hex(state_id).with_context(|| format!("invalid state_id '{state_id}'"))?;
     let cfg = GlobalConfig::load_or_init(layr_home)?;
     let client = remote_url.and_then(|u| peer_client_from_cfg(&cfg, u, Some(Duration::from_secs(30))).ok().flatten());
 
-    let local_file = layr_home.join("debug_snapshots").join(format!("{state_id}.json"));
+    let local_file = layr_home.join("debug_snapshots").join(format!("{expected_oid}.json"));
     let manifest_bytes = if local_file.is_file() {
         fs::read(&local_file)?
-    } else if let Ok(oid) = ObjectId::from_hex(state_id) {
-        if pool.has_blob(&oid) {
-            pool.get_blob(&oid)?
-        } else if let Some(ref c) = client {
-            c.get_action_blocking(project, &format!("debug-snap:{state_id}"))?
-                .ok_or_else(|| anyhow!("debug snapshot '{state_id}' not found on remote peer"))?
-                .1
-        } else {
-            bail!("debug snapshot '{state_id}' not found locally and no --remote specified");
-        }
+    } else if pool.has_blob(&expected_oid) {
+        pool.get_blob(&expected_oid)?
+    } else if let Some(ref c) = client {
+        c.get_action_blocking(project, &format!("debug-snap:{expected_oid}"))?
+            .ok_or_else(|| anyhow!("debug snapshot '{expected_oid}' not found on remote peer"))?
+            .1
     } else {
-        bail!("invalid state_id '{state_id}'");
+        bail!("debug snapshot '{expected_oid}' not found locally and no --remote specified");
     };
+    ensure!(ObjectPool::blob_object_id(&manifest_bytes)? == expected_oid, "debug snapshot '{expected_oid}' digest mismatch");
 
     let manifest: DebugSnapshotManifest = from_slice(&manifest_bytes).context("decode DebugSnapshotManifest JSON")?;
-    if !verify_peer_signature(&manifest.signer_pub_b64, &to_vec(&manifest.body)?, &manifest.signature)? {
-        bail!("Ed25519 signature verification FAILED for debug snapshot {state_id}");
-    }
+    let trusted_pub = layr_net::find_peer_in_home(layr_home, Some(project), &manifest.signer_peer_id)?
+        .ok_or_else(|| anyhow!("untrusted debug snapshot signer '{}'", manifest.signer_peer_id))?
+        .pub_sign;
+    ensure!(
+        trusted_pub == manifest.signer_pub_b64
+            && verify_peer_signature(&trusted_pub, &to_vec(&manifest.body)?, &manifest.signature)?,
+        "Ed25519 signature verification FAILED for debug snapshot {expected_oid}"
+    );
 
     fs::create_dir_all(out_dir)?;
     fs::write(out_dir.join("DEBUG_META.json"), to_vec_pretty(&manifest)?)?;
@@ -291,6 +300,7 @@ pub fn debug_restore(
             let img_manifest: BlockImageManifest = from_slice(&pool.get_blob(&man_oid)?)?;
             ensure_blob(&img_oid)?;
             let cm = pool.get_chunk_manifest(&img_oid)?;
+            crate::erofs::validate_block_image_manifest(&img_manifest, cm.chunks.len(), Some(512 << 20))?;
             let dev = Arc::new(ChunkedBlockDevice::new(
                 img_manifest.clone(),
                 cm.chunks,
@@ -331,4 +341,60 @@ fn ensure_blob_with_peer(
     let raw = rt.block_on(c.get_blob(oid))?.ok_or_else(|| anyhow!("blob {} not found on peer", oid.to_hex()))?;
     pool.put_blob_raw_frame(oid, &raw, false)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use layr_core::LocalPeerConfig;
+
+    #[test]
+    fn debug_restore_rejects_traversal_digest_mismatch_and_untrusted_signer() {
+        let dir = std::env::temp_dir().join(format!("layr-debug-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let pool = ObjectPool::open(dir.join("pool")).unwrap();
+        let _ = GlobalConfig::load_or_init(&home).unwrap();
+        let out = dir.join("out");
+
+        // 1. Non-hex traversal state_id rejected immediately.
+        assert!(debug_restore(&home, &pool, "demo", "../escape", &out, None, None, false).is_err());
+
+        // 2. Self-signed manifest by an untrusted peer key must be rejected even with valid signature & digest.
+        let rogue = LocalPeerConfig::generate("rogue");
+        let body = DebugSnapshotBody {
+            schema: 1,
+            project: "demo".into(),
+            pod_id: Some("p1".into()),
+            command: None,
+            exit_code: None,
+            git_head: None,
+            notes: None,
+            overlay_tree_id: None,
+            capture_tree_id: None,
+            total_bytes: 0,
+            file_count: 0,
+            created_at: 1,
+        };
+        let sig = rogue.sign_bytes(&to_vec(&body).unwrap()).unwrap();
+        let man = DebugSnapshotManifest {
+            body,
+            signer_peer_id: rogue.id.clone(),
+            signer_pub_b64: rogue.sign_public_b64.clone(),
+            signature: sig,
+        };
+        let bytes = to_vec_pretty(&man).unwrap();
+        let oid = pool.put_blob(&bytes).unwrap();
+        let err = debug_restore(&home, &pool, "demo", &oid.to_hex(), &out, None, None, false).unwrap_err();
+        assert!(err.to_string().contains("untrusted"), "expected untrusted signer error, got: {err:#}");
+
+        // 3. Tampered local_file with mismatched content digest rejected.
+        let snaps = home.join("debug_snapshots");
+        fs::create_dir_all(&snaps).unwrap();
+        fs::write(snaps.join(format!("{oid}.json")), b"{}").unwrap();
+        let err2 = debug_restore(&home, &pool, "demo", &oid.to_hex(), &out, None, None, false).unwrap_err();
+        assert!(err2.to_string().contains("digest mismatch"), "expected digest mismatch, got: {err2:#}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -5956,3 +5956,15 @@ if [ "$mode" = E ]; then cat "$src"; else printf 'OBJ:%s\n' "$(cat "$prof")" > "
     let rep = seed_compdb(&co.repo.pool, &co.repo.db, &[entry], &opts).unwrap();
     assert_eq!((rep.seeded, rep.skipped_stale), (0, 1));
 }
+
+#[test]
+fn dash_b_search_dir_passes_through_uncached() {
+    let co = Checkout::new("dash-b-pass");
+    let out = co.out("A");
+    let ctx = ActionExecCtx { cwd: out, ..ActionExecCtx::from_current_process() };
+    let args = command("cc", &["-B", "/tmp/custom-tools"]);
+    assert!(matches!(
+        ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &args, &ctx, None).unwrap(),
+        ActionLookupOutcome::Passthrough { .. }
+    ));
+}

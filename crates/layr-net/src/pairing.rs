@@ -12,7 +12,7 @@ use crate::{
     remote::{cloud_base_url, peer_base_url},
     util::project_db_path,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use layr_core::{CacheSyncPolicy, GlobalConfig, LayerVisibility, PeerRecord, RemotePolicyConfig, Repo, now_unix};
 use layr_objects::{WrappedLayerKey, unwrap_layer_key};
 use rand::{TryRng, rngs::SysRng};
@@ -121,7 +121,10 @@ impl PeerPairState {
             .filter(|l| !l.is_empty() && l != "main" && l != "*")
             .collect();
         for l in &clean_layers {
-            caps.insert(format!("layer:{l}"));
+            caps.insert(match project.as_deref() {
+                Some(p) if !p.is_empty() => format!("layer:{p}/{l}"),
+                _ => format!("layer:{l}"),
+            });
         }
         let expires_at = now_unix().saturating_add(ttl_secs as i64);
         Self {
@@ -159,19 +162,14 @@ impl PeerPairState {
         pub_box: &str,
     ) -> Result<(ConsumedPairGrant, Option<PairResponse>)> {
         let mut guard = self.inner.lock().expect("pair state poisoned");
-        if now_unix() > guard.expires_at {
-            bail!("pairing code has expired");
-        }
+        ensure!(now_unix() <= guard.expires_at, "pairing code has expired");
         let submitted = normalize_code(submitted_code);
-        if submitted.is_empty() || !constant_time_eq(submitted.as_bytes(), guard.normalized_code.as_bytes()) {
-            bail!("invalid pairing code");
-        }
+        ensure!(
+            !submitted.is_empty() && constant_time_eq(submitted.as_bytes(), guard.normalized_code.as_bytes()),
+            "invalid pairing code"
+        );
         let caller = (peer_id.to_string(), pub_sign.to_string(), pub_box.to_string());
-        if let Some(prev) = &guard.consumed_by
-            && prev != &caller
-        {
-            bail!("pairing code has already been used");
-        }
+        ensure!(guard.consumed_by.as_ref().is_none_or(|prev| prev == &caller), "pairing code has already been used");
         guard.consumed_by = Some(caller);
         Ok((
             ConsumedPairGrant {
@@ -257,7 +255,17 @@ pub fn handle_pair_request(home: &Path, pair_state: &PeerPairState, req: PairReq
         return Ok(resp);
     }
 
-    // 3. Determine effective private layers and capabilities (never implicitly grant `layer:*` or `run`).
+    // 3. Target projects on server + effective private layers and scoped capabilities.
+    let target_projects = if let Some(p) = grant.project.as_deref() {
+        vec![p.to_string()]
+    } else if let Some(p) = req.project.as_deref()
+        && project_db_path(home, p).is_file()
+    {
+        vec![p.to_string()]
+    } else {
+        Repo::list_projects(home).unwrap_or_default()
+    };
+    let scoped_proj = grant.project.is_some() || req.project.is_some();
     let requested_private: BTreeSet<_> =
         req.requested_layers.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && s != "main").collect();
     let effective_layers: Vec<_> = if requested_private.is_empty() {
@@ -267,7 +275,13 @@ pub fn handle_pair_request(home: &Path, pair_state: &PeerPairState, req: PairReq
     };
     let mut caps: BTreeSet<_> = grant.granted_caps.iter().filter(|c| !c.starts_with("layer:")).cloned().collect();
     for l in &effective_layers {
-        caps.insert(format!("layer:{l}"));
+        if scoped_proj {
+            for p in &target_projects {
+                caps.insert(format!("layer:{p}/{l}"));
+            }
+        } else {
+            caps.insert(format!("layer:{l}"));
+        }
     }
     let granted_caps: Vec<_> = caps.into_iter().collect();
 
@@ -280,16 +294,6 @@ pub fn handle_pair_request(home: &Path, pair_state: &PeerPairState, req: PairReq
         added_at: now_unix(),
     };
 
-    // 4. Target projects on server + peer registration.
-    let target_projects = if let Some(p) = grant.project.as_deref() {
-        vec![p.to_string()]
-    } else if let Some(p) = req.project.as_deref()
-        && project_db_path(home, p).is_file()
-    {
-        vec![p.to_string()]
-    } else {
-        Repo::list_projects(home).unwrap_or_default()
-    };
     register_peer_in_home(home, None, &joining_peer)?;
     for proj in &target_projects {
         let _ = register_peer_in_home(home, Some(proj), &joining_peer);
@@ -398,10 +402,11 @@ pub async fn pair_with_peer_async(
         .with_context(|| format!("POST {url}"))?;
     let status = resp.status();
     if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.text_bounded(64 * 1024).await.unwrap_or_default();
         bail!("pairing with {addr} failed ({status}): {}", text.trim());
     }
-    let pair_resp: PairResponse = resp.json().await.context("decode PairResponse")?;
+    let pair_resp: PairResponse =
+        serde_json::from_slice(&resp.bytes_bounded(crate::wire::MAX_PAIR_BODY_BYTES).await?).context("decode PairResponse")?;
 
     // Cryptographically verify the server's peer_id matches its Ed25519 public key.
     let expected_server_id = derive_peer_id(&pair_resp.pub_sign)?;
@@ -444,12 +449,17 @@ pub async fn pair_with_peer_async(
         }
     }
 
-    // Also include any valid layer:<name> capabilities returned by server (e.g. zero-knowledge sync)
+    // Also include any valid layer:<name> or layer:<proj>/<name> capabilities returned by server.
     for cap in &pair_resp.granted_caps {
-        if let Some(lname) = cap.strip_prefix("layer:")
-            && (lname == layr_core::MAIN_LAYER || layr_core::layer::validate_non_main_layer_name(lname).is_ok())
-        {
-            layers_allowed.insert(lname.to_string());
+        if let Some(rest) = cap.strip_prefix("layer:") {
+            let lname = match rest.split_once('/') {
+                Some((proj, l)) if project_opt.is_none_or(|p| p == proj) => l,
+                Some(_) => continue,
+                None => rest,
+            };
+            if lname == layr_core::MAIN_LAYER || layr_core::layer::validate_non_main_layer_name(lname).is_ok() {
+                layers_allowed.insert(lname.to_string());
+            }
         }
     }
 
@@ -469,7 +479,12 @@ pub async fn pair_with_peer_async(
 
     // Register server peer locally with bounded sync capabilities (never trust server-chosen admin/run/wildcard caps).
     let mut local_caps = vec!["read".to_string(), "write".to_string()];
-    local_caps.extend(remote_layers.iter().map(|l| format!("layer:{l}")));
+    for l in &remote_layers {
+        local_caps.push(match project_opt {
+            Some(p) if l != layr_core::MAIN_LAYER => format!("layer:{p}/{l}"),
+            _ => format!("layer:{l}"),
+        });
+    }
     let server_peer = PeerRecord {
         peer_id: pair_resp.peer_id.clone(),
         name: pair_resp.name.clone(),
@@ -592,10 +607,56 @@ mod tests {
         ));
         let srv = crate::PeerServer::bind(&home_srv, "127.0.0.1:0", Some(ps), None).await.unwrap();
         let out = pair_with_peer_async(&home_cli, Some("demo"), &srv.http_url(), "CAP1-CAP2", vec!["sec".into()]).await.unwrap();
-        for forbidden in ["admin", "run", "layer:*"] {
-            assert!(!out.server_peer.caps.iter().any(|c| c == forbidden), "must not trust server cap '{forbidden}'");
+        for forbidden in ["admin", "run", "layer:*", "layer:sec"] {
+            assert!(!out.server_peer.caps.iter().any(|c| c == forbidden), "must not grant cap '{forbidden}'");
         }
-        assert!(out.server_peer.caps.iter().any(|c| c == "layer:sec"));
+        assert!(out.server_peer.caps.iter().any(|c| c == "layer:demo/sec"));
+        assert!(crate::peer::has_layer_cap_for_project(&out.server_peer, "demo", "sec"));
+        assert!(!crate::peer::has_layer_cap_for_project(&out.server_peer, "prod", "sec"));
+        // Server-side project-scoped pairing (without admin/layer:*) must scope layer cap to demo/sec.
+        let scoped_cli = layr_core::LocalPeerConfig::generate("scoped-cli");
+        let scoped_ps = PeerPairState::with_code_and_caps(
+            "SCOP-1234",
+            600,
+            vec!["read".into(), "write".into()],
+            vec!["sec".into()],
+            Some("demo".into()),
+        );
+        let scoped_req = PairRequest {
+            code: "SCOP-1234".into(),
+            peer_id: scoped_cli.id.clone(),
+            name: "scoped-cli".into(),
+            pub_sign: scoped_cli.sign_public_b64.clone(),
+            pub_box: scoped_cli.box_public_b64.clone(),
+            project: Some("demo".into()),
+            requested_layers: vec!["sec".into()],
+        };
+        let scoped_resp = handle_pair_request(&home_srv, &scoped_ps, scoped_req).unwrap();
+        assert!(scoped_resp.granted_caps.iter().any(|c| c == "layer:demo/sec"));
+        assert!(!scoped_resp.granted_caps.iter().any(|c| c == "layer:sec"));
+        let srv_side_peer = crate::peer::find_peer_in_home(&home_srv, Some("demo"), &scoped_cli.id).unwrap().unwrap();
+        assert!(crate::peer::has_layer_cap_for_project(&srv_side_peer, "demo", "sec"));
+        assert!(!crate::peer::has_layer_cap_for_project(&srv_side_peer, "prod", "sec"));
+        // Without home peers.sqlite, find_peer_cached must fail closed for an unrelated project
+        // and strip admin/layer:* when aggregating across projects for project_opt == None.
+        let _ = std::fs::remove_file(home_srv.join("peers.sqlite"));
+        let _ = Repo::init(&home_srv, "prod").unwrap();
+        let priv_admin = PeerRecord {
+            peer_id: scoped_cli.id.clone(),
+            name: "scoped-cli".into(),
+            pub_sign: scoped_cli.sign_public_b64.clone(),
+            pub_box: scoped_cli.box_public_b64.clone(),
+            caps: vec!["read".into(), "admin".into(), "layer:*".into(), "layer:demo/sec".into()],
+            added_at: now_unix(),
+        };
+        crate::peer::register_peer_in_home(&home_srv, Some("demo"), &priv_admin).unwrap();
+        let _ = std::fs::remove_file(home_srv.join("peers.sqlite"));
+        assert!(
+            crate::peer::find_peer_in_home(&home_srv, Some("prod"), &scoped_cli.id).unwrap().is_none(),
+            "peer registered only in demo must not resolve for prod"
+        );
+        let merged = crate::peer::find_peer_in_home(&home_srv, None, &scoped_cli.id).unwrap().unwrap();
+        assert!(!merged.caps.iter().any(|c| c == "admin" || c == "layer:*"), "merged caps must strip admin/layer:*");
 
         // Re-upserting an existing layer with a different key must NOT overwrite its established key_id.
         let repo_cli = Repo::open(&home_cli, "demo").unwrap();

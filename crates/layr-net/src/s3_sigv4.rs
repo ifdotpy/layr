@@ -10,6 +10,7 @@
 
 use crate::{
     http_client::{MeteredHttpClient, MeteredResponse},
+    negotiate,
     protocol::{ProjectMetaSnapshot, merge_change_record, sanitize_wire_change},
     remote::{AwsLocalConfig, max_signed_epoch, run_aws_local},
 };
@@ -187,7 +188,7 @@ impl SigV4S3Client {
             bail!("S3 GET s3://{}/{} failed ({status})", self.bucket, key);
         }
         let etag = resp.header("etag").map(str::to_string);
-        Ok(Some((resp.bytes().await?, etag)))
+        Ok(Some((resp.bytes_bounded(crate::wire::MAX_SINGLE_GIT_BODY_BYTES).await?, etag)))
     }
 
     /// Conditional S3 PUT: `Some(etag)` sends `If-Match`, `Some("*")` sends `If-None-Match: *`. Returns `false` on 412.
@@ -208,7 +209,7 @@ impl SigV4S3Client {
                 "S3 PUT s3://{}/{} failed ({status}): {}",
                 self.bucket,
                 key,
-                resp.text().await.unwrap_or_default().chars().take(200).collect::<String>()
+                resp.text_bounded(64 * 1024).await.unwrap_or_default().chars().take(200).collect::<String>()
             );
         }
         resp.drain_body().await;
@@ -450,21 +451,29 @@ pub(crate) fn prune_meta_snapshot_caches(meta: &mut ProjectMetaSnapshot, max_kee
         entries.truncate(max_keep);
         kept_entries.extend(entries);
     }
-    let (mut keep_oids, known_commits): (HashSet<String>, HashSet<&str>) = (
-        meta.refs.iter().map(|r| r.target_oid.clone()).chain(kept_entries.iter().map(|ce| ce.commit_oid.clone())).collect(),
-        meta.commits.iter().map(|c| c.oid.as_str()).collect(),
-    );
+    let known_commits: HashSet<&str> = meta.commits.iter().map(|c| c.oid.as_str()).collect();
+    let mut dag_roots: HashSet<String> = meta.refs.iter().map(|r| r.target_oid.clone()).collect();
+    for ch in &meta.changes {
+        dag_roots.extend(
+            [Some(&ch.head_oid), ch.source_head_oid.as_ref(), ch.expected_target_oid.as_ref()].into_iter().flatten().cloned(),
+        );
+    }
     let mut uncertain = false;
     for r in meta.refs.iter().filter(|r| !known_commits.contains(r.target_oid.as_str())) {
         match pool.and_then(|p| {
             GitOid::from_hex(&r.target_oid).ok().and_then(|go| p.peel_git_tag_chain(&go, false, false).ok().flatten())
         }) {
             Some((_, target, _)) => {
-                keep_oids.insert(target.to_hex());
+                dag_roots.insert(target.to_hex());
             }
             None => uncertain = true,
         }
     }
+    let root_refs: HashSet<&str> = dag_roots.iter().map(String::as_str).collect();
+    let mut keep_oids: HashSet<String> =
+        negotiate::commit_ancestry(&meta.commits, &root_refs).into_iter().map(str::to_owned).collect();
+    keep_oids.extend(dag_roots);
+    keep_oids.extend(kept_entries.iter().map(|ce| ce.commit_oid.clone()));
     let enc_layers: HashSet<_> = meta.layers.iter().filter(|l| l.visibility.is_encrypted()).map(|l| l.name.clone()).collect();
     meta.cache_entries = kept_entries;
     if !uncertain {

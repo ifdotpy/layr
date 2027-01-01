@@ -1601,6 +1601,43 @@ mod tests {
         assert!(snap.cache_entries.iter().any(|e| e.commit_oid == "c1" && e.arch == "x86_64"));
         // c2 is no longer referenced by refs or cache_entries so it is pruned too!
         assert!(!snap.commits.iter().any(|c| c.oid == "c2"));
+
+        // When a ref points to c3, its full parent chain (c2, c1) MUST be preserved!
+        let mk_commit = |oid: &str, parents: Vec<&str>, ts: i64| WireCommitRecord {
+            oid: oid.into(),
+            layer: "main".into(),
+            change_id: format!("ch-{oid}"),
+            parents: parents.into_iter().map(String::from).collect(),
+            tree_id: format!("t-{oid}"),
+            on_base: None,
+            author: "a".into(),
+            message_blob_b64: "".into(),
+            has_conflicts: false,
+            conflict_paths: Vec::new(),
+            timestamp: ts,
+            raw_git_b64: None,
+        };
+        let mut rooted = ProjectMetaSnapshot {
+            project: "p".into(),
+            refs: vec![layr_core::RefRecord {
+                layer: "main".into(),
+                name: "refs/heads/main".into(),
+                target_oid: "c3".into(),
+                immutable: false,
+                updated_at: 300,
+            }],
+            commits: vec![
+                mk_commit("c1", vec![], 100),
+                mk_commit("c2", vec!["c1"], 200),
+                mk_commit("c3", vec!["c2"], 300),
+                mk_commit("orphan", vec![], 50),
+            ],
+            ..Default::default()
+        };
+        prune_meta_snapshot_caches(&mut rooted, 1, None);
+        let kept: Vec<&str> = rooted.commits.iter().map(|c| c.oid.as_str()).collect();
+        assert!(kept.contains(&"c3") && kept.contains(&"c2") && kept.contains(&"c1"), "ancestors lost: {kept:?}");
+        assert!(!kept.contains(&"orphan"), "unreferenced orphan should be pruned");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6097,7 +6134,7 @@ mod tests {
     #[test]
     fn apply_project_meta_rejects_forged_git_commit_conflict_markers_and_bad_layer_fields() {
         use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-        use layr_core::{LayerRecord, LayerVisibility, RefRecord};
+        use layr_core::{LayerRecord, LayerVisibility};
         let home = std::env::temp_dir().join(format!("layr-net-meta-harden-{}", rand::random::<u64>()));
         let _ = fs::remove_dir_all(&home);
         let repo = Repo::init(&home, "demo").unwrap();
@@ -6174,7 +6211,7 @@ mod tests {
                 timestamp: 101,
                 raw_git_b64: Some(B64.encode(&bad_raw)),
             }],
-            refs: vec![RefRecord {
+            refs: vec![layr_core::RefRecord {
                 layer: "main".into(),
                 name: "refs/heads/main".into(),
                 target_oid: bad_oid.to_hex(),

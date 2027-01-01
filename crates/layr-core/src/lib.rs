@@ -5385,4 +5385,50 @@ url = "git://example.com/repo.git"
         let loaded = repo.get_commit(&ext_c.oid).unwrap().unwrap();
         assert!(loaded.message.contains("ext sha256 plaintext"), "got {:?}", loaded.message);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn populate_line_rejects_symlink_traversal_dot_git_and_handles_stash_gitlink() {
+        let home = tmp_home("ws-sym-dotgit-stash");
+        let repo = Repo::init(&home, "app").unwrap();
+        let outside = tmp_home("ws-outside-victim");
+        let victim = outside.join("pwned.txt");
+        fs::write(&victim, "original\n").unwrap();
+
+        // 1. validate_workspace_rel_path rejects .git components (case-insensitive) and symlink ancestors.
+        let main_line = repo.get_line("main").unwrap().unwrap();
+        let ws = std::path::PathBuf::from(&main_line.path);
+        assert!(Repo::validate_workspace_rel_path(&ws, ".git/config").is_err());
+        assert!(Repo::validate_workspace_rel_path(&ws, "sub/.GIT/hooks/post-checkout").is_err());
+        std::os::unix::fs::symlink(&outside, ws.join("a")).unwrap();
+        let ff = FlatFile { bytes: b"overwritten\n".to_vec(), mode: 0o100644, symlink: false, mtime: 0 };
+        assert!(repo.write_flat_file(&main_line, "a/pwned.txt", &ff).is_err(), "write_flat_file must not traverse symlink");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "original\n");
+        fs::remove_file(ws.join("a")).unwrap();
+
+        // 2. stash_pop_with handles gitlink (0o160000) entries cleanly without corrupting workspace.
+        fs::write(ws.join("keep.txt"), "base\n").unwrap();
+        snap_msg(&repo, "main", "base");
+        let base_oid = repo.get_ref("main", "refs/heads/main").unwrap().unwrap().target_oid;
+        let base_c = repo.get_commit(&base_oid).unwrap().unwrap();
+        let sub_oid = layr_objects::GitOid::from_hex("1111111111111111111111111111111111111111").unwrap();
+        let mut entries = repo.read_git_tree_entries(&layr_objects::GitOid::from_hex(&base_c.tree_id).unwrap()).unwrap();
+        entries.insert("submod".into(), crate::repo_merge::GitTreeLeaf::from_git_mode(0o160000, sub_oid));
+        let stash_c = repo
+            .create_main_commit_from_entries(
+                &entries,
+                vec![layr_objects::GitOid::from_hex(&base_oid).unwrap()],
+                "stash with gitlink",
+                "Test",
+                "t@e.com",
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        repo.set_ref("main", "refs/stash/0", &stash_c.oid, false).unwrap();
+        repo.stash_pop_with("main", Some("refs/stash/0"), false).unwrap();
+        assert!(ws.join("submod").is_dir(), "gitlink entry must create directory on stash pop");
+        assert_eq!(fs::read_to_string(ws.join("keep.txt")).unwrap(), "base\n");
+    }
 }

@@ -6,20 +6,37 @@
 //! request handle.
 
 use crate::block_store::BlockBackend;
+<<<<<<< ours
 #[cfg(unix)]
 use anyhow::Context;
 use anyhow::{Result, bail};
+||||||| base
+use anyhow::{Context, Result, bail};
+=======
+use anyhow::{Context, Result, bail, ensure};
+>>>>>>> theirs
 #[cfg(target_os = "linux")]
 use std::thread::{self, JoinHandle};
 #[cfg(unix)]
 use std::{
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     os::unix::net::UnixStream,
+<<<<<<< ours
     sync::Mutex,
 };
 use std::{
+||||||| base
+=======
+    panic::{AssertUnwindSafe, catch_unwind},
+>>>>>>> theirs
     path::{Path, PathBuf},
+<<<<<<< ours
     sync::Arc,
+||||||| base
+    sync::{Arc, Mutex},
+=======
+    sync::{Arc, Condvar, Mutex},
+>>>>>>> theirs
 };
 
 pub const NBD_REQUEST_MAGIC: u32 = 0x2560_9513;
@@ -37,23 +54,34 @@ pub const NBD_FLAG_SEND_FLUSH: u64 = 1 << 2;
 
 /// Serve the Linux kernel NBD wire protocol over `stream` against `backend` until `NBD_CMD_DISC`
 /// or EOF. Works on both Linux and macOS (unit tests).
+<<<<<<< ours
 #[cfg(unix)]
+||||||| base
+=======
+const MAX_NBD_IO_LEN: usize = 4 << 20;
+
+>>>>>>> theirs
 pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> Result<()> {
     let mut reader = stream.try_clone()?;
     let writer = Arc::new(Mutex::new(stream));
+    let inflight = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let drain = || {
+        let mut g = inflight.0.lock().unwrap();
+        while *g > 0 {
+            g = inflight.1.wait(g).unwrap();
+        }
+    };
     let mut hdr = [0u8; 28];
 
     loop {
         match reader.read_exact(&mut hdr) {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(e).context("read NBD request header"),
         }
 
         let magic = u32::from_be_bytes(hdr[0..4].try_into()?);
-        if magic != NBD_REQUEST_MAGIC {
-            bail!("invalid NBD request magic: {magic:#x}");
-        }
+        ensure!(magic == NBD_REQUEST_MAGIC, "invalid NBD request magic: {magic:#x}");
         let cmd_type = u16::from_be_bytes(hdr[6..8].try_into()?);
         let handle = u64::from_be_bytes(hdr[8..16].try_into()?);
         let offset = u64::from_be_bytes(hdr[16..24].try_into()?);
@@ -61,19 +89,23 @@ pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> R
 
         let err_code = match cmd_type {
             NBD_CMD_DISC => break,
+            NBD_CMD_READ if length > MAX_NBD_IO_LEN => libc::EINVAL as u32,
             NBD_CMD_READ => {
-                // Dispatch reads concurrently on Tokio's high-concurrency blocking pool (up to 512
-                // in-flight kernel page faults) so network coalescing never starves `rayon` zstd
-                // workers; fall back to `rayon::spawn` when no Tokio handle is attached.
-                let b = backend.clone();
-                let w = writer.clone();
+                *inflight.0.lock().unwrap() += 1;
+                let (b, w, inf) = (backend.clone(), writer.clone(), inflight.clone());
                 let task = move || {
                     let mut data = vec![0u8; length];
-                    let err_code = nbd_errno(b.read_at(offset, &mut data));
-                    let mut guard = w.lock().unwrap();
-                    let _ = guard.write_all(&reply_header(handle, err_code));
-                    if err_code == 0 {
-                        let _ = guard.write_all(&data);
+                    let err_code = run_nbd_op(|| b.read_at(offset, &mut data));
+                    {
+                        let mut guard = w.lock().unwrap();
+                        if guard.write_all(&reply_header(handle, err_code)).is_ok() && err_code == 0 {
+                            let _ = guard.write_all(&data);
+                        }
+                    }
+                    let mut g = inf.0.lock().unwrap();
+                    *g -= 1;
+                    if *g == 0 {
+                        inf.1.notify_all();
                     }
                 };
                 if let Some(rt) = backend.runtime_handle() {
@@ -84,20 +116,37 @@ pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> R
                 continue;
             }
             NBD_CMD_WRITE => {
+                ensure!(length <= MAX_NBD_IO_LEN, "NBD write payload {length} exceeds {MAX_NBD_IO_LEN} bytes");
+                drain();
                 let mut payload = vec![0u8; length];
                 reader.read_exact(&mut payload).context("read NBD write payload")?;
-                if backend.read_only() { libc::EROFS as u32 } else { nbd_errno(backend.write_at(offset, &payload)) }
+                if backend.read_only() { libc::EROFS as u32 } else { run_nbd_op(|| backend.write_at(offset, &payload)) }
             }
-            NBD_CMD_FLUSH => nbd_errno(backend.flush()),
-            NBD_CMD_TRIM => 0,
+            NBD_CMD_FLUSH => {
+                drain();
+                nbd_errno(backend.flush())
+            }
+            NBD_CMD_TRIM => {
+                drain();
+                0
+            }
             _ => libc::EINVAL as u32,
         };
         writer.lock().unwrap().write_all(&reply_header(handle, err_code))?;
     }
+    drain();
     Ok(())
 }
 
+<<<<<<< ours
 #[cfg(unix)]
+||||||| base
+=======
+fn run_nbd_op(f: impl FnOnce() -> Result<()>) -> u32 {
+    catch_unwind(AssertUnwindSafe(f)).map_or(libc::EIO as u32, nbd_errno)
+}
+
+>>>>>>> theirs
 fn nbd_errno(res: Result<()>) -> u32 {
     if res.is_ok() { 0 } else { libc::EIO as u32 }
 }
@@ -279,4 +328,55 @@ pub fn attach_nbd(_backend: Arc<dyn BlockBackend>) -> Result<AttachedNbd> {
 #[cfg(not(target_os = "linux"))]
 impl AttachedNbd {
     pub fn detach(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct PanickingBackend;
+    impl BlockBackend for PanickingBackend {
+        fn total_bytes(&self) -> u64 {
+            64 * 1024
+        }
+        fn read_only(&self) -> bool {
+            true
+        }
+        fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<()> {
+            panic!("simulated backend panic")
+        }
+    }
+
+    fn send_req(s: &mut UnixStream, cmd: u16, handle: u64, offset: u64, len: u32) {
+        let mut req = [0u8; 28];
+        req[0..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
+        req[6..8].copy_from_slice(&cmd.to_be_bytes());
+        req[8..16].copy_from_slice(&handle.to_be_bytes());
+        req[16..24].copy_from_slice(&offset.to_be_bytes());
+        req[24..28].copy_from_slice(&len.to_be_bytes());
+        s.write_all(&req).unwrap();
+    }
+
+    fn recv_reply(s: &mut UnixStream) -> (u32, u64) {
+        let mut rep = [0u8; 16];
+        s.read_exact(&mut rep).unwrap();
+        assert_eq!(u32::from_be_bytes(rep[0..4].try_into().unwrap()), NBD_REPLY_MAGIC);
+        (u32::from_be_bytes(rep[4..8].try_into().unwrap()), u64::from_be_bytes(rep[8..16].try_into().unwrap()))
+    }
+
+    #[test]
+    fn nbd_caps_length_and_recovers_from_read_panic() {
+        let (mut cli, srv) = UnixStream::pair().unwrap();
+        let t = std::thread::spawn(move || serve_nbd_stream(srv, Arc::new(PanickingBackend)));
+        // 1. Oversized READ (> MAX_NBD_IO_LEN) rejected with EINVAL without allocating.
+        send_req(&mut cli, NBD_CMD_READ, 1, 0, (MAX_NBD_IO_LEN as u32) + 4096);
+        assert_eq!(recv_reply(&mut cli), (libc::EINVAL as u32, 1));
+        // 2. Backend panic during READ returns EIO and does not hang subsequent FLUSH/DISC.
+        send_req(&mut cli, NBD_CMD_READ, 2, 0, 512);
+        assert_eq!(recv_reply(&mut cli), (libc::EIO as u32, 2));
+        send_req(&mut cli, NBD_CMD_FLUSH, 3, 0, 0);
+        assert_eq!(recv_reply(&mut cli), (0, 3));
+        send_req(&mut cli, NBD_CMD_DISC, 4, 0, 0);
+        t.join().unwrap().unwrap();
+    }
 }

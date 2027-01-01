@@ -398,13 +398,18 @@ pub(crate) fn find_peer_cached(
             .then(|| ProjectDb::open_existing(&db_path).and_then(|db| get_peer(&db, peer_id)).ok().flatten())
             .flatten()
     };
-    if let Some(found) = project_opt.and_then(in_project) {
-        return Ok(Some(found));
+    if let Some(project) = project_opt {
+        return Ok(in_project(project));
     }
-    Ok(Repo::list_projects(home).unwrap_or_default().iter().filter_map(|p| in_project(p)).reduce(|mut merged, rec| {
-        merged.caps = merged.caps.into_iter().chain(rec.caps).collect::<BTreeSet<_>>().into_iter().collect();
-        merged
-    }))
+    let mut merged = Repo::list_projects(home).unwrap_or_default().iter().filter_map(|p| in_project(p)).reduce(|mut a, b| {
+        a.caps.extend(b.caps);
+        a
+    });
+    if let Some(ref mut rec) = merged {
+        rec.caps =
+            rec.caps.iter().filter(|c| *c != "admin" && *c != "layer:*").cloned().collect::<BTreeSet<_>>().into_iter().collect();
+    }
+    Ok(merged)
 }
 
 /// Ed25519 request authentication headers attached to every peer HTTP request.
@@ -433,6 +438,16 @@ fn is_fresh_timestamp(now: i64, ts: i64) -> bool {
     now.abs_diff(ts) <= MAX_CLOCK_SKEW_SECS as u64
 }
 
+pub(crate) fn precheck_request_headers(ts_str: &str, sig_b64: &str) -> Result<()> {
+    let ts: i64 = ts_str.trim().parse().map_err(|_| anyhow!("invalid X-Layr-Ts timestamp header"))?;
+    let now = now_unix();
+    if !is_fresh_timestamp(now, ts) {
+        bail!("request timestamp expired or skewed by {}s (max {MAX_CLOCK_SKEW_SECS}s)", now.abs_diff(ts));
+    }
+    decode_b64_array::<64>(sig_b64.trim(), "X-Layr-Sig")?;
+    Ok(())
+}
+
 /// Verify an incoming HTTP request's Ed25519 signature (`X-Layr-Peer`, `X-Layr-Ts`, `X-Layr-Sig`)
 /// against a registered `PeerRecord`, checking both timestamp freshness and cryptographic validity.
 pub fn verify_request_sig(
@@ -443,11 +458,7 @@ pub fn verify_request_sig(
     body: &[u8],
     sig_b64: &str,
 ) -> Result<()> {
-    let ts: i64 = ts_str.trim().parse().map_err(|_| anyhow!("invalid X-Layr-Ts timestamp header"))?;
-    let now = now_unix();
-    if !is_fresh_timestamp(now, ts) {
-        bail!("request timestamp expired or skewed by {}s (max {MAX_CLOCK_SKEW_SECS}s)", now.abs_diff(ts));
-    }
+    precheck_request_headers(ts_str, sig_b64)?;
     let msg = canonical_request_payload(method, path_and_query, ts_str.trim(), body);
     let ok = verify_peer_signature(&peer.pub_sign, &msg, sig_b64.trim())?;
     if !ok {
@@ -475,5 +486,14 @@ mod tests {
         ] {
             assert_eq!(is_fresh_timestamp(now, ts), expected, "ts={ts}");
         }
+        let fresh = now_unix().to_string();
+        assert!(precheck_request_headers("0", &base64_64()).is_err());
+        assert!(precheck_request_headers(&fresh, "not-valid-sig").is_err());
+        assert!(precheck_request_headers(&fresh, &base64_64()).is_ok());
+    }
+
+    fn base64_64() -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode([0u8; 64])
     }
 }

@@ -1618,17 +1618,32 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
     let auth_target = if is_public {
         None
     } else {
-        let peer_id = headers
-            .get(HEADER_PEER)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| unauthorized(format!("missing {HEADER_PEER} header")))?;
+        let hdr = |n: &'static str| {
+            headers.get(n).and_then(|v| v.to_str().ok()).ok_or_else(|| unauthorized(format!("missing {n} header")))
+        };
+        let (peer_id, ts, sig) = (hdr(HEADER_PEER)?, hdr(HEADER_TS)?, hdr(HEADER_SIG)?);
+        crate::peer::precheck_request_headers(ts, sig).map_err(|e| unauthorized(e.to_string()))?;
         let project_opt = path
             .strip_prefix("/v2/projects/")
             .and_then(|r| r.split('/').next())
             .filter(|s| !s.is_empty() && Repo::validate_open_project_name(s).is_ok());
-        find_peer_cached(&state.home, project_opt, peer_id, Some(&state.peers_db))
+        let peer = find_peer_cached(&state.home, project_opt, peer_id, Some(&state.peers_db))
             .map_err(internal_err)?
             .ok_or_else(|| unauthorized(format!("unknown peer '{peer_id}'")))?;
+        let need_cap = if method == Method::PUT
+            || (method == Method::POST && (path.ends_with("/push") || path == "/v2/objects/batch-put"))
+        {
+            Some("write")
+        } else if method == Method::POST && path.ends_with("/run") {
+            Some("run")
+        } else {
+            None
+        };
+        if let Some(cap) = need_cap
+            && !has_cap(&peer, cap)
+        {
+            return Err(forbidden(format!("peer '{peer_id}' lacks required capability '{cap}'")));
+        }
         Some((peer_id.to_owned(), project_opt.map(str::to_owned)))
     };
     let body_cap = if method == Method::GET && is_public {
@@ -2203,7 +2218,8 @@ impl PeerClient {
     pub async fn health(&self) -> Result<HealthResponse> {
         let resp = self.client.send(peer::HEALTH, Method::GET, &format!("{}/v2/health", self.base_url), &[], vec![]).await?;
         self.note_proto(&resp);
-        resp.ensure_ok("GET /v2/health").await?.json().await.context("decode HealthResponse")
+        let raw = resp.ensure_ok("GET /v2/health").await?.bytes_bounded(64 * 1024).await?;
+        from_slice(&raw).context("decode HealthResponse")
     }
     #[cfg(test)]
     pub async fn metrics(&self) -> Result<String> {
@@ -2347,6 +2363,7 @@ impl PeerClient {
         have: &[String],
         allow_404: bool,
     ) -> Result<Option<MetaFetch>> {
+        Repo::validate_open_project_name(project)?;
         let path = Self::project_meta_path(project, layers, include_caches, have);
         let extra = match etag {
             Some(e) => vec![("accept-encoding", "zstd"), ("if-none-match", e)],
@@ -2400,12 +2417,15 @@ impl PeerClient {
         }
     }
     pub async fn push_project_meta(&self, project: &str, req: &ProjectPushRequest) -> Result<ProjectPushResponse> {
+        Repo::validate_open_project_name(project)?;
         self.post_signed_json(peer::PUSH, &format!("/v2/projects/{project}/push"), req, "decode ProjectPushResponse").await
     }
     pub async fn remote_run(&self, project: &str, req: &RemoteRunRequest) -> Result<RemoteRunResponse> {
+        Repo::validate_open_project_name(project)?;
         self.post_signed_json(peer::RUN, &format!("/v2/projects/{project}/run"), req, "decode RemoteRunResponse").await
     }
     pub async fn get_action(&self, project: &str, key: &str) -> Result<Option<(ObjectId, Vec<u8>)>> {
+        Repo::validate_open_project_name(project)?;
         let Some(resp) = self
             .get_opt_extra(peer::ACTION_GET, &format!("/v2/projects/{project}/action/{key}"), &[("accept", BATCH_MEDIA_TYPE)])
             .await?
@@ -2419,6 +2439,7 @@ impl PeerClient {
         Ok(Some((oid, if bundle { decode_action_bundle(&oid, &raw)? } else { raw })))
     }
     pub async fn put_action(&self, project: &str, key: &str, object_id: &ObjectId, payload: &[u8]) -> Result<()> {
+        Repo::validate_open_project_name(project)?;
         let (path, hex) = (format!("/v2/projects/{project}/action/{key}"), object_id.to_hex());
         if self.is_v22() {
             let resp = self
