@@ -1913,8 +1913,9 @@ mod tests {
         }
         assert_eq!(ProjectDb::probe_layr_project_db(&v24_all), None, "v24 with 0 recognized columns must fail closed");
 
-        // 4f. Non-UTF-8 sibling Unix paths (\xff vs \u{FFFD}) must never alias in ro_uri.
-        #[cfg(unix)]
+        // 4f. Non-UTF-8 sibling Unix paths (\xff vs \u{FFFD}) must never alias in ro_uri
+        //     (APFS on macOS rejects invalid UTF-8 filenames with EILSEQ at the VFS layer).
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             use std::ffi::OsStr;
             use std::os::unix::ffi::OsStrExt;
