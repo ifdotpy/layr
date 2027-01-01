@@ -49,7 +49,7 @@ mod imp {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
     #[cfg(not(target_os = "linux"))]
     use tokio::net::UnixListener;
-    use tokio::sync::{Semaphore, oneshot};
+    use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
     use tokio::task::spawn_blocking;
 
     /// Refresh cached `Repo` + `PeerActionCache` every 30s so newly added/removed remotes take
@@ -58,25 +58,67 @@ mod imp {
     const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(120);
     const MAX_INFLIGHT_REMOTE_PUTS: usize = 8;
 
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Serialize, Deserialize)]
     #[serde(tag = "op", rename_all = "snake_case")]
-    enum CcReq {
-        Lookup { project: String, args: Vec<String>, ctx: ActionExecCtx, local_only: bool },
-        Store { project: String, local_only: bool },
+    enum CcOp {
+        Lookup {
+            args: Vec<String>,
+            ctx: ActionExecCtx,
+            #[serde(default)]
+            defer_prepared: bool,
+        },
+        Store {
+            #[serde(default)]
+            prepared: Option<Box<PreparedCompileMiss>>,
+        },
+        StoreV2,
     }
 
-    use CcReq::*;
-    use CcResp::*;
+    #[derive(Serialize, Deserialize)]
+    struct CcReq {
+        project: String,
+        local_only: bool,
+        #[serde(flatten)]
+        op: CcOp,
+    }
 
-    #[derive(Debug, Serialize, Deserialize)]
+    use CcOp::*;
+    #[derive(Serialize, Deserialize)]
     #[serde(tag = "status", rename_all = "snake_case")]
-    enum CcResp {
-        Hit { degraded: Option<String> },
-        Miss { degraded: Option<String> },
-        Passthrough { degraded: Option<String>, reason: String },
-        Stored { degraded: Option<String> },
-        Error { message: String },
+    enum CcStatus {
+        Hit,
+        Miss {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            prepared: Option<Box<PreparedCompileMiss>>,
+        },
+        Passthrough {
+            reason: String,
+        },
+        Stored,
+        Error {
+            message: String,
+        },
     }
+
+    #[derive(Serialize, Deserialize)]
+    struct CcResp {
+        #[serde(flatten)]
+        kind: CcStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        degraded: Option<String>,
+    }
+
+    use CcStatus::*;
+
+    fn reply(kind: CcStatus, degraded: Option<String>) -> CcResp {
+        CcResp { kind, degraded }
+    }
+
+    fn err_resp(message: impl Into<String>) -> CcResp {
+        reply(Error { message: message.into() }, None)
+    }
+
+    type PendingMiss = (String, Box<PreparedCompileMiss>, OwnedSemaphorePermit);
 
     struct CachedProject {
         repo: Repo,
@@ -88,17 +130,10 @@ mod imp {
         home: PathBuf,
         projects: Mutex<HashMap<String, Arc<CachedProject>>>,
         remote_put_slots: Arc<Semaphore>,
+        pending_slots: Arc<Semaphore>,
     }
 
     impl CcDaemonState {
-        fn new(home: PathBuf) -> Self {
-            Self {
-                home,
-                projects: Mutex::new(HashMap::new()),
-                remote_put_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_REMOTE_PUTS)),
-            }
-        }
-
         fn get_or_open(&self, project: &str) -> Result<Arc<CachedProject>> {
             {
                 let guard = unpoison(self.projects.lock());
@@ -117,65 +152,75 @@ mod imp {
         }
     }
 
-    fn handle_request(
-        state: &Arc<CcDaemonState>,
-        req: CcReq,
-        pending: &mut Option<(String, Box<PreparedCompileMiss>)>,
-    ) -> CcResp {
-        let project = match &req {
-            Lookup { project, .. } | Store { project, .. } => project.as_str(),
-        };
-        let entry = match state.get_or_open(project) {
+    fn handle_request(state: &Arc<CcDaemonState>, req: CcReq, pending: &mut Option<PendingMiss>) -> CcResp {
+        let CcReq { project, local_only, op } = req;
+        let entry = match state.get_or_open(&project) {
             Ok(e) => e,
-            Err(e) => return Error { message: e.to_string() },
+            Err(e) => return err_resp(e.to_string()),
         };
-        let remote_for = |local_only: bool| (!local_only).then(|| entry.remote.as_deref()).flatten();
-        let take_degraded = |local_only: bool| remote_for(local_only).and_then(|r| r.take_degraded_notice());
-        match req {
-            Lookup { project, args, ctx, local_only } => {
+        let remote = (!local_only).then(|| entry.remote.as_deref()).flatten();
+        let prepared = match op {
+            Lookup { args, ctx, defer_prepared } => {
                 *pending = None;
-                let remote_ref = remote_for(local_only).map(|r| r as &dyn ActionCacheRemote);
-                let outcome = ActionCache::lookup_in_ctx(&entry.repo.pool, &entry.repo.db, &args, &ctx, remote_ref);
-                let degraded = take_degraded(local_only);
-                match outcome {
-                    Ok(ActionLookupOutcome::Hit { .. }) => Hit { degraded },
-                    Ok(ActionLookupOutcome::Miss(prepared)) => {
-                        *pending = Some((project, prepared));
-                        Miss { degraded }
-                    }
-                    Ok(ActionLookupOutcome::Passthrough { reason }) => Passthrough { degraded, reason },
-                    Err(e) => Error { message: e.to_string() },
-                }
-            }
-            Store { project, local_only } => {
-                let Some((_, prepared)) = pending.take().filter(|(p, _)| p == &project) else {
-                    return Error { message: "missing prepared compile state".into() };
-                };
-                match ActionCache::store_prepared(&entry.repo.pool, &entry.repo.db, &prepared) {
-                    Ok(Some((key, oid, payload))) => {
-                        let degraded = take_degraded(local_only);
-                        if !local_only
-                            && let Some(rem) = entry.remote.clone().filter(|r| r.has_writable_peer())
-                            && let Ok(permit) = state.remote_put_slots.clone().try_acquire_owned()
-                        {
-                            let entry_bg = entry.clone();
-                            spawn_blocking(move || {
-                                let _permit = permit;
-                                ActionCache::record_remote_errors(&entry_bg.repo.db, &rem.put_action(&key, &oid, &payload));
-                            });
+                let out = ActionCache::lookup_in_ctx(
+                    &entry.repo.pool,
+                    &entry.repo.db,
+                    &args,
+                    &ctx,
+                    remote.map(|r| r as &dyn ActionCacheRemote),
+                );
+                let deg = remote.and_then(|r| r.take_degraded_notice());
+                return match out {
+                    Ok(ActionLookupOutcome::Hit { .. }) => reply(Hit, deg),
+                    Ok(ActionLookupOutcome::Miss(p)) => {
+                        if defer_prepared && let Ok(permit) = state.pending_slots.clone().try_acquire_owned() {
+                            *pending = Some((project, p, permit));
+                            reply(Miss { prepared: None }, deg)
+                        } else {
+                            reply(Miss { prepared: Some(p) }, deg)
                         }
-                        Stored { degraded }
                     }
-                    Ok(None) => Stored { degraded: None },
-                    Err(e) => Error { message: e.to_string() },
-                }
+                    Ok(ActionLookupOutcome::Passthrough { reason }) => reply(Passthrough { reason }, deg),
+                    Err(e) => err_resp(e.to_string()),
+                };
             }
+            Store { prepared } => prepared,
+            StoreV2 => None,
+        };
+        let Some(prepared) = prepared.or_else(|| pending.take().filter(|x| x.0 == project).map(|x| x.1)) else {
+            return err_resp("missing prepared compile state");
+        };
+        match ActionCache::store_prepared(&entry.repo.pool, &entry.repo.db, &prepared) {
+            Ok(Some((key, oid, payload))) => {
+                let deg = remote.and_then(|r| r.take_degraded_notice());
+                if !local_only
+                    && let Some(rem) = entry.remote.clone().filter(|r| r.has_writable_peer())
+                    && let Ok(permit) = state.remote_put_slots.clone().try_acquire_owned()
+                {
+                    let bg = entry.clone();
+                    spawn_blocking(move || {
+                        let _permit = permit;
+                        ActionCache::record_remote_errors(&bg.repo.db, &rem.put_action(&key, &oid, &payload));
+                    });
+                }
+                reply(Stored, deg)
+            }
+            Ok(None) => reply(Stored, None),
+            Err(e) => err_resp(e.to_string()),
         }
     }
 
     /// Start the local compiler cache server on the current Tokio runtime.
     /// Returns `(socket_path, shutdown_tx)`.
     pub fn spawn_cc_uds_server(home: PathBuf) -> Result<(PathBuf, oneshot::Sender<()>)> {
+        spawn_cc_uds_server_with(home, 256, Duration::from_secs(300))
+    }
+
+    pub(super) fn spawn_cc_uds_server_with(
+        home: PathBuf,
+        max_pending: usize,
+        pending_timeout: Duration,
+    ) -> Result<(PathBuf, oneshot::Sender<()>)> {
         let sock_path = cc_socket_path(&home);
         if let Some(parent) = sock_path.parent() {
             fs::create_dir_all(parent)?;
@@ -201,7 +246,12 @@ mod imp {
             listener
         };
 
-        let state = Arc::new(CcDaemonState::new(home));
+        let state = Arc::new(CcDaemonState {
+            home,
+            projects: Mutex::new(HashMap::new()),
+            remote_put_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_REMOTE_PUTS)),
+            pending_slots: Arc::new(Semaphore::new(max_pending)),
+        });
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let cleanup_path = sock_path.clone();
 
@@ -217,7 +267,11 @@ mod imp {
                             let mut reader = TokioBufReader::new(read_half);
                             let mut line = String::new();
                             let mut pending = None;
-                            while matches!(reader.read_line(&mut line).await, Ok(n) if n > 0) {
+                            loop {
+                                let wait = if pending.is_some() { pending_timeout } else { Duration::from_secs(60) };
+                                if !matches!(tokio::time::timeout(wait, reader.read_line(&mut line)).await, Ok(Ok(n)) if n > 0) {
+                                    break;
+                                }
                                 let trimmed = line.trim();
                                 if trimmed.is_empty() {
                                     line.clear();
@@ -232,11 +286,11 @@ mod imp {
                                             (r, p)
                                         })
                                         .await
-                                        .unwrap_or_else(|e| (Error { message: format!("daemon worker panic: {e}") }, None));
+                                        .unwrap_or_else(|e| (err_resp(format!("daemon worker panic: {e}")), None));
                                         pending = next;
                                         r
                                     }
-                                    Err(e) => Error { message: format!("invalid request json: {e}") },
+                                    Err(e) => err_resp(format!("invalid request json: {e}")),
                                 };
                                 line.clear();
                                 if let Ok(mut out) = to_vec(&resp) {
@@ -263,11 +317,10 @@ mod imp {
         writer.write_all(&payload).ok()?;
         writer.flush().ok()?;
         let mut line = String::new();
-        let n = reader.read_line(&mut line).ok()?;
-        if n == 0 {
+        if reader.read_line(&mut line).ok()? == 0 {
             return None;
         }
-        from_str::<CcResp>(line.trim()).ok()
+        from_str(line.trim()).ok()
     }
 
     fn run_real_compiler(args: &[String]) -> i32 {
@@ -335,37 +388,41 @@ mod imp {
         let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
         let mut reader = BufReader::new(stream.try_clone().ok()?);
 
+        let project = project.to_string();
         let local_only = layr_cache::env_flag("LAYR_CC_LOCAL_ONLY");
-        let lookup =
-            Lookup { project: project.to_string(), args: args.to_vec(), ctx: ActionExecCtx::from_current_process(), local_only };
-        let resp = send_req(&mut stream, &mut reader, &lookup)?;
-        let emit_deg = |deg: Option<String>| {
-            if let Some(msg) = deg {
-                eprintln!("{msg}");
-            }
-        };
+        let req = |op| CcReq { project: project.clone(), local_only, op };
+        let resp = send_req(
+            &mut stream,
+            &mut reader,
+            &req(Lookup { args: args.to_vec(), ctx: ActionExecCtx::from_current_process(), defer_prepared: true }),
+        )?;
+        if let Some(m) = resp.degraded {
+            eprintln!("{m}");
+        }
 
-        let store_req = match resp {
-            Hit { degraded } => {
-                emit_deg(degraded);
-                return Some(0);
-            }
-            Passthrough { degraded, reason } => {
-                emit_deg(degraded);
+        let prepared = match resp.kind {
+            Hit => return Some(0),
+            Passthrough { reason } => {
                 layr_cache::explain_passthrough(&reason);
                 return Some(run_real_compiler(args));
             }
-            Miss { degraded } => {
-                emit_deg(degraded);
-                Store { project: project.to_string(), local_only }
-            }
+            Miss { prepared } => prepared,
             _ => return None,
         };
         let exit_code = run_real_compiler(args);
-        if exit_code == 0
-            && let Some(Stored { degraded }) = send_req(&mut stream, &mut reader, &store_req)
-        {
-            emit_deg(degraded);
+        if exit_code == 0 {
+            let r = match send_req(&mut stream, &mut reader, &req(StoreV2)) {
+                Some(CcResp { kind: Error { .. }, .. }) if prepared.is_some() => {
+                    send_req(&mut stream, &mut reader, &req(Store { prepared }))
+                }
+                other => other,
+            };
+            match r {
+                Some(CcResp { kind: Stored, degraded: Some(m) }) => eprintln!("{m}"),
+                Some(CcResp { kind: Stored, .. }) => {}
+                Some(CcResp { kind: Error { message }, .. }) => eprintln!("layr-cc: daemon store failed: {message}"),
+                _ => eprintln!("layr-cc: daemon store failed: connection closed"),
+            }
         }
         Some(exit_code)
     }
@@ -375,10 +432,14 @@ pub use imp::{spawn_cc_uds_server, try_exec_via_cc_daemon};
 
 #[cfg(all(test, unix))]
 mod tests {
+    use super::imp::spawn_cc_uds_server_with;
     use super::*;
     use layr_cache::ActionCache;
     use layr_core::Repo;
     use std::fs;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
+    use std::time::Duration;
 
     #[test]
     fn cc_socket_includes_the_layr_release() {
@@ -462,6 +523,170 @@ mod tests {
         assert_eq!(stats.direct_hits, 1);
         assert_eq!(stats.passthroughs, 1);
         assert_eq!(stats.passthrough_reasons.get("unsupported flag -fno-new-unknown-flag-for-test"), Some(&1));
+
+        let _ = shutdown_tx.send(());
+        drop(rt);
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn cc_daemon_legacy_store_and_store_v2_skew_fallback_work() {
+        let Some(real_cc) = ["clang", "cc", "gcc"]
+            .into_iter()
+            .find(|c| std::process::Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false))
+        else {
+            return;
+        };
+        let home = std::env::temp_dir().join(format!("layr-cc-skew-home-{}", uuid::Uuid::now_v7().simple()));
+        let work = std::env::temp_dir().join(format!("layr-cc-skew-work-{}", uuid::Uuid::now_v7().simple()));
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let repo = Repo::init(&home, "demo").unwrap();
+        let (src, out) = (work.join("s.c"), work.join("s.o"));
+        fs::write(&src, b"int f(void) { return 9; }\n").unwrap();
+        let args =
+            vec![real_cc.to_string(), "-c".into(), src.to_string_lossy().to_string(), "-o".into(), out.to_string_lossy().into()];
+
+        // Part 1: legacy client (no defer_prepared, sends Store with prepared: Some(...)) against new server.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (sock_path, shutdown_tx) = rt.block_on(async { spawn_cc_uds_server(home.clone()) }).unwrap();
+        let mut s = StdUnixStream::connect(&sock_path).unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let ctx = layr_cache::ActionExecCtx { cwd: work.clone(), ..layr_cache::ActionExecCtx::from_current_process() };
+        let req = serde_json::json!({"op":"lookup","project":"demo","args":args,"ctx":ctx,"local_only":false});
+        writeln!(s, "{req}").unwrap();
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        let miss: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(miss["status"], "miss");
+        assert!(miss["prepared"].is_object(), "legacy lookup must receive prepared payload");
+        assert!(std::process::Command::new(&args[0]).args(&args[1..]).status().unwrap().success());
+        let store = serde_json::json!({"op":"store","project":"demo","prepared":miss["prepared"],"local_only":false});
+        writeln!(s, "{store}").unwrap();
+        line.clear();
+        r.read_line(&mut line).unwrap();
+        let stored: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(stored["status"], "stored");
+        assert_eq!(ActionCache::stats(&repo.db).unwrap().stored_entries, 1);
+        drop(r);
+        drop(s);
+        let _ = shutdown_tx.send(());
+        drop(rt);
+        let _ = fs::remove_file(&sock_path);
+
+        // Part 2: mock old 2.24.3 daemon (returns prepared in Miss, rejects store_v2 with Error).
+        let home2 = std::env::temp_dir().join(format!("layr-cc-oldd-home-{}", uuid::Uuid::now_v7().simple()));
+        fs::create_dir_all(&home2).unwrap();
+        let repo2 = Repo::init(&home2, "demo").unwrap();
+        let sock2 = cc_socket_path(&home2);
+        let listener = StdUnixListener::bind(&sock2).unwrap();
+        let srv = std::thread::spawn(move || {
+            for conn in listener.incoming().take(2) {
+                let mut stream = conn.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut pending = None;
+                let mut buf = String::new();
+                while reader.read_line(&mut buf).unwrap() > 0 {
+                    let v: serde_json::Value = serde_json::from_str(buf.trim()).unwrap();
+                    buf.clear();
+                    let reply = match v["op"].as_str() {
+                        Some("lookup") => {
+                            let c: layr_cache::ActionExecCtx = serde_json::from_value(v["ctx"].clone()).unwrap();
+                            let a: Vec<String> = serde_json::from_value(v["args"].clone()).unwrap();
+                            match ActionCache::lookup_in_ctx(&repo2.pool, &repo2.db, &a, &c, None).unwrap() {
+                                layr_cache::ActionLookupOutcome::Hit { .. } => serde_json::json!({"status":"hit"}),
+                                layr_cache::ActionLookupOutcome::Miss(p) => {
+                                    pending = Some(p.clone());
+                                    serde_json::json!({"status":"miss","prepared":p})
+                                }
+                                layr_cache::ActionLookupOutcome::Passthrough { reason } => {
+                                    serde_json::json!({"status":"passthrough","reason":reason})
+                                }
+                            }
+                        }
+                        Some("store_v2") => serde_json::json!({"status":"error","message":"unknown variant `store_v2`"}),
+                        Some("store") => {
+                            let p: layr_cache::PreparedCompileMiss = serde_json::from_value(v["prepared"].clone()).unwrap();
+                            assert!(pending.is_some());
+                            ActionCache::store_prepared(&repo2.pool, &repo2.db, &p).unwrap();
+                            serde_json::json!({"status":"stored"})
+                        }
+                        other => panic!("unexpected op {other:?}"),
+                    };
+                    writeln!(stream, "{reply}").unwrap();
+                }
+            }
+        });
+        let _ = fs::remove_file(&out);
+        assert_eq!(try_exec_via_cc_daemon(&home2, "demo", &args), Some(0));
+        let obj = fs::read(&out).unwrap();
+        let _ = fs::remove_file(&out);
+        assert_eq!(try_exec_via_cc_daemon(&home2, "demo", &args), Some(0));
+        assert_eq!(fs::read(&out).unwrap(), obj);
+        srv.join().unwrap();
+
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&home2);
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn cc_daemon_pending_slot_cap_and_timeout_reclaim_slots() {
+        let Some(real_cc) = ["clang", "cc", "gcc"]
+            .into_iter()
+            .find(|c| std::process::Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false))
+        else {
+            return;
+        };
+        let home = std::env::temp_dir().join(format!("layr-cc-cap-home-{}", uuid::Uuid::now_v7().simple()));
+        let work = std::env::temp_dir().join(format!("layr-cc-cap-work-{}", uuid::Uuid::now_v7().simple()));
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let _repo = Repo::init(&home, "demo").unwrap();
+        let (s1, s2, o1, o2) = (work.join("a.c"), work.join("b.c"), work.join("a.o"), work.join("b.o"));
+        fs::write(&s1, b"int a(void) { return 1; }\n").unwrap();
+        fs::write(&s2, b"int b(void) { return 2; }\n").unwrap();
+        let a1 =
+            vec![real_cc.to_string(), "-c".into(), s1.to_string_lossy().to_string(), "-o".into(), o1.to_string_lossy().into()];
+        let a2 =
+            vec![real_cc.to_string(), "-c".into(), s2.to_string_lossy().to_string(), "-o".into(), o2.to_string_lossy().into()];
+        let ctx = layr_cache::ActionExecCtx { cwd: work.clone(), ..layr_cache::ActionExecCtx::from_current_process() };
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (sock_path, shutdown_tx) =
+            rt.block_on(async { spawn_cc_uds_server_with(home.clone(), 1, Duration::from_millis(150)) }).unwrap();
+
+        let lookup_defer = |args: &[String]| {
+            let mut st = StdUnixStream::connect(&sock_path).unwrap();
+            let mut rd = BufReader::new(st.try_clone().unwrap());
+            let req = serde_json::json!({"op":"lookup","project":"demo","args":args,"ctx":ctx,"local_only":false,"defer_prepared":true});
+            writeln!(st, "{req}").unwrap();
+            let mut ln = String::new();
+            rd.read_line(&mut ln).unwrap();
+            (st, rd, serde_json::from_str::<serde_json::Value>(&ln).unwrap())
+        };
+
+        // Hold the sole pending slot without replying.
+        let (st1, mut rd1, r1) = lookup_defer(&a1);
+        assert_eq!(r1["status"], "miss");
+        assert!(r1.get("prepared").is_none(), "slot 1 should hold pending state on server");
+
+        // While slot 1 is held, a 2nd client must not block or leak; it gets prepared fallback inline.
+        let (_st2, _rd2, r2) = lookup_defer(&a2);
+        assert_eq!(r2["status"], "miss");
+        assert!(r2["prepared"].is_object(), "saturated server must return prepared inline");
+
+        // After timeout, server drops stalled slot 1 and closes its connection.
+        std::thread::sleep(Duration::from_millis(250));
+        drop(st1);
+        let mut eof_buf = String::new();
+        assert_eq!(rd1.read_line(&mut eof_buf).unwrap(), 0);
+
+        // Slot is reclaimed: a fresh lookup stores pending state server-side again.
+        let (_st3, _rd3, r3) = lookup_defer(&a1);
+        assert_eq!(r3["status"], "miss");
+        assert!(r3.get("prepared").is_none(), "timed-out slot must be reclaimed");
 
         let _ = shutdown_tx.send(());
         drop(rt);

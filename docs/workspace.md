@@ -334,7 +334,14 @@ the file contents. `-mllvm` is supported only with LLVM options that Layr knows 
 whole-program devirtualization flags (`-flto`, `-flto=thin`, `-flto=full`,
 `-fno-lto`, `-fsplit-lto-unit`, `-fwhole-program-vtables`,
 `-fforce-emit-vtables`, `-fvirtual-function-elimination`, `-funwind-tables`,
-`-fno-module-local-hints`) are cached; `-fthinlto-index=` stays uncached.
+`-fno-module-local-hints`) are cached. Distributed ThinLTO backend compiles
+(`-fthinlto-index=`) are cached under `tlto:` keys by parsing the index's
+`MODULE_STRTAB_BLOCK` directly from the `.thinlto.bc` bitcode (without relying
+on `.imports` files), verifying that the primary input spelling is present,
+hashing every imported bitcode module in sorted order, rechecking all inputs
+and any `-fprofile-*` files before storing, validating object headers on store
+and restore, and keying raw index/output paths plus `cwd` on MSVC/CodeView
+targets (passing through on malformed indices or incompatible flags).
 Projects that need additional deterministic single-token flags may opt them in
 under `[action_cache] allow_flags = [...]` in tracked or project-local
 `layr.toml` (soundness-hazard flags such as sidecar outputs, config files,

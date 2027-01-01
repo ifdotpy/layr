@@ -3,7 +3,7 @@
 
 use super::{
     ActionExecCtx, CompilePrep, DirectPrep, ParsedCompile, PrepOutcome, PreparedCompileMiss, action_row_bytes, bin_stem_lower,
-    compiler_version_fingerprint, dep_subset_valid, effective_action_cache_budget, env_action_cache_max_bytes, inputs_unchanged,
+    compiler_version_fingerprint, effective_action_cache_budget, env_action_cache_max_bytes, inputs_unchanged,
     is_direct_uncacheable, is_supported_cc_binary, load_valid_manifest, parse_cacheable_compile, parse_makefile_deps,
     prune_action_budget, resolve_mmd_dep, store_cc_object, store_direct_bytes,
 };
@@ -507,13 +507,7 @@ fn seed_one(
         return SkippedStale;
     }
     let owned_dep = if dm_needed && prepared.dep_file.is_some() && prepared.depfile.is_none() {
-        let Some(txt) = parsed
-            .dep_file
-            .as_ref()
-            .and_then(|p| read_to_string(resolve_under(cwd, p)).ok())
-            .filter(|t| dep_subset_valid(cwd, &prepared.input_file, &prepared.headers, t))
-            .or_else(|| resolve_mmd_dep(compiler, &parsed, &ctx, &prepared.headers, clang_pp))
-        else {
+        let Some(txt) = resolve_mmd_dep(compiler, &parsed, &ctx, &prepared.headers, clang_pp) else {
             return SkippedStale;
         };
         Some(txt)
@@ -728,6 +722,65 @@ mod tests {
         assert_eq!((rep_d1.seeded, rep_d1.already_cached), (1, 0));
         let rep_d2 = seed_compdb(&repo.pool, &repo.db, &unc_entry, &opts).unwrap();
         assert_eq!((rep_d2.seeded, rep_d2.already_cached), (0, 1));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seed_cc_always_regenerates_mmd_depfile_instead_of_trusting_on_disk_dep() {
+        if !has_clang() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("layr-seed-mmd-{}", rand::random::<u64>()));
+        let repo = Repo::init(root.join("home"), "seedmmd").unwrap();
+        let build = root.join("out");
+        fs::create_dir_all(build.join("inc")).unwrap();
+        fs::create_dir_all(build.join("obj")).unwrap();
+        fs::write(build.join("inc/u.h"), "#define U 7\n").unwrap();
+        fs::write(build.join("p.c"), "#include \"u.h\"\nint p(void) { return U; }\n").unwrap();
+        assert!(
+            Command::new("clang")
+                .current_dir(&build)
+                .args(["-MMD", "-MF", "obj/p.o.d", "-Iinc", "-c", "p.c", "-o", "obj/p.o"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let expected_dep = fs::read_to_string(build.join("obj/p.o.d")).unwrap();
+        assert!(expected_dep.contains("obj/p.o:") && expected_dep.contains("inc/u.h"), "{expected_dep:?}");
+
+        // Overwrite on-disk .d with a valid subset that has the wrong target and omits inc/u.h.
+        fs::write(build.join("obj/p.o.d"), "WRONG.o: p.c\n").unwrap();
+        let past = SystemTime::now() - Duration::from_secs(60);
+        for rel in ["p.c", "inc/u.h"] {
+            let f = fs::File::open(build.join(rel)).unwrap();
+            layr_objects::fsutil::set_mtime(&f, past).unwrap();
+        }
+        let entry = CompDbEntry {
+            directory: build.to_string_lossy().to_string(),
+            command: Some("clang -MMD -MF obj/p.o.d -Iinc -c p.c -o obj/p.o".into()),
+            arguments: None,
+            file: Some("p.c".into()),
+            output: Some("obj/p.o".into()),
+        };
+        let opts = SeedOptions { jobs: Some(1), ..SeedOptions::default() };
+        let rep = seed_compdb(&repo.pool, &repo.db, &[entry], &opts).unwrap();
+        assert_eq!((rep.seeded, rep.skipped_stale, rep.skipped_passthrough), (1, 0, 0));
+
+        fs::remove_file(build.join("obj/p.o")).unwrap();
+        fs::remove_file(build.join("obj/p.o.d")).unwrap();
+        let ctx = ActionExecCtx { cwd: fs::canonicalize(&build).unwrap(), ..ActionExecCtx::from_current_process() };
+        let argv: Vec<String> =
+            ["clang", "-MMD", "-MF", "obj/p.o.d", "-Iinc", "-c", "p.c", "-o", "obj/p.o"].into_iter().map(String::from).collect();
+        ActionCache::zero_stats(&repo.db).unwrap();
+        match ActionCache::lookup_in_ctx(&repo.pool, &repo.db, &argv, &ctx, None).unwrap() {
+            crate::ActionLookupOutcome::Hit { .. } => {}
+            other => panic!("expected Direct Mode hit, got {other:?}"),
+        }
+        assert_eq!(ActionCache::stats(&repo.db).unwrap().direct_hits, 1);
+        let restored_dep = fs::read_to_string(build.join("obj/p.o.d")).unwrap();
+        assert_eq!(restored_dep, expected_dep);
+        assert!(!restored_dep.contains("WRONG.o"));
 
         let _ = fs::remove_dir_all(&root);
     }

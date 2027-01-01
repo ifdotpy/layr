@@ -22,6 +22,7 @@ mod clang;
 mod flags;
 pub(crate) mod probes;
 pub mod seed;
+mod thinlto_bc;
 use crate::cache_common::{
     ResponseFiles, for_each_makefile_prereq, is_native_executable_binary, lookup_action_oid, read_json_file, resolve_under,
     run_passthrough, touch_action_keys, upsert_action_row, write_json_file, write_output_file_atomic,
@@ -254,6 +255,8 @@ pub struct PreparedCompileMiss {
     direct_prep: DirectPrep,
     dep_file: Option<PathBuf>,
     depfile: Option<String>,
+    #[serde(default)]
+    profile_inputs: Vec<(PathBuf, String)>,
     plugin_inputs: Vec<(String, Vec<(usize, String)>)>,
     action_cache_max_bytes: Option<u64>,
 }
@@ -391,6 +394,7 @@ impl ActionCache {
     ) -> Result<Option<(String, ObjectId, Vec<u8>)>> {
         let _ = bump_counter(db, Miss);
         if !prepared.response_files.unchanged()
+            || !prepared.profile_inputs.iter().all(|(p, exp)| profile_input_digest(db, p).as_deref() == Some(exp.as_str()))
             || !prepared
                 .plugin_inputs
                 .iter()
@@ -418,6 +422,9 @@ impl ActionCache {
             None
         };
         let obj_bytes = read(&abs_output).with_context(|| format!("read compiled object {}", abs_output.display()))?;
+        if prepared.action_key.starts_with("tlto:") && !is_valid_object_bytes(&obj_bytes) {
+            return Ok(None);
+        }
         let cap = effective_action_cache_budget(db, &prepared.cwd, prepared.action_cache_max_bytes);
         let (local, oid, payload) = store_cc_object(pool, db, &prepared.action_key, &obj_bytes, cap)?;
         if local {
@@ -571,6 +578,7 @@ pub(super) struct ParsedCompile {
     /// Original spellings of content-keyed file flags. The compiler names these
     /// files in the depfile, so a direct hit must match them too.
     content_paths: Vec<String>,
+    profile_inputs: Vec<(PathBuf, String)>,
     /// Key-only `-Xclang` plugin entries `(flag, raw_value, [(byte_offset, blake3_hex)])`.
     /// Kept out of `canonical_args` so plugin payloads are never parsed as driver options.
     plugin_args: Vec<(String, String, Vec<(usize, String)>)>,
@@ -632,6 +640,42 @@ fn is_llvm_bitcode(bytes: &[u8]) -> bool {
     bytes.starts_with(b"BC\xc0\xde") || bytes.starts_with(b"\xde\xc0\x17\x0b")
 }
 
+fn is_valid_object_bytes(b: &[u8]) -> bool {
+    b.starts_with(b"\x7fELF")
+        || b.starts_with(b"\xfe\xed\xfa\xce")
+        || b.starts_with(b"\xce\xfa\xed\xfe")
+        || b.starts_with(b"\xfe\xed\xfa\xcf")
+        || b.starts_with(b"\xcf\xfa\xed\xfe")
+        || b.starts_with(b"\x00\x00\xff\xff")
+        || b.starts_with(b"\x4c\x01")
+        || b.starts_with(b"\x64\x86")
+        || b.starts_with(b"\x64\xaa")
+        || b.starts_with(b"\xc4\x01")
+        || b.starts_with(b"MZ")
+}
+
+fn thinlto_uses_codeview(args: &[String]) -> bool {
+    if cfg!(windows) {
+        return true;
+    }
+    let mut prev_target = false;
+    for a in args {
+        if replace(&mut prev_target, a == "-target") {
+            if a.to_ascii_lowercase().contains("msvc") {
+                return true;
+            }
+            continue;
+        }
+        if a == "-gcodeview"
+            || a.starts_with("-gcodeview-")
+            || a.strip_prefix("--target=").is_some_and(|t| t.to_ascii_lowercase().contains("msvc"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn lookup_thinlto(
     pool: &ObjectPool,
     db: &ProjectDb,
@@ -653,39 +697,43 @@ fn lookup_thinlto(
         let abs = normalize_lexical(&resolve_under(&ctx.cwd, p));
         read_source_snapshot(&abs).ok().map(|(b, h, s)| (abs, b, h, s))
     };
+    let Some(primary_spelling) = parsed.input_file.to_str() else { return pass("primary input path invalid") };
     let Some((_, primary, p_hash, p_stat)) = snap(&parsed.input_file) else { return pass("primary input unreadable") };
     if !is_llvm_bitcode(&primary) {
         return pass("primary input is not LLVM bitcode");
     }
-    let Some((abs_idx, _, i_hash, i_stat)) = snap(idx_rel).filter(|(_, b, _, _)| is_llvm_bitcode(b)) else {
+    let Some((abs_idx, idx_bytes, i_hash, i_stat)) = snap(idx_rel).filter(|(_, b, _, _)| is_llvm_bitcode(b)) else {
         return pass("ThinLTO index unreadable");
     };
-    let idx_s = idx_rel.to_string_lossy();
-    let imp_rel = format!("{}.imports", idx_s.strip_suffix(".thinlto.bc").unwrap_or(&idx_s));
-    let Some((abs_il, il_b, il_hash, il_stat)) = snap(Path::new(&imp_rel)) else {
-        return pass("ThinLTO imports file unreadable");
+    let Some(module_paths) = thinlto_bc::parse_thinlto_module_paths(&idx_bytes) else {
+        return pass("ThinLTO index invalid");
     };
-    let Some(il_txt) = from_utf8(&il_b).ok().filter(|s| !s.contains('\0')) else {
-        return pass("ThinLTO imports file invalid");
-    };
-    let (mut headers, mut header_stats) = (vec![], vec![]);
-    let mut add = |p: PathBuf, h: Hash, s: FileStatKey| {
-        headers.push((p.to_string_lossy().into_owned(), h.to_hex().to_string()));
-        header_stats.push(s);
-    };
-    add(abs_idx, i_hash, i_stat);
-    add(abs_il, il_hash, il_stat);
-    let imports: BTreeSet<&str> = il_txt.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.is_empty()).collect();
-    let mut hasher = compile_key(b"layr-tlto-v1\0", &version, parsed, ctx, !parsed.explicit_compilation_dir);
-    for h in [p_hash, i_hash, il_hash] {
-        hasher.update(h.as_bytes());
+    if !module_paths.iter().any(|p| p == primary_spelling) {
+        return pass("primary input not in ThinLTO index");
     }
+    let Some(abs_idx_s) = abs_idx.to_str() else { return pass("ThinLTO index path invalid") };
+    let (mut headers, mut header_stats) = (vec![(abs_idx_s.to_owned(), i_hash.to_hex().to_string())], vec![i_stat]);
+    let imports: BTreeSet<&str> = module_paths.iter().map(String::as_str).filter(|&p| p != primary_spelling).collect();
+    let codeview = thinlto_uses_codeview(&parsed.canonical_args);
+    let mut hasher = compile_key(b"layr-tlto-v2\0", &version, parsed, ctx, !parsed.explicit_compilation_dir || codeview);
+    if codeview {
+        hasher.update(b"\0codeview\0");
+        hash_sized(&mut hasher, idx_rel.as_os_str().as_encoded_bytes());
+        hash_sized(&mut hasher, parsed.output_spelling.as_bytes());
+    }
+    hasher.update(p_hash.as_bytes());
+    hasher.update(i_hash.as_bytes());
     hasher.update(&(imports.len() as u64).to_le_bytes());
     for line in imports {
-        let Some((abs, _, h, s)) = snap(Path::new(line)) else { return pass("ThinLTO imported bitcode unreadable") };
+        let Some((abs, imp_bytes, h, s)) = snap(Path::new(line)) else { return pass("ThinLTO imported bitcode unreadable") };
+        if !is_llvm_bitcode(&imp_bytes) {
+            return pass("ThinLTO imported file is not LLVM bitcode");
+        }
+        let Some(abs_s) = abs.to_str() else { return pass("ThinLTO imported path invalid") };
         hash_sized(&mut hasher, line.as_bytes());
         hasher.update(h.as_bytes());
-        add(abs, h, s);
+        headers.push((abs_s.to_owned(), h.to_hex().to_string()));
+        header_stats.push(s);
     }
     let key = format!("tlto:{}", hex::encode(hasher.finalize().as_bytes()));
     let restore = |obj: &[u8], _: bool| restore_cc_outputs(&ctx.cwd, None, None, &parsed.output_file, obj);
@@ -703,6 +751,7 @@ fn lookup_thinlto(
         headers,
         header_stats,
         direct_prep: DirectPrep::Disabled,
+        profile_inputs: parsed.profile_inputs.clone(),
         action_cache_max_bytes: ctx.action_cache_max_bytes,
         ..Default::default()
     })))
@@ -963,6 +1012,7 @@ impl PreparedCompileMiss {
             direct_prep: dp,
             dep_file: parsed.dep_file.clone(),
             depfile,
+            profile_inputs: parsed.profile_inputs.clone(),
             plugin_inputs: parsed
                 .plugin_args
                 .iter()
@@ -1145,8 +1195,15 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
     let (mut output_spelling, mut dep_file, mut input_file, mut isysroot, mut ac_cfg, mut thinlto_index) =
         (None, None, None, None, None, None);
     let has_thinlto_arg = is_clang && args.iter().any(|x| x.starts_with("-fthinlto-index="));
-    let (mut dep_flags, mut dep_target_flags, mut canonical_args, mut preprocess_args, mut content_paths, mut plugin_args) =
-        (vec![], vec![], vec![], vec![], vec![], vec![]);
+    let (
+        mut dep_flags,
+        mut dep_target_flags,
+        mut canonical_args,
+        mut preprocess_args,
+        mut content_paths,
+        mut profile_inputs,
+        mut plugin_args,
+    ) = (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
     let (mut x_lang, mut objc_cpp, mut std_opt, mut target, mut ms_compat) = (None, None, None, None, None);
 
     let mut i = 0;
@@ -1154,11 +1211,14 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
         let a = &args[i];
         let content = file_flag(CONTENT_FLAGS, a);
         let (step, keep) = if let Some((prefix, raw_path)) = content.or_else(|| file_flag(PROFILE_FLAGS, a)) {
-            if let Some(digest) = profile_input_digest(db, &resolve_under(cwd, Path::new(raw_path))) {
+            let abs = resolve_under(cwd, Path::new(raw_path));
+            if let Some(digest) = profile_input_digest(db, &abs) {
                 canonical_args.push(format!("{prefix}blake3:{digest}"));
                 if content.is_some() {
                     preprocess_args.push(a.clone());
                     content_paths.push(a.clone());
+                } else {
+                    profile_inputs.push((abs, digest));
                 }
             } else {
                 push(format!("unreadable file in {prefix}"));
@@ -1380,6 +1440,7 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
         direct_allowed,
         isysroot,
         content_paths,
+        profile_inputs,
         plugin_args,
         canonical_args,
         preprocess_args,
@@ -1786,9 +1847,11 @@ fn lookup_or_fetch_artifact(
     restore: &dyn Fn(&[u8], bool) -> Result<()>,
 ) -> Result<Option<ObjectId>> {
     let direct = direct_key.is_some();
+    let is_tlto = key.starts_with("tlto:");
     if let Some(oid) = lookup_action_oid(db, key)?
         && let Ok(raw) = pool.get_blob(&oid)
         && let Ok(obj) = decode_artifact(&raw)
+        && (!is_tlto || is_valid_object_bytes(obj))
     {
         restore(obj, true)?;
         let k2 = [key, direct_key.unwrap_or(key)];
@@ -1809,6 +1872,9 @@ fn lookup_or_fetch_artifact(
         Ok(None)
     };
     let Ok(obj) = decode_artifact(&raw) else { return fail("corrupt remote artifact") };
+    if is_tlto && !is_valid_object_bytes(obj) {
+        return fail("invalid remote ThinLTO object");
+    }
     if ObjectPool::blob_object_id(&raw).ok() != Some(oid) {
         return fail("remote artifact object id mismatch");
     }
