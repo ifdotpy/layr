@@ -134,7 +134,10 @@ impl SnapshotterState {
         {
             let store = self.store.lock().unwrap();
             ensure!(!store.records.contains_key(&key), "snapshot '{key}' already exists");
-            ensure!(parent.is_empty() || (parent != key && store.records.contains_key(&parent)), "invalid parent '{parent}'");
+            ensure!(
+                parent.is_empty() || (parent != key && store.records.contains_key(&parent)),
+                "invalid snapshot parent '{parent}'"
+            );
         }
         // Check if this layer carries a Layr EROFS remote snapshot annotation!
         let mut layr_ro_dir = None;
@@ -186,7 +189,9 @@ impl SnapshotterState {
 
     fn commit(&self, name: String, key: String, labels: BTreeMap<String, String>) -> Result<()> {
         let mut store = self.store.lock().unwrap();
-        ensure!(!name.is_empty() && !store.records.contains_key(&name), "invalid commit name '{name}'");
+        ensure!(!name.is_empty() && !store.records.contains_key(&name), "invalid or duplicate commit name '{name}'");
+        let parent_of_key = store.records.get(&key).map(|r| r.parent.as_str()).unwrap_or("");
+        ensure!(name != parent_of_key, "commit name '{name}' cannot equal its own parent");
         let mut rec = store.records.remove(&key).ok_or_else(|| anyhow!("active snapshot '{key}' not found"))?;
         rec.name = name.clone();
         rec.kind = 3; // COMMITTED

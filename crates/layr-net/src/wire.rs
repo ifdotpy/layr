@@ -249,7 +249,9 @@ pub fn parse_action_bundle(oid: &ObjectId, raw: &[u8], assemble: bool) -> Result
             let max = MAX_REQUEST_BODY_BYTES as u64;
             ensure!(m.total_len <= max, "action bundle exceeds size limit");
             let map: HashMap<_, _> = parsed.iter().map(|(id, d)| (*id, d.as_slice())).collect();
-            let (mut decoded, mut out, mut sum) = (HashMap::new(), Vec::new(), 0u64);
+            let mut decoded = HashMap::new();
+            let mut out = if assemble { Vec::with_capacity((m.total_len as usize).min(4 << 20)) } else { vec![] };
+            let mut sum = 0u64;
             for c in &m.chunks {
                 if !decoded.contains_key(c) {
                     let DecodedBlobFrame::Raw(p) = decode_and_verify_blob_frame(c, map.get(c).context("missing action chunk")?)?

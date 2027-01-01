@@ -137,7 +137,10 @@ pub fn decode_loose_git_with(algo: GitHashAlgo, compressed: &[u8]) -> Result<(Gi
         "noncanonical git object length '{len_str}'"
     );
     let expected_len: u64 = len_str.parse()?;
-    ensure!(expected_len <= MAX_LOOSE_GIT_OBJECT_BYTES, "git object length {expected_len} exceeds limit");
+    ensure!(
+        expected_len <= MAX_LOOSE_GIT_OBJECT_BYTES,
+        "git object length {expected_len} exceeds limit of {MAX_LOOSE_GIT_OBJECT_BYTES} bytes"
+    );
     let already = (raw.len() - (nul + 1)) as u64;
     ensure!(already <= expected_len, "git object length mismatch: header={expected_len}, actual>{already}");
     let rem = expected_len - already;

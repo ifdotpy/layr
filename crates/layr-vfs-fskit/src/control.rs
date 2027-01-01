@@ -154,6 +154,34 @@ impl Drop for ControlServer {
     }
 }
 
+fn unix_peer_uid_matches(fd: RawFd) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    {
+        let (mut euid, mut egid): (libc::uid_t, libc::gid_t) = (0, 0);
+        unsafe { libc::getpeereid(fd, &mut euid, &mut egid) == 0 && euid == libc::geteuid() }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred = libc::ucred { pid: 0, uid: libc::uid_t::MAX, gid: libc::gid_t::MAX };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        unsafe {
+            libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) == 0
+                && cred.uid == libc::geteuid()
+        }
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "linux"
+    )))]
+    {
+        let _ = fd;
+        true
+    }
+}
+
 fn accept_loop(
     listener: ControlListener,
     wake_rx: &PipeReader,
@@ -185,6 +213,9 @@ fn accept_loop(
             }
             let res = match &listener {
                 ControlListener::Unix(ul) => ul.accept().map(|(s, _)| {
+                    if !unix_peer_uid_matches(s.as_raw_fd()) {
+                        return;
+                    }
                     let _ =
                         (s.set_nonblocking(false), s.set_read_timeout(Some(IO_TIMEOUT)), s.set_write_timeout(Some(IO_TIMEOUT)));
                     spawn_conn(s, None, &state, &in_flight);
@@ -678,5 +709,9 @@ mod tests {
         let mut rem2 = 128usize;
         let line = read_line_capped(&mut rdr2, &mut rem2).ok().flatten();
         assert_eq!(line.as_deref(), Some("GET /_host/health HTTP/1.1\r\n"));
+
+        // Same-UID Unix socket pair must satisfy peer credential verification.
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(unix_peer_uid_matches(a.as_raw_fd()));
     }
 }
