@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.24.3](https://github.com/ifdotpy/layr/compare/v2.24.2...v2.24.3) (2027-01-01)
+
+
+### Bug Fixes
+
+* harden sync mirror-refs, memo ptrace, WAL checks, and CLI workflows ([#614](https://github.com/ifdotpy/layr/issues/614)) ([0ae88b7](https://github.com/ifdotpy/layr/commit/0ae88b7675aa38553832198d19caa2ab1578974f))
+
 ## [2.24.2](https://github.com/ifdotpy/layr/compare/v2.24.1...v2.24.2) (2026-12-31)
 
 
