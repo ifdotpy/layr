@@ -10,6 +10,6 @@ fn contract() {
         std::fs::write(orphan.join("old.bin"), "garbage\n").unwrap();
         let (_, c) = sb.layr(layr_bin(), Some(&main), ["cache", "sweep", "--grace-secs", "0"]).measure().unwrap();
         assert!(!orphan.exists(), "cache sweep must remove orphan run-state dir");
-        assert_cost!(c, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns <= 4, DbOpens <= 10 });
+        assert_cost!(c, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns <= 1, DbOpens <= 3 });
     });
 }

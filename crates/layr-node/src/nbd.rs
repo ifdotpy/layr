@@ -9,16 +9,15 @@ use crate::block_store::BlockBackend;
 #[cfg(unix)]
 use anyhow::Context;
 use anyhow::{Result, bail};
-#[cfg(unix)]
-use std::io::{Read, Write};
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-#[cfg(unix)]
-use std::sync::Mutex;
 #[cfg(target_os = "linux")]
 use std::thread::{self, JoinHandle};
+#[cfg(unix)]
+use std::{os::unix::net::UnixStream, sync::Mutex};
+use std::{
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 pub const NBD_REQUEST_MAGIC: u32 = 0x2560_9513;
 pub const NBD_REPLY_MAGIC: u32 = 0x6744_6698;
@@ -180,7 +179,7 @@ mod linux_nbd {
         let blksize: u64 = 4096;
         let blocks = total_bytes.div_ceil(blksize).max(1);
 
-        let mut chosen: Option<(PathBuf, fs::File)> = None;
+        let mut chosen = None;
         for idx in 0..64 {
             let sys_size = format!("/sys/block/nbd{idx}/size");
             let dev_path = PathBuf::from(format!("/dev/nbd{idx}"));

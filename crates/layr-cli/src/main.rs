@@ -56,13 +56,14 @@ use layr_core::{AmendRefused, Repo, git::set_layr_exe, layr_home, layr_home_env,
 use layr_node::client::DEFAULT_NODE_SOCKET;
 use layr_objects::cost::{self, Cost};
 use layr_run::LeaseMode;
-use std::env;
-use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::process::ExitCode;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    env, fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::OnceLock,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 #[derive(Parser, Debug)]
 #[command(name = "layr", version, about = "Layr — CoW workspaces, stacked layers, caches, and agentic VCS")]
@@ -878,12 +879,12 @@ enum MemoCmd {
     Run {
         #[arg(long)]
         name: String,
-        #[command(flatten)]
-        options: cmd_node::MemoOptions,
         #[arg(long)]
         remote: Option<String>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
+        #[command(flatten)]
+        options: cmd_node::MemoOptions,
     },
 }
 
@@ -974,7 +975,7 @@ fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
     if !matches!(stem.strip_suffix(".exe").unwrap_or(&stem), "layr-cc" | "layr2-cc") {
         return None;
     }
-    let raw_args: Vec<std::ffi::OsString> = args.collect();
+    let raw_args: Vec<_> = args.collect();
     let Some(compiler_args) = raw_args.iter().map(|a| a.to_str().map(str::to_owned)).collect::<Option<Vec<String>>>() else {
         // Non-UTF-8 arguments cannot go through the text cache protocol; run unchanged without lossy mangling.
         return Some(passthrough(&raw_args, 1));
@@ -1225,9 +1226,10 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
     let home_unset = cli.home.is_none();
     let mut ctx = CliCtx::explicit(cli.home, cli.project, cli.line, cli.json, cwd)?;
     let discover_mode = match &cli.cmd {
-        Daemon { sub: DaemonCmd::Status { .. } } | Sys { sub: SysCmd::Doctor | SysCmd::Version } | New { .. } | Clone { .. } => {
-            None
-        }
+        Daemon { sub: DaemonCmd::Status { .. } }
+        | Sys { sub: SysCmd::Doctor | SysCmd::Version | SysCmd::Gc { stats: false, .. } }
+        | New { .. }
+        | Clone { .. } => None,
         Daemon { .. } | Peer { .. } | Sys { sub: SysCmd::Update(_) | SysCmd::Gc { .. } } => Some((false, true)),
         Trust { sub }
             if !matches!(

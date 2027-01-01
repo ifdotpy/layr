@@ -12,17 +12,8 @@ pub use sandbox::{SandboxPolicy, build_sandboxed_command};
 use LeaseMode::*;
 use anyhow::{Context, Result, anyhow, bail};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use layr_cache::adapters::check_tools;
-use layr_cache::store::RestoreBatch;
-use layr_cache::{
-    CacheEntryRecord, CacheManager, FuseWarmCaches, InstallChecks, MaterializeReport, PlatformKey, SaveOutcome, SkippedSave,
-    WorkSlots, dir_is_empty, prepare_fuse_caches, raw_toolchain, restore_order, work_slot_eligible,
-};
-use layr_collab::{
-    AttachmentKind, AttachmentRecord, ChangeStatus, QueueDrainOutcome, WarmCacheAttach, atomic_merge_with_warm_cache_cas,
-    attach_with_blobs, check_merge_gate, check_non_check_gate, list_attachments, list_changes, reopen_if_queued,
-    verify_attachment,
-};
+use layr_cache::{adapters::check_tools, store::RestoreBatch, *};
+use layr_collab::*;
 use layr_core::{
     CheckDecl, LineRecord, Repo, UnionMerge, git_remotes::sync_git_info_exclude, history::split_parent_suffix, new_change_id,
     now_unix, repo::RunPin, short_oid,
@@ -35,16 +26,21 @@ use layr_objects::fsutil::lossy;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, to_vec};
-use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::env::consts::{ARCH, OS};
-use std::ffi::{OsStr, OsString};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use std::{env, fs, process, thread};
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    env,
+    env::consts::{ARCH, OS},
+    ffi::{OsStr, OsString},
+    fs,
+    path::{Path, PathBuf},
+    process,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct RunSpec {
@@ -668,17 +664,10 @@ fn run_local(
         path: run_root.to_string_lossy().to_string(),
         mount_kind: "ephemeral".to_string(),
         layer_heads: layer_heads.clone(),
-        active_epoch: 0,
-        attached_ref: None,
         change_id: new_change_id(),
         dirty_paths: work.as_ref().map_or_default(|w| w.dirty_paths.clone()),
-        unlanded_paths: vec![],
-        storage_id: None,
-        is_attached: false,
         created_at: now_unix(),
-        write_activity: Default::default(),
-        write_activity_gen: 0,
-        pending_workspace_op: false,
+        ..Default::default()
     };
     let mut effective_sandbox = spec.sandbox.clone();
     #[cfg(unix)]
@@ -777,7 +766,7 @@ fn run_local(
     // Directory-only ignore rules miss symlinks. Scope literal exclusions to this run's Git dir.
     let run_git_dir =
         if host.is_some() { repo.project_dir.join("git").join(format!("{run_id}.git")) } else { run_root.join(".git") };
-    let cache_paths: Vec<&str> = materialized_caches.iter().map(|(_, d, _, _)| d.path.as_str()).collect();
+    let cache_paths: Vec<_> = materialized_caches.iter().map(|(_, d, _, _)| d.path.as_str()).collect();
     sync_git_info_exclude(&run_git_dir, &cache_paths)?;
 
     let may_publish = spec.save_caches && (publish || (spec.preview.is_some() && gate.is_some()));
@@ -905,6 +894,11 @@ fn run_local(
                     if !dir.try_exists()? {
                         return Ok(None);
                     }
+                    if layr_cache::adapter_evidence(&decl.adapter) == layr_cache::Evidence::None
+                        && dir_is_empty(&decl.adapter, &dir)
+                    {
+                        return Ok(Some((dir, None)));
+                    }
                     CacheManager::stage_cache(
                         repo,
                         commit_oid,
@@ -918,15 +912,16 @@ fn run_local(
                         run_start,
                         &mut checks,
                     )
-                    .map(|out| Some((dir, out)))
+                    .map(|out| Some((dir, Some(out))))
                 });
                 match staged {
-                    Ok(Some((dir, SaveOutcome::Published(rec)))) => {
+                    Ok(Some((_, None))) => {}
+                    Ok(Some((dir, Some(SaveOutcome::Published(rec))))) => {
                         if rec.bytes > 0 || !dir_is_empty(&decl.adapter, &dir) {
                             entries.push(rec);
                         }
                     }
-                    Ok(Some((_, SaveOutcome::Skipped(skip)))) => {
+                    Ok(Some((_, Some(SaveOutcome::Skipped(skip))))) => {
                         let detail = skip.detail.as_deref().map_or_default(|d| format!(" ({d})"));
                         cache_warning(
                             job,

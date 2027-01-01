@@ -1,14 +1,18 @@
 //! Thin OS reflink acceleration helper (`clonefile` on macOS, `FICLONE` on Linux,
 //! graceful copy fallback). Host filesystems are NEVER a storage format (ADR-0002).
 
-use crate::cost::{Cost, add, inc};
-use crate::fsutil;
+use crate::{
+    cost::{Cost, add, inc},
+    fsutil,
+};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
-use std::fs::{self, File, create_dir, create_dir_all, metadata, read_dir, remove_dir_all, remove_file};
-use std::io::{self, ErrorKind};
-use std::path::{Component, Path, PathBuf, absolute};
-use std::time::SystemTime;
+use std::{
+    fs::{self, File, create_dir, create_dir_all, metadata, read_dir, remove_dir_all, remove_file, set_permissions},
+    io::{self, ErrorKind},
+    path::{Component, Path, PathBuf, absolute},
+    time::SystemTime,
+};
 
 #[cfg(target_os = "macos")]
 fn try_clonefile(src: &Path, dst: &Path) -> io::Result<bool> {
@@ -46,26 +50,15 @@ fn apply_file_mtime(file: &File, dst: &Path, time: SystemTime, exact: bool) -> R
 pub fn try_ficlone_fd(src: &File, dst: &File) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
+        use libc::*;
         use std::os::unix::io::AsRawFd;
-        const FICLONE: libc::c_ulong = 0x4004_9409;
+        const FICLONE: c_ulong = 0x4004_9409;
         // SAFETY: FICLONE ioctl takes source fd by value on two open regular-file descriptors.
-        if unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) } == 0 {
+        if unsafe { ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) } == 0 {
             return Ok(true);
         }
         let err = io::Error::last_os_error();
-        if matches!(
-            err.raw_os_error(),
-            Some(
-                libc::EOPNOTSUPP
-                    | libc::EXDEV
-                    | libc::EINVAL
-                    | libc::ENOSYS
-                    | libc::EROFS
-                    | libc::EPERM
-                    | libc::EACCES
-                    | libc::ETXTBSY
-            )
-        ) {
+        if matches!(err.raw_os_error(), Some(EOPNOTSUPP | EXDEV | EINVAL | ENOSYS | EROFS | EPERM | EACCES | ETXTBSY)) {
             return Ok(false);
         }
         Err(err)
@@ -96,7 +89,7 @@ fn reflink_file_mode(src: &Path, dst: &Path, exact: bool) -> Result<()> {
         if matches!(try_ficlone_fd(&s, &d), Ok(true)) {
             let meta = s.metadata()?;
             apply_file_mtime(&d, dst, meta.modified()?, exact)?;
-            let _ = fs::set_permissions(dst, meta.permissions());
+            let _ = set_permissions(dst, meta.permissions());
             inc(Cost::ReflinkFiles);
             return Ok(());
         }
@@ -215,7 +208,7 @@ pub fn make_tree_removable(root: &Path) {
             if perms.readonly() {
                 #[allow(clippy::permissions_set_readonly_false)]
                 perms.set_readonly(false);
-                let _ = fs::set_permissions(&d, perms);
+                let _ = set_permissions(&d, perms);
             }
             if m.is_dir()
                 && let Ok(rd) = read_dir(&d)
@@ -343,7 +336,7 @@ impl CopyPlan {
             if self.keep_times && (!self.skip_root_mtime || dir != dst) {
                 apply_file_mtime(&fsutil::open_nofollow_for_mtime(dir, true)?, dir, meta.modified()?, exact)?;
             }
-            let _ = fs::set_permissions(dir, meta.permissions());
+            let _ = set_permissions(dir, meta.permissions());
         }
         Ok(())
     }

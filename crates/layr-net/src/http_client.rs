@@ -3,17 +3,21 @@
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use http::{Method, StatusCode};
-use layr_objects::cost::{self, Cost, NetOp};
-use layr_objects::fsutil::lossy;
+use layr_objects::{
+    cost::{Cost, NetOp, add, inc, record_net_op},
+    fsutil::lossy,
+};
 use reqwest::Url;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::from_slice;
-use std::fmt;
-use std::io::{self, Error, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::{
+    fmt,
+    io::{self, Error, ErrorKind::*, Read, Write},
+    net::{SocketAddr, TcpStream},
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 type LoopbackResult<T> = std::result::Result<T, LoopbackError>;
 
@@ -130,10 +134,10 @@ impl MeteredHttpClient {
         let mut cur_url = url.to_string();
         let mut strip_auth = false;
         for hop in 0..=MAX_REDIRECTS {
-            cost::inc(Cost::NetRequests);
-            cost::add(Cost::NetBytesSent, (path_len(&cur_url) + body.len()) as u64);
-            cost::record_net_op(op);
-            let hop_hdrs: Vec<(&str, &str)> = if strip_auth {
+            inc(Cost::NetRequests);
+            add(Cost::NetBytesSent, (path_len(&cur_url) + body.len()) as u64);
+            record_net_op(op);
+            let hop_hdrs: Vec<_> = if strip_auth {
                 headers
                     .iter()
                     .copied()
@@ -243,7 +247,7 @@ impl MeteredResponse {
     }
     pub async fn bytes(self) -> Result<Vec<u8>> {
         let raw = self.inner.bytes().await?;
-        cost::add(Cost::NetBytesReceived, raw.len() as u64);
+        add(Cost::NetBytesReceived, raw.len() as u64);
         Ok(raw.to_vec())
     }
     /// Stream response chunks with an upper byte bound before buffering, charging wire bytes.
@@ -255,7 +259,7 @@ impl MeteredResponse {
         }
         let mut out = vec![];
         while let Some(chunk) = self.inner.chunk().await? {
-            cost::add(Cost::NetBytesReceived, chunk.len() as u64);
+            add(Cost::NetBytesReceived, chunk.len() as u64);
             if out.len().saturating_add(chunk.len()) > max_len {
                 bail!("HTTP response body exceeds limit of {max_len} bytes");
             }
@@ -272,7 +276,7 @@ impl MeteredResponse {
     pub async fn drain_body(mut self) {
         let mut read = 0usize;
         while let Ok(Some(chunk)) = self.inner.chunk().await {
-            cost::add(Cost::NetBytesReceived, chunk.len() as u64);
+            add(Cost::NetBytesReceived, chunk.len() as u64);
             read = read.saturating_add(chunk.len());
             if read >= MAX_ACK_DRAIN_BYTES {
                 break;
@@ -338,10 +342,10 @@ pub struct LocalLoopbackClient {
 pub struct LoopbackError(Error);
 impl LoopbackError {
     pub fn is_connect(&self) -> bool {
-        matches!(self.0.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotConnected)
+        matches!(self.0.kind(), ConnectionRefused | NotConnected)
     }
     pub fn is_timeout(&self) -> bool {
-        matches!(self.0.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+        matches!(self.0.kind(), TimedOut | WouldBlock)
     }
 }
 impl fmt::Display for LoopbackError {
@@ -374,7 +378,7 @@ struct DeadlineStream {
 impl DeadlineStream {
     fn remaining(&self) -> io::Result<Duration> {
         let rem = self.deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() { Err(Error::new(ErrorKind::TimedOut, "loopback request timed out")) } else { Ok(rem) }
+        if rem.is_zero() { Err(Error::new(TimedOut, "loopback request timed out")) } else { Ok(rem) }
     }
 }
 impl Read for DeadlineStream {
@@ -403,7 +407,7 @@ impl LocalLoopbackClient {
     }
     pub fn connect_stream(&self, addr: &str) -> LoopbackResult<TcpStream> {
         let sa = parse_loopback(addr)
-            .ok_or_else(|| LoopbackError(Error::new(ErrorKind::PermissionDenied, format!("non-loopback '{addr}'"))))?;
+            .ok_or_else(|| LoopbackError(Error::new(PermissionDenied, format!("non-loopback '{addr}'"))))?;
         #[expect(clippy::disallowed_methods)]
         let stream = TcpStream::connect_timeout(&sa, self.connect_timeout.min(self.timeout)).map_err(LoopbackError)?;
         let _ = stream.set_nodelay(true);

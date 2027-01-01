@@ -1,17 +1,11 @@
 //! Line-local CoW reflink cache adoption on `layr fork` and promotion on `layr land`.
 
-use crate::action_cache::truncate_diagnostic;
-use crate::adapters::{
-    CACHE_META_FILE, CacheOriginMeta, Evidence, ORIGIN_VERSION, PlatformKey, RelocateReport, Stamp, adapter_for_name,
-    clamp_baseline_mtime,
-    node::{InstallChecks, installed, installed_at},
-};
-use crate::inputs::{InputFloor, capture_obligations, stamp_of};
-use crate::store::{
-    CacheManager, History, MAX_OBLIGATIONS, MAX_WARNING_SUMMARY_BYTES, MaterializeReport, RestoreBatch, dir_times,
-    graph_is_empty, install_managed_symlink, obligation_err, relocate_and_verify, relocate_dir, remove_path_any, replace_dir,
-    restore_order, summarize_warnings, tmp_sibling, validated_backing_dir, verify_donor_copy_mtimes, verify_live_install_origin,
-    verify_unbumpable_dir,
+use crate::{
+    action_cache::truncate_diagnostic,
+    adapters::node::{InstallChecks, installed, installed_at},
+    adapters::*,
+    inputs::{InputFloor, capture_obligations, stamp_of},
+    store::*,
 };
 use Component::*;
 use History::*;
@@ -19,11 +13,13 @@ use anyhow::{Context, Result, bail};
 use layr_core::{CacheDecl, LineRecord, MAIN_LAYER, Repo, now_unix};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::ffi::OsString;
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    ffi::OsString,
+    fs,
+    io::ErrorKind,
+    path::{Component, Path, PathBuf},
+};
 
 /// Outcome of promoting declared caches from a landed source line into the target line.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -305,8 +301,7 @@ fn transfer_live_cache(
             let Some(ref floor) = handler.input_floor(&staging, Some(donor_root), &decl.path)? else {
                 bail!("empty_graph: donor cache has no comparison outputs");
             };
-            let donor_dirty: Vec<String> =
-                repo.workspace_changes_unlocked(donor)?.into_values().flatten().map(|f| f.path).collect();
+            let donor_dirty: Vec<_> = repo.workspace_changes_unlocked(donor)?.into_values().flatten().map(|f| f.path).collect();
             let head_str = donor_head.as_deref().context("unverified: donor build history is unknown")?;
             let prior_commit = meta.commit().map(str::to_owned);
             let prior_clean = meta.obligations.as_ref().is_some_and(BTreeMap::is_empty);
@@ -366,7 +361,7 @@ fn transfer_live_cache(
                         if !uses_mtime {
                             return Ok((vec![], vec![]));
                         }
-                        trial.prepare(Layr(repo), dst_root, commit_ref.as_deref(), Some(eff), owed)
+                        trial.prepare(Layr(repo), dst_root, commit_ref.as_deref(), Some(eff), owed, None)
                     })?;
                 let newest = if uses_mtime { trial.settle_outputs(&dst_native, times, dst_root)? } else { None };
                 Ok((reloc, eff, newest))
@@ -381,8 +376,14 @@ fn transfer_live_cache(
                 relocate_dir(&staging, Some(meta), dst_root, &decl.path, &decl.adapter, baseline)?;
             let newest = replace_dir(&staging, &dst_native, |_| {
                 let newest = if uses_mtime {
-                    let (unbumpable, bumped_links) =
-                        trial.prepare(Layr(repo), dst_root, commit_ref.as_deref(), Some(eff), reloc_meta.obligations.as_ref())?;
+                    let (unbumpable, bumped_links) = trial.prepare(
+                        Layr(repo),
+                        dst_root,
+                        commit_ref.as_deref(),
+                        Some(eff),
+                        reloc_meta.obligations.as_ref(),
+                        None,
+                    )?;
                     if !unbumpable.is_empty() || !bumped_links.is_empty() {
                         reloc.warnings.extend(verify_unbumpable_dir(
                             &dst_native,
@@ -418,7 +419,7 @@ fn transfer_live_cache(
         }
     };
 
-    let replayed = if uses_mtime && let Some(ref c) = commit_ref { trial.restored_graph(c, eff, newest) } else { 0 };
+    let replayed = if uses_mtime && commit_ref.is_some() { trial.restored_graph(eff, newest) } else { 0 };
     *batch = trial;
 
     Ok(MaterializeReport {
@@ -479,7 +480,7 @@ fn candidate_donor_lines(
     };
     let hint_name = from_hint.map(|r| r.strip_prefix("refs/heads/").unwrap_or(r));
     // Filter to lines that actually have a non-empty cache directory before walking commit ancestry.
-    let eligible: Vec<(String, String)> = repo
+    let eligible: Vec<_> = repo
         .list_lines()?
         .into_iter()
         .filter_map(|line| {
@@ -497,13 +498,13 @@ fn candidate_donor_lines(
     if eligible.is_empty() {
         return Ok(vec![]);
     }
-    let need_ancestors: HashSet<&str> = eligible.iter().map(|(_, h)| h.as_str()).filter(|&h| h != dst_head).collect();
+    let need_ancestors: HashSet<_> = eligible.iter().map(|(_, h)| h.as_str()).filter(|&h| h != dst_head).collect();
     let dists = if allow_ancestors && !need_ancestors.is_empty() {
         ancestor_distances(repo, dst_head, &need_ancestors, 8192)?
     } else {
         HashMap::from([(dst_head.to_owned(), 0usize)])
     };
-    let mut ranked: Vec<(usize, u8, String)> = eligible
+    let mut ranked: Vec<_> = eligible
         .into_iter()
         .filter_map(|(name, h)| {
             let dist = if h == dst_head { 0 } else { *dists.get(&h)? };

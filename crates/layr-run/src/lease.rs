@@ -15,6 +15,8 @@
 
 use LeaseMode::*;
 use anyhow::{Result, bail};
+#[cfg(test)]
+use std::fs;
 
 /// Environment variable passed to child commands carrying the active ticket filename.
 pub const LEASE_TICKET_ENV: &str = "LAYR_LEASE_TICKET";
@@ -39,12 +41,14 @@ mod imp {
     use super::{LEASE_TICKET_ENV, LeaseMode, LeaseMode::*, RUN_SLOTS_ENV};
     use crate::job::retry_eintr;
     use anyhow::{Context, Result, anyhow, bail};
-    use std::fs::{self, File, OpenOptions};
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::{Path, PathBuf};
     use std::time::Duration;
     use std::{env, process, thread};
+    use std::{
+        fs::{self, File, OpenOptions},
+        io::Write,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+    };
 
     const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
@@ -374,8 +378,8 @@ mod tests {
     fn tmp_home(name: &str) -> std::path::PathBuf {
         let p =
             std::env::temp_dir().join(format!("layr2-lease-{}-{}-{}", name, std::process::id(), uuid::Uuid::now_v7().simple()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
         p
     }
 
@@ -423,7 +427,7 @@ mod tests {
         h_s3.join().unwrap();
 
         assert_eq!(*order.lock().unwrap(), vec!["exclusive", "shared-after-exclusive"]);
-        let _ = std::fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -449,21 +453,21 @@ mod tests {
         drop(child);
         assert!(!home.join("leases").join(&tid).exists());
 
-        let _ = std::fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
     fn stale_unheld_ticket_is_reaped_automatically() {
         let home = tmp_home("reap");
         let lease_dir = home.join("leases");
-        std::fs::create_dir_all(&lease_dir).unwrap();
+        fs::create_dir_all(&lease_dir).unwrap();
         // Plant a crashed/orphaned exclusive ticket with no live flock holder
         let stale = lease_dir.join("active-00000000000000000001-x-deadbeef");
-        std::fs::write(&stale, "slots=1\npid=999999\n").unwrap();
+        fs::write(&stale, "slots=1\npid=999999\n").unwrap();
 
         let lease = MachineLease::acquire_with_inherited(&home, Shared { slots: Some(1) }, None).unwrap();
         assert!(!stale.exists(), "stale unheld ticket must be reaped");
         drop(lease);
-        let _ = std::fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&home);
     }
 }

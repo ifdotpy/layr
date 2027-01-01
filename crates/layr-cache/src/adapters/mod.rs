@@ -111,13 +111,13 @@ pub(crate) fn checkout_revisions(root: &Path, paths: &[&str]) -> Option<String> 
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::env;
-use std::fmt;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::BTreeMap,
+    env, fmt, fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 /// Platform + toolchain index key for cache entries (ADR-0006).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]

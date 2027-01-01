@@ -2,14 +2,13 @@
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-
-use super::{
-    C_DRIVERS, CACHE_META_FILE, CLANG_REVISION, CacheAdapter, MtimeUnavailable, RUST_REVISION, RelocateContext, RelocateReport,
-    checkout_revisions, clamp_baseline_mtime, executable_path, normalize_prefix, workspace_binary_at, workspace_version,
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
 };
+
+use super::*;
 use crate::cache_common::{dep_matches_unbumpable, find_ninja_rule_colon, tokenize_makefile_prereqs};
 
 mod log;

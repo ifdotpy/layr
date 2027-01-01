@@ -11,15 +11,19 @@
 //! - Lock-free `pread`/`pwrite` execution: the cache mutex is held ONLY for O(1) map/LRU
 //!   bookkeeping, NEVER during disk I/O.
 
-use crate::chunk_cache::StampedLru;
-use crate::types::{VfsError, VfsResult};
+use crate::{
+    chunk_cache::StampedLru,
+    types::{VfsError, VfsResult},
+};
 use FdMode::*;
-use std::fmt;
-use std::fs::{File, OpenOptions};
-use std::path::Path;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
-use std::sync::{Arc, Mutex};
+use std::{
+    fmt,
+    fs::{File, OpenOptions},
+    path::Path,
+    sync::atomic::AtomicU64,
+    sync::atomic::Ordering::{AcqRel, Acquire, Relaxed},
+    sync::{Arc, Mutex},
+};
 
 /// Default maximum open FDs cached per `LineVfs`.
 pub const DEFAULT_FD_CACHE_CAPACITY: usize = 256;

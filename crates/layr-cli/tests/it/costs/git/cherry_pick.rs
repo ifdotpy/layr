@@ -11,6 +11,6 @@ fn contract() {
         sb.layr(layr_bin(), Some(&topic), ["snap", "-m", "topic commit"]).ok().unwrap();
         let oid = sb.layr(layr_bin(), Some(&topic), ["git", "rev-parse", "@"]).ok().unwrap().stdout.trim().to_string();
         let (_, c) = sb.layr(layr_bin(), Some(&main), ["git", "cherry-pick", &oid]).measure().unwrap();
-        assert_cost!(c, { DbOpens <= 8, SqlWriteTxns <= 4 });
+        assert_cost!(c, { DbOpens <= 3, SqlWriteTxns <= 4 });
     });
 }

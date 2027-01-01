@@ -9,7 +9,7 @@ fn contract() {
         sb.layr(layr_bin(), Some(&main), ["snap", "-m", "add cache decl"]).ok().unwrap();
         // 1. Cold warm -> CacheMiss == 1
         let (_, c_miss) = sb.layr(layr_bin(), Some(&main), ["cache", "warm", "build"]).measure().unwrap();
-        assert_cost!(c_miss, { CacheMiss == 1, CacheHitExact == 0, CacheHitAncestor == 0, DbOpens <= 10 });
+        assert_cost!(c_miss, { CacheMiss == 1, CacheHitExact == 0, CacheHitAncestor == 0, DbOpens <= 3 });
         // Save a populated cache tree so warm exercises exact & ancestor hit + reflink/copy fallback.
         std::fs::create_dir_all(main.join("out/sub")).unwrap();
         std::fs::write(main.join("out/sub/artifact.bin"), "warm-cache-payload\n").unwrap();
@@ -24,7 +24,7 @@ fn contract() {
             ReflinkDirs <= 10,
             CopyFallbackFiles <= 10,
             CopyFallbackBytes <= 1024,
-            DbOpens <= 10,
+            DbOpens <= 3,
         });
         assert!(
             c_exact.get(cost::Cost::ReflinkFiles)
@@ -38,6 +38,6 @@ fn contract() {
         std::fs::write(main.join("next.txt"), "next\n").unwrap();
         sb.layr(layr_bin(), Some(&main), ["snap", "-m", "advance head"]).ok().unwrap();
         let (_, c_anc) = sb.layr(layr_bin(), Some(&main), ["cache", "warm", "build"]).measure().unwrap();
-        assert_cost!(c_anc, { CacheHitAncestor == 1, CacheHitExact == 0, CacheMiss == 0, DbOpens <= 10 });
+        assert_cost!(c_anc, { CacheHitAncestor == 1, CacheHitExact == 0, CacheMiss == 0, DbOpens <= 3 });
     });
 }

@@ -14,10 +14,8 @@ use layr_objects::fsutil::http1_exchange;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::from_slice;
 #[cfg(unix)]
-use std::os::unix::net::UnixStream;
+use std::{os::unix::net::UnixStream, time::Duration};
 use std::path::Path;
-#[cfg(unix)]
-use std::time::Duration;
 
 pub const DEFAULT_NODE_SOCKET: &str = "/run/layr/api.sock";
 pub const DEFAULT_CACHE_NAME: &str = "target-erofs";

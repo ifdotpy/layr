@@ -11,10 +11,12 @@ use layr_objects::{
 use rusqlite::{OptionalExtension, Result as SqlResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, from_str, to_vec};
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::fs;
-use std::path::PathBuf;
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    fs,
+    path::PathBuf,
+};
 
 /// Strong ETag of a `/meta` reply body.
 pub fn meta_etag(body: &[u8]) -> String {
@@ -38,7 +40,7 @@ pub(crate) fn csv_param<'a>(q: &'a BTreeMap<String, String>, k: &str) -> impl It
 /// stay rooted solely at same-layer refs (plus explicit `extra_roots` for remote runs);
 /// non-encrypted layers also root at peeled tags, changes, and pushed cache entries.
 pub(crate) fn prune_unreachable_push_commits(repo: &Repo, snap: &mut ProjectMetaSnapshot, extra_roots: &[String]) {
-    let enc: HashSet<&str> = snap.layers.iter().filter(|l| l.visibility.is_encrypted()).map(|l| l.name.as_str()).collect();
+    let enc: HashSet<_> = snap.layers.iter().filter(|l| l.visibility.is_encrypted()).map(|l| l.name.as_str()).collect();
     let mut roots: HashMap<&str, HashSet<String>> = HashMap::new();
     for r in &snap.refs {
         let layer_roots = roots.entry(r.layer.as_str()).or_default();
@@ -50,7 +52,7 @@ pub(crate) fn prune_unreachable_push_commits(repo: &Repo, snap: &mut ProjectMeta
             layer_roots.insert(tgt.to_hex());
         }
     }
-    let commit_layer: HashMap<&str, &str> = snap.commits.iter().map(|c| (c.oid.as_str(), c.layer.as_str())).collect();
+    let commit_layer: HashMap<_, _> = snap.commits.iter().map(|c| (c.oid.as_str(), c.layer.as_str())).collect();
     for oid in extra_roots {
         let layer = commit_layer.get(oid.as_str()).copied().unwrap_or(MAIN_LAYER);
         roots.entry(layer).or_default().insert(oid.clone());
@@ -291,18 +293,18 @@ pub fn filter_snapshot_for_have(repo: &Repo, snap: &mut ProjectMetaSnapshot, hav
     let map = parent_map(&snap.commits);
     let reach = walk_ancestry(&map, snap.refs.iter().map(|r| r.target_oid.as_str()));
     let mut seen = HashSet::new();
-    let com: Vec<String> = have.iter().filter(|o| reach.contains(o.as_str()) && seen.insert(o.as_str())).cloned().collect();
+    let com: Vec<_> = have.iter().filter(|o| reach.contains(o.as_str()) && seen.insert(o.as_str())).cloned().collect();
     if com.is_empty() {
         return;
     }
-    let omit: HashSet<String> = walk_ancestry(&map, com.iter().map(String::as_str)).into_iter().map(str::to_owned).collect();
+    let omit: HashSet<_> = walk_ancestry(&map, com.iter().map(String::as_str)).into_iter().map(str::to_owned).collect();
     snap.common = com;
     snap.commits.retain(|c| !omit.contains(&c.oid));
 }
 
 pub fn check_push_parents_reachable(repo: &Repo, req: &ProjectPushRequest) -> Result<(), String> {
     let req_oids: HashSet<_> = req.commits.iter().map(|c| c.oid.as_str()).collect();
-    let checks: Vec<(&str, bool)> = req
+    let checks: Vec<_> = req
         .commits
         .iter()
         .flat_map(|c| &c.parents)

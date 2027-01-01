@@ -11,6 +11,6 @@ fn contract() {
         }
         sb.layr(layr_bin(), Some(&main), ["snap", "-m", "many"]).ok().unwrap();
         let (_, c) = sb.layr(layr_bin(), Some(&main), ["push", &remote]).measure().unwrap();
-        assert_cost!(c, { NetRequests <= 6, NetObjectsSent >= 70, NetBytesSent >= 512 });
+        assert_cost!(c, { NetRequests <= 5, NetObjectsSent >= 70, NetBytesSent >= 512 });
     });
 }

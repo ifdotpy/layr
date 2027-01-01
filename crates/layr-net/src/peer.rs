@@ -6,13 +6,16 @@ use crate::util::project_db_path;
 use anyhow::{Result, anyhow, bail};
 use ed25519_dalek::VerifyingKey;
 use layr_core::{GlobalConfig, LocalPeerConfig, PeerRecord, ProjectDb, Repo, now_unix, verify_peer_signature};
-use layr_objects::{LayerKey, decode_b64_array, wrap_layer_key};
+use layr_objects::{LayerKey, decode_b64_array, fsutil::unpoison, wrap_layer_key};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::to_string;
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 pub const HEADER_PEER: &str = "x-layr-peer";
 pub const HEADER_SIG: &str = "x-layr-sig";
@@ -50,13 +53,13 @@ pub fn validate_peer_record(peer: &PeerRecord) -> Result<()> {
 pub fn register_peer(db: &ProjectDb, peer: &PeerRecord) -> Result<()> {
     validate_peer_record(peer)?;
     let existing = get_peer(db, &peer.peer_id)?;
-    let mut caps: BTreeSet<String> = existing.map_or_default(|p| p.caps.into_iter().collect());
+    let mut caps: BTreeSet<_> = existing.map_or_default(|p| p.caps.into_iter().collect());
     for c in &peer.caps {
         if !c.trim().is_empty() {
             caps.insert(c.trim().to_string());
         }
     }
-    let merged_caps: Vec<String> = caps.into_iter().collect();
+    let merged_caps: Vec<_> = caps.into_iter().collect();
     let caps_json = to_string(&merged_caps)?;
     let added_at = if peer.added_at > 0 { peer.added_at } else { now_unix() };
 
@@ -181,9 +184,9 @@ fn mutate_peer_caps(db: &ProjectDb, peer_id: &str, mut transform: impl FnMut(&mu
 
 /// Add declarative capabilities (`read`, `write`, `admin`, `run`, `layer:<name>`) to a peer.
 pub fn grant_caps(db: &ProjectDb, peer_id: &str, caps: &[String]) -> Result<PeerRecord> {
-    let add: Vec<&str> = caps.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let add: Vec<_> = caps.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
     mutate_peer_caps(db, peer_id, |cur| {
-        let mut set: BTreeSet<String> = std::mem::take(cur).into_iter().collect();
+        let mut set: BTreeSet<_> = std::mem::take(cur).into_iter().collect();
         for c in &add {
             set.insert((*c).to_string());
         }
@@ -194,7 +197,7 @@ pub fn grant_caps(db: &ProjectDb, peer_id: &str, caps: &[String]) -> Result<Peer
 /// Revoke capabilities from a peer. Returns the peer's remaining capabilities.
 /// Fails if the peer is not found in `db`. When called on `peers.sqlite`, propagates to all projects.
 pub fn revoke_caps(db: &ProjectDb, peer_id: &str, caps_to_remove: &[String]) -> Result<Vec<String>> {
-    let revoke: BTreeSet<&str> = caps_to_remove.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let revoke: BTreeSet<_> = caps_to_remove.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
     let should_remove = |c: &str| {
         revoke.contains(c)
             || c.strip_prefix("layer:")
@@ -260,7 +263,7 @@ pub fn rotate_private_layer_key(repo: &Repo, layer_name: &str) -> Result<LayerKe
         Ok(wk)
     };
     let mut new_wrapped_keys = vec![sign_wk(wrap_layer_key(&new_key, layer_name, &local_peer_id, &my_box_pub)?)?];
-    let mut authorized_set: BTreeSet<String> = BTreeSet::new();
+    let mut authorized_set = BTreeSet::new();
     for peer in load_merged_peers(repo).into_values() {
         if peer.peer_id != local_peer_id && has_layer_cap_for_project(&peer, &repo.project, layer_name) {
             let peer_box_pub = decode_box_public(&peer.pub_box)?;
@@ -268,7 +271,7 @@ pub fn rotate_private_layer_key(repo: &Repo, layer_name: &str) -> Result<LayerKe
             authorized_set.insert(peer.peer_id);
         }
     }
-    let revoked_peers: Vec<String> = layer_rec
+    let revoked_peers: Vec<_> = layer_rec
         .wrapped_keys
         .iter()
         .filter(|wk| wk.peer_id != local_peer_id && !authorized_set.contains(&wk.peer_id))
@@ -350,6 +353,15 @@ pub fn register_peer_in_home(home: &Path, project_opt: Option<&str>, peer: &Peer
 /// 3. Home-wide `peers.sqlite`
 /// 4. Any existing project's `meta.sqlite` (merging caps if found in multiple places)
 pub fn find_peer_in_home(home: &Path, project_opt: Option<&str>, peer_id: &str) -> Result<Option<PeerRecord>> {
+    find_peer_cached(home, project_opt, peer_id, None)
+}
+
+pub(crate) fn find_peer_cached(
+    home: &Path,
+    project_opt: Option<&str>,
+    peer_id: &str,
+    cached_db: Option<&Mutex<Option<ProjectDb>>>,
+) -> Result<Option<PeerRecord>> {
     if let Ok(cfg) = GlobalConfig::load_or_init(home)
         && cfg.peer.id == peer_id
     {
@@ -364,7 +376,20 @@ pub fn find_peer_in_home(home: &Path, project_opt: Option<&str>, peer_id: &str) 
     }
     let home_db_path = home.join("peers.sqlite");
     if home_db_path.is_file() {
-        return get_peer(&ProjectDb::open(&home_db_path)?, peer_id);
+        let db = match cached_db {
+            Some(slot) => {
+                let mut g = unpoison(slot.lock());
+                match &*g {
+                    Some(db) => db.clone(),
+                    None => g.insert(ProjectDb::open_existing(&home_db_path)?).clone(),
+                }
+            }
+            None => ProjectDb::open(&home_db_path)?,
+        };
+        return get_peer(&db, peer_id);
+    }
+    if let Some(slot) = cached_db {
+        *unpoison(slot.lock()) = None;
     }
     let in_project = |project: &str| -> Option<PeerRecord> {
         let db_path = project_db_path(home, project);

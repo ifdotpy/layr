@@ -7,11 +7,13 @@
 //! watchers. `OverlapRegistry` tells one listener about each dirty path as it happens.
 
 use Ordering::*;
-use std::collections::HashMap;
-use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time;
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{Arc, Mutex, RwLock},
+    time,
+};
 
 /// Callback invoked on real-time dirty-path events with `(line_name, rel_path, seq)`.
 pub type DirtyEventCallback = Arc<dyn Fn(&str, &str, u64) + Send + Sync>;
@@ -173,7 +175,7 @@ impl FsMonitorLog {
         let g = self.inner.lock().unwrap();
         let now = self.clock.load(Acquire);
         let full = token == 0 || token < g.reset_clock || token > now;
-        let mut out: Vec<String> =
+        let mut out: Vec<_> =
             g.changes.iter().filter(|&(_path, &tick)| full || tick > token).map(|(path, &_tick)| path.clone()).collect();
         out.sort();
         (now, out, full)
@@ -206,14 +208,14 @@ pub fn fsmonitor_position(token: &str) -> Option<(u64, u64)> {
 pub fn collect_line_overlaps(
     cur: Option<&crate::LineVfs>,
     mut siblings: Vec<(String, Arc<crate::LineVfs>)>,
-) -> std::collections::BTreeMap<String, Vec<String>> {
-    let mut overlaps = std::collections::BTreeMap::new();
+) -> BTreeMap<String, Vec<String>> {
+    let mut overlaps = BTreeMap::new();
     let Some(dirty) = cur.and_then(|c| c.open_dirty_paths()) else {
         return overlaps;
     };
     siblings.sort_by(|a, b| a.0.cmp(&b.0));
     for p in dirty {
-        let sibs: Vec<String> = siblings
+        let sibs: Vec<_> = siblings
             .iter()
             .filter(|&(_name, v)| v.who_else_snapshot(&p).is_some_and(|(_, d)| d))
             .map(|(name, _v)| name.clone())
@@ -229,8 +231,8 @@ pub fn collect_line_overlaps(
 pub fn collect_line_who_else(
     lines: impl IntoIterator<Item = (String, Arc<crate::LineVfs>)>,
     rel_path: &str,
-) -> (Vec<String>, Vec<String>, std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>) {
-    let (mut covered, mut dirty, mut lower_by_line) = (vec![], vec![], std::collections::BTreeMap::new());
+) -> (Vec<String>, Vec<String>, BTreeMap<String, BTreeMap<String, String>>) {
+    let (mut covered, mut dirty, mut lower_by_line) = (vec![], vec![], BTreeMap::new());
     for (name, vfs) in lines {
         if let Some((lower, is_dirty)) = vfs.who_else_snapshot(rel_path) {
             covered.push(name.clone());

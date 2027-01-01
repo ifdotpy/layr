@@ -1,24 +1,29 @@
-use crate::cmd_net::lifecycle::heal_macos_launch_agents_after_update;
-use crate::context::CliCtx;
+use crate::{cmd_net::lifecycle::heal_macos_launch_agents_after_update, context::CliCtx};
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::read::GzDecoder;
 use http::Method;
 use layr_core::{GlobalConfig, LocalPeerConfig};
-use layr_net::MeteredHttpClient;
-use layr_net::peer::{HEADER_PEER, HEADER_SIG, HEADER_TS, sign_request};
-use layr_objects::cost::net_op::release;
-use layr_objects::fsutil::lossy;
-use layr_objects::fsutil::{sha256_hex, user_exec_cmd};
+use layr_net::{
+    MeteredHttpClient,
+    peer::{HEADER_PEER, HEADER_SIG, HEADER_TS, sign_request},
+};
+use layr_objects::{
+    cost::net_op::release,
+    fsutil::lossy,
+    fsutil::{sha256_hex, user_exec_cmd},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::env;
-use std::fs;
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::str::from_utf8;
-use std::sync::Arc;
-use std::time::Duration;
+use std::{
+    collections::BTreeMap,
+    env,
+    fs::{self, read_to_string},
+    io::Read,
+    path::{Path, PathBuf},
+    str::from_utf8,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::runtime::Runtime;
 
 const GET_JSON_HDRS: &[(&str, &str)] = &[("Accept", "application/json"), ("Cache-Control", "no-cache")];
@@ -56,7 +61,7 @@ pub fn parse_project_release_base(url: &str) -> Result<(String, String)> {
 
 fn read_optional_bearer_token(token_file: Option<&Path>) -> Result<Option<String>> {
     if let Some(p) = token_file {
-        let tok = fs::read_to_string(p).with_context(|| format!("reading token file {}", p.display()))?.trim().to_string();
+        let tok = read_to_string(p).with_context(|| format!("reading token file {}", p.display()))?.trim().to_string();
         if tok.is_empty() {
             bail!("token file {} is empty", p.display());
         }
@@ -67,7 +72,7 @@ fn read_optional_bearer_token(token_file: Option<&Path>) -> Result<Option<String
         (!t.is_empty()).then(|| t.to_owned())
     };
     let from_env_file =
-        env::var("LAYR_GATEWAY_TOKEN_FILE").ok().and_then(trim_ne).and_then(|p| fs::read_to_string(p).ok()).and_then(trim_ne);
+        env::var("LAYR_GATEWAY_TOKEN_FILE").ok().and_then(trim_ne).and_then(|p| read_to_string(p).ok()).and_then(trim_ne);
     Ok(from_env_file.or_else(|| env::var("LAYR_GATEWAY_TOKEN").ok().and_then(trim_ne)))
 }
 

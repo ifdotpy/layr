@@ -60,6 +60,6 @@ esac
         .unwrap();
         sb.layr(layr_bin(), Some(&main), ["trust", "remote", "add", "s3cli", "s3://b/p"]).ok().unwrap();
         let (_, c) = sb.layr(layr_bin(), Some(&main), ["push", "s3cli"]).measure().unwrap();
-        assert_cost!(c, { NetRequests >= 1, NetRequests <= 32, NetBytesSent >= 64 });
+        assert_cost!(c, { NetRequests >= 1, NetRequests <= 17, NetBytesSent >= 64 });
     });
 }

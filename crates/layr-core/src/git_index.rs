@@ -7,22 +7,33 @@
 //! sticky index flags (`assume-unchanged` / `skip-worktree`), `.gitattributes`, or corrupt
 //! checksums so callers seamlessly fall back to native `git`.
 
-use crate::git::{detect_git_hash_algo_from_config, read_synced_index_head_checked, read_verified_index_sha};
-use crate::git_remotes;
-use crate::repo::Repo;
-use crate::repo_merge::GitTreeLeaf;
-use crate::stat_cache::StatEntry;
+use crate::{
+    git::{detect_git_hash_algo_from_config, read_synced_index_head_checked, read_verified_index_sha},
+    git_remotes,
+    repo::Repo,
+    repo_merge::GitTreeLeaf,
+    stat_cache::StatEntry,
+};
 use Ordering::*;
 use anyhow::{Context, Result, bail, ensure};
-use layr_objects::fsutil::{open_nofollow, unpoison, write_file_atomic};
-use layr_objects::{GitHashAlgo, GitOid, ObjectPool};
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
-use std::io::{ErrorKind, Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use std::{array, fs, str};
+#[cfg(test)]
+use layr_objects::git_hash;
+use layr_objects::{
+    GitHashAlgo, GitObjKind, GitOid, ObjectPool,
+    fsutil::{open_nofollow, unpoison, write_file_atomic},
+    git_digest, git_hash_with,
+};
+use std::{
+    array,
+    cmp::Ordering,
+    collections::{BTreeMap, HashMap},
+    fs,
+    io::{ErrorKind, Read, Write},
+    path::{Path, PathBuf},
+    str,
+    sync::{Mutex, MutexGuard},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 const SPLIT_MIN_ENTRIES: usize = 32;
 const SPLIT_MAX_DELTA: usize = 256;
@@ -196,7 +207,7 @@ fn encode_ewah(bits: &[usize]) -> Vec<u8> {
     for &b in bits {
         dense[b / 64] |= 1u64 << (b % 64);
     }
-    let mut words: Vec<u64> = vec![];
+    let mut words = vec![];
     let mut last_rlw = 0u32;
     let mut i = 0usize;
     while i < dense.len() {
@@ -235,7 +246,7 @@ fn parse_raw_index(data: &[u8], algo: GitHashAlgo, allow_link: bool, allow_skip_
     let body_end = data.len() - oid_len;
     let sha = GitOid::from_slice(&data[body_end..])?;
     if !allow_skip_hash || !sha.is_zero() {
-        ensure!(layr_objects::git_digest(algo, &data[..body_end]) == sha, "Git index checksum mismatch");
+        ensure!(git_digest(algo, &data[..body_end]) == sha, "Git index checksum mismatch");
     }
     let (ver, count) = (be32(data, 4), be32(data, 8) as usize);
     if !(2..=4).contains(&ver) {
@@ -494,8 +505,7 @@ fn stat_for_leaf(work_tree: &Path, rel: &str, leaf: &GitTreeLeaf, stat_hint: Opt
         let Ok(target) = fs::read_link(&full) else {
             return zero;
         };
-        let oid =
-            layr_objects::git_hash_with(leaf.oid.algo(), layr_objects::GitObjKind::Blob, target.as_os_str().as_encoded_bytes());
+        let oid = git_hash_with(leaf.oid.algo(), GitObjKind::Blob, target.as_os_str().as_encoded_bytes());
         return if oid == leaf.oid { stat_from_meta(&meta, leaf.mode) } else { zero };
     }
     if !meta.is_file() {
@@ -557,7 +567,7 @@ fn encode_v2_index(
         buf.extend_from_slice(&del);
         buf.extend_from_slice(&rep);
     }
-    let sha = layr_objects::git_digest(algo, &buf);
+    let sha = git_digest(algo, &buf);
     buf.extend_from_slice(sha.as_bytes());
     (buf, sha)
 }
@@ -604,7 +614,7 @@ fn can_write_index(dot_git_dir: &Path, work_tree: &Path) -> bool {
     let has_info_attrs = git_remotes::attributes_file_has_rules(&common.join("info/attributes"));
     !git_remotes::inspect_git_index_config(dot_git_dir).1
         && !has_info_attrs
-        && !dot_git_dir.join("index").symlink_metadata().is_ok_and(|m| m.is_symlink())
+        && !dot_git_dir.join("index").is_symlink()
         && dot_git_dir.join("index.lock").symlink_metadata().is_err()
         && (work_tree == dot_git_dir || (work_tree.is_dir() && !work_tree.join(".gitattributes").exists()))
         && !dot_git_dir.join("info/sparse-checkout").exists()
@@ -1174,7 +1184,7 @@ mod tests {
             let name = format!("f_{i:03}.txt");
             let body = format!("content {i:03}\n");
             fs::write(dir.join(&name), &body).unwrap();
-            let oid = layr_objects::git_hash(layr_objects::GitObjKind::Blob, body.as_bytes());
+            let oid = git_hash(GitObjKind::Blob, body.as_bytes());
             tree.insert(name, GitTreeLeaf::from_git_mode(0o100644, oid));
         }
         git(dir, &["add", "."]);
@@ -1195,15 +1205,9 @@ mod tests {
 
         fs::write(dir.join("f_020.txt"), "CONTENT 020\n").unwrap();
         fs::write(dir.join("f_010.txt"), "modified 10\n").unwrap();
-        tree.insert(
-            "f_010.txt".into(),
-            GitTreeLeaf::from_git_mode(0o100644, layr_objects::git_hash(layr_objects::GitObjKind::Blob, b"modified 10\n")),
-        );
+        tree.insert("f_010.txt".into(), GitTreeLeaf::from_git_mode(0o100644, git_hash(GitObjKind::Blob, b"modified 10\n")));
         fs::write(dir.join("f_099.txt"), "added 99\n").unwrap();
-        tree.insert(
-            "f_099.txt".into(),
-            GitTreeLeaf::from_git_mode(0o100644, layr_objects::git_hash(layr_objects::GitObjKind::Blob, b"added 99\n")),
-        );
+        tree.insert("f_099.txt".into(), GitTreeLeaf::from_git_mode(0o100644, git_hash(GitObjKind::Blob, b"added 99\n")));
         fs::remove_file(dir.join("f_050.txt")).unwrap();
         tree.remove("f_050.txt");
         assert!(write_git_index(&dg, dir, &tree, None).unwrap());
@@ -1247,7 +1251,7 @@ mod tests {
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 let body = format!("sha256-v{version}-body-{i}\n");
                 fs::write(&path, &body).unwrap();
-                let oid = layr_objects::git_hash_with(GitHashAlgo::Sha256, layr_objects::GitObjKind::Blob, body.as_bytes());
+                let oid = git_hash_with(GitHashAlgo::Sha256, GitObjKind::Blob, body.as_bytes());
                 tree.insert(name, GitTreeLeaf::from_git_mode(0o100644, oid));
             }
             git(dir, &["add", "."]);

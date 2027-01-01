@@ -5,21 +5,23 @@ use layr_objects::{
     ObjectId,
     fsutil::{open_nofollow, opt_io},
 };
-use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use serde_json::{Value, from_str, json};
 #[cfg(unix)]
-use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
-#[cfg(unix)]
-use std::sync::{Condvar, LazyLock};
-use std::thread;
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    os::unix::fs::MetadataExt,
+    sync::{Condvar, LazyLock},
+};
+use std::{
+    collections::BTreeSet,
+    fs::{self, File, remove_file},
+    io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex, OnceLock},
+    thread,
+    time::Duration,
+};
 
 #[derive(Debug)]
 pub struct Job {
@@ -307,7 +309,7 @@ impl Job {
         let mut file = File::create_new(&tmp)?;
         let publish = file.write_all(&bytes).and_then(|()| fs::rename(&tmp, self.path.with_extension("result")));
         if publish.is_err() {
-            let _ = fs::remove_file(&tmp);
+            let _ = remove_file(&tmp);
         }
         Ok(publish?)
     }
@@ -439,7 +441,7 @@ impl Job {
         // report is terminal even while the lock is still held.
         let mut timed_out = false;
         let mut value = if let Some((report, _)) = &saved {
-            serde_json::from_str(report)?
+            from_str(report)?
         } else if let Ok(f) = open_nofollow(&path.with_extension("result"), false, false) {
             serde_json::from_reader(f)?
         } else if log.is_some() {
@@ -453,7 +455,7 @@ impl Job {
             value["timed_out"] = json!(true);
         }
         if cancel {
-            let _ = fs::remove_file(request);
+            let _ = remove_file(request);
         }
         // A live run has no artifacts yet; report it rather than fail the lookup.
         if let Some(pos) = cursor.or(artifact.map(|_| 0))
@@ -518,9 +520,9 @@ pub(crate) fn retry_eintr(mut lock: impl FnMut() -> io::Result<()>) -> io::Resul
 impl Drop for Job {
     fn drop(&mut self) {
         if !self.path.with_extension("result").exists() {
-            let _ = fs::remove_file(&self.path);
+            let _ = remove_file(&self.path);
         }
-        let _ = fs::remove_file(self.path.with_extension("cancel"));
+        let _ = remove_file(self.path.with_extension("cancel"));
         drop(self._owner.take());
         #[cfg(not(unix))]
         let _ = fs::remove_file(Self::lock_path(&self.path));
