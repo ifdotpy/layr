@@ -5,7 +5,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::collections::BTreeMap;
-use std::ffi::{CStr, CString, OsStr, OsString};
+use std::ffi::OsStr;
+#[cfg(unix)]
+use std::ffi::{CStr, CString, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 #[cfg(unix)]
@@ -96,7 +98,8 @@ pub fn lstat_opt(path: &Path) -> io::Result<Option<Metadata>> {
     opt_io(fs::symlink_metadata(path))
 }
 
-/// Open `path` without following symlinks (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix),
+/// Open `path` without following symlinks (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix;
+/// `FILE_FLAG_OPEN_REPARSE_POINT` plus `symlink_metadata` check on Windows),
 /// optionally writable or requiring a directory (`O_DIRECTORY`).
 pub fn open_nofollow(path: &Path, write: bool, dir: bool) -> io::Result<File> {
     let mut opts = OpenOptions::new();
@@ -104,8 +107,34 @@ pub fn open_nofollow(path: &Path, write: bool, dir: bool) -> io::Result<File> {
     if write {
         opts.write(true);
     }
-    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | if dir { libc::O_DIRECTORY } else { 0 });
-    opts.open(path)
+    #[cfg(unix)]
+    {
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | if dir { libc::O_DIRECTORY } else { 0 });
+        opts.open(path)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | if dir { FILE_FLAG_BACKUP_SEMANTICS } else { 0 });
+        let f = opts.open(path)?;
+        let m = f.metadata()?;
+        if (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (dir && !m.is_dir()) {
+            return Err(io::Error::from(InvalidInput));
+        }
+        Ok(f)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        let m = fs::symlink_metadata(path)?;
+        if m.file_type().is_symlink() {
+            return Err(io::Error::from(InvalidInput));
+        }
+        opts.open(path)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -236,19 +265,24 @@ pub fn set_link_mtime(path: &Path, time: SystemTime) -> io::Result<()> {
 }
 
 pub(crate) fn set_link_mtime_inner(path: &Path, time: SystemTime, exact: bool) -> io::Result<()> {
-    let (secs, nsec) = time_parts(time);
-    let cpath = CString::new(path.as_os_str().as_bytes())?;
-    let times = [
-        libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
-        libc::timespec { tv_sec: secs as libc::time_t, tv_nsec: nsec as libc::c_long },
-    ];
-    // SAFETY: the path is NUL-terminated and `times` holds two initialized values.
-    if unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-        return Err(io::Error::last_os_error());
+    #[cfg(unix)]
+    {
+        let (secs, nsec) = time_parts(time);
+        let cpath = CString::new(path.as_os_str().as_bytes())?;
+        let times = [
+            libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
+            libc::timespec { tv_sec: secs as libc::time_t, tv_nsec: nsec as libc::c_long },
+        ];
+        // SAFETY: the path is NUL-terminated and `times` holds two initialized values.
+        if unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if exact && path.symlink_metadata()?.modified()? != time {
+            return Err(io::Error::other("the filesystem did not keep the exact link time"));
+        }
     }
-    if exact && path.symlink_metadata()?.modified()? != time {
-        return Err(io::Error::other("the filesystem did not keep the exact link time"));
-    }
+    #[cfg(not(unix))]
+    let _ = (path, time, exact);
     Ok(())
 }
 
@@ -283,15 +317,11 @@ pub struct FileStatKey {
 impl FileStatKey {
     pub fn of(meta: &Metadata) -> Self {
         let (mtime_secs, mtime_nanos) = meta.modified().map_or((0, 0), time_parts);
-        Self {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            size: meta.len(),
-            mtime_secs,
-            mtime_nanos,
-            ctime_secs: meta.ctime(),
-            ctime_nanos: meta.ctime_nsec(),
-        }
+        #[cfg(unix)]
+        let (dev, ino, ctime_secs, ctime_nanos) = (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec());
+        #[cfg(not(unix))]
+        let (dev, ino, ctime_secs, ctime_nanos) = (0, 0, 0, 0);
+        Self { dev, ino, size: meta.len(), mtime_secs, mtime_nanos, ctime_secs, ctime_nanos }
     }
 
     /// Whether this key of the open `file`, read no earlier than `now` (a clock read before the
@@ -383,9 +413,12 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8], tag: &str, mode: Option<u32>
     let pid = std::process::id();
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
+    #[cfg(unix)]
     if let Some(m) = mode {
         opts.mode(m);
     }
+    #[cfg(not(unix))]
+    let _ = mode;
     let mut attempt = 0;
     let (tmp, mut file) = loop {
         attempt += 1;

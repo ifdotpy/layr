@@ -347,7 +347,9 @@ fn git_link_project(home: &Path, canon_cwd: &Path) -> Option<String> {
 /// which are canonical paths. This equals comparing canonical paths, but costs one `stat` per
 /// line instead of a `realpath`, which on a LayrFS mount is a round trip per path component.
 fn best_line(home: &Path, projects: &[String], canon_cwd: &Path) -> Option<(usize, String, String, PathBuf)> {
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
+    #[cfg(unix)]
     let ancestors: Vec<(&Path, u64, u64)> =
         canon_cwd.ancestors().filter_map(|a| fs::metadata(a).ok().map(|m| (a, m.dev(), m.ino()))).collect();
     let mut best: Option<(usize, String, String, PathBuf)> = None;
@@ -358,12 +360,18 @@ fn best_line(home: &Path, projects: &[String], canon_cwd: &Path) -> Option<(usiz
             if !raw.is_absolute() {
                 continue;
             }
+            #[cfg(unix)]
             let held = match fs::metadata(raw) {
                 Ok(m) => {
                     ancestors.iter().find(|(_, dev, ino)| (*dev, *ino) == (m.dev(), m.ino())).map(|(a, _, _)| a.to_path_buf())
                 }
                 // A missing line folder can only match by its recorded path.
                 Err(_) => canon_cwd.starts_with(raw).then(|| raw.to_path_buf()),
+            };
+            #[cfg(not(unix))]
+            let held = {
+                let target = canon_or(raw);
+                canon_cwd.starts_with(&target).then_some(target)
             };
             if let Some(lp) = held
                 && best.as_ref().is_none_or(|(bl, _, _, _)| lp.as_os_str().len() > *bl)
@@ -411,10 +419,16 @@ fn detect_from_cwd(home: &Path, cwd: &Path) -> Option<(String, Option<String>)> 
     None
 }
 
+#[cfg(unix)]
 fn owned_by_euid(path: &Path, regular: bool) -> bool {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     path.symlink_metadata().is_ok_and(|m| m.uid() == unsafe { libc::geteuid() } && if regular { m.is_file() } else { m.is_dir() })
+}
+
+#[cfg(not(unix))]
+fn owned_by_euid(_path: &Path, _regular: bool) -> bool {
+    false
 }
 
 /// Infer a non-default `LAYR_HOME` from `cwd` when neither `--home` nor `$LAYR_HOME` was given.

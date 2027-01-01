@@ -220,7 +220,10 @@ pub(crate) fn attach_volume(
             if let Ok(meta) = fs::symlink_metadata(dst) {
                 if meta.is_dir() { fs::remove_dir_all(dst)? } else { fs::remove_file(dst)? }
             }
+            #[cfg(unix)]
             std::os::unix::fs::symlink(&rep.merged_path, dst)?;
+            #[cfg(not(unix))]
+            bail!("mounting cache volume into {} requires Unix symlinks", dst.display());
         }
         Ok(())
     };

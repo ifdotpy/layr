@@ -258,6 +258,24 @@ pub(super) const DRIVER_CLANG: &[(Shape, &[&str])] = &[
     (Toggle, &["-fsplit-lto-unit", "-fwhole-program-vtables", "-fforce-emit-vtables", "-fvirtual-function-elimination"]),
 ];
 
+/// `clang-cl`-only flags kept separate from `DRIVER_CLANG` so host POSIX `clang` oracle tests stay clean.
+pub(super) const DRIVER_CLANG_CL: &[(Shape, &[&str])] = &[
+    (
+        Exact,
+        &[
+            "-Qunused-arguments",
+            "-fansi-escape-codes",
+            "-gcodeview",
+            "-gcodeview-ghash",
+            "-gcodeview-command-line",
+            "-gno-codeview-command-line",
+        ],
+    ),
+    (Eq(digits), &["-fmsc-version"]),
+    (Eq(version), &["-fms-compatibility-version"]),
+    (Toggle, &["-fms-compatibility", "-fms-extensions"]),
+];
+
 /// `-mllvm <option>`: LLVM can write files or print pass output, and the driver cannot tell.
 pub(super) const MLLVM: &[(Shape, &[&str])] = &[
     (OneOf(&["0", "1", "true", "false"]), &["-enable-ext-tsp-block-placement"]),
@@ -377,6 +395,9 @@ fn warning(arg: &str) -> bool {
 
 pub(super) fn driver(arg: &str, is_clang: bool) -> bool {
     matches(DRIVER, arg) || (is_clang && matches(DRIVER_CLANG, arg)) || warning(arg)
+}
+pub(super) fn driver_clang_cl(arg: &str) -> bool {
+    matches(DRIVER_CLANG_CL, arg)
 }
 pub(super) fn mllvm(arg: &str) -> bool {
     matches(MLLVM, arg)

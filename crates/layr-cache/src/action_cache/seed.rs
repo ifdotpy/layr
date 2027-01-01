@@ -158,8 +158,87 @@ fn norm_rel(mut s: &str) -> String {
     s.to_string()
 }
 
-/// Split a POSIX shell command string from `compile_commands.json` into argv tokens.
+fn is_win_cc(tok: &str) -> bool {
+    tok.to_ascii_lowercase().ends_with(".exe") || super::is_clang_cl_driver(tok) || tok.contains(":\\") || tok.starts_with("\\\\")
+}
+
+fn looks_windows_cmd(cmd: &str) -> bool {
+    let t = cmd.trim_start();
+    if let Some((q, _)) = t.strip_prefix('"').and_then(|r| r.split_once('"'))
+        && !is_cc_wrapper(&bin_stem_lower(q))
+    {
+        return is_win_cc(q);
+    }
+    let mut it = t.split_ascii_whitespace();
+    while let Some(first) = it.next() {
+        let clean = first.trim_matches('"');
+        if bin_stem_lower(clean) == "layr" && it.clone().take(3).eq(["cache", "cc", "--"]) {
+            it.nth(2);
+        } else if !is_cc_wrapper(&bin_stem_lower(clean)) {
+            return is_win_cc(clean);
+        }
+    }
+    false
+}
+
+/// Split a Windows command line following `CommandLineToArgvW` backslash/quote rules.
+fn split_windows_command(cmd: &str) -> Option<Vec<String>> {
+    let (mut out, mut cur, mut in_tok, mut in_quote, mut ch) = (vec![], String::new(), false, false, cmd.chars().peekable());
+    while let Some(c) = ch.next() {
+        match c {
+            ' ' | '\t' | '\n' | '\r' if !in_quote => {
+                if in_tok {
+                    out.push(take(&mut cur));
+                    in_tok = false;
+                }
+            }
+            '\\' => {
+                in_tok = true;
+                let mut n = 1usize;
+                while ch.peek() == Some(&'\\') {
+                    ch.next();
+                    n += 1;
+                }
+                if ch.peek() == Some(&'"') {
+                    cur.extend(std::iter::repeat_n('\\', n / 2));
+                    if n % 2 == 1 {
+                        ch.next();
+                        cur.push('"');
+                    }
+                } else {
+                    cur.extend(std::iter::repeat_n('\\', n));
+                }
+            }
+            '"' => {
+                in_tok = true;
+                if in_quote && ch.peek() == Some(&'"') {
+                    ch.next();
+                    cur.push('"');
+                } else {
+                    in_quote = !in_quote;
+                }
+            }
+            x => {
+                in_tok = true;
+                cur.push(x);
+            }
+        }
+    }
+    if in_quote {
+        return None;
+    }
+    if in_tok {
+        out.push(cur);
+    }
+    Some(out)
+}
+
+/// Split a shell command string from `compile_commands.json` into argv tokens.
+/// Uses `CommandLineToArgvW` rules on Windows or for Windows `clang-cl` commands.
 pub fn split_shell_command(cmd: &str) -> Option<Vec<String>> {
+    if cfg!(windows) || looks_windows_cmd(cmd) {
+        return split_windows_command(cmd);
+    }
     let (mut out, mut cur, mut in_tok, mut ch) = (vec![], String::new(), false, cmd.chars().peekable());
     while let Some(c) = ch.next() {
         if matches!(c, ' ' | '\t' | '\n' | '\r') {
@@ -297,7 +376,12 @@ fn classify_entry(entry: &CompDbEntry, canon_dirs: &HashMap<&str, PathBuf>) -> O
     let compile_item = |argv: &[String]| {
         let argv = strip_compiler_wrappers(argv);
         let (compiler, args) = argv.split_first()?;
-        if !is_supported_cc_binary(compiler) || !args.iter().any(|a| a == "-c") {
+        let is_c = if super::is_clang_cl_driver(compiler) {
+            args.iter().any(|a| matches!(a.as_str(), "/c" | "-c" | "/clang:-c" | "-clang:-c"))
+        } else {
+            args.iter().any(|a| a == "-c")
+        };
+        if !is_supported_cc_binary(compiler) || !is_c {
             return None;
         }
         Some(if missing_out {
@@ -312,11 +396,11 @@ fn classify_entry(entry: &CompDbEntry, canon_dirs: &HashMap<&str, PathBuf>) -> O
         return compile_item(args);
     }
     let cmd = entry.command.as_deref()?.trim();
-    if cmd.is_empty() || !cmd.contains("-c") || !fast_starts_with_cc(cmd) {
+    if cmd.is_empty() || (!cmd.contains("-c") && !cmd.contains("/c")) || !fast_starts_with_cc(cmd) {
         return None;
     }
     // Skip full shell-word splitting for unbuilt Ninja edges whose `.o` is absent on disk.
-    if missing_out && !cmd.starts_with(['"', '\'']) && cmd.split_ascii_whitespace().any(|t| t == "-c") {
+    if missing_out && !cmd.starts_with(['"', '\'']) && cmd.split_ascii_whitespace().any(|t| matches!(t, "-c" | "/c")) {
         return Some(MissingOutput);
     }
     compile_item(&split_shell_command(cmd)?)
@@ -434,11 +518,14 @@ fn memoized_compiler_version(
     probed
 }
 
-fn extract_output_arg(args: &[String]) -> Option<&str> {
+fn extract_output_arg(compiler: &str, args: &[String]) -> Option<PathBuf> {
+    if super::is_clang_cl_driver(compiler) {
+        return super::clang_cl::extract_fo_arg(args);
+    }
     let i = args.iter().position(|a| a.starts_with("-o"))?;
     match &args[i][2..] {
-        "" => args.get(i + 1).map(String::as_str),
-        joined => Some(joined),
+        "" => args.get(i + 1).map(PathBuf::from),
+        joined => Some(PathBuf::from(joined)),
     }
 }
 
@@ -456,8 +543,8 @@ fn seed_one(
     let WorkItem::Compile { dir: cwd, out, argv } = item else { return SkippedStale };
     let pass = |s: &str| SkippedPassthrough(s.into());
     let (compiler, compiler_args) = (&argv[0], &argv[1..]);
-    if let Some(out) = out.as_deref().or_else(|| extract_output_arg(compiler_args))
-        && !resolve_under(cwd, Path::new(out)).is_file()
+    if let Some(out) = out.as_deref().map(PathBuf::from).or_else(|| extract_output_arg(compiler, compiler_args))
+        && !resolve_under(cwd, &out).is_file()
     {
         return SkippedStale;
     }
@@ -579,6 +666,20 @@ mod tests {
             ["layr", "cache", "cc", "--", "clang++", "-c", "a.cc", "-o", "a.o"].into_iter().map(String::from).collect();
         assert_eq!(strip_compiler_wrappers(&layr_sub)[0], "clang++");
         assert!(split_shell_command(r#"clang++ "unterminated"#).is_none());
+        let win =
+            split_shell_command(r#""C:\Program Files\LLVM\bin\clang-cl.exe" /nologo /c /Foout\a.obj src\a.cc -DFOO=\"bar\""#)
+                .unwrap();
+        assert_eq!(
+            win,
+            vec![r"C:\Program Files\LLVM\bin\clang-cl.exe", "/nologo", "/c", r"/Foout\a.obj", r"src\a.cc", r#"-DFOO="bar""#,]
+        );
+        assert!(split_shell_command(r#"clang-cl.exe "unterminated"#).is_none());
+        let cl_args: Vec<String> = ["/c", "/Fob", "a.cc"].into_iter().map(String::from).collect();
+        assert_eq!(extract_output_arg("clang-cl.exe", &cl_args), Some(PathBuf::from("b.obj")));
+        let bare_fo: Vec<String> = ["/c", "/Fo", "b.obj", "a.cc"].into_iter().map(String::from).collect();
+        assert_eq!(extract_output_arg("clang-cl.exe", &bare_fo), None);
+        let posix_fo: Vec<String> = ["-c", "/Foo/x.c", "-o", "x.o"].into_iter().map(String::from).collect();
+        assert_eq!(extract_output_arg("clang", &posix_fo), Some(PathBuf::from("x.o")));
     }
 
     #[test]

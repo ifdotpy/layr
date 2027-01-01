@@ -3120,7 +3120,7 @@ fn strip_warning_overrides_removes_both_suppression_mapping_forms() {
     .into_iter()
     .map(String::from)
     .collect();
-    let kept: Vec<&str> = strip_warning_overrides(&args).collect();
+    let kept: Vec<&str> = strip_warning_overrides(&args, false).collect();
     assert_eq!(kept, vec!["-O2", "-Wall", "-DFOO=1"]);
 
     let co = Checkout::new("r4-parse-msvc");

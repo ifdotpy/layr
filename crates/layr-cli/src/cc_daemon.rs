@@ -1,25 +1,34 @@
-//! Local compiler cache socket for `layr-cc`.
-//!
-//! When a local `layr host` or `layr peer serve` daemon is running, `layr-cc` connects over a
-//! local Unix Domain Socket using only `std::os::unix::net::UnixStream` — avoiding per-invocation
-//! SQLite open, Tokio runtime creation, and TLS/HTTP2 client initialization in the compiler wrapper.
-//!
-//! Inside the daemon:
-//! - `Repo` (`ObjectPool` + `ProjectDb`) and `PeerActionCache` (persistent HTTP/2 connection pool)
-//!   stay warm in memory across all concurrent compiler invocations.
-//! - Cache misses still execute the real compiler in the `layr-cc` client process itself (preserving
-//!   process groups, stdio, signals, and working directory), then call `Store` on `exit == 0`.
-//! - Local `.o` + Direct Mode manifest persistence completes synchronously; remote peer write-through
-//!   (`PUT /v2/projects/{project}/action/{key}`) runs asynchronously on the daemon's worker pool so
-//!   the compiler exits immediately without waiting for LAN RTT.
-//! - Any degraded-mode peer diagnostic emitted inside the daemon is forwarded back to `layr-cc` so
-//!   it always surfaces on the caller's stderr.
+//! Local compiler cache IPC for `layr-cc` (UDS on Unix, authenticated loopback TCP on Windows).
 
-use layr_objects::fsutil::sha256_hex;
+#[cfg(any(windows, test))]
+mod loopback;
+
+use anyhow::Result;
+use layr_cache::{ActionCache, ActionCacheRemote, ActionExecCtx, ActionLookupOutcome, PreparedCompileMiss};
+use layr_core::Repo;
+use layr_net::PeerActionCache;
+use layr_objects::fsutil::{sha256_hex, unpoison, user_exec_cmd};
+use serde::{Deserialize, Serialize};
+use serde_json::{from_str, to_vec};
+use std::collections::HashMap;
+use std::future::Future;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader as TokioBufReader};
+use tokio::sync::{Semaphore, oneshot};
+use tokio::task::spawn_blocking;
 
-/// The daemon writes cache hits before replying. Select the same Layr release
-/// before connecting, even when shortening the path for macOS's 104-byte limit.
+const PROJECT_CACHE_TTL: Duration = Duration::from_secs(30);
+const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_INFLIGHT_REMOTE_PUTS: usize = 8;
+const MAX_CONCURRENT_CONNS: usize = 256;
+const MAX_REQ_LINE_BYTES: usize = 16 * 1024 * 1024;
+const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(25);
+
+/// Select the release-versioned IPC path (shortening Unix socket paths for macOS's 104-byte limit).
+#[cfg(unix)]
 pub fn cc_socket_path(home: &Path) -> PathBuf {
     let direct = home.join(concat!("cc-", env!("CARGO_PKG_VERSION"), ".sock"));
     if direct.as_os_str().len() <= 96 {
@@ -29,440 +38,539 @@ pub fn cc_socket_path(home: &Path) -> PathBuf {
     std::env::temp_dir().join(format!("layr-cc-{tag}.sock"))
 }
 
-mod imp {
-    use super::cc_socket_path;
-    use anyhow::{Context, Result};
-    use layr_cache::{ActionCache, ActionCacheRemote, ActionExecCtx, ActionLookupOutcome, PreparedCompileMiss};
-    use layr_core::Repo;
-    use layr_net::PeerActionCache;
-    use layr_objects::fsutil::unpoison;
-    use serde::{Deserialize, Serialize};
-    use serde_json::{from_str, to_vec};
-    use std::collections::HashMap;
-    use std::fs;
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    use std::os::unix::net::UnixStream;
-    use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
-    #[cfg(not(target_os = "linux"))]
-    use tokio::net::UnixListener;
-    use tokio::sync::{Semaphore, oneshot};
-    use tokio::task::spawn_blocking;
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum CcReq {
+    Lookup { project: String, args: Vec<String>, ctx: ActionExecCtx, local_only: bool },
+    Store { project: String, prepared: Box<PreparedCompileMiss>, local_only: bool },
+}
 
-    /// Refresh cached `Repo` + `PeerActionCache` every 30s so newly added/removed remotes take
-    /// effect automatically without restarting the daemon.
-    const PROJECT_CACHE_TTL: Duration = Duration::from_secs(30);
-    const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(120);
-    const MAX_INFLIGHT_REMOTE_PUTS: usize = 8;
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum CcResp {
+    Hit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        degraded: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        show_includes: Option<String>,
+    },
+    Miss {
+        prepared: Box<PreparedCompileMiss>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        degraded: Option<String>,
+    },
+    Passthrough {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        degraded: Option<String>,
+        reason: String,
+    },
+    Stored {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        degraded: Option<String>,
+    },
+    Error {
+        message: String,
+    },
+}
 
-    #[derive(Debug, Serialize, Deserialize)]
-    #[serde(tag = "op", rename_all = "snake_case")]
-    enum CcReq {
-        Lookup { project: String, args: Vec<String>, ctx: ActionExecCtx, local_only: bool },
-        Store { project: String, prepared: Box<PreparedCompileMiss>, local_only: bool },
+use CcReq::*;
+use CcResp::*;
+
+struct CachedProject {
+    repo: Repo,
+    remote: Option<Arc<PeerActionCache>>,
+    loaded_at: Instant,
+}
+
+struct CcDaemonState {
+    home: PathBuf,
+    projects: Mutex<HashMap<String, Arc<CachedProject>>>,
+    remote_put_slots: Arc<Semaphore>,
+}
+
+impl CcDaemonState {
+    fn new(home: PathBuf) -> Self {
+        Self { home, projects: Mutex::new(HashMap::new()), remote_put_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_REMOTE_PUTS)) }
     }
 
-    use CcReq::*;
-    use CcResp::*;
-
-    #[derive(Debug, Serialize, Deserialize)]
-    #[serde(tag = "status", rename_all = "snake_case")]
-    enum CcResp {
-        Hit {
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            degraded: Option<String>,
-        },
-        Miss {
-            prepared: Box<PreparedCompileMiss>,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            degraded: Option<String>,
-        },
-        Passthrough {
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            degraded: Option<String>,
-            /// Why `layr-cc` did not cache the command.
-            reason: String,
-        },
-        Stored {
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            degraded: Option<String>,
-        },
-        Error {
-            message: String,
-        },
-    }
-
-    struct CachedProject {
-        repo: Repo,
-        remote: Option<Arc<PeerActionCache>>,
-        loaded_at: Instant,
-    }
-
-    struct CcDaemonState {
-        home: PathBuf,
-        projects: Mutex<HashMap<String, Arc<CachedProject>>>,
-        remote_put_slots: Arc<Semaphore>,
-    }
-
-    impl CcDaemonState {
-        fn new(home: PathBuf) -> Self {
-            Self {
-                home,
-                projects: Mutex::new(HashMap::new()),
-                remote_put_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_REMOTE_PUTS)),
-            }
+    fn get_or_open(&self, project: &str) -> Result<Arc<CachedProject>> {
+        if let Some(e) = unpoison(self.projects.lock()).get(project).filter(|e| e.loaded_at.elapsed() < PROJECT_CACHE_TTL) {
+            return Ok(e.clone());
         }
-
-        fn get_or_open(&self, project: &str) -> Result<Arc<CachedProject>> {
-            {
-                let guard = unpoison(self.projects.lock());
-                if let Some(entry) = guard.get(project)
-                    && entry.loaded_at.elapsed() < PROJECT_CACHE_TTL
-                {
-                    return Ok(entry.clone());
-                }
-            }
-            let repo = Repo::open(&self.home, project)?;
-            let remote = PeerActionCache::from_repo_ignoring_env(&repo).ok().flatten().map(Arc::new);
-            let entry = Arc::new(CachedProject { repo, remote, loaded_at: Instant::now() });
-            let mut guard = unpoison(self.projects.lock());
-            guard.insert(project.to_string(), entry.clone());
-            Ok(entry)
-        }
-    }
-
-    fn handle_request(state: &Arc<CcDaemonState>, req: CcReq) -> CcResp {
-        let project = match &req {
-            Lookup { project, .. } | Store { project, .. } => project.as_str(),
-        };
-        let entry = match state.get_or_open(project) {
-            Ok(e) => e,
-            Err(e) => return Error { message: e.to_string() },
-        };
-        let remote_for = |local_only: bool| (!local_only).then(|| entry.remote.as_deref()).flatten();
-        let take_degraded = |local_only: bool| remote_for(local_only).and_then(|r| r.take_degraded_notice());
-        match req {
-            Lookup { args, ctx, local_only, .. } => {
-                let remote_ref = remote_for(local_only).map(|r| r as &dyn ActionCacheRemote);
-                let outcome = ActionCache::lookup_in_ctx(&entry.repo.pool, &entry.repo.db, &args, &ctx, remote_ref);
-                let degraded = take_degraded(local_only);
-                match outcome {
-                    Ok(ActionLookupOutcome::Hit { .. }) => Hit { degraded },
-                    Ok(ActionLookupOutcome::Miss(prepared)) => Miss { prepared, degraded },
-                    Ok(ActionLookupOutcome::Passthrough { reason }) => Passthrough { degraded, reason },
-                    Err(e) => Error { message: e.to_string() },
-                }
-            }
-            Store { prepared, local_only, .. } => {
-                match ActionCache::store_prepared(&entry.repo.pool, &entry.repo.db, &prepared) {
-                    Ok(Some((key, oid, payload))) => {
-                        let degraded = take_degraded(local_only);
-                        if !local_only
-                            && let Some(rem) = entry.remote.clone().filter(|r| r.has_writable_peer())
-                            && let Ok(permit) = state.remote_put_slots.clone().try_acquire_owned()
-                        {
-                            let entry_bg = entry.clone();
-                            spawn_blocking(move || {
-                                let _permit = permit;
-                                ActionCache::record_remote_errors(&entry_bg.repo.db, &rem.put_action(&key, &oid, &payload));
-                            });
-                        }
-                        Stored { degraded }
-                    }
-                    Ok(None) => Stored { degraded: None },
-                    Err(e) => Error { message: e.to_string() },
-                }
-            }
-        }
-    }
-
-    /// Start the local compiler cache server on the current Tokio runtime.
-    /// Returns `(socket_path, shutdown_tx)`.
-    pub fn spawn_cc_uds_server(home: PathBuf) -> Result<(PathBuf, oneshot::Sender<()>)> {
-        let sock_path = cc_socket_path(&home);
-        if let Some(parent) = sock_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        // Remove any stale socket file from a previous crashed daemon.
-        if sock_path.exists() {
-            let _ = fs::remove_file(&sock_path);
-        }
-        #[cfg(target_os = "linux")]
-        let listener = {
-            // Matches `UnixListener::bind` (kernel clamps `u32::MAX` to `somaxconn`).
-            let sock = tokio::net::UnixSocket::new_stream().context("create layr-cc UDS socket")?;
-            sock.set_permissions(tokio::net::unix::Permissions::from_mode(0o600)).context("set 0600 on layr-cc UDS")?;
-            sock.bind(&sock_path).with_context(|| format!("bind layr-cc UDS {}", sock_path.display()))?;
-            // Restore owner rw even when a restrictive process umask (e.g. 0200/0777) masked bind().
-            let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
-            sock.listen(u32::MAX).with_context(|| format!("listen layr-cc UDS {}", sock_path.display()))?
-        };
-        #[cfg(not(target_os = "linux"))]
-        let listener = {
-            let listener = UnixListener::bind(&sock_path).with_context(|| format!("bind layr-cc UDS {}", sock_path.display()))?;
-            let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
-            listener
-        };
-
-        let state = Arc::new(CcDaemonState::new(home));
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
-        let cleanup_path = sock_path.clone();
-
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = &mut shutdown_rx => break,
-                    accept_res = listener.accept() => {
-                        let Ok((stream, _)) = accept_res else { continue };
-                        let st = state.clone();
-                        tokio::spawn(async move {
-                            let (read_half, mut write_half) = stream.into_split();
-                            let mut reader = TokioBufReader::new(read_half);
-                            let mut line = String::new();
-                            while matches!(reader.read_line(&mut line).await, Ok(n) if n > 0) {
-                                let trimmed = line.trim();
-                                if trimmed.is_empty() {
-                                    line.clear();
-                                    continue;
-                                }
-                                let resp = match from_str::<CcReq>(trimmed) {
-                                    Ok(req) => {
-                                        let st_blk = st.clone();
-                                        spawn_blocking(move || handle_request(&st_blk, req))
-                                            .await
-                                            .unwrap_or_else(|e| Error { message: format!("daemon worker panic: {e}") })
-                                    }
-                                    Err(e) => Error { message: format!("invalid request json: {e}") },
-                                };
-                                line.clear();
-                                if let Ok(mut out) = to_vec(&resp) {
-                                    out.push(b'\n');
-                                    if write_half.write_all(&out).await.is_err() {
-                                        break;
-                                    }
-                                    let _ = write_half.flush().await;
-                                }
-                            }
-                        });
-                    }
-                }
-            }
-            let _ = fs::remove_file(&cleanup_path);
-        });
-
-        Ok((sock_path, shutdown_tx))
-    }
-
-    fn send_req(writer: &mut UnixStream, reader: &mut BufReader<UnixStream>, req: &CcReq) -> Option<CcResp> {
-        let mut payload = to_vec(req).ok()?;
-        payload.push(b'\n');
-        writer.write_all(&payload).ok()?;
-        writer.flush().ok()?;
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).ok()?;
-        if n == 0 {
-            return None;
-        }
-        from_str::<CcResp>(line.trim()).ok()
-    }
-
-    fn run_real_compiler(args: &[String]) -> i32 {
-        if args.is_empty() {
-            return 1;
-        }
-        layr_objects::fsutil::user_exec_cmd(&args[0]).args(&args[1..]).status().map_or(1, |s| s.code().unwrap_or(1))
-    }
-
-    /// Connect to the local compiler socket only after verifying the socket is owned by the current
-    /// effective UID (and on Linux/macOS verifying the connected peer UID matches), so a foreign
-    /// user squatting a predictable `/tmp/layr-cc-*.sock` fallback path can never capture client
-    /// environment variables.
-    fn connect_verified_cc_socket(sock: &Path) -> Option<UnixStream> {
-        // SAFETY: `geteuid` has no preconditions and always succeeds.
-        let my_uid = unsafe { libc::geteuid() };
-        if fs::symlink_metadata(sock).ok()?.uid() != my_uid {
-            return None;
-        }
-        let stream = UnixStream::connect(sock).ok()?;
-        peer_uid_matches(&stream, my_uid).then_some(stream)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn peer_uid_matches(stream: &UnixStream, expected_uid: libc::uid_t) -> bool {
-        use std::os::unix::io::AsRawFd;
-        let mut cred = libc::ucred { pid: 0, uid: u32::MAX, gid: u32::MAX };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        // SAFETY: `stream` is a live Unix domain socket fd and `cred` is properly sized.
-        let rc = unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&mut cred as *mut libc::ucred).cast(),
-                &mut len,
-            )
-        };
-        rc == 0 && cred.uid == expected_uid
-    }
-
-    #[cfg(target_os = "macos")]
-    fn peer_uid_matches(stream: &UnixStream, expected_uid: libc::uid_t) -> bool {
-        use std::os::unix::io::AsRawFd;
-        let mut euid: libc::uid_t = u32::MAX;
-        let mut egid: libc::gid_t = u32::MAX;
-        // SAFETY: `stream` is a live Unix domain socket fd.
-        let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
-        rc == 0 && euid == expected_uid
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    fn peer_uid_matches(_stream: &UnixStream, _expected_uid: libc::uid_t) -> bool {
-        true
-    }
-
-    /// Zero-Tokio, zero-SQLite client fast path for `layr-cc`.
-    pub fn try_exec_via_cc_daemon(home: &Path, project: &str, args: &[String]) -> Option<i32> {
-        if args.is_empty() || layr_cache::env_flag("LAYR_CC_NO_DAEMON") {
-            return None;
-        }
-        let sock = cc_socket_path(home);
-        let mut stream = connect_verified_cc_socket(&sock)?;
-        let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
-        let mut reader = BufReader::new(stream.try_clone().ok()?);
-
-        let local_only = layr_cache::env_flag("LAYR_CC_LOCAL_ONLY");
-        let lookup =
-            Lookup { project: project.to_string(), args: args.to_vec(), ctx: ActionExecCtx::from_current_process(), local_only };
-        let resp = send_req(&mut stream, &mut reader, &lookup)?;
-        let emit_deg = |deg: Option<String>| {
-            if let Some(msg) = deg {
-                eprintln!("{msg}");
-            }
-        };
-
-        let store_req = match resp {
-            Hit { degraded } => {
-                emit_deg(degraded);
-                return Some(0);
-            }
-            Passthrough { degraded, reason } => {
-                emit_deg(degraded);
-                layr_cache::explain_passthrough(&reason);
-                return Some(run_real_compiler(args));
-            }
-            Miss { prepared, degraded } => {
-                emit_deg(degraded);
-                Store { project: project.to_string(), prepared, local_only }
-            }
-            _ => return None,
-        };
-        let exit_code = run_real_compiler(args);
-        if exit_code == 0
-            && let Some(Stored { degraded }) = send_req(&mut stream, &mut reader, &store_req)
-        {
-            emit_deg(degraded);
-        }
-        Some(exit_code)
+        let repo = Repo::open(&self.home, project)?;
+        let remote = PeerActionCache::from_repo_ignoring_env(&repo).ok().flatten().map(Arc::new);
+        let entry = Arc::new(CachedProject { repo, remote, loaded_at: Instant::now() });
+        unpoison(self.projects.lock()).insert(project.into(), entry.clone());
+        Ok(entry)
     }
 }
 
-pub use imp::{spawn_cc_uds_server, try_exec_via_cc_daemon};
+pub(super) fn skip_daemon(args: &[String]) -> bool {
+    args.is_empty() || layr_cache::env_flag("LAYR_CC_NO_DAEMON")
+}
+
+fn handle_request(state: &Arc<CcDaemonState>, req: CcReq) -> CcResp {
+    use ActionLookupOutcome::*;
+    let (project, local) = match &req {
+        Lookup { project, local_only, .. } | Store { project, local_only, .. } => (project.as_str(), *local_only),
+    };
+    let entry = match state.get_or_open(project) {
+        Ok(e) => e,
+        Err(e) => return Error { message: e.to_string() },
+    };
+    let rem = (!local).then_some(entry.remote.as_deref()).flatten();
+    let degraded = rem.and_then(|r| r.take_degraded_notice());
+    match req {
+        Lookup { args, ctx, .. } => {
+            match ActionCache::lookup_in_ctx(&entry.repo.pool, &entry.repo.db, &args, &ctx, rem.map(|r| r as _)) {
+                Ok(Hit { show_includes, .. }) => CcResp::Hit { degraded, show_includes },
+                Ok(Miss(prepared)) => CcResp::Miss { prepared, degraded },
+                Ok(Passthrough { reason }) => CcResp::Passthrough { degraded, reason },
+                Err(e) => Error { message: e.to_string() },
+            }
+        }
+        Store { prepared, .. } => match ActionCache::store_prepared(&entry.repo.pool, &entry.repo.db, &prepared) {
+            Ok(Some((key, oid, payload))) => {
+                if !local
+                    && let Some(r) = entry.remote.clone().filter(|r| r.has_writable_peer())
+                    && let Ok(p) = state.remote_put_slots.clone().try_acquire_owned()
+                {
+                    spawn_blocking(move || {
+                        let _p = p;
+                        ActionCache::record_remote_errors(&entry.repo.db, &r.put_action(&key, &oid, &payload));
+                    });
+                }
+                Stored { degraded }
+            }
+            Ok(None) => Stored { degraded: None },
+            Err(e) => Error { message: e.to_string() },
+        },
+    }
+}
+
+async fn read_line_max<R: AsyncRead + Unpin>(r: &mut TokioBufReader<R>, buf: &mut String, max: usize) -> io::Result<usize> {
+    let n = r.take(max as u64 + 1).read_line(buf).await?;
+    if n > max { Err(io::Error::new(io::ErrorKind::InvalidData, "line too long")) } else { Ok(n) }
+}
+
+async fn run_accept<S: Send + 'static, F: Future<Output = io::Result<S>>, H: Future<Output = ()> + Send + 'static>(
+    mut shutdown: oneshot::Receiver<()>,
+    mut accept: impl FnMut() -> F,
+    handle: impl Fn(S) -> H + Clone + Send + 'static,
+) {
+    let conns = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            res = accept() => match res {
+                Ok(s) => if let Ok(p) = conns.clone().try_acquire_owned() {
+                    let h = handle.clone();
+                    tokio::spawn(async move { let _p = p; h(s).await; });
+                }
+                Err(_) => tokio::select! { _ = &mut shutdown => break, _ = tokio::time::sleep(ACCEPT_ERR_BACKOFF) => {} },
+            }
+        }
+    }
+}
+
+async fn serve_cc_io<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    mut reader: TokioBufReader<R>,
+    mut writer: W,
+    state: Arc<CcDaemonState>,
+) {
+    let mut line = String::new();
+    while matches!(read_line_max(&mut reader, &mut line, MAX_REQ_LINE_BYTES).await, Ok(n) if n > 0) {
+        let trimmed = line.trim();
+        let resp = if trimmed.is_empty() {
+            line.clear();
+            continue;
+        } else {
+            match from_str::<CcReq>(trimmed) {
+                Ok(req) => {
+                    let st = state.clone();
+                    spawn_blocking(move || handle_request(&st, req))
+                        .await
+                        .unwrap_or_else(|e| Error { message: format!("daemon worker panic: {e}") })
+                }
+                Err(e) => Error { message: format!("invalid request json: {e}") },
+            }
+        };
+        line.clear();
+        if let Ok(mut out) = to_vec(&resp) {
+            out.push(b'\n');
+            if writer.write_all(&out).await.is_err() || writer.flush().await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+fn run_real_compiler(args: &[String]) -> i32 {
+    args.split_first().map_or(1, |(cc, rest)| user_exec_cmd(cc).args(rest).status().map_or(1, |s| s.code().unwrap_or(1)))
+}
+
+fn run_cc_client<S: Read + Write>(s: &mut S, r: &mut BufReader<S>, project: &str, args: &[String]) -> Option<i32> {
+    let mut send = |req: &CcReq| {
+        let mut p = to_vec(req).ok()?;
+        p.push(b'\n');
+        s.write_all(&p).and_then(|()| s.flush()).ok()?;
+        let mut line = String::new();
+        (r.read_line(&mut line).ok()? > 0).then(|| from_str::<CcResp>(line.trim()).ok()).flatten()
+    };
+    let local_only = layr_cache::env_flag("LAYR_CC_LOCAL_ONLY");
+    let deg = |m: Option<String>| m.into_iter().for_each(|m| eprintln!("{m}"));
+    let store_req = match send(&Lookup {
+        project: project.into(),
+        args: args.to_vec(),
+        ctx: ActionExecCtx::from_current_process(),
+        local_only,
+    })? {
+        Hit { degraded, show_includes } => {
+            deg(degraded);
+            if let Some(t) = show_includes {
+                let mut o = io::stdout();
+                let _ = o.write_all(t.as_bytes()).and_then(|()| o.flush());
+            }
+            return Some(0);
+        }
+        Passthrough { degraded, reason } => {
+            deg(degraded);
+            layr_cache::explain_passthrough(&reason);
+            return Some(run_real_compiler(args));
+        }
+        Miss { prepared, degraded } => {
+            deg(degraded);
+            Store { project: project.into(), prepared, local_only }
+        }
+        _ => return None,
+    };
+    let code = run_real_compiler(args);
+    if code == 0
+        && let Some(Stored { degraded }) = send(&store_req)
+    {
+        deg(degraded);
+    }
+    Some(code)
+}
+
+#[cfg(unix)]
+mod unix_imp {
+    use super::*;
+    use anyhow::Context;
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::net::UnixStream;
+    #[cfg(not(target_os = "linux"))]
+    use tokio::net::UnixListener;
+
+    pub fn spawn_cc_uds_server(home: PathBuf) -> Result<(PathBuf, oneshot::Sender<()>)> {
+        let sock = cc_socket_path(&home);
+        if let Some(p) = sock.parent() {
+            fs::create_dir_all(p)?;
+        }
+        let _ = fs::remove_file(&sock);
+        let bind_err = || format!("bind layr-cc UDS {}", sock.display());
+        #[cfg(target_os = "linux")]
+        let listener = {
+            let s = tokio::net::UnixSocket::new_stream().context("create layr-cc UDS socket")?;
+            s.set_permissions(tokio::net::unix::Permissions::from_mode(0o600)).context("set 0600 on layr-cc UDS")?;
+            s.bind(&sock).with_context(bind_err)?;
+            s.listen(u32::MAX).with_context(|| format!("listen layr-cc UDS {}", sock.display()))?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let listener = UnixListener::bind(&sock).with_context(bind_err)?;
+        let _ = fs::set_permissions(&sock, fs::Permissions::from_mode(0o600));
+        let (st, (tx, rx)) = (Arc::new(CcDaemonState::new(home)), oneshot::channel());
+        let ret = sock.clone();
+        tokio::spawn(async move {
+            run_accept(
+                rx,
+                || async { listener.accept().await.map(|(s, _)| s) },
+                move |s| {
+                    let st = st.clone();
+                    async move {
+                        let (r, w) = s.into_split();
+                        serve_cc_io(TokioBufReader::new(r), w, st).await;
+                    }
+                },
+            )
+            .await;
+            let _ = fs::remove_file(&sock);
+        });
+        Ok((ret, tx))
+    }
+
+    fn peer_uid_matches(stream: &UnixStream, uid: libc::uid_t) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let (mut c, mut l) = (libc::ucred { pid: 0, uid: u32::MAX, gid: u32::MAX }, size_of::<libc::ucred>() as _);
+            unsafe {
+                libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut c as *mut _).cast(), &mut l) == 0
+                    && c.uid == uid
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let (mut u, mut g): (libc::uid_t, libc::gid_t) = (u32::MAX, u32::MAX);
+            unsafe { libc::getpeereid(stream.as_raw_fd(), &mut u, &mut g) == 0 && u == uid }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (stream, uid);
+            true
+        }
+    }
+
+    pub fn try_exec_via_cc_daemon(home: &Path, project: &str, args: &[String]) -> Option<i32> {
+        if skip_daemon(args) {
+            return None;
+        }
+        let sock = cc_socket_path(home);
+        let uid = unsafe { libc::geteuid() };
+        if fs::symlink_metadata(&sock).ok()?.uid() != uid {
+            return None;
+        }
+        let mut s = UnixStream::connect(&sock).ok().filter(|s| peer_uid_matches(s, uid))?;
+        let _ = (s.set_read_timeout(Some(CLIENT_IO_TIMEOUT)), s.set_write_timeout(Some(CLIENT_IO_TIMEOUT)));
+        let mut r = BufReader::new(s.try_clone().ok()?);
+        run_cc_client(&mut s, &mut r, project, args)
+    }
+}
+
+#[cfg(unix)]
+pub use unix_imp::{spawn_cc_uds_server, try_exec_via_cc_daemon};
+
+#[cfg(windows)]
+pub use loopback::{
+    cc_addr_path as cc_socket_path, spawn_cc_loopback_server as spawn_cc_uds_server,
+    try_exec_via_cc_loopback as try_exec_via_cc_daemon,
+};
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use layr_cache::ActionCache;
-    use layr_core::Repo;
     use std::fs;
 
     #[test]
     fn cc_socket_includes_the_layr_release() {
         let home = Path::new("home");
-        let name = format!("cc-{}.sock", env!("CARGO_PKG_VERSION"));
-        assert_eq!(cc_socket_path(home), home.join(name));
+        assert_eq!(cc_socket_path(home), home.join(format!("cc-{}.sock", env!("CARGO_PKG_VERSION"))));
     }
 
     #[test]
     fn cc_socket_shortens_the_versioned_path_for_long_homes() {
-        use sha2::{Digest, Sha256};
-
         let home = PathBuf::from("a".repeat(100));
         let full = home.join(format!("cc-{}.sock", env!("CARGO_PKG_VERSION")));
-        let digest = Sha256::digest(full.as_os_str().as_encoded_bytes());
-        let tag = hex::encode(&digest[..8]);
-        let expected = std::env::temp_dir().join(format!("layr-cc-{tag}.sock"));
-        assert_eq!(cc_socket_path(&home), expected);
+        let tag = &layr_objects::fsutil::sha256_hex(full.as_os_str().as_encoded_bytes())[..16];
+        assert_eq!(cc_socket_path(&home), std::env::temp_dir().join(format!("layr-cc-{tag}.sock")));
     }
 
     #[test]
     fn cc_daemon_uds_roundtrip_miss_store_and_direct_hit() {
         let Some(real_cc) = ["clang", "cc", "gcc"]
             .into_iter()
-            .find(|c| std::process::Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false))
+            .find(|c| std::process::Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success()))
         else {
             return;
         };
-
         let home = std::env::temp_dir().join(format!("layr-cc-uds-home-{}", uuid::Uuid::now_v7().simple()));
         let work = std::env::temp_dir().join(format!("layr-cc-uds-work-{}", uuid::Uuid::now_v7().simple()));
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&work).unwrap();
         let repo = Repo::init(&home, "demo").unwrap();
-
-        let src = work.join("u.c");
-        let out = work.join("u.o");
-        let dep = work.join("u.d");
+        let (src, out, dep) = (work.join("u.c"), work.join("u.o"), work.join("u.d"));
         fs::write(&src, b"int square(int x) { return x * x; }\n").unwrap();
-
         let args = vec![
-            real_cc.to_string(),
+            real_cc.into(),
             "-MD".into(),
             "-MF".into(),
-            dep.to_string_lossy().to_string(),
+            dep.to_string_lossy().into(),
             "-c".into(),
-            src.to_string_lossy().to_string(),
+            src.to_string_lossy().into(),
             "-o".into(),
-            out.to_string_lossy().to_string(),
+            out.to_string_lossy().into(),
         ];
-
-        // No daemon running -> returns None cleanly so caller falls back.
         assert_eq!(try_exec_via_cc_daemon(&home, "demo", &args), None);
-
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (sock_path, shutdown_tx) = rt.block_on(async { spawn_cc_uds_server(home.clone()) }).unwrap();
         assert!(sock_path.exists());
-
-        // 1st compile via UDS -> Miss + local compile + Store
-        let c1 = try_exec_via_cc_daemon(&home, "demo", &args);
-        assert_eq!(c1, Some(0));
-        assert!(out.is_file());
+        assert_eq!(try_exec_via_cc_daemon(&home, "demo", &args), Some(0));
         let obj1 = fs::read(&out).unwrap();
-
-        // Remove outputs -> 2nd compile via UDS -> Direct Mode Hit!
         let _ = fs::remove_file(&out);
         let _ = fs::remove_file(&dep);
-        let c2 = try_exec_via_cc_daemon(&home, "demo", &args);
-        assert_eq!(c2, Some(0));
+        assert_eq!(try_exec_via_cc_daemon(&home, "demo", &args), Some(0));
         assert_eq!(fs::read(&out).unwrap(), obj1);
         assert!(dep.is_file());
-
-        // An unsupported flag runs the compiler, and the daemon records why.
         let mut unsupported = args.clone();
         unsupported.insert(1, "-fno-new-unknown-flag-for-test".into());
         assert!(try_exec_via_cc_daemon(&home, "demo", &unsupported).is_some());
-
         let stats = ActionCache::stats(&repo.db).unwrap();
-        assert_eq!(stats.misses, 1);
-        assert_eq!(stats.hits, 1);
-        assert_eq!(stats.direct_hits, 1);
-        assert_eq!(stats.passthroughs, 1);
+        assert_eq!((stats.misses, stats.hits, stats.direct_hits, stats.passthroughs), (1, 1, 1, 1));
         assert_eq!(stats.passthrough_reasons.get("unsupported flag -fno-new-unknown-flag-for-test"), Some(&1));
-
         let _ = shutdown_tx.send(());
+        drop(rt);
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&work);
+    }
+}
+
+#[cfg(test)]
+mod loopback_tests {
+    use super::loopback::{
+        CcAddrState, cc_addr_path, read_addr_state, remove_addr_state_if_owned, spawn_cc_loopback_server,
+        try_exec_via_cc_loopback,
+    };
+    use super::*;
+    use std::fs;
+    use std::net::{TcpListener as StdTcpListener, TcpStream};
+
+    #[test]
+    fn read_addr_state_rejects_bad_entries_symlinks_and_loose_modes() {
+        let dir = std::env::temp_dir().join(format!("layr-cc-addr-test-{}", uuid::Uuid::now_v7().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = cc_addr_path(&dir);
+        let good_tok = "a".repeat(64);
+        assert!(read_addr_state(&path).is_none());
+        for bad in [
+            "not json".to_string(),
+            format!(r#"{{"addr":"0.0.0.0:1234","token":"{good_tok}"}}"#),
+            format!(r#"{{"addr":"192.168.1.1:1234","token":"{good_tok}"}}"#),
+            format!(r#"{{"addr":"127.0.0.1:0","token":"{good_tok}"}}"#),
+            r#"{"addr":"127.0.0.1:1234","token":"short"}"#.to_string(),
+            format!(r#"{{"addr":"127.0.0.1:1234","token":"{}"}}"#, "z".repeat(64)),
+        ] {
+            fs::write(&path, &bad).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            assert!(read_addr_state(&path).is_none(), "should reject {bad}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let target = dir.join("real.addr");
+            let valid = format!(r#"{{"addr":"127.0.0.1:54321","token":"{good_tok}"}}"#);
+            fs::write(&target, &valid).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(read_addr_state(&target).is_none(), "should reject 0644 addr file");
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(read_addr_state(&target).unwrap().addr, "127.0.0.1:54321");
+            let _ = fs::remove_file(&path);
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            assert!(read_addr_state(&path).is_none(), "should reject symlink");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loopback_roundtrip_mutual_auth_timeout_and_owned_cleanup() {
+        let Some(real_cc) = ["clang", "cc", "gcc"]
+            .into_iter()
+            .find(|c| std::process::Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success()))
+        else {
+            return;
+        };
+        let home = std::env::temp_dir().join(format!("layr-cc-lb-home-{}", uuid::Uuid::now_v7().simple()));
+        let work = std::env::temp_dir().join(format!("layr-cc-lb-work-{}", uuid::Uuid::now_v7().simple()));
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let repo = Repo::init(&home, "demo").unwrap();
+        let (src, out, dep) = (work.join("lb.c"), work.join("lb.o"), work.join("lb.d"));
+        fs::write(&src, b"int cube(int x) { return x * x * x; }\n").unwrap();
+        let args = vec![
+            real_cc.into(),
+            "-MD".into(),
+            "-MF".into(),
+            dep.to_string_lossy().into(),
+            "-c".into(),
+            src.to_string_lossy().into(),
+            "-o".into(),
+            out.to_string_lossy().into(),
+        ];
+
+        assert_eq!(try_exec_via_cc_loopback(&home, "demo", &args), None);
+        let addr_path = cc_addr_path(&home);
+        let write_mode600 = |p: &Path, st: &CcAddrState| {
+            let bytes = to_vec(st).unwrap();
+            layr_objects::fsutil::write_file_atomic(p, &bytes, "test-addr", Some(0o600), false).unwrap();
+        };
+
+        for mode in ["fake_hit", "reflect"] {
+            let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            write_mode600(&addr_path, &CcAddrState { addr: addr.to_string(), token: "b".repeat(64) });
+            let t = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = r.read_line(&mut line);
+                let reply = if mode == "fake_hit" {
+                    r#"{"status":"hit"}"#.to_string() + "\n"
+                } else {
+                    let v: serde_json::Value = from_str(line.trim()).unwrap();
+                    format!(r#"{{"auth":"{}"}}"#, v["auth"].as_str().unwrap()) + "\n"
+                };
+                let _ = s.write_all(reply.as_bytes());
+            });
+            assert_eq!(try_exec_via_cc_loopback(&home, "demo", &args), None, "squatter mode {mode} must fail");
+            let _ = t.join();
+        }
+
+        {
+            let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            write_mode600(&addr_path, &CcAddrState { addr: addr.to_string(), token: "c".repeat(64) });
+            let _hold = std::thread::spawn(move || {
+                let _conn = listener.accept();
+                std::thread::sleep(Duration::from_secs(4));
+            });
+            let t0 = Instant::now();
+            assert_eq!(try_exec_via_cc_loopback(&home, "demo", &args), None);
+            assert!(t0.elapsed() < Duration::from_secs(6), "silent listener stalled for {:?}", t0.elapsed());
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (path, shutdown_tx) = rt.block_on(async { spawn_cc_loopback_server(home.clone()) }).unwrap();
+        let state = read_addr_state(&path).unwrap();
+        assert_eq!(try_exec_via_cc_loopback(&home, "demo", &args), Some(0));
+        let obj1 = fs::read(&out).unwrap();
+        let _ = fs::remove_file(&out);
+        let _ = fs::remove_file(&dep);
+        assert_eq!(try_exec_via_cc_loopback(&home, "demo", &args), Some(0));
+        assert_eq!(fs::read(&out).unwrap(), obj1);
+        assert!(dep.is_file());
+        let stats = ActionCache::stats(&repo.db).unwrap();
+        assert_eq!((stats.misses, stats.hits, stats.direct_hits), (1, 1, 1));
+
+        for payload in [format!(r#"{{"auth":"{}","nonce":"{}"}}"#, "0".repeat(64), "1".repeat(32)), "a".repeat(1024)] {
+            let mut s = TcpStream::connect(&state.addr).unwrap();
+            let _ = s.write_all(payload.as_bytes()).and_then(|()| s.write_all(b"\n"));
+            let mut out = String::new();
+            assert_eq!(BufReader::new(s).read_line(&mut out).unwrap(), 0);
+        }
+        {
+            let s = TcpStream::connect(&state.addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut out = String::new();
+            assert_eq!(BufReader::new(s).read_line(&mut out).unwrap(), 0);
+        }
+        let _ = fs::remove_file(&out);
+        assert_eq!(try_exec_via_cc_loopback(&home, "demo", &args), Some(0));
+        assert!(out.is_file());
+
+        remove_addr_state_if_owned(&path, &"f".repeat(64));
+        assert!(path.exists());
+        let _ = shutdown_tx.send(());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!path.exists(), "shutdown must remove owned addr file");
+
         drop(rt);
         let _ = fs::remove_dir_all(&home);
         let _ = fs::remove_dir_all(&work);

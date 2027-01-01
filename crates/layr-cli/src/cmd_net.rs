@@ -1348,6 +1348,7 @@ pub fn cmd_ref_import(ctx: &CliCtx, refs: Vec<String>, immutable: bool, dry_run:
     })
 }
 
+#[cfg(unix)]
 fn home_disk_space(home: &Path) -> Option<(u64, u64)> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -1359,6 +1360,11 @@ fn home_disk_space(home: &Path) -> Option<(u64, u64)> {
     }
     let fr = st.f_frsize as u64;
     Some(((st.f_bavail as u64).saturating_mul(fr), (st.f_blocks as u64).saturating_mul(fr)))
+}
+
+#[cfg(not(unix))]
+fn home_disk_space(_home: &Path) -> Option<(u64, u64)> {
+    None
 }
 
 pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {

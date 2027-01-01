@@ -17,11 +17,12 @@ use std::time::SystemTime;
 
 pub(crate) fn supported(args: &[String]) -> bool {
     cfg!(unix)
-        && args.iter().all(|a| {
-            !matches!(a.as_str(), "-I-" | "-imacros")
+        && args.iter().all(|raw| {
+            let a = raw.strip_prefix("/clang:").or_else(|| raw.strip_prefix("-clang:")).unwrap_or(raw);
+            !matches!(a, "-I-" | "-imacros")
                 && !a.starts_with("-iframeworkwithsysroot")
                 && !a.starts_with("-isystem-after")
-                && !a.contains(['\r', '\n', '\0'])
+                && !raw.contains(['\r', '\n', '\0'])
         })
 }
 
