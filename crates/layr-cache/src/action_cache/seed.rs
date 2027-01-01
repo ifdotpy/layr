@@ -3,9 +3,9 @@
 
 use super::{
     ActionExecCtx, CompilePrep, DirectPrep, ParsedCompile, PrepOutcome, PreparedCompileMiss, action_row_bytes, bin_stem_lower,
-    compiler_version_fingerprint, effective_action_cache_budget, env_action_cache_max_bytes, inputs_unchanged,
+    compiler_version_fingerprint, dep_subset_valid, effective_action_cache_budget, env_action_cache_max_bytes, inputs_unchanged,
     is_direct_uncacheable, is_supported_cc_binary, load_valid_manifest, parse_cacheable_compile, parse_makefile_deps,
-    prune_action_budget, store_cc_object, store_direct_bytes,
+    prune_action_budget, resolve_mmd_dep, store_cc_object, store_direct_bytes,
 };
 use crate::cache_common::{lookup_action_oid, resolve_under};
 use anyhow::{Context, Result, bail};
@@ -465,6 +465,9 @@ fn seed_one(
         Ok(p) => p,
         Err(reasons) => return SkippedPassthrough(reasons.join("; ")),
     };
+    if parsed.thinlto_index.is_some() {
+        return pass("ThinLTO backend command");
+    }
     let Some(obj_mtime) = check_object_fresh(cwd, &parsed, ninja_deps) else { return SkippedStale };
     let ctx = ActionExecCtx {
         cwd: cwd.to_path_buf(),
@@ -483,8 +486,9 @@ fn seed_one(
         return AlreadyCached;
     }
 
+    let clang_pp = prep.clang_pp;
     let prepared =
-        match PreparedCompileMiss::prepare(compiler, parsed, &ctx, prep, |deps| all_deps_not_newer(cwd, deps, obj_mtime)) {
+        match PreparedCompileMiss::prepare(compiler, &parsed, &ctx, prep, |deps| all_deps_not_newer(cwd, deps, obj_mtime)) {
             PO::Ready(p) => p,
             PO::Stale => return SkippedStale,
             PO::Passthrough(r) => return pass(r),
@@ -502,6 +506,20 @@ fn seed_one(
     if !inputs_unchanged(&prepared) {
         return SkippedStale;
     }
+    let owned_dep = if dm_needed && prepared.dep_file.is_some() && prepared.depfile.is_none() {
+        let Some(txt) = parsed
+            .dep_file
+            .as_ref()
+            .and_then(|p| read_to_string(resolve_under(cwd, p)).ok())
+            .filter(|t| dep_subset_valid(cwd, &prepared.input_file, &prepared.headers, t))
+            .or_else(|| resolve_mmd_dep(compiler, &parsed, &ctx, &prepared.headers, clang_pp))
+        else {
+            return SkippedStale;
+        };
+        Some(txt)
+    } else {
+        None
+    };
 
     let cap = effective_action_cache_budget(db, cwd, ctx.action_cache_max_bytes);
     let obj_len = if !cc_already {
@@ -519,7 +537,8 @@ fn seed_one(
     } else {
         action_row_bytes(db, &prepared.action_key)
     };
-    let dm_stored = if dm_needed { store_direct_bytes(pool, db, &prepared, cap) } else { 0 };
+    let manifest_dep = prepared.depfile.as_deref().or(owned_dep.as_deref());
+    let dm_stored = if dm_needed { store_direct_bytes(pool, db, &prepared, manifest_dep, cap, true) } else { 0 };
     if cc_already && dm_stored == 0 {
         return AlreadyCached;
     }

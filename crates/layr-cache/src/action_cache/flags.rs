@@ -251,7 +251,8 @@ pub(super) const DRIVER: &[(Shape, &[&str])] = &[
 ];
 
 /// Clang-only deterministic flags. ThinLTO/LTO produces bitcode in the single `-o` artifact via
-/// one `-cc1` job (`-fthinlto-index=` remains denied). GCC passes through.
+/// one `-cc1` job (`-fthinlto-index=` uses the dedicated ThinLTO backend path and stays denied in
+/// `allow_flags`). GCC passes through.
 pub(super) const DRIVER_CLANG: &[(Shape, &[&str])] = &[
     (Exact, &["-no-canonical-prefixes", "-ObjC", "-ObjC++", "-flto", "-fno-lto"]),
     (OneOf(&["thin", "full"]), &["-flto"]),

@@ -7,8 +7,9 @@ use super::probes::{IncludeProbe, is_virt, is_virt_path, parse_line_marker};
 use super::stat_tainted_during_prep;
 use layr_objects::fsutil::FileStatKey;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::{Metadata, canonicalize, metadata, read_link, symlink_metadata};
 use std::io::ErrorKind::{InvalidInput, NotADirectory, NotFound};
 use std::path::{Component, Path, PathBuf};
@@ -47,10 +48,16 @@ fn io_trace_err(err: std::io::Error) -> TraceErr {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Search {
-    absent: BTreeSet<PathBuf>,
+    absent: Vec<PathBuf>,
     // `(dev, ino, is_dir)`. #import/#pragma once compare file identity, and directory
     // collision witnesses must fail if replaced by a regular file even with a reused inode.
     identities: BTreeMap<PathBuf, (u64, u64, bool)>,
+    #[serde(skip)]
+    absent_set: HashSet<OsString>,
+    #[serde(skip)]
+    seen_dirs: HashSet<OsString>,
+    #[serde(skip)]
+    pinned: HashMap<OsString, bool>,
 }
 
 fn identity(meta: &Metadata) -> (u64, u64) {
@@ -76,6 +83,19 @@ pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
 
 fn canon(path: &Path) -> Result<PathBuf, TraceErr> {
     canonicalize(path).map_err(io_trace_err)
+}
+
+fn canon_memo(
+    path: &Path,
+    memo: &mut HashMap<OsString, PathBuf>,
+    f: impl FnOnce(&Path) -> Result<PathBuf, TraceErr>,
+) -> Result<PathBuf, TraceErr> {
+    if let Some(c) = memo.get(path.as_os_str()) {
+        return Ok(c.clone());
+    }
+    let c = f(path)?;
+    memo.insert(path.as_os_str().to_owned(), c.clone());
+    Ok(c)
 }
 
 fn canon_marker(path: &Path, deps: &BTreeSet<PathBuf>) -> Result<PathBuf, TraceErr> {
@@ -126,8 +146,14 @@ fn path_tainted_during_prep(path: &Path, started: SystemTime) -> bool {
 
 impl Search {
     #[cfg(test)]
-    pub(crate) fn absent_paths(&self) -> &BTreeSet<PathBuf> {
-        &self.absent
+    pub(crate) fn absent_paths(&self) -> BTreeSet<PathBuf> {
+        self.absent.iter().cloned().collect()
+    }
+
+    fn record_absent(&mut self, path: PathBuf) {
+        if self.absent_set.insert(path.as_os_str().to_owned()) {
+            self.absent.push(path);
+        }
     }
 
     pub(crate) fn unchanged(&self) -> bool {
@@ -138,13 +164,13 @@ impl Search {
     }
 
     fn stat(&mut self, path: &Path) -> Lookup<Metadata> {
-        if self.absent.contains(path) {
+        if self.absent_set.contains(path.as_os_str()) {
             return Ok(None);
         }
         match metadata(path) {
             Ok(m) => Ok(Some(m)),
             Err(e) if e.kind() == NotFound => {
-                self.absent.insert(path.into());
+                self.record_absent(path.into());
                 Ok(None)
             }
             Err(e) => Err(io_trace_err(e)),
@@ -152,18 +178,22 @@ impl Search {
     }
 
     fn pin_meta(&mut self, path: PathBuf, meta: &Metadata, dir: bool) -> Result<(), TraceErr> {
-        if let Some(w) = self.identities.get(&path) {
-            return if w.2 == dir { Ok(()) } else { Err(Uncacheable) };
+        if let Some(&w) = self.pinned.get(path.as_os_str()) {
+            return if w == dir { Ok(()) } else { Err(Uncacheable) };
         }
         if if dir { !meta.is_dir() } else { !meta.is_file() } {
             return Err(Uncacheable);
         }
         let (dev, ino) = identity(meta);
+        self.pinned.insert(path.as_os_str().to_owned(), dir);
         self.identities.insert(path, (dev, ino, dir));
         Ok(())
     }
 
     fn pin(&mut self, path: &Path, dir: bool) -> Result<(), TraceErr> {
+        if let Some(&w) = self.pinned.get(path.as_os_str()) {
+            return if w == dir { Ok(()) } else { Err(Uncacheable) };
+        }
         let meta = self.stat(path)?.ok_or(Retryable)?;
         self.pin_meta(path.into(), &meta, dir)
     }
@@ -185,9 +215,9 @@ impl Search {
                     ok = false;
                     continue;
                 }
-                let p = cwd.join(inner);
+                let p = normalize_lexical(&cwd.join(inner));
                 if miss {
-                    self.absent.insert(p);
+                    self.record_absent(p);
                 } else {
                     self.pin(&p, true)?;
                 }
@@ -211,7 +241,7 @@ impl Search {
                         ok = false;
                         continue;
                     }
-                    let path = cwd.join(fw.unwrap_or(name));
+                    let path = normalize_lexical(&cwd.join(fw.unwrap_or(name)));
                     self.pin(&path, true)?;
                     res.push(Root { path, framework: fw.is_some(), quote_only });
                 }
@@ -230,13 +260,22 @@ impl Search {
         let mut path = dir.to_owned();
         let mut parts = relative.components().peekable();
         while let Some(part) = parts.next() {
+            if part == Component::CurDir {
+                continue;
+            }
             path.push(part);
+            let inter = parts.peek().is_some();
+            if inter && self.seen_dirs.contains(path.as_os_str()) {
+                continue;
+            }
             let Some(meta) = self.stat(&path)? else { return Ok(None) };
-            if parts.peek().is_some() {
+            if inter {
                 if !meta.is_dir() {
                     return Err(Uncacheable); // ENOTDIR (e.g. `<version/opt.h>`).
                 }
+                self.seen_dirs.insert(path.as_os_str().to_owned());
             } else if meta.is_file() {
+                self.pin_meta(path, &meta, false)?;
                 return Ok(Some(()));
             } else {
                 // Pin directory collisions (e.g. `<ios>` vs `src/ios/`).
@@ -349,11 +388,11 @@ impl Search {
 pub(crate) struct TraceState {
     search: Search,
     roots: Vec<Root>,
-    seen: BTreeSet<PathBuf>,
-    probed: BTreeSet<PathBuf>,
+    seen: HashSet<OsString>,
+    probed: HashSet<OsString>,
     dependencies: BTreeSet<PathBuf>,
-    deps_canon: BTreeSet<PathBuf>,
-    header_roots: BTreeMap<PathBuf, i32>,
+    deps_canon: HashSet<OsString>,
+    header_roots: HashMap<OsString, i32>,
     msvc_include: bool,
     prep_started: Option<SystemTime>,
     tainted_probes: Vec<(PathBuf, FileStatKey, FileStatKey)>,
@@ -373,7 +412,7 @@ impl TraceState {
             return Err(Uncacheable);
         }
         let (start_idx, origin) = if probe.is_next {
-            match self.header_roots.get(&canon(file)?).copied() {
+            match self.header_roots.get(canon(file)?.as_os_str()).copied() {
                 Some(i) if i >= 0 => (i as usize + 1, None),
                 Some(-1) => (0, probe.is_quoted.then(|| file.parent()).flatten()),
                 _ => return Err(Uncacheable),
@@ -398,7 +437,7 @@ impl TraceState {
                 self.tainted_probes.push((path.clone(), FileStatKey::of(&m), FileStatKey::of(&lm)));
             }
             self.search.pin(&path, false)?;
-            self.probed.insert(norm);
+            self.probed.insert(norm.into_os_string());
         }
         Ok(())
     }
@@ -430,7 +469,12 @@ impl TraceState {
     /// Verify every `-dI` include is in `-MD` and every `-MD` dependency is accounted for by
     /// `-dI`, forced `-include`, metadata deps, or a literal `__has_include` probe, then pin all.
     pub(crate) fn finish(mut self) -> Result<Search, TraceErr> {
-        let cs = |ps: &BTreeSet<PathBuf>| ps.iter().map(|p| canon(p)).collect::<Result<BTreeSet<_>, _>>();
+        let mut memo = HashMap::new();
+        let mut cs = |ps: &HashSet<OsString>| {
+            ps.iter()
+                .map(|p| canon_memo(Path::new(p), &mut memo, canon).map(PathBuf::into_os_string))
+                .collect::<Result<HashSet<_>, _>>()
+        };
         let (seen, deps, probed) = (cs(&self.seen)?, &self.deps_canon, cs(&self.probed)?);
         if !seen.is_subset(deps) || !deps.iter().all(|d| seen.contains(d) || probed.contains(d)) {
             return Err(Uncacheable);
@@ -466,9 +510,11 @@ pub(crate) fn trace(
         || (is_clang
             && stderr_str.lines().any(|l| l.contains("-cc1") && l.split_whitespace().any(|t| t == "-fms-compatibility")));
     let roots = search.roots(cwd, stderr_str)?;
+    let memo = RefCell::new(HashMap::new());
+    let cm = |p: &Path| canon_memo(p, &mut memo.borrow_mut(), canon);
     let dependencies: BTreeSet<_> = deps.iter().map(|p| normalize_lexical(&cwd.join(p))).collect();
-    let deps_canon: BTreeSet<_> = dependencies.iter().map(|p| canon(p)).collect::<Result<_, _>>()?;
-    let (mut seen, mut header_roots) = (BTreeSet::new(), BTreeMap::new());
+    let deps_canon: HashSet<_> = dependencies.iter().map(|p| cm(p).map(PathBuf::into_os_string)).collect::<Result<_, _>>()?;
+    let (mut seen, mut header_roots) = (HashSet::new(), HashMap::new());
     // Clang emits SDKSettings.json and content-flagged config files in `-MD` without `-dI` lines.
     // The SDK root may come from an explicit `-isysroot` flag or the driver's implicit `-cc1 -isysroot`.
     let mut toks = stderr_str.split_whitespace();
@@ -482,9 +528,9 @@ pub(crate) fn trace(
         .map(|p| normalize_lexical(&p))
     {
         match canonicalize(&p) {
-            Ok(c) if deps_canon.contains(&c) => {
+            Ok(c) if deps_canon.contains(c.as_os_str()) => {
                 search.pin(&p, false)?;
-                seen.insert(p);
+                seen.insert(p.into_os_string());
             }
             Err(e) if e.kind() != NotFound => return Err(io_trace_err(e)),
             _ => {}
@@ -494,19 +540,21 @@ pub(crate) fn trace(
         let norm = normalize_lexical(&resolved);
         let code = idx.unwrap_or(-1);
         header_roots
-            .entry(canon(&norm)?)
+            .entry(cm(&norm)?.into_os_string())
             .and_modify(|p| {
                 if *p != code {
                     *p = -2;
                 }
             })
             .or_insert(code);
-        seen.insert(norm.clone());
+        seen.insert(norm.as_os_str().to_owned());
         Ok(norm)
     };
     let main_input = record_seen(cwd.join(input), None)?;
-    let same_marker =
-        |a: &Path, b: &Path| -> Result<bool, TraceErr> { Ok(a == b || canon(a)? == canon_marker(b, &dependencies)?) };
+    let same_marker = |a: &Path, b: &Path| -> Result<bool, TraceErr> {
+        Ok(a.as_os_str() == b.as_os_str()
+            || cm(a)?.as_os_str() == canon_memo(b, &mut memo.borrow_mut(), |p| canon_marker(p, &dependencies))?.as_os_str())
+    };
     let mut stack = vec![(main_input, None)];
     let mut pending_root: Option<(PathBuf, Option<i32>)> = None;
     for line in from_utf8(stdout).map_err(|_| Uncacheable)?.lines() {
@@ -588,7 +636,7 @@ pub(crate) fn trace(
                 if !is_next && is_quoted {
                     let extra = if msvc_include { inc_stack.as_slice() } else { &[] };
                     for p in std::iter::once(parent_path).chain(extra) {
-                        if !deps_canon.contains(&canon(p)?) {
+                        if !deps_canon.contains(cm(p)?.as_os_str()) {
                             return Err(Uncacheable);
                         }
                     }
@@ -612,11 +660,12 @@ pub(crate) fn trace(
     if stack.len() != 1 {
         return Err(Uncacheable);
     }
+    search.seen_dirs.clear();
     Ok(TraceState {
         search,
         roots,
         seen,
-        probed: BTreeSet::new(),
+        probed: HashSet::new(),
         dependencies,
         deps_canon,
         header_roots,
@@ -661,7 +710,7 @@ mod tests {
         };
         let search = run(trace_text.as_bytes(), dirs, None).unwrap();
         assert_eq!(
-            search.absent,
+            search.absent_paths(),
             BTreeSet::from([cwd.join("early/Foo.framework"), cwd.join("late/Foo.framework/.system_framework"),])
         );
         assert!(search.unchanged());

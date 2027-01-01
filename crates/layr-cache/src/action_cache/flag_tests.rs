@@ -2276,7 +2276,10 @@ fn real_clang_direct_mode_mutation_matrix_zero_false_hits() {
     fs::write(&toctou, "int f() { return 2; }\n").unwrap();
     compile(&a, &t_args);
     assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &t_miss).unwrap().is_none());
-    assert!(matches!(store_direct_manifest(&co.repo.pool, &co.repo.db, &t_miss, None).unwrap(), DirectStoreOutcome::Retryable));
+    assert!(matches!(
+        store_direct_manifest(&co.repo.pool, &co.repo.db, &t_miss, t_miss.depfile.as_deref(), None, false).unwrap(),
+        DirectStoreOutcome::Retryable
+    ));
     assert!(!is_direct_uncacheable(&t_miss.direct_key, &t_miss.action_key));
     fs::write(&toctou, "int f() { return 1; }\n").unwrap();
     let (tk1, _) = run_ctx(&a, &base_ctx, &t_args);
@@ -2301,13 +2304,14 @@ fn real_clang_direct_mode_mutation_matrix_zero_false_hits() {
             };
             compile(&a, &io_args);
             fs::set_permissions(&io_hdr, fs::Permissions::from_mode(0o000)).unwrap();
-            let res = store_direct_manifest(&co.repo.pool, &co.repo.db, &io_miss, None).unwrap();
+            let res =
+                store_direct_manifest(&co.repo.pool, &co.repo.db, &io_miss, io_miss.depfile.as_deref(), None, false).unwrap();
             fs::set_permissions(&io_hdr, fs::Permissions::from_mode(0o644)).unwrap();
             assert!(matches!(res, DirectStoreOutcome::Retryable), "chmod 000 must be Retryable");
             assert!(!is_direct_uncacheable(&io_miss.direct_key, &io_miss.action_key));
             // chmod changed ctime, so the old prepared miss stays Retryable and a fresh lookup recovers.
             assert!(matches!(
-                store_direct_manifest(&co.repo.pool, &co.repo.db, &io_miss, None).unwrap(),
+                store_direct_manifest(&co.repo.pool, &co.repo.db, &io_miss, io_miss.depfile.as_deref(), None, false).unwrap(),
                 DirectStoreOutcome::Retryable
             ));
             assert_eq!(run_ctx(&a, &base_ctx, &io_args).0, "miss");
@@ -2478,7 +2482,10 @@ fn real_clang_direct_mode_round2_regressions() {
     compile(&a, &p14_args);
     fs::write(&p14_opt, "#define V 44\n").unwrap();
     assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &p14_miss).unwrap().is_none());
-    assert!(matches!(store_direct_manifest(&co.repo.pool, &co.repo.db, &p14_miss, None).unwrap(), DirectStoreOutcome::Retryable));
+    assert!(matches!(
+        store_direct_manifest(&co.repo.pool, &co.repo.db, &p14_miss, p14_miss.depfile.as_deref(), None, false).unwrap(),
+        DirectStoreOutcome::Retryable
+    ));
     assert!(!is_direct_uncacheable(&p14_miss.direct_key, &p14_miss.action_key));
     let (p14_k, _) = run_ctx(&p14_args);
     assert_eq!(p14_k, "miss", "probe TOCTOU must not store stale manifest");
@@ -2498,7 +2505,10 @@ fn real_clang_direct_mode_round2_regressions() {
     fs::write(&p15_hdr, "#define V 2\n").unwrap();
     compile(&a, &p15_args);
     assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m1).unwrap().is_none());
-    assert!(matches!(store_direct_manifest(&co.repo.pool, &co.repo.db, &m1, None).unwrap(), DirectStoreOutcome::Retryable));
+    assert!(matches!(
+        store_direct_manifest(&co.repo.pool, &co.repo.db, &m1, m1.depfile.as_deref(), None, false).unwrap(),
+        DirectStoreOutcome::Retryable
+    ));
     assert!(!is_direct_uncacheable(&m1.direct_key, &m1.action_key));
     fs::write(&p15_hdr, "#define V 1\n").unwrap();
     assert_eq!(run_ctx(&p15_args).0, "miss", "must not cache V2 object under V1 key");
@@ -4839,4 +4849,368 @@ fn real_clang_direct_mode_round6_regressions() {
         }
         assert_p3_no_stale_direct(label, &args, &p3_inc.join(&opt), false);
     }
+}
+
+#[test]
+fn thinlto_backend_parsing_fail_closed_and_toctou() {
+    let co = Checkout::new("tlto-parse");
+    let cwd = co.out("A");
+    let lto = cwd.join("lto");
+    fs::create_dir_all(&lto).unwrap();
+    let bc_magic = b"BC\xc0\xde\x00\x00\x00\x00";
+    let primary = cwd.join("a.o");
+    let imported = cwd.join("b.o");
+    let idx = lto.join("a.o.thinlto.bc");
+    let imports = lto.join("a.o.imports");
+    fs::write(&primary, bc_magic).unwrap();
+    fs::write(&imported, bc_magic).unwrap();
+    fs::write(&idx, bc_magic).unwrap();
+    fs::write(&imports, "b.o\n").unwrap();
+
+    let parse = |compiler: &str, extra: &[&str]| {
+        let args: Vec<String> = extra.iter().map(|s| (*s).to_string()).collect();
+        parse_cacheable_compile(&co.repo.db, compiler, &args, &cwd)
+    };
+    assert!(parse("clang++", &["-O2", "-x", "ir", "-c", "a.o", "-fthinlto-index=lto/a.o.thinlto.bc", "-o", "out.o"]).is_ok());
+    assert!(parse("clang", &["-O2", "-c", "a.o", "-fthinlto-index=lto/a.o.thinlto.bc", "-o", "out.o"]).is_ok());
+
+    fs::write(cwd.join("a.cc"), "int f() { return 1; }\n").unwrap();
+    fs::write(cwd.join("inc.h"), "#define X 1\n").unwrap();
+    for (cc, bad) in [
+        ("gcc", &["-O2", "-c", "a.o", "-fthinlto-index=lto/a.o.thinlto.bc", "-o", "out.o"][..]),
+        ("g++", &["-O2", "-x", "ir", "-c", "a.o", "-fthinlto-index=lto/a.o.thinlto.bc", "-o", "out.o"][..]),
+        ("clang++", &["-O2", "-c", "a.cc", "-fthinlto-index=lto/a.o.thinlto.bc", "-o", "out.o"][..]),
+        ("clang++", &["-O2", "-MMD", "-MF", "out.d", "-c", "a.o", "-fthinlto-index=lto/a.o.thinlto.bc", "-o", "out.o"][..]),
+        ("clang++", &["-O2", "-MD", "-c", "a.o", "-fthinlto-index=lto/a.o.thinlto.bc", "-o", "out.o"][..]),
+        ("clang++", &["-O2", "-include", "inc.h", "-c", "a.o", "-fthinlto-index=lto/a.o.thinlto.bc", "-o", "out.o"][..]),
+        ("clang++", &["-O2", "-imacros", "inc.h", "-c", "a.o", "-fthinlto-index=lto/a.o.thinlto.bc", "-o", "out.o"][..]),
+        ("clang++", &["-O2", "-B", ".", "-c", "a.o", "-fthinlto-index=lto/a.o.thinlto.bc", "-o", "out.o"][..]),
+        ("clang++", &["-O2", "-ObjC", "-c", "a.o", "-fthinlto-index=lto/a.o.thinlto.bc", "-o", "out.o"][..]),
+        ("clang++", &["-O2", "-ObjC++", "-c", "a.o", "-fthinlto-index=lto/a.o.thinlto.bc", "-o", "out.o"][..]),
+        ("clang++", &["-O2", "-x", "c++", "-c", "a.o", "-fthinlto-index=lto/a.o.thinlto.bc", "-o", "out.o"][..]),
+        (
+            "clang++",
+            &["-O2", "-fthinlto-index=lto/a.o.thinlto.bc", "-fthinlto-index=lto/a.o.thinlto.bc", "-c", "a.o", "-o", "out.o"][..],
+        ),
+        ("clang++", &["-O2", "-fthinlto-index=", "-c", "a.o", "-o", "out.o"][..]),
+        ("clang++", &["-O2", "-fthinlto-link-bitcode=b.o", "-c", "a.o", "-o", "out.o"][..]),
+    ] {
+        assert!(parse(cc, bad).is_err(), "expected rejection for {cc} {bad:?}");
+    }
+    assert_eq!(
+        flags::check_user_allowed("-fthinlto-index=lto/a.o.thinlto.bc", &["-fthinlto-index=lto/a.o.thinlto.bc".into()]),
+        flags::AllowVerdict::DeniedHazard
+    );
+
+    if !system_clang() {
+        return;
+    }
+    let ctx = ActionExecCtx { cwd: cwd.clone(), ..ActionExecCtx::from_current_process() };
+    let argv: Vec<String> = ["clang++", "-O2", "-x", "ir", "-c", "a.o", "-fthinlto-index=lto/a.o.thinlto.bc", "-o", "out.o"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let expect_pass = |want: &str| match ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &argv, &ctx, None).unwrap() {
+        ActionLookupOutcome::Passthrough { reason } => assert!(reason.contains(want), "expected {want:?}, got {reason:?}"),
+        other => panic!("expected passthrough {want:?}, got {other:?}"),
+    };
+
+    fs::write(&primary, b"not bitcode").unwrap();
+    expect_pass("primary input is not LLVM bitcode");
+    fs::write(&primary, bc_magic).unwrap();
+
+    fs::write(&idx, b"not bitcode").unwrap();
+    expect_pass("ThinLTO index unreadable");
+    fs::write(&idx, bc_magic).unwrap();
+
+    fs::remove_file(&imports).unwrap();
+    expect_pass("ThinLTO imports file unreadable");
+    fs::write(&imports, "missing_b.o\n").unwrap();
+    expect_pass("ThinLTO imported bitcode unreadable");
+    fs::write(&imports, "b.o\n").unwrap();
+
+    let ActionLookupOutcome::Miss(m) = ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &argv, &ctx, None).unwrap() else {
+        panic!("expected ThinLTO miss");
+    };
+    assert!(m.action_key.starts_with("tlto:"));
+    assert!(matches!(m.direct_prep, DirectPrep::Disabled));
+    fs::write(&imported, b"BC\xc0\xde\x01\x02\x03\x04").unwrap();
+    fs::write(cwd.join("out.o"), b"dummy").unwrap();
+    assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m).unwrap().is_none());
+    assert_eq!(ActionCache::stats(&co.repo.db).unwrap().stored_entries, 0);
+}
+
+#[test]
+fn thinlto_backend_real_llvm_end_to_end() {
+    use std::os::unix::fs::PermissionsExt;
+    let lld_name = if cfg!(target_os = "macos") { "ld64.lld" } else { "ld.lld" };
+    let find_pair = || -> Option<(PathBuf, PathBuf)> {
+        let dirs = [
+            Some(PathBuf::from("/work/m160-seal-apple/src/third_party/llvm-build/Release+Asserts/bin")),
+            Some(PathBuf::from("/opt/homebrew/opt/llvm/bin")),
+        ];
+        for dir in dirs.into_iter().flatten() {
+            let (cc, ld) = (dir.join("clang++"), dir.join(lld_name));
+            if cc.is_file() && ld.is_file() {
+                return Some((cc, ld));
+            }
+        }
+        let path_env = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path_env) {
+            let (cc, ld) = (dir.join("clang++"), dir.join(lld_name));
+            if cc.is_file() && ld.is_file() {
+                return Some((cc, ld));
+            }
+        }
+        None
+    };
+    let Some((real_cc, real_lld)) = find_pair() else {
+        eprintln!("skipping thinlto_backend_real_llvm_end_to_end: no matching clang++ and {lld_name} pair found");
+        return;
+    };
+
+    let co = Checkout::new("tlto-e2e");
+    let work = co.out("A");
+    fs::create_dir_all(work.join("obj")).unwrap();
+    fs::create_dir_all(work.join("lto1")).unwrap();
+    fs::write(work.join("a.cc"), "extern \"C\" int helper(int); extern \"C\" int entry(int x) { return helper(x) + 1; }\n")
+        .unwrap();
+    fs::write(work.join("b.cc"), "extern \"C\" int helper(int x) { return x * 3 + 7; }\n").unwrap();
+
+    let spy_log = work.join("spy.log");
+    let spy = work.join("clang++-spy");
+    fs::write(
+        &spy,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"-c\" ]; then echo compile >> '{}'; break; fi\ndone\nexec '{}' \"$@\"\n",
+            spy_log.display(),
+            real_cc.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&spy, fs::Permissions::from_mode(0o755)).unwrap();
+    let spy_calls = || fs::read_to_string(&spy_log).map_or(0, |s| s.lines().count());
+
+    let compile_bc = |name: &str| {
+        let out = Command::new(&real_cc)
+            .current_dir(&work)
+            .args(["-O2", "-flto=thin", "-c", &format!("{name}.cc"), "-o", &format!("obj/{name}.o")])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "bitcode compile failed: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let run_lld = |dir: &str| {
+        let mut cmd = Command::new(&real_lld);
+        cmd.current_dir(&work);
+        if cfg!(target_os = "macos") {
+            let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x86_64" };
+            cmd.args(["-arch", arch, "-platform_version", "macos", "14.0", "14.0", "-dylib", "-exported_symbol", "_entry"]);
+        } else {
+            cmd.arg("-shared");
+        }
+        let out = cmd
+            .args([
+                &format!("--thinlto-index-only={dir}/index.txt"),
+                "--thinlto-emit-imports-files",
+                &format!("--thinlto-prefix-replace=obj/;{dir}/"),
+                "obj/a.o",
+                "obj/b.o",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "lld thinlto index failed: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let backend_args = |idx: &str, out: &str| -> Vec<String> {
+        [spy.to_string_lossy().as_ref(), "-x", "ir", "-O2", "-c", "obj/a.o", &format!("-fthinlto-index={idx}"), "-o", out]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    };
+    let fresh_obj = |idx: &str, out_name: &str| -> Vec<u8> {
+        let out = Command::new(&real_cc)
+            .current_dir(&work)
+            .args(["-x", "ir", "-O2", "-c", "obj/a.o", &format!("-fthinlto-index={idx}"), "-o", out_name])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "fresh backend failed: {}", String::from_utf8_lossy(&out.stderr));
+        fs::read(work.join(out_name)).unwrap()
+    };
+
+    compile_bc("a");
+    compile_bc("b");
+    run_lld("lto1");
+    let imports_txt = fs::read_to_string(work.join("lto1/a.o.imports")).unwrap();
+    assert!(imports_txt.contains("obj/b.o"), "expected obj/b.o in imports: {imports_txt:?}");
+
+    let ref1 = fresh_obj("lto1/a.o.thinlto.bc", "ref1.o");
+    let prev_cwd = std::env::current_dir().unwrap();
+    let run_exec = |args: &[String]| {
+        std::env::set_current_dir(&work).unwrap();
+        let res = ActionCache::exec_compiler_detailed(&co.repo.pool, &co.repo.db, args);
+        std::env::set_current_dir(&prev_cwd).unwrap();
+        res.unwrap()
+    };
+
+    let a1 = backend_args("lto1/a.o.thinlto.bc", "out1.o");
+    let (k1, _) = match run_exec(&a1) {
+        ActionExecOutcome::Miss { key, object_id, exit_code: 0 } => (key, object_id),
+        other => panic!("expected ThinLTO miss, got {other:?}"),
+    };
+    assert!(k1.starts_with("tlto:"));
+    assert_eq!(spy_calls(), 1);
+    assert_eq!(fs::read(work.join("out1.o")).unwrap(), ref1);
+    assert_eq!(ActionCache::stats(&co.repo.db).unwrap().stored_entries, 1);
+    let dm_count: i64 = co
+        .repo
+        .db
+        .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM action_cache WHERE key LIKE 'dm:%'", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(dm_count, 0);
+
+    fs::remove_file(work.join("out1.o")).unwrap();
+    match run_exec(&a1) {
+        ActionExecOutcome::Hit { key, .. } => assert_eq!(key, k1),
+        other => panic!("expected ThinLTO hit, got {other:?}"),
+    }
+    assert_eq!(spy_calls(), 1);
+    assert_eq!(fs::read(work.join("out1.o")).unwrap(), ref1);
+
+    fs::create_dir_all(work.join("lto2")).unwrap();
+    for name in ["a.o.thinlto.bc", "a.o.imports"] {
+        fs::copy(work.join("lto1").join(name), work.join("lto2").join(name)).unwrap();
+    }
+    let a2 = backend_args("lto2/a.o.thinlto.bc", "out2.o");
+    match run_exec(&a2) {
+        ActionExecOutcome::Hit { key, .. } => assert_eq!(key, k1),
+        other => panic!("expected cross-dir ThinLTO hit, got {other:?}"),
+    }
+    assert_eq!(spy_calls(), 1);
+    assert_eq!(fs::read(work.join("out2.o")).unwrap(), ref1);
+
+    fs::write(work.join("b.cc"), "extern \"C\" int helper(int x) { return x * 5 + 99; }\n").unwrap();
+    compile_bc("b");
+    run_lld("lto1");
+    let ref2 = fresh_obj("lto1/a.o.thinlto.bc", "ref2.o");
+    assert_ne!(ref2, ref1, "editing imported TU must change native object bytes");
+
+    let k2 = match run_exec(&a1) {
+        ActionExecOutcome::Miss { key, exit_code: 0, .. } => key,
+        other => panic!("expected ThinLTO invalidation miss, got {other:?}"),
+    };
+    assert!(k2.starts_with("tlto:") && k2 != k1);
+    assert_eq!(spy_calls(), 2);
+    assert_eq!(fs::read(work.join("out1.o")).unwrap(), ref2);
+
+    fs::remove_file(work.join("out1.o")).unwrap();
+    match run_exec(&a1) {
+        ActionExecOutcome::Hit { key, .. } => assert_eq!(key, k2),
+        other => panic!("expected second ThinLTO hit, got {other:?}"),
+    }
+    assert_eq!(spy_calls(), 2);
+    assert_eq!(fs::read(work.join("out1.o")).unwrap(), ref2);
+}
+
+#[test]
+fn clang_cold_miss_single_preprocess_and_deferred_mmd_soundness() {
+    use std::os::unix::fs::PermissionsExt;
+    if !system_clang() {
+        return;
+    }
+    let co = Checkout::new("u3a-mmd");
+    let (a, b) = (co.out("A"), co.out("B"));
+    let (inc, sys) = (co.root.join("inc"), co.root.join("sys"));
+    fs::create_dir_all(&inc).unwrap();
+    fs::create_dir_all(&sys).unwrap();
+    fs::write(inc.join("u.h"), "#define U 11\n").unwrap();
+    fs::write(sys.join("s.h"), "#define S 22\n").unwrap();
+    fs::write(co.root.join("src/plain.c"), "#include \"u.h\"\n#include <s.h>\nint f(void) { return U + S; }\n").unwrap();
+
+    let spy_log = co.root.join("clang_spy.log");
+    let spy = co.root.join("clang-spy");
+    fs::write(&spy, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec clang \"$@\"\n", spy_log.display())).unwrap();
+    fs::set_permissions(&spy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let args: Vec<String> = [
+        spy.to_string_lossy().as_ref(),
+        "-ffile-compilation-dir=.",
+        "-MMD",
+        "-MF",
+        "obj/plain.o.d",
+        "-I../../inc",
+        "-isystem",
+        "../../sys",
+        "-c",
+        "../../src/plain.c",
+        "-o",
+        "obj/plain.o",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    assert_eq!(co.build(&a, &args), Ok("miss"));
+    let lines: Vec<String> = fs::read_to_string(&spy_log).unwrap().lines().map(str::to_owned).collect();
+    let count_tok = |tok: &str| lines.iter().filter(|l| l.split_whitespace().any(|t| t == tok)).count();
+    assert_eq!(count_tok("-E"), 1, "expected exactly 1 -E pass, got {lines:?}");
+    assert_eq!(count_tok("-M"), 0, "expected 0 -M passes, got {lines:?}");
+    assert_eq!(count_tok("-frewrite-includes"), 0, "expected 0 -frewrite-includes passes, got {lines:?}");
+    assert_eq!(count_tok("-c"), 1, "expected 1 -c pass, got {lines:?}");
+    let dep_a = fs::read_to_string(a.join("obj/plain.o.d")).unwrap();
+    assert!(dep_a.contains("u.h") && !dep_a.contains("s.h"), "unexpected -MMD depfile: {dep_a:?}");
+    let obj_a = fs::read(a.join("obj/plain.o")).unwrap();
+
+    let _ = fs::remove_file(&spy_log);
+    fs::remove_file(a.join("obj/plain.o")).unwrap();
+    fs::remove_file(a.join("obj/plain.o.d")).unwrap();
+    assert_eq!(co.build(&a, &args), Ok("hit"));
+    assert_eq!(ActionCache::stats(&co.repo.db).unwrap().direct_hits, 1);
+    let hit_lines: Vec<String> = fs::read_to_string(&spy_log).unwrap_or_default().lines().map(str::to_owned).collect();
+    assert!(
+        hit_lines.iter().all(|l| l.trim() == "--version"),
+        "direct hit must not run preprocessor or compiler, got {hit_lines:?}"
+    );
+    assert_eq!(fs::read(a.join("obj/plain.o")).unwrap(), obj_a);
+    assert_eq!(fs::read_to_string(a.join("obj/plain.o.d")).unwrap(), dep_a);
+
+    assert_eq!(co.build(&b, &args), Ok("hit"));
+    assert_eq!(fs::read(b.join("obj/plain.o")).unwrap(), obj_a);
+    let dep_b = fs::read_to_string(b.join("obj/plain.o.d")).unwrap();
+    assert!(dep_b.contains("u.h") && !dep_b.contains("s.h"), "cross-out-dir cc: hit depfile wrong: {dep_b:?}");
+
+    // Closed race: non-Ready (DirectPrep::Disabled via -imacros) + `-MMD` + `!__has_include`.
+    fs::write(co.root.join("src/im.h"), "#define IM 1\n").unwrap();
+    fs::write(
+        co.root.join("src/race.c"),
+        "#if !__has_include(\"new.h\")\n#include \"u.h\"\n#endif\nint g(void) { return IM; }\n",
+    )
+    .unwrap();
+    let race_args: Vec<String> = [
+        "clang",
+        "-MMD",
+        "-MF",
+        "obj/race.o.d",
+        "-imacros",
+        "../../src/im.h",
+        "-I../../inc",
+        "-c",
+        "../../src/race.c",
+        "-o",
+        "obj/race.o",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let ctx = ActionExecCtx { cwd: a.clone(), ..ActionExecCtx::from_current_process() };
+    let ActionLookupOutcome::Miss(m) = ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &race_args, &ctx, None).unwrap()
+    else {
+        panic!("expected miss for race.c");
+    };
+    assert!(matches!(m.direct_prep, DirectPrep::Disabled));
+    assert!(m.depfile.is_some(), "non-Ready deferred -MMD must capture eager depfile");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    fs::write(inc.join("new.h"), "#define NEW 1\n").unwrap();
+    let status = Command::new("clang").current_dir(&a).args(&race_args[1..]).status().unwrap();
+    assert!(status.success());
+    assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m).unwrap().is_none());
+    assert!(lookup_action_oid(&co.repo.db, &m.action_key).unwrap().is_none());
 }

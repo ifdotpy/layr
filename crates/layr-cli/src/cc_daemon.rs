@@ -62,7 +62,7 @@ mod imp {
     #[serde(tag = "op", rename_all = "snake_case")]
     enum CcReq {
         Lookup { project: String, args: Vec<String>, ctx: ActionExecCtx, local_only: bool },
-        Store { project: String, prepared: Box<PreparedCompileMiss>, local_only: bool },
+        Store { project: String, local_only: bool },
     }
 
     use CcReq::*;
@@ -71,28 +71,11 @@ mod imp {
     #[derive(Debug, Serialize, Deserialize)]
     #[serde(tag = "status", rename_all = "snake_case")]
     enum CcResp {
-        Hit {
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            degraded: Option<String>,
-        },
-        Miss {
-            prepared: Box<PreparedCompileMiss>,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            degraded: Option<String>,
-        },
-        Passthrough {
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            degraded: Option<String>,
-            /// Why `layr-cc` did not cache the command.
-            reason: String,
-        },
-        Stored {
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            degraded: Option<String>,
-        },
-        Error {
-            message: String,
-        },
+        Hit { degraded: Option<String> },
+        Miss { degraded: Option<String> },
+        Passthrough { degraded: Option<String>, reason: String },
+        Stored { degraded: Option<String> },
+        Error { message: String },
     }
 
     struct CachedProject {
@@ -134,7 +117,11 @@ mod imp {
         }
     }
 
-    fn handle_request(state: &Arc<CcDaemonState>, req: CcReq) -> CcResp {
+    fn handle_request(
+        state: &Arc<CcDaemonState>,
+        req: CcReq,
+        pending: &mut Option<(String, Box<PreparedCompileMiss>)>,
+    ) -> CcResp {
         let project = match &req {
             Lookup { project, .. } | Store { project, .. } => project.as_str(),
         };
@@ -145,18 +132,25 @@ mod imp {
         let remote_for = |local_only: bool| (!local_only).then(|| entry.remote.as_deref()).flatten();
         let take_degraded = |local_only: bool| remote_for(local_only).and_then(|r| r.take_degraded_notice());
         match req {
-            Lookup { args, ctx, local_only, .. } => {
+            Lookup { project, args, ctx, local_only } => {
+                *pending = None;
                 let remote_ref = remote_for(local_only).map(|r| r as &dyn ActionCacheRemote);
                 let outcome = ActionCache::lookup_in_ctx(&entry.repo.pool, &entry.repo.db, &args, &ctx, remote_ref);
                 let degraded = take_degraded(local_only);
                 match outcome {
                     Ok(ActionLookupOutcome::Hit { .. }) => Hit { degraded },
-                    Ok(ActionLookupOutcome::Miss(prepared)) => Miss { prepared, degraded },
+                    Ok(ActionLookupOutcome::Miss(prepared)) => {
+                        *pending = Some((project, prepared));
+                        Miss { degraded }
+                    }
                     Ok(ActionLookupOutcome::Passthrough { reason }) => Passthrough { degraded, reason },
                     Err(e) => Error { message: e.to_string() },
                 }
             }
-            Store { prepared, local_only, .. } => {
+            Store { project, local_only } => {
+                let Some((_, prepared)) = pending.take().filter(|(p, _)| p == &project) else {
+                    return Error { message: "missing prepared compile state".into() };
+                };
                 match ActionCache::store_prepared(&entry.repo.pool, &entry.repo.db, &prepared) {
                     Ok(Some((key, oid, payload))) => {
                         let degraded = take_degraded(local_only);
@@ -222,6 +216,7 @@ mod imp {
                             let (read_half, mut write_half) = stream.into_split();
                             let mut reader = TokioBufReader::new(read_half);
                             let mut line = String::new();
+                            let mut pending = None;
                             while matches!(reader.read_line(&mut line).await, Ok(n) if n > 0) {
                                 let trimmed = line.trim();
                                 if trimmed.is_empty() {
@@ -231,9 +226,15 @@ mod imp {
                                 let resp = match from_str::<CcReq>(trimmed) {
                                     Ok(req) => {
                                         let st_blk = st.clone();
-                                        spawn_blocking(move || handle_request(&st_blk, req))
-                                            .await
-                                            .unwrap_or_else(|e| Error { message: format!("daemon worker panic: {e}") })
+                                        let mut p = pending.take();
+                                        let (r, next) = spawn_blocking(move || {
+                                            let r = handle_request(&st_blk, req, &mut p);
+                                            (r, p)
+                                        })
+                                        .await
+                                        .unwrap_or_else(|e| (Error { message: format!("daemon worker panic: {e}") }, None));
+                                        pending = next;
+                                        r
                                     }
                                     Err(e) => Error { message: format!("invalid request json: {e}") },
                                 };
@@ -354,9 +355,9 @@ mod imp {
                 layr_cache::explain_passthrough(&reason);
                 return Some(run_real_compiler(args));
             }
-            Miss { prepared, degraded } => {
+            Miss { degraded } => {
                 emit_deg(degraded);
-                Store { project: project.to_string(), prepared, local_only }
+                Store { project: project.to_string(), local_only }
             }
             _ => return None,
         };
