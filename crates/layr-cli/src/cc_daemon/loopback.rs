@@ -385,6 +385,10 @@ pub fn try_exec_via_cc_loopback(home: &Path, project: &str, args: &[String]) -> 
     if !client_handshake(&mut s, &mut r, &st.token) {
         return None;
     }
-    let _ = (s.set_read_timeout(Some(CLIENT_IO_TIMEOUT)), s.set_write_timeout(Some(CLIENT_IO_TIMEOUT)));
+    let _ = (
+        s.set_read_timeout(Some(CLIENT_IO_TIMEOUT)),
+        s.set_write_timeout(Some(CLIENT_IO_TIMEOUT)),
+        r.get_ref().set_read_timeout(Some(CLIENT_IO_TIMEOUT)),
+    );
     run_cc_client(&mut s, &mut r, project, args)
 }
