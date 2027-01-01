@@ -23,12 +23,13 @@ use serde_json::{from_slice, to_vec};
 use std::fs::Permissions;
 use std::str::from_utf8;
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
     fs::{
         self, File, OpenOptions, TryLockError, create_dir_all, metadata, read_dir, remove_file, rename, symlink_metadata, write,
     },
-    io::{ErrorKind::*, Read, Write},
+    io::{Cursor, ErrorKind::*, Read, Write},
     marker::PhantomData,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
@@ -37,7 +38,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use zstd_safe::{DCtx, InBuffer, OutBuffer, compress, compress_bound, decompress, get_error_name};
+use zstd_safe::{CCtx, DCtx, InBuffer, OutBuffer, ResetDirective, WriteBuf, compress_bound, get_error_name};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -1190,8 +1191,8 @@ impl ObjectPool {
                     let mut dec = flate2::Decompress::new(true);
                     let mut hdr = [0u8; 64];
                     if dec.decompress(&zbuf[..n], &mut hdr, flate2::FlushDecompress::None).is_ok()
-                        && let Some(nul) = hdr[..dec.total_out() as usize].iter().position(|&b| b == 0)
-                        && let Ok(s) = from_utf8(&hdr[..nul])
+                        && let Some((header, _)) = hdr[..dec.total_out() as usize].split_once(|&b| b == 0)
+                        && let Ok(s) = from_utf8(header)
                         && let Some((kind_str, len_str)) = s.split_once(' ')
                         && GitObjKind::from_str(kind_str).is_ok()
                         && !len_str.is_empty()
@@ -2313,22 +2314,18 @@ pub fn materialize_cache_tree(
     const MAX_GLOBAL_FDS: usize = 64;
 
     struct FdBudget(Mutex<usize>, Condvar);
-    struct FdGuard<'a>(&'a FdBudget, usize);
-    impl Drop for FdGuard<'_> {
-        fn drop(&mut self) {
-            *self.0.0.lock().unwrap_or_else(|e| e.into_inner()) += self.1;
-            self.0.1.notify_all();
-        }
-    }
     impl FdBudget {
-        fn acquire(&self, n: usize) -> FdGuard<'_> {
+        fn acquire(&self, n: usize) -> impl Drop + '_ {
             let need = n.min(MAX_GLOBAL_FDS);
             let mut avail = self.0.lock().unwrap_or_else(|e| e.into_inner());
             while *avail < need {
                 avail = self.1.wait(avail).unwrap_or_else(|e| e.into_inner());
             }
             *avail -= need;
-            FdGuard(self, need)
+            std::mem::DropGuard::new(need, |k| {
+                *self.0.lock().unwrap_or_else(|e| e.into_inner()) += k;
+                self.1.notify_all();
+            })
         }
     }
     let fd_budget = FdBudget(Mutex::new(MAX_GLOBAL_FDS), Condvar::new());
@@ -2513,30 +2510,42 @@ pub fn materialize_cache_tree(
     Ok(written.load(Relaxed))
 }
 
+thread_local! {
+    static ZSTD_CCTX: RefCell<CCtx<'static>> = RefCell::new(CCtx::create());
+    static ZSTD_DCTX: RefCell<DCtx<'static>> = RefCell::new(DCtx::create());
+    static ZSTD_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 64 * 1024]);
+}
+
+fn zstd_err(code: usize) -> anyhow::Error {
+    anyhow!("zstd: {}", get_error_name(code))
+}
+
+fn zstd_compress_into<W: WriteBuf + ?Sized>(dst: &mut W, input: &[u8]) -> Result<()> {
+    add(Cost::ObjectBytesTranscoded, input.len() as u64);
+    ZSTD_CCTX.with_borrow_mut(|c| c.compress(dst, input, ZSTD_LEVEL)).map_err(zstd_err)?;
+    Ok(())
+}
+
 /// Encode a `RAW1` or `CHK1` object frame (`magic || raw_len_le || zstd(payload)`).
 pub fn encode_blob_frame(magic: &[u8; 4], payload: &[u8]) -> Result<Vec<u8>> {
-    let comp = zstd_compress(payload)?;
-    let mut frame = Vec::with_capacity(12 + comp.len());
+    let mut frame = Vec::with_capacity(12 + compress_bound(payload.len()));
     frame.extend_from_slice(magic);
     frame.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    frame.extend_from_slice(&comp);
-    Ok(frame)
+    let mut cursor = Cursor::new(frame);
+    cursor.set_position(12);
+    zstd_compress_into(&mut cursor, payload)?;
+    Ok(cursor.into_inner())
 }
 
 pub fn zstd_compress(input: &[u8]) -> Result<Vec<u8>> {
-    add(Cost::ObjectBytesTranscoded, input.len() as u64);
-    let bound = compress_bound(input.len());
-    let mut dst = vec![0u8; bound];
-    let n =
-        compress(&mut dst[..], input, ZSTD_LEVEL).map_err(|code| anyhow!("zstd compress failed: {}", get_error_name(code)))?;
-    dst.truncate(n);
+    let mut dst = Vec::with_capacity(compress_bound(input.len()));
+    zstd_compress_into(&mut dst, input)?;
     Ok(dst)
 }
 
 fn zstd_decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-    let mut dst = vec![0u8; expected_len];
-    let n = decompress(&mut dst[..], input).map_err(|code| anyhow!("zstd decompress failed: {}", get_error_name(code)))?;
-    dst.truncate(n);
+    let mut dst = Vec::with_capacity(expected_len);
+    let n = ZSTD_DCTX.with_borrow_mut(|d| d.decompress(&mut dst, input)).map_err(zstd_err)?;
     add(Cost::ObjectBytesTranscoded, n as u64);
     Ok(dst)
 }
@@ -2544,22 +2553,32 @@ fn zstd_decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
 /// Decompress a zstd stream enforcing a hard upper bound on output bytes without trusting
 /// frame content-size headers (protects HTTP endpoints against decompression bombs).
 pub fn zstd_decompress_bounded(input: &[u8], max_len: usize) -> Result<Vec<u8>> {
-    let (mut dctx, mut ib, mut out, mut buf) = (DCtx::create(), InBuffer::around(input), vec![], vec![0u8; 64 * 1024]);
-    loop {
-        let mut ob = OutBuffer::around(buf.as_mut_slice());
-        let hint = dctx.decompress_stream(&mut ob, &mut ib).map_err(|c| anyhow!("zstd: {}", get_error_name(c)))?;
-        let p = ob.as_slice();
-        if out.len().saturating_add(p.len()) > max_len {
-            bail!("zstd body exceeds {max_len} bytes");
+    let out = ZSTD_DCTX.with_borrow_mut(|dctx| {
+        let res = ZSTD_BUF.with_borrow_mut(|buf| -> Result<Vec<u8>> {
+            let _ = dctx.reset(ResetDirective::SessionOnly);
+            let (mut ib, mut out) = (InBuffer::around(input), vec![]);
+            loop {
+                let mut ob = OutBuffer::around(buf.as_mut_slice());
+                let hint = dctx.decompress_stream(&mut ob, &mut ib).map_err(zstd_err)?;
+                let p = ob.as_slice();
+                if out.len().saturating_add(p.len()) > max_len {
+                    bail!("zstd body exceeds {max_len} bytes");
+                }
+                out.extend_from_slice(p);
+                if hint == 0 && ib.pos() == input.len() {
+                    break;
+                }
+                if ib.pos() == input.len() && p.is_empty() {
+                    bail!("truncated zstd frame");
+                }
+            }
+            Ok(out)
+        });
+        if dctx.sizeof() > 4 << 20 {
+            *dctx = DCtx::create();
         }
-        out.extend_from_slice(p);
-        if hint == 0 && ib.pos() == input.len() {
-            break;
-        }
-        if ib.pos() == input.len() && p.is_empty() {
-            bail!("truncated zstd frame");
-        }
-    }
+        res
+    })?;
     add(Cost::ObjectBytesTranscoded, out.len() as u64);
     Ok(out)
 }
@@ -2892,5 +2911,32 @@ mod git_pack_gc_tests {
             assert!(outside.join(idx.file_name().unwrap()).is_file());
         }
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zstd_thread_local_reuse_and_error_recovery() {
+        let large: Vec<u8> = (0..200_000).map(|i| ((i * 31) ^ (i >> 3)) as u8).collect();
+        for payload in [&b""[..], b"hello world", large.as_slice()] {
+            let comp = zstd_compress(payload).unwrap();
+            assert_eq!(zstd_decompress(&comp, payload.len()).unwrap(), payload);
+            assert_eq!(zstd_decompress_bounded(&comp, payload.len()).unwrap(), payload);
+
+            let frame = encode_blob_frame(b"RAW1", payload).unwrap();
+            let id = ObjectId::hash_tagged(b"RAW1", payload);
+            let DecodedBlobFrame::Raw(decoded) = decode_and_verify_blob_frame(&id, &frame).unwrap() else {
+                panic!("expected raw frame");
+            };
+            assert_eq!(decoded, payload);
+        }
+
+        // Error recovery: oversized, truncated, and corrupt inputs must not poison thread-local DCtx.
+        let large_comp = zstd_compress(&large).unwrap();
+        assert!(zstd_decompress(&large_comp, 0).is_err());
+        assert!(zstd_decompress_bounded(&large_comp, 1024).is_err());
+        assert!(zstd_decompress_bounded(&large_comp[..large_comp.len() / 2], large.len()).is_err());
+        assert!(zstd_decompress_bounded(b"not-zstd", 64).is_err());
+        assert!(zstd_decompress(b"not-zstd", 16).is_err());
+        assert_eq!(zstd_decompress(&large_comp, large.len()).unwrap(), large);
+        assert_eq!(zstd_decompress_bounded(&large_comp, large.len()).unwrap(), large);
     }
 }

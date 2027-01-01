@@ -577,7 +577,7 @@ mod tests {
 
             assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected response: {raw}");
             assert!(
-                raw.to_ascii_lowercase().contains(&format!("content-type: {}", PROMETHEUS_CONTENT_TYPE)),
+                raw.to_ascii_lowercase().contains(&format!("content-type: {PROMETHEUS_CONTENT_TYPE}")),
                 "missing Prometheus content-type header in: {raw}"
             );
             assert!(raw.ends_with(&rendered));

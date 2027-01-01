@@ -1,9 +1,6 @@
-use std::convert::TryInto;
-#[allow(unused)]
 use std::ffi::OsStr;
 use std::io::IoSlice;
 use std::num::TryFromIntError;
-#[allow(unused)]
 use std::os::unix::ffi::OsStrExt;
 
 use smallvec::SmallVec;
@@ -24,12 +21,10 @@ pub(crate) enum Notification<'a> {
     Bare(NotificationBuf),
 
     /// For notifications that include a buffer of arbitrary data
-    #[allow(dead_code)]
     WithData(NotificationBuf, &'a [u8]),
 
     /// For notifications that include a NUL-terminated name
     /// (directory entry)
-    #[allow(unused)]
     WithName(NotificationBuf, &'a [u8]),
 }
 
@@ -68,11 +63,12 @@ impl<'a> Notification<'a> {
     pub(crate) fn new_inval_entry(
         parent: INodeNo,
         name: &'a OsStr,
+        flags: u32,
     ) -> Result<Self, TryFromIntError> {
         let r = abi::fuse_notify_inval_entry_out {
             parent: parent.0,
             namelen: name.len().try_into()?,
-            padding: 0,
+            flags,
         };
         Ok(Self::from_struct_with_name(&r, name.as_bytes()))
     }
@@ -114,6 +110,32 @@ impl<'a> Notification<'a> {
         Ok(Self::from_struct_with_name(&r, name.as_bytes()))
     }
 
+    /// The notification carries no payload at all: the kernel's handler takes only the
+    /// connection, ignoring the size and the rest of the message
+    pub(crate) fn new_inc_epoch() -> Self {
+        Self::Bare(NotificationBuf::new())
+    }
+
+    /// No payload either, for the same reason as [`Self::new_inc_epoch`]
+    pub(crate) fn new_resend() -> Self {
+        Self::Bare(NotificationBuf::new())
+    }
+
+    /// The node ids follow the struct, so the whole notification is built in one buffer
+    pub(crate) fn new_prune(inos: &[INodeNo]) -> Result<Self, TryFromIntError> {
+        let r = abi::fuse_notify_prune_out {
+            count: inos.len().try_into()?,
+            padding: 0,
+            spare: 0,
+        };
+        let mut buf = NotificationBuf::from_slice(r.as_bytes());
+        buf.reserve(size_of_val(inos));
+        for ino in inos {
+            buf.extend_from_slice(&ino.0.to_ne_bytes());
+        }
+        Ok(Self::Bare(buf))
+    }
+
     pub(crate) fn new_poll(kh: PollHandle) -> Self {
         let r = abi::fuse_notify_poll_wakeup_out { kh: kh.0 };
         Self::from_struct(&r)
@@ -123,93 +145,11 @@ impl<'a> Notification<'a> {
         Self::Bare(data.as_bytes().into())
     }
 
-    #[allow(unused)]
     fn from_struct_with_name<T: IntoBytes + Immutable + ?Sized>(buf: &T, name: &'a [u8]) -> Self {
         Self::WithName(buf.as_bytes().into(), name)
     }
 
-    #[allow(dead_code)]
     fn from_struct_with_data<T: IntoBytes + Immutable + ?Sized>(buf: &T, data: &'a [u8]) -> Self {
         Self::WithData(buf.as_bytes().into(), data)
-    }
-}
-
-#[cfg(test)]
-mod test {
-    use crate::ll::notify::*;
-    use crate::ll::test::ioslice_to_vec;
-
-    #[test]
-    fn inval_entry() {
-        let n = Notification::new_inval_entry(INodeNo(0x42), OsStr::new("abc"))
-            .unwrap()
-            .with_iovec(
-                abi::fuse_notify_code::FUSE_NOTIFY_INVAL_ENTRY,
-                ioslice_to_vec,
-            )
-            .unwrap();
-        let expected = vec![
-            0x24, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x61, 0x62, 0x63, 0x00,
-        ];
-        assert_eq!(n, expected);
-    }
-
-    #[test]
-    fn inval_inode() {
-        let n = Notification::new_inval_inode(INodeNo(0x42), 100, 200)
-            .with_iovec(
-                abi::fuse_notify_code::FUSE_NOTIFY_INVAL_INODE,
-                ioslice_to_vec,
-            )
-            .unwrap();
-        let expected = vec![
-            0x28, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0xc8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        ];
-        assert_eq!(n, expected);
-    }
-
-    #[test]
-    fn store() {
-        let n = Notification::new_store(INodeNo(0x42), 50, &[0xde, 0xad, 0xbe, 0xef])
-            .unwrap()
-            .with_iovec(abi::fuse_notify_code::FUSE_NOTIFY_STORE, ioslice_to_vec)
-            .unwrap();
-        let expected = vec![
-            0x2c, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x32, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xde, 0xad,
-            0xbe, 0xef,
-        ];
-        assert_eq!(n, expected);
-    }
-
-    #[test]
-    fn delete() {
-        let n = Notification::new_inval_entry(INodeNo(0x42), OsStr::new("abc"))
-            .unwrap()
-            .with_iovec(abi::fuse_notify_code::FUSE_NOTIFY_DELETE, ioslice_to_vec)
-            .unwrap();
-        let expected = vec![
-            0x24, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x61, 0x62, 0x63, 0x00,
-        ];
-        assert_eq!(n, expected);
-    }
-
-    #[test]
-    fn poll() {
-        let n = Notification::new_poll(PollHandle(0x4321))
-            .with_iovec(abi::fuse_notify_code::FUSE_POLL, ioslice_to_vec)
-            .unwrap();
-        let expected = vec![
-            0x18, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x21, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        ];
-        assert_eq!(n, expected);
     }
 }

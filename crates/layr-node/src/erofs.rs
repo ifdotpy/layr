@@ -844,8 +844,8 @@ impl<'a> ErofsReader<'a> {
                     continue;
                 }
                 let raw_name = &bslice[noff..nend];
-                let name_len = raw_name.iter().position(|&c| c == 0).unwrap_or(raw_name.len());
-                if !f(&raw_name[..name_len], enid)? {
+                let name = raw_name.split_once(|&c| c == 0).map_or(raw_name, |p| p.0);
+                if !f(name, enid)? {
                     return Ok(());
                 }
             }

@@ -5,23 +5,6 @@ use anyhow::{Context, Result, bail};
 
 const READY_MARKER: &str = ".layr-template-ready";
 
-/// RAII cleanup guard so even a panic inside `build` never leaks `.staging-*` directories.
-struct StagingGuard(Option<PathBuf>);
-
-impl StagingGuard {
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for StagingGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = fs::remove_dir_all(&p);
-        }
-    }
-}
-
 /// Reusable content-addressed fixture template cached on disk under `$TMPDIR`
 /// (or `TestConfig::template_cache_dir`). Serialized per cache key via std
 /// `File::lock`/`lock_shared` (no raw `libc::flock`), verified by full content +
@@ -129,13 +112,13 @@ impl Template {
                 let staging =
                     cache_root.join(format!(".staging-{id}-{key}-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
                 fs::create_dir_all(&staging)?;
-                let mut guard = StagingGuard(Some(staging.clone()));
+                let guard = std::mem::DropGuard::new(staging.clone(), |p| _ = fs::remove_dir_all(p));
                 build(&staging).with_context(|| format!("build template {id}"))?;
                 let manifest = compute_tree_manifest(&staging)?;
                 fs::write(staging.join(READY_MARKER), manifest)?;
                 fs::rename(&staging, &final_dir)
                     .with_context(|| format!("publish template {} -> {}", staging.display(), final_dir.display()))?;
-                guard.disarm();
+                std::mem::DropGuard::dismiss(guard);
             }
             clone_from_ready(&final_dir, id, dst, into_existing)
         })();

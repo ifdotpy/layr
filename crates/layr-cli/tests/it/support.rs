@@ -549,9 +549,8 @@ pub fn start_mock_git_http(bare: PathBuf) -> MockHttp {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(_) => return (500, vec![], vec![]),
+        let Ok(mut child) = cmd.spawn() else {
+            return (500, vec![], vec![]);
         };
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(body);
