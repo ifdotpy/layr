@@ -5,8 +5,14 @@
 
 use super::clang::normalize_lexical;
 use std::borrow::Cow;
+<<<<<<< ours
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+||||||| base
+use std::collections::HashSet;
+=======
+use std::collections::{HashMap, HashSet};
+>>>>>>> theirs
 use std::fs;
 use std::mem::take;
 use std::path::{Path, PathBuf};
@@ -327,20 +333,56 @@ pub(crate) struct DefineAnalysis {
     ambiguous_raw: bool,
 }
 
-fn any_target(haz: &HashSet<String>, f: impl FnMut(&str) -> bool) -> bool {
-    PROBE_TARGETS.into_iter().chain(haz.iter().map(String::as_str)).any(f)
-}
-
-fn end_match(t: &Tok<'_>, target: &str, ps: &[&str], all: &HashSet<String>, first: bool) -> bool {
-    let hit = |x: &str| if first { target.starts_with(x) } else { target.ends_with(x) };
+fn end_lit<'a>(t: &Tok<'a>, ps: &[&str], all: &HashSet<String>) -> Option<&'a str> {
     match t {
-        Tok::Id(id) => ps.contains(id) || all.contains(*id) || hit(id),
-        Tok::Num(n) => hit(n),
-        _ => true,
+        Tok::Id(id) if !ps.contains(id) && !all.contains(*id) => Some(id),
+        Tok::Num(n) => Some(n),
+        _ => None,
     }
 }
 
-fn exempt_concat(t: &[Tok<'_>], ci: usize, ps: &[&str], all: &HashSet<String>, haz: &HashSet<String>) -> bool {
+#[derive(Default)]
+struct TargetIndex<'a> {
+    haz: HashSet<&'a str>,
+    pre: HashSet<&'a str>,
+    suf: HashSet<&'a str>,
+    by_b: HashMap<u8, Vec<&'a str>>,
+    lens: Vec<usize>,
+}
+
+impl<'a> TargetIndex<'a> {
+    fn add(&mut self, t: &'a str, h: bool) {
+        if !h || self.haz.insert(t) {
+            self.by_b.entry(t.as_bytes()[0]).or_default().push(t);
+            for &k in &self.lens {
+                self.pre.extend(t.get(..k));
+                self.suf.extend(t.len().checked_sub(k).and_then(|o| t.get(o..)));
+            }
+        }
+    }
+    fn matches(&self, p: Option<&str>, q: Option<&str>) -> bool {
+        p.is_none_or(|x| self.pre.contains(x))
+            && q.is_none_or(|x| self.suf.contains(x))
+            && match (p, q) {
+                (Some(p), Some(q)) => {
+                    self.by_b.get(&p.as_bytes()[0]).is_some_and(|v| v.iter().any(|s| s.starts_with(p) && s.ends_with(q)))
+                }
+                _ => true,
+            }
+    }
+}
+
+fn collect_lens(t: &[Tok<'_>], lens: &mut Vec<usize>) {
+    for x in t {
+        match x {
+            Tok::Id(s) | Tok::Num(s) => lens.push(s.len()),
+            Tok::VaOpt(inner) => collect_lens(inner, lens),
+            _ => {}
+        }
+    }
+}
+
+fn exempt_concat(t: &[Tok<'_>], ci: usize, ps: &[&str], all: &HashSet<String>, idx: &TargetIndex<'_>) -> bool {
     use Tok::*;
     if t.get(ci + 1) != Some(&LP) {
         return false;
@@ -361,18 +403,16 @@ fn exempt_concat(t: &[Tok<'_>], ci: usize, ps: &[&str], all: &HashSet<String>, h
             _ => {}
         }
     }
-    d == 0
-        && n == 1
-        && matches!(&t[ci + 2..comma], [Id(a)] if !ps.contains(a) && !all.contains(*a) && !any_target(haz, |s| s.starts_with(a)))
+    d == 0 && n == 1 && matches!(&t[ci + 2..comma], [Id(a)] if !ps.contains(a) && !all.contains(*a) && !idx.pre.contains(*a))
 }
 
-fn toks_haz(t: &[Tok<'_>], name: &str, ps: &[&str], all: &HashSet<String>, pc: &HashSet<&str>, haz: &HashSet<String>) -> bool {
+fn toks_haz(t: &[Tok<'_>], name: &str, ps: &[&str], all: &HashSet<String>, pc: &HashSet<&str>, idx: &TargetIndex<'_>) -> bool {
     use Tok::*;
     let mut i = 0;
     while i < t.len() {
         match &t[i] {
             VaOpt(inner) => {
-                if (i > 0 && t[i - 1] == Paste) || t.get(i + 1) == Some(&Paste) || toks_haz(inner, name, ps, all, pc, haz) {
+                if (i > 0 && t[i - 1] == Paste) || t.get(i + 1) == Some(&Paste) || toks_haz(inner, name, ps, all, pc, idx) {
                     return true;
                 }
                 i += 1;
@@ -396,7 +436,7 @@ fn toks_haz(t: &[Tok<'_>], name: &str, ps: &[&str], all: &HashSet<String>, pc: &
                     st += 2;
                 }
                 if t[st..=en].iter().any(|x| matches!(x, VaOpt(_)) || matches!(x, Id(id) if PROBE_TARGETS.contains(id)))
-                    || any_target(haz, |s| end_match(&t[st], s, ps, all, true) && end_match(&t[en], s, ps, all, false))
+                    || idx.matches(end_lit(&t[st], ps, all), end_lit(&t[en], ps, all))
                 {
                     return true;
                 }
@@ -404,10 +444,10 @@ fn toks_haz(t: &[Tok<'_>], name: &str, ps: &[&str], all: &HashSet<String>, pc: &
             }
             Id(id) => {
                 if PROBE_TARGETS.contains(id)
-                    || (haz.contains(*id)
+                    || (idx.haz.contains(id)
                         && *id != name
                         && !ps.contains(id)
-                        && !(pc.contains(id) && exempt_concat(t, i, ps, all, haz)))
+                        && !(pc.contains(id) && exempt_concat(t, i, ps, all, idx)))
                 {
                     return true;
                 }
@@ -425,6 +465,7 @@ pub(crate) fn analyze_defines(dd: &str, mode: LangMode) -> DefineAnalysis {
     let (mut all_defined, mut multi, mut defs, mut start, mut ambiguous_raw) =
         (HashSet::new(), HashSet::new(), Vec::new(), 0, false);
     while start < b.len() {
+<<<<<<< ours
         let nl = b[start..].iter().position(|&c| c == b'\n').map_or(b.len(), |r| start + r);
         let mut i = if mode.raw != Some(false) && contains_bytes(&b[start..nl], b"R\"") { start } else { nl };
         while i < b.len() && b[i] != b'\n' {
@@ -440,6 +481,25 @@ pub(crate) fn analyze_defines(dd: &str, mode: LangMode) -> DefineAnalysis {
                     Ok(Some(ne)) => ne,
                     Ok(None) => take_ident(b, i).max(i + 1),
                     Err(()) => {
+||||||| base
+        let mut i = start;
+        if mode.raw != Some(false) {
+            while i < b.len() && b[i] != b'\n' {
+                i = if let Some((s, d)) = raw_open(b, i) {
+                    if mode.raw == Some(true) {
+                        find_raw_close(b, s, d).unwrap_or(b.len())
+                    } else {
+=======
+        let mut i = start;
+        if mode.raw != Some(false) {
+            while i < b.len() && b[i] != b'\n' {
+                i = if matches!(b[i], b'R' | b'L' | b'u' | b'U')
+                    && let Some((s, d)) = raw_open(b, i)
+                {
+                    if mode.raw == Some(true) {
+                        find_raw_close(b, s, d).unwrap_or(b.len())
+                    } else {
+>>>>>>> theirs
                         ambiguous_raw = true;
                         b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |r| i + r)
                     }
@@ -484,17 +544,23 @@ pub(crate) fn analyze_defines(dd: &str, mode: LangMode) -> DefineAnalysis {
         };
         defs.push((name, params, var, body.and_then(|s| tokenize(s, mode))));
     }
-    let mut pc: HashSet<&str> = HashSet::new();
-    while defs.iter().any(|(name, ps, var, toks)| {
-        !multi.contains(name)
-            && !var
-            && matches!((ps.as_deref(), toks.as_deref()),
-            (Some([p0, p1]), Some(t)) if p0 != p1 && (
-                matches!(t, [Id(a), Paste, Id(b)] if a == p0 && b == p1)
-                || matches!(t, [Id(o), LP, Id(a), Comma, Id(b), RP] if pc.contains(o) && a == p0 && b == p1)
-            ))
-            && pc.insert(name)
-    }) {}
+    let (mut pc, mut ch) = (HashSet::<&str>::new(), true);
+    while ch {
+        ch = false;
+        for (name, ps, var, toks) in &defs {
+            if !multi.contains(name)
+                && !var
+                && matches!((ps.as_deref(), toks.as_deref()),
+                (Some([p0, p1]), Some(t)) if p0 != p1 && (
+                    matches!(t, [Id(a), Paste, Id(b)] if a == p0 && b == p1)
+                    || matches!(t, [Id(o), LP, Id(a), Comma, Id(b), RP] if pc.contains(o) && a == p0 && b == p1)
+                ))
+                && pc.insert(name)
+            {
+                ch = true;
+            }
+        }
+    }
     let mut warning_wrappers = HashSet::new();
     if !all_defined.contains("__has_warning") {
         for (name, ps, var, toks) in &defs {
@@ -508,12 +574,26 @@ pub(crate) fn analyze_defines(dd: &str, mode: LangMode) -> DefineAnalysis {
             }
         }
     }
-    let mut hazardous = HashSet::new();
-    while defs.iter().any(|(name, ps, _, toks)| {
-        !hazardous.contains(*name)
-            && toks.as_deref().is_none_or(|t| toks_haz(t, name, ps.as_deref().unwrap_or(&[]), &all_defined, &pc, &hazardous))
-            && hazardous.insert((*name).to_owned())
-    }) {}
+    let mut lens = Vec::new();
+    defs.iter().filter_map(|d| d.3.as_deref()).for_each(|t| collect_lens(t, &mut lens));
+    lens.sort_unstable();
+    lens.dedup();
+    let mut idx = TargetIndex { lens, ..Default::default() };
+    PROBE_TARGETS.into_iter().for_each(|t| idx.add(t, false));
+    let (mut rem, mut ch) = ((0..defs.len()).collect::<Vec<_>>(), true);
+    while ch {
+        ch = false;
+        rem.retain(|&i| {
+            let (n, ps, _, toks) = &defs[i];
+            !idx.haz.contains(n)
+                && !(toks.as_deref().is_none_or(|t| toks_haz(t, n, ps.as_deref().unwrap_or(&[]), &all_defined, &pc, &idx)) && {
+                    idx.add(n, true);
+                    ch = true;
+                    true
+                })
+        });
+    }
+    let hazardous = idx.haz.into_iter().map(str::to_owned).collect();
     DefineAnalysis { all_defined, hazardous, warning_wrappers, ambiguous_raw }
 }
 
@@ -1034,5 +1114,75 @@ mod tests {
         let ok_num_dd = "#define OK_NUM (1e+5 + 1.5E-10 + 0x1p+3 + 0x1.fp-4 + 1'000'000 + 0xDEAD'BEEF + 1'0e+5)\n";
         let ok_defs = analyze_defines(ok_num_dd, mode);
         assert!(!ok_defs.ambiguous_raw && !ok_defs.hazardous.contains("OK_NUM"));
+    }
+
+    #[test]
+    fn worklist_matches_reference_closure_and_scales_linearly() {
+        let mode = LangMode::cpp20();
+        let dd = "\
+#define CAT1(a, b) a ## b
+#define CAT2(a, b) CAT1(a, b)
+#define CAT_PASTE(a, b) PRE_##a##_SUF
+#define USE_SAFE(x) CAT2(SAFE_, x)
+#define USE_LATE(x) CAT2(LATE_PRE_, x)
+#define USE_EXEMPT_SELF(x) CAT2(EX_, x)
+#define PASTE_BOTH() (PRE_ ## _END)
+#define PASTE_PRE(p) (ONLY_ ## p)
+#define PASTE_SUF(p) (p ## _ONLY)
+#define LATE_PRE_TARGET() __has_include(\"x.h\")
+#define EX_TARGET() __has_include(\"y.h\")
+#define PRE_MID_END() __has_include(\"z.h\")
+#define ONLY_MID() __has_include(\"a.h\")
+#define MID_ONLY() __has_include(\"b.h\")
+#define UTF8_\u{00e9}() __has_include(\"u.h\")
+#define UTF8_PASTE(p) (UTF8_ ## p)
+#define $DOLLAR() __has_include(\"d.h\")
+#define USE_DOLLAR() $DOLLAR()
+#define DUP_OK() 1
+#define DUP_OK() __has_include(\"dup.h\")
+#define USE_DUP() DUP_OK()
+#define SAFE_BAR() 1
+#define BAR_RAW \"foo\"
+";
+        let defs = analyze_defines(dd, mode);
+        for want in [
+            "CAT1",
+            "CAT2",
+            "USE_LATE",
+            "USE_EXEMPT_SELF",
+            "PASTE_BOTH",
+            "PASTE_PRE",
+            "PASTE_SUF",
+            "LATE_PRE_TARGET",
+            "EX_TARGET",
+            "PRE_MID_END",
+            "ONLY_MID",
+            "MID_ONLY",
+            "UTF8_\u{00e9}",
+            "UTF8_PASTE",
+            "$DOLLAR",
+            "USE_DOLLAR",
+            "DUP_OK",
+            "USE_DUP",
+        ] {
+            assert!(defs.hazardous.contains(want), "missing hazardous {want}: {:?}", defs.hazardous);
+        }
+        for safe in ["USE_SAFE", "SAFE_BAR", "BAR_RAW", "CAT_PASTE"] {
+            assert!(!defs.hazardous.contains(safe), "unexpected hazardous {safe}");
+        }
+        let mut big = String::with_capacity(512 * 1024);
+        big.push_str("#define B_CAT1(a, b) a ## b\n#define B_CAT2(a, b) B_CAT1(a, b)\n");
+        for i in 0..8_000 {
+            big.push_str(&format!("#define SAFE_{i} ({i} + 1)\n"));
+        }
+        for i in 0..2_000 {
+            big.push_str(&format!("#define PASTE_{i}(x) (B_PRE_{i}_ ## x)\n#define USE_{i}(x) B_CAT2(B_U_{i}_, x)\n"));
+        }
+        big.push_str("#define TRIGGER_HAZ() __has_include(\"t.h\")\n#define B_PRE_42_X() __has_include(\"p.h\")\n");
+        let t0 = std::time::Instant::now();
+        let res = analyze_defines(&big, mode);
+        let dt = t0.elapsed();
+        assert!(res.hazardous.contains("TRIGGER_HAZ") && res.hazardous.contains("PASTE_42") && !res.hazardous.contains("SAFE_0"));
+        assert!(dt.as_secs_f64() < 1.0, "analyze_defines took too long: {dt:?}");
     }
 }
