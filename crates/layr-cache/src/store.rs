@@ -13,12 +13,7 @@ use History::*;
 use SkipReason::*;
 use anyhow::{Context, Result, anyhow, bail};
 use layr_core::{CacheDecl, LineRecord, Repo, RepoConfig, WORK_SLOTS_DIR, db::WarmCacheAttach, normalize_repo_path, now_unix};
-<<<<<<< ours
 use layr_objects::cost::{Cost, inc};
-||||||| base
-=======
-use layr_objects::cost::{self, Cost};
->>>>>>> theirs
 use layr_objects::fsutil::{self, FileStatKey};
 use layr_objects::reflink::{make_tree_removable, reflink_file_exact, reflink_workspace};
 use layr_objects::{EntryKind, GitHashAlgo, GitObjKind, GitOid, ObjectId, Tree, TreeEntry, git_hash_with, reflink_dir};
@@ -114,24 +109,6 @@ pub(crate) fn delete_cache_key_if_stale_tx(
             fresh_cutoff
         ],
     )
-}
-
-pub(crate) fn find_warm_ancestor(
-    conn: &Connection,
-    root: &str,
-    cache_name: &str,
-    os: &str,
-    arch: &str,
-    raw_tc: &str,
-) -> Result<Option<CacheEntryRecord>> {
-    let ver_tc = format!("v{ORIGIN_VERSION}/{raw_tc}");
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {ENTRY_COLUMNS} FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain IN (?5, ?6)
-         ORDER BY created_at DESC, (toolchain = ?6) DESC LIMIT 1",
-    ))?;
-    Repo::find_ancestor(conn, root, 8192, |oid| {
-        Ok(stmt.query_row(params![oid, cache_name, os, arch, ver_tc, raw_tc], cache_entry_from_row).optional()?)
-    })
 }
 
 pub(crate) fn validated_unpacked_root(repo: &Repo) -> Option<PathBuf> {
@@ -1244,40 +1221,8 @@ impl CacheManager {
             return Ok(None);
         }
         let raw_tc = platform.raw().toolchain;
-<<<<<<< ours
-        let ver_tc = platform.versioned_toolchain();
-        let found = repo.db.read(|conn| {
-            let any: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM cache_entries WHERE cache_name=?1 AND os=?2 AND arch=?3 AND toolchain IN (?4, ?5))",
-                params![cache_name, platform.os, platform.arch, ver_tc, raw_tc],
-                |r| r.get(0),
-            )?;
-            if !any {
-                return Ok(None);
-            }
-            find_warm_ancestor(conn, commit_oid, cache_name, &platform.os, &platform.arch, &raw_tc)
-        })?;
-||||||| base
-        let ver_tc = platform.versioned_toolchain();
-        let found: Option<CacheEntryRecord> = repo.db.read(|conn| {
-            let any: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM cache_entries WHERE cache_name=?1 AND os=?2 AND arch=?3 AND toolchain IN (?4, ?5))",
-                params![cache_name, platform.os, platform.arch, ver_tc, raw_tc], |r| r.get(0),
-            )?;
-            if !any { return Ok(None); }
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {ENTRY_COLUMNS} FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain IN (?5, ?6)
-                 ORDER BY created_at DESC, (toolchain = ?6) DESC LIMIT 1",
-            ))?;
-            Repo::find_ancestor(conn, commit_oid, 8192, |oid| {
-                Ok(stmt.query_row(params![oid, cache_name, platform.os, platform.arch, ver_tc, raw_tc],
-                    cache_entry_from_row).optional()?)
-            })
-        })?;
-=======
         let found: Option<CacheEntryRecord> =
             repo.db.read(|conn| find_warm_ancestor_conn(conn, commit_oid, cache_name, &platform.os, &platform.arch, &raw_tc))?;
->>>>>>> theirs
 
         if let Some(mut rec) = found {
             let now = now_unix();
@@ -1356,13 +1301,7 @@ impl CacheManager {
         {
             return Ok(false);
         }
-<<<<<<< ours
         inc(Cost::CacheMiss);
-||||||| base
-        layr_objects::cost::inc(layr_objects::cost::Cost::CacheMiss);
-=======
-        cost::inc(Cost::CacheMiss);
->>>>>>> theirs
         fs::create_dir_all(&native_dir)?;
         if !physical {
             install_managed_symlink(&native_dir, &work_path)?;
@@ -1839,21 +1778,7 @@ impl CacheManager {
                     if uses_mtime { rep.replayed_obligations = batch.restored_graph(&entry.commit_oid, eff_baseline, newest); }
                     rep.warm_hit = true;
                     rep.exact_hit = entry.commit_oid == commit_oid;
-<<<<<<< ours
                     inc(if rep.exact_hit { Cost::CacheHitExact } else { Cost::CacheHitAncestor });
-||||||| base
-                    layr_objects::cost::inc(if rep.exact_hit {
-                        layr_objects::cost::Cost::CacheHitExact
-                    } else {
-                        layr_objects::cost::Cost::CacheHitAncestor
-                    });
-=======
-                    cost::inc(if rep.exact_hit {
-                        Cost::CacheHitExact
-                    } else {
-                        Cost::CacheHitAncestor
-                    });
->>>>>>> theirs
                     rep.inherited_from = Some(entry.commit_oid);
                     rep.tree_id = Some(entry.tree_id);
                     rep.baseline_mtime = Some(eff_baseline);
@@ -1885,13 +1810,7 @@ impl CacheManager {
         }
         // Any fallthrough past the warm-hit return above is a cache miss (empty,
         // incompatible toolchain, or failed relocation).
-<<<<<<< ours
         inc(Cost::CacheMiss);
-||||||| base
-        layr_objects::cost::inc(layr_objects::cost::Cost::CacheMiss);
-=======
-        cost::inc(Cost::CacheMiss);
->>>>>>> theirs
 
         // Never report an incompatible old build as usable on an explicit
         // warm. A newly forked line has already isolated rejected live copies.
@@ -1996,21 +1915,9 @@ impl CacheManager {
                 Ok((evict.len(), actions, freed, total, remaining))
             })?;
 
-<<<<<<< ours
-        let (mut cleaned_unpacked_dirs, mut in_use_skipped) = (0, Vec::new());
+        let (mut cleaned_unpacked_dirs, mut in_use_skipped) = (0, vec![]);
         for (fname, _) in crate::gc::unpacked_trees(repo) {
             if !remaining_tree_ids.contains(&fname) {
-||||||| base
-        let (mut cleaned_unpacked_dirs, mut in_use_skipped) = (0usize, Vec::new());
-        for e in fs::read_dir(unpacked_root(repo)).into_iter().flatten().flatten() {
-            let fname = e.file_name().to_string_lossy().to_string();
-            if !fname.starts_with(".tmp-") && !remaining_tree_ids.contains(&fname) && e.path().is_dir() {
-=======
-        let (mut cleaned_unpacked_dirs, mut in_use_skipped) = (0usize, vec![]);
-        for e in fs::read_dir(unpacked_root(repo)).into_iter().flatten().flatten() {
-            let fname = e.file_name().to_string_lossy().to_string();
-            if !fname.starts_with(".tmp-") && !remaining_tree_ids.contains(&fname) && e.path().is_dir() {
->>>>>>> theirs
                 match remove_unpacked_if_unused(repo, &fname) {
                     Ok(true) => cleaned_unpacked_dirs += 1,
                     Ok(false) => in_use_skipped.push(format!("_unpacked/{fname}")),
@@ -3851,16 +3758,8 @@ fn classify_sources(
             return Some(None);
         }
         let path = root.join(rel);
-<<<<<<< ours
         inc(Cost::FilesStat);
-        Repo::validate_workspace_rel_path(root, rel).ok()?;
-||||||| base
-        layr_objects::cost::inc(layr_objects::cost::Cost::FilesStat);
-        Repo::validate_workspace_rel_path(root, rel).ok()?;
-=======
-        cost::inc(Cost::FilesStat);
         validate_rel(root, rel).ok()?;
->>>>>>> theirs
         let meta = path.symlink_metadata().ok()?;
         if is_link {
             return (meta.is_symlink() && !crate::inputs::differs_from_head(&path, oid, true)).then_some(None);

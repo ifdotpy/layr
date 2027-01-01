@@ -356,13 +356,7 @@ mod imp {
             }
             Miss { prepared, degraded } => {
                 emit_deg(degraded);
-<<<<<<< ours
-                CcReq::Store { project: project.to_string(), prepared, local_only }
-||||||| base
-                CcReq::Store { project: project.to_string(), prepared: *prepared, local_only }
-=======
-                Store { project: project.to_string(), prepared: *prepared, local_only }
->>>>>>> theirs
+                Store { project: project.to_string(), prepared, local_only }
             }
             _ => return None,
         };

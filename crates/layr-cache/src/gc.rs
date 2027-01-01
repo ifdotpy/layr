@@ -3,18 +3,9 @@
 use crate::adapters::{dir_disk_usage, raw_toolchain};
 use crate::cache_common::open_lock_file;
 use crate::store::{
-<<<<<<< ours
     CacheEntryRecord, CacheManager, EVICT_PROTECT_RECENT_SECS, action_cache_totals, delete_cache_key_if_stale_tx,
-    find_warm_ancestor, is_real_dir, probe_unpacked_lock_noncreating, query_cache_entries, remove_path_any,
+    find_warm_ancestor_conn, is_real_dir, probe_unpacked_lock_noncreating, query_cache_entries, remove_path_any,
     remove_unpacked_if_unused, validated_unpacked_root,
-||||||| base
-    CacheEntryRecord, CacheManager, ENTRY_COLUMNS, EVICT_PROTECT_RECENT_SECS, action_cache_totals, cache_entry_from_row,
-    delete_cache_key_tx, is_real_dir, probe_unpacked_lock_noncreating, query_cache_entries, remove_path_any,
-    remove_unpacked_if_unused,
-=======
-    CacheEntryRecord, CacheManager, EVICT_PROTECT_RECENT_SECS, action_cache_totals, delete_cache_key_tx, is_real_dir,
-    probe_unpacked_lock_noncreating, query_cache_entries, remove_path_any, remove_unpacked_if_unused,
->>>>>>> theirs
 };
 use anyhow::Result;
 use layr_core::{MAIN_LAYER, Repo, WORK_SLOTS_DIR, now_unix};
@@ -130,18 +121,8 @@ fn plan_reachable_entries(
     let rows = query_cache_entries(conn, "", [])?;
     let (ac_count, ac_bytes) = action_cache_totals(conn)?;
 
-<<<<<<< ours
     let mut has_commit = conn.prepare("SELECT EXISTS(SELECT 1 FROM commits WHERE oid = ?1)")?;
-    let (mut groups, mut kept_keys, mut leased_candidates) = (BTreeSet::new(), HashSet::new(), Vec::new());
-||||||| base
-    let mut groups: BTreeSet<(String, String, String, String)> = BTreeSet::new();
-    let mut kept_keys: HashSet<EntryKey> = HashSet::new();
-    let mut leased_candidates: Vec<(EntryKey, String)> = Vec::new();
-=======
-    let mut groups: BTreeSet<(String, String, String, String)> = BTreeSet::new();
-    let mut kept_keys: HashSet<EntryKey> = HashSet::new();
-    let mut leased_candidates: Vec<(EntryKey, String)> = vec![];
->>>>>>> theirs
+    let (mut groups, mut kept_keys, mut leased_candidates) = (BTreeSet::new(), HashSet::new(), vec![]);
     for r in &rows {
         let recent = recent_cutoff.is_some_and(|cut| r.last_used_at >= cut || r.created_at >= cut);
         // External `--workspace` caches (commits not in `commits`) are preserved by reachability GC.
@@ -159,28 +140,10 @@ fn plan_reachable_entries(
     }
 
     // Keep the exact nearest warm ancestor `find_warm_cache` would resolve for every root commit
-<<<<<<< ours
     // and every managed `(cache_name, os, arch, toolchain)` group candidate.
-||||||| base
-    // and every `(cache_name, os, arch, toolchain)` group present in `cache_entries`.
-    let mut lookup = conn.prepare(&format!(
-        "SELECT {ENTRY_COLUMNS} FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain IN (?5, ?6)
-         ORDER BY created_at DESC, (toolchain = ?6) DESC LIMIT 1",
-    ))?;
-=======
-    // and every `(cache_name, os, arch, toolchain)` group present in `cache_entries`.
->>>>>>> theirs
     for (cache_name, os, arch, raw_tc) in &groups {
         for root in &root_commits {
-<<<<<<< ours
-            if let Some(rec) = find_warm_ancestor(conn, root, cache_name, os, arch, raw_tc)? {
-||||||| base
-            if let Some(rec) = Repo::find_ancestor(conn, root, 8192, |oid| {
-                Ok(lookup.query_row(params![oid, cache_name, os, arch, ver_tc, raw_tc], cache_entry_from_row).optional()?)
-            })? {
-=======
-            if let Some(rec) = crate::store::find_warm_ancestor_conn(conn, root, cache_name, os, arch, raw_tc)? {
->>>>>>> theirs
+            if let Some(rec) = find_warm_ancestor_conn(conn, root, cache_name, os, arch, raw_tc)? {
                 kept_keys.insert(entry_key(&rec));
             }
         }

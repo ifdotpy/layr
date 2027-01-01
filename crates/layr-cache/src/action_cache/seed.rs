@@ -8,8 +8,6 @@ use super::{
     prune_action_budget, store_cc_object, store_direct_bytes,
 };
 use crate::cache_common::{lookup_action_oid, resolve_under};
-use EntryOutcome::*;
-use WorkItem::*;
 use anyhow::{Context, Result, bail};
 use layr_core::ProjectDb;
 use layr_objects::ObjectPool;
@@ -162,28 +160,12 @@ fn norm_rel(mut s: &str) -> String {
 
 /// Split a POSIX shell command string from `compile_commands.json` into argv tokens.
 pub fn split_shell_command(cmd: &str) -> Option<Vec<String>> {
-<<<<<<< ours
-    let (mut out, mut cur, mut in_tok, mut ch) = (Vec::new(), String::new(), false, cmd.chars().peekable());
+    let (mut out, mut cur, mut in_tok, mut ch) = (vec![], String::new(), false, cmd.chars().peekable());
     while let Some(c) = ch.next() {
         if matches!(c, ' ' | '\t' | '\n' | '\r') {
             if in_tok {
                 out.push(take(&mut cur));
                 in_tok = false;
-||||||| base
-    let (mut out, mut cur, mut in_token, mut chars) = (Vec::new(), String::new(), false, cmd.chars().peekable());
-    while let Some(ch) = chars.next() {
-        match ch {
-            ' ' | '\t' | '\n' | '\r' if in_token => {
-                out.push(std::mem::take(&mut cur));
-                in_token = false;
-=======
-    let (mut out, mut cur, mut in_token, mut chars) = (vec![], String::new(), false, cmd.chars().peekable());
-    while let Some(ch) = chars.next() {
-        match ch {
-            ' ' | '\t' | '\n' | '\r' if in_token => {
-                out.push(std::mem::take(&mut cur));
-                in_token = false;
->>>>>>> theirs
             }
         } else {
             in_tok = true;
@@ -355,34 +337,12 @@ pub fn seed_compdb(pool: &ObjectPool, db: &ProjectDb, entries: &[CompDbEntry], o
     let run_pipeline = || -> Vec<EntryOutcome> {
         let mut work: Vec<_> = entries.par_iter().filter_map(|e| classify_entry(e, &canon_dirs)).collect();
         if let Some(lim) = opts.limit {
-<<<<<<< ours
             let mut n = 0;
             if let Some(p) = work.iter().position(|x| {
                 n += usize::from(matches!(x, Compile { .. }));
                 n >= lim
             }) {
                 work.truncate(p + 1);
-||||||| base
-            let (mut built, mut keep) = (0usize, 0usize);
-            for item in &work {
-                keep += 1;
-                if matches!(item, WorkItem::Compile { .. }) {
-                    built += 1;
-                    if built >= lim {
-                        break;
-                    }
-                }
-=======
-            let (mut built, mut keep) = (0usize, 0usize);
-            for item in &work {
-                keep += 1;
-                if matches!(item, Compile { .. }) {
-                    built += 1;
-                    if built >= lim {
-                        break;
-                    }
-                }
->>>>>>> theirs
             }
         }
         let mut ninja_deps = HashMap::new();
@@ -391,30 +351,8 @@ pub fn seed_compdb(pool: &ObjectPool, db: &ProjectDb, entries: &[CompDbEntry], o
                 ninja_deps.entry(dir.clone()).or_insert_with(|| NinjaDepsMap::load(dir));
             }
         }
-<<<<<<< ours
         let version_memo = Mutex::new(HashMap::new());
         work.par_iter().map(|item| seed_one(pool, db, item, &opts.env, &ninja_deps, &version_memo)).collect()
-||||||| base
-        let version_memo: Mutex<HashMap<(String, PathBuf), Option<String>>> = Mutex::new(HashMap::new());
-        work.par_iter()
-            .map(|item| match item {
-                WorkItem::MissingOutput => EntryOutcome::SkippedStale,
-                WorkItem::Compile { dir, out, argv } => {
-                    seed_one(pool, db, dir, out.as_deref(), argv, &opts.env, &ninja_deps, &version_memo)
-                }
-            })
-            .collect()
-=======
-        let version_memo: Mutex<HashMap<(String, PathBuf), Option<String>>> = Mutex::new(HashMap::new());
-        work.par_iter()
-            .map(|item| match item {
-                MissingOutput => SkippedStale,
-                Compile { dir, out, argv } => {
-                    seed_one(pool, db, dir, out.as_deref(), argv, &opts.env, &ninja_deps, &version_memo)
-                }
-            })
-            .collect()
->>>>>>> theirs
     };
     let outcomes = if let Some(jobs) = opts.jobs.filter(|&j| j > 0) {
         rayon::ThreadPoolBuilder::new().num_threads(jobs).build()?.install(run_pipeline)
@@ -527,43 +465,20 @@ fn seed_one(
         Ok(p) => p,
         Err(reasons) => return SkippedPassthrough(reasons.join("; ")),
     };
-<<<<<<< ours
     let Some(obj_mtime) = check_object_fresh(cwd, &parsed, ninja_deps) else { return SkippedStale };
-||||||| base
-    let Some(obj_mtime) = check_object_fresh(cwd, &parsed, ninja_deps) else { return EntryOutcome::SkippedStale };
-    let Ok(raw_source) = fs::read(resolve_under(cwd, &parsed.input_file)) else { return EntryOutcome::SkippedStale };
-    if contains_time_macro(&raw_source) {
-        return EntryOutcome::SkippedPassthrough("source uses __DATE__, __TIME__ or __TIMESTAMP__".into());
-    }
-=======
-    let Some(obj_mtime) = check_object_fresh(cwd, &parsed, ninja_deps) else { return SkippedStale };
-    let Ok(raw_source) = fs::read(resolve_under(cwd, &parsed.input_file)) else { return SkippedStale };
-    if contains_time_macro(&raw_source) {
-        return SkippedPassthrough("source uses __DATE__, __TIME__ or __TIMESTAMP__".into());
-    }
->>>>>>> theirs
     let ctx = ActionExecCtx {
         cwd: cwd.to_path_buf(),
         env: env.clone(),
         disable_direct: false,
         action_cache_max_bytes: env_action_cache_max_bytes(),
     };
-<<<<<<< ours
     let prep = match CompilePrep::init(compiler, &parsed, &ctx, false, || {
         memoized_compiler_version(db, compiler, cwd, env, version_memo)
     }) {
         Ok(Ok(p)) => p,
         Ok(Err(r)) => return pass(r),
         Err(_) => return SkippedStale,
-||||||| base
-    let Some(ver) = memoized_compiler_version(db, compiler, cwd, env, version_memo) else {
-        return EntryOutcome::SkippedPassthrough("compiler --version failed".into());
-=======
-    let Some(ver) = memoized_compiler_version(db, compiler, cwd, env, version_memo) else {
-        return SkippedPassthrough("compiler --version failed".into());
->>>>>>> theirs
     };
-<<<<<<< ours
     if prep.direct && direct_manifest_valid_and_cached(pool, db, &prep.direct_key) {
         return AlreadyCached;
     }
@@ -577,138 +492,39 @@ fn seed_one(
     if matches!(prepared.direct_prep, Retryable) {
         return SkippedStale;
     }
-||||||| base
-    let version = format!("{compiler}\0{ver}");
-    let frameworks = clang::frameworks(&parsed.canonical_args);
-    let direct = parsed.allows_direct_mode();
-    let source_hash = blake3::hash(&raw_source);
-    let direct_key = compute_direct_key(&version, &parsed, &source_hash, &ctx);
-    if direct && direct_manifest_valid_and_cached(pool, db, &parsed.canonical_args, &direct_key) {
-        return EntryOutcome::AlreadyCached;
-    }
-
-    let eligible = direct && !has_include_probe(&raw_source, frameworks);
-    let Some(pp) = run_preprocessor(compiler, &parsed, &ctx, frameworks) else {
-        return EntryOutcome::SkippedPassthrough("preprocessor failed".into());
-    };
-    if !all_deps_not_newer(cwd, &pp.dependencies, obj_mtime) {
-        return EntryOutcome::SkippedStale;
-    }
-    let Some(action_key) = compute_action_key(&version, &parsed, &pp, &source_hash, &ctx) else {
-        return EntryOutcome::SkippedPassthrough("dependency list unreadable".into());
-    };
-    let prepared = PreparedCompileMiss::new(parsed, pp, &ctx, action_key, direct_key, eligible);
-=======
-    let version = format!("{compiler}\0{ver}");
-    let frameworks = clang::frameworks(&parsed.canonical_args);
-    let direct = parsed.allows_direct_mode();
-    let source_hash = blake3::hash(&raw_source);
-    let direct_key = compute_direct_key(&version, &parsed, &source_hash, &ctx);
-    if direct && direct_manifest_valid_and_cached(pool, db, &parsed.canonical_args, &direct_key) {
-        return AlreadyCached;
-    }
-
-    let eligible = direct && !has_include_probe(&raw_source, frameworks);
-    let Some(pp) = run_preprocessor(compiler, &parsed, &ctx, frameworks) else {
-        return SkippedPassthrough("preprocessor failed".into());
-    };
-    if !all_deps_not_newer(cwd, &pp.dependencies, obj_mtime) {
-        return SkippedStale;
-    }
-    let Some(action_key) = compute_action_key(&version, &parsed, &pp, &source_hash, &ctx) else {
-        return SkippedPassthrough("dependency list unreadable".into());
-    };
-    let prepared = PreparedCompileMiss::new(parsed, pp, &ctx, action_key, direct_key, eligible);
->>>>>>> theirs
     let cc_already = artifact_cached(pool, db, &prepared.action_key);
     let dm_needed = matches!(prepared.direct_prep, Ready(_) | Uncacheable(_))
         && !is_direct_uncacheable(&prepared.direct_key, &prepared.action_key)
         && !direct_manifest_valid_and_cached(pool, db, &prepared.direct_key);
     if cc_already && !dm_needed {
-<<<<<<< ours
         return AlreadyCached;
     }
     if !inputs_unchanged(&prepared) {
         return SkippedStale;
-||||||| base
-        return EntryOutcome::AlreadyCached;
-=======
-        return AlreadyCached;
->>>>>>> theirs
     }
 
     let cap = effective_action_cache_budget(db, cwd, ctx.action_cache_max_bytes);
     let obj_len = if !cc_already {
-<<<<<<< ours
         let Ok(obj_bytes) = read(resolve_under(cwd, &prepared.output_file)) else { return SkippedStale };
         if file_mtime(cwd, &prepared.output_file) != Some(obj_mtime) {
             return SkippedStale;
-||||||| base
-        let abs_output = resolve_under(cwd, &prepared.output_file);
-        let Ok(obj_bytes) = fs::read(&abs_output) else { return EntryOutcome::SkippedStale };
-        if fs::metadata(&abs_output).and_then(|m| m.modified()).ok() != Some(obj_mtime) {
-            return EntryOutcome::SkippedStale;
         }
-        let payload = encode_artifact(&obj_bytes);
-        let len = payload.len() as u64;
-        if cap.is_some_and(|c| len > c) {
-            prune_action_budget(db, cap, &[]);
-            return EntryOutcome::SkippedPassthrough("artifact exceeds action cache budget".into());
-=======
-        let abs_output = resolve_under(cwd, &prepared.output_file);
-        let Ok(obj_bytes) = fs::read(&abs_output) else { return SkippedStale };
-        if fs::metadata(&abs_output).and_then(|m| m.modified()).ok() != Some(obj_mtime) {
-            return SkippedStale;
-        }
-        let payload = encode_artifact(&obj_bytes);
-        let len = payload.len() as u64;
-        if cap.is_some_and(|c| len > c) {
-            prune_action_budget(db, cap, &[]);
-            return SkippedPassthrough("artifact exceeds action cache budget".into());
->>>>>>> theirs
-        }
-<<<<<<< ours
         let Ok((local, _, payload)) = store_cc_object(pool, db, &prepared.action_key, &obj_bytes, cap) else {
             return pass("failed to store object blob");
-||||||| base
-        let Ok(oid) = pool.put_blob(&payload) else {
-            return EntryOutcome::SkippedPassthrough("failed to store object blob".into());
-=======
-        let Ok(oid) = pool.put_blob(&payload) else {
-            return SkippedPassthrough("failed to store object blob".into());
->>>>>>> theirs
         };
-<<<<<<< ours
         if !local {
             return pass("artifact exceeds action cache budget");
-||||||| base
-        if upsert_action_row(db, &prepared.action_key, &oid, len as i64).is_err() {
-            return EntryOutcome::SkippedPassthrough("failed to record action cache row".into());
-=======
-        if upsert_action_row(db, &prepared.action_key, &oid, len as i64).is_err() {
-            return SkippedPassthrough("failed to record action cache row".into());
->>>>>>> theirs
         }
         payload.len() as u64
     } else {
         action_row_bytes(db, &prepared.action_key)
     };
-<<<<<<< ours
     let dm_stored = if dm_needed { store_direct_bytes(pool, db, &prepared, cap) } else { 0 };
     if cc_already && dm_stored == 0 {
         return AlreadyCached;
     }
     prune_action_budget(db, cap, &[(&prepared.action_key, obj_len), (&prepared.direct_key, dm_stored)]);
     Seeded
-||||||| base
-    let dm_len = if dm_needed { store_direct_manifest(pool, db, &prepared, cap).unwrap_or(0) } else { 0 };
-    prune_action_budget(db, cap, &[(&prepared.action_key, obj_len), (&prepared.direct_key, dm_len)]);
-    EntryOutcome::Seeded
-=======
-    let dm_len = if dm_needed { store_direct_manifest(pool, db, &prepared, cap).unwrap_or(0) } else { 0 };
-    prune_action_budget(db, cap, &[(&prepared.action_key, obj_len), (&prepared.direct_key, dm_len)]);
-    Seeded
->>>>>>> theirs
 }
 
 #[cfg(all(test, unix))]
