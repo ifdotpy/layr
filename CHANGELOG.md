@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.25.0](https://github.com/ifdotpy/layr/compare/v2.24.5...v2.25.0) (2027-01-01)
+
+
+### Features
+
+* **cc:** add clang-cl caching, Windows loopback IPC, and native Windows support ([#616](https://github.com/ifdotpy/layr/issues/616)) ([7bac591](https://github.com/ifdotpy/layr/commit/7bac591a8e526288a5a52ebd2ebe0b3d0868db35))
+
+
+### Performance
+
+* **cache:** add ThinLTO backend caching and cut Clang cold-miss passes ([#617](https://github.com/ifdotpy/layr/issues/617)) ([02144bb](https://github.com/ifdotpy/layr/commit/02144bb974a946d8d035cc8fb1b39934e62e2a33))
+* **cache:** enable Clang direct mode on Apple/Chromium, unlimited action cache default, parallel GC, and event-driven reachability GC ([#611](https://github.com/ifdotpy/layr/issues/611)) ([a854e13](https://github.com/ifdotpy/layr/commit/a854e13bcc1b7bb192e4fcfddfe5f2740f6b9794))
+
 ## [2.24.5](https://github.com/ifdotpy/layr/compare/v2.24.4...v2.24.5) (2027-01-01)
 
 
