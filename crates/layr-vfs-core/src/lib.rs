@@ -4991,6 +4991,7 @@ mod tests {
         );
         let ord_s = ve_same.lookup(ROOT_INO, "ord").unwrap().ino;
         let in_s = ve_same.lookup(ord_s, "in").unwrap().ino;
+        ve_same.setattr(in_s, SetAttr { size: Some(0), ..Default::default() }).unwrap();
         ve_same.write(in_s, 0, b"B\n").unwrap();
         ve_same.unlink(ROOT_INO, "cur").unwrap();
         ve_same.symlink(ROOT_INO, "cur", "ord/out").unwrap();
@@ -5002,6 +5003,7 @@ mod tests {
                 &["ord/in".into(), "cur".into()],
             )
             .unwrap();
+        assert!(ve_same.dirty_paths().is_empty(), "ord/in must demote cleanly to lower snapped: {:?}", ve_same.dirty_paths());
         let (in_sm, out_sm) = (ve_same.getattr(in_s).unwrap(), ve_same.lookup(ord_s, "out").unwrap());
         assert!((in_sm.mtime, in_sm.mtime_nsec) > (out_sm.mtime, out_sm.mtime_nsec), "same-snap ord/in > ord/out");
         ve_same.unmount();
@@ -5195,30 +5197,36 @@ mod tests {
         assert!(vk.lookup(td, "f599").unwrap().mtime > base, "600th sibling target must stamp (no 512 budget drop)");
         vk.unmount();
 
-        // (l) 10-link branching traversal (`s0..s9` retargeted `d_a -> d_b`, creating 2^10 = 1024 speculative branches)
-        //     reached ONLY through unchanged `entry` (`pkg/alt`) and converging `c0: c2 -> c1 -> c2` (`pkg/a`):
-        //     deterministic resolution must never be starved by speculative branching or earlier speculative state visits.
-        let t_da = put_tree(&mut [GitTreeEntry { mode: 0o100644, name: "x".into(), oid: b_in }]);
-        let t_db = put_tree(&mut [GitTreeEntry { mode: 0o100644, name: "x".into(), oid: b_out }]);
-        let chain_tail = (0..10).map(|i| format!("s{i}/..")).collect::<Vec<_>>().join("/");
-        let sl_entry = gblob(&pool, format!("{chain_tail}/pkg/alt").as_bytes());
-        let sl_c2 = gblob(&pool, format!("{chain_tail}/pkg/a").as_bytes());
+        // (l) 10-link nested branching chain (`s{i}: s{i+1}/x/.. -> s{i+1}/y/..`, `s9: d_base/x/.. -> d_base/y/..`)
+        //     where pending tails retain all 2^10 = 1,024 distinct `{x, y}^10` suffixes before reaching `d_base` (which only
+        //     holds `y/k`, so `old_root` never reaches `pkg/*`):
+        //     - `entry -> s0/../pkg/alt` fails under a shared 512-state cap and passes with isolated deterministic hops.
+        //     - `conv -> c0/../pkg/a` (`c0: c2 -> c1`, `c1 -> c2`, `c2 -> s0/../box`) speculatively queues `c2` before
+        //       deterministic `c0 -> c1 -> c2` converges on the exact same key, catching removal of `(key, spec)` distinction.
+        let t_yk = put_tree(&mut [GitTreeEntry { mode: 0o100644, name: "k".into(), oid: b_out }]);
+        let t_dbase = put_tree(&mut [GitTreeEntry { mode: 0o040000, name: "y".into(), oid: t_yk }]);
+        let t_box = put_tree(&mut [GitTreeEntry { mode: 0o100644, name: "stub".into(), oid: b_in }]);
+        let sl_entry = gblob(&pool, b"s0/../pkg/alt");
+        let sl_conv = gblob(&pool, b"c0/../pkg/a");
+        let sl_c2 = gblob(&pool, b"s0/../box");
         let (sl_c1, sl_to_c2) = (gblob(&pool, b"c1"), gblob(&pool, b"c2"));
-        let (sl_da, sl_db) = (gblob(&pool, b"d_a"), gblob(&pool, b"d_b"));
         let mut ch0 = vec![
-            GitTreeEntry { mode: 0o040000, name: "d_a".into(), oid: t_da },
-            GitTreeEntry { mode: 0o040000, name: "d_b".into(), oid: t_db },
+            GitTreeEntry { mode: 0o040000, name: "box".into(), oid: t_box },
+            GitTreeEntry { mode: 0o040000, name: "d_base".into(), oid: t_dbase },
             GitTreeEntry { mode: 0o040000, name: "pkg".into(), oid: t_pkg_i },
             GitTreeEntry { mode: 0o120000, name: "entry".into(), oid: sl_entry },
+            GitTreeEntry { mode: 0o120000, name: "conv".into(), oid: sl_conv },
             GitTreeEntry { mode: 0o120000, name: "c0".into(), oid: sl_to_c2 },
             GitTreeEntry { mode: 0o120000, name: "c1".into(), oid: sl_to_c2 },
             GitTreeEntry { mode: 0o120000, name: "c2".into(), oid: sl_c2 },
         ];
         let mut ch1 = ch0.clone();
-        ch1[4] = GitTreeEntry { mode: 0o120000, name: "c0".into(), oid: sl_c1 };
+        ch1[5] = GitTreeEntry { mode: 0o120000, name: "c0".into(), oid: sl_c1 };
+        let new_s = |i: usize| if i == 9 { "d_base/y/..".to_string() } else { format!("s{}/y/..", i + 1) };
         for i in 0..10 {
-            ch0.push(GitTreeEntry { mode: 0o120000, name: format!("s{i}"), oid: sl_da });
-            ch1.push(GitTreeEntry { mode: 0o120000, name: format!("s{i}"), oid: sl_db });
+            let old_t = if i == 9 { "d_base/x/..".to_string() } else { format!("s{}/x/..", i + 1) };
+            ch0.push(GitTreeEntry { mode: 0o120000, name: format!("s{i}"), oid: gblob(&pool, old_t.as_bytes()) });
+            ch1.push(GitTreeEntry { mode: 0o120000, name: format!("s{i}"), oid: gblob(&pool, new_s(i).as_bytes()) });
         }
         let (t_ch0, t_ch1) = (put_tree(&mut ch0), put_tree(&mut ch1));
         let vch = open_vfs("r8-ch10", dir.join("state-ch10"), pool, tc, vec![LayerSpec::git("main", t_ch0, base)], base);
@@ -5228,13 +5236,13 @@ mod tests {
         for i in 0..10 {
             let name = format!("s{i}");
             vch.unlink(ROOT_INO, &name).unwrap();
-            vch.symlink(ROOT_INO, &name, "d_b").unwrap();
+            vch.symlink(ROOT_INO, &name, &new_s(i)).unwrap();
             ch_clear.push(name);
         }
         vch.switch_base_clearing_paths(vec![LayerSpec::git("main", t_ch1, base)], None, false, &ch_clear).unwrap();
         let pk_ch = vch.lookup(ROOT_INO, "pkg").unwrap().ino;
-        assert!(vch.lookup(pk_ch, "a").unwrap().mtime > base, "converging 10-link chain pkg/a must stamp");
         assert!(vch.lookup(pk_ch, "alt").unwrap().mtime > base, "unchanged 10-link traversal pkg/alt must stamp");
+        assert!(vch.lookup(pk_ch, "a").unwrap().mtime > base, "converging 10-link chain pkg/a must stamp");
         assert_eq!(vch.lookup(pk_ch, "keep").unwrap().mtime, base, "unrelated pkg/keep must stay base");
         vch.unmount();
     }
