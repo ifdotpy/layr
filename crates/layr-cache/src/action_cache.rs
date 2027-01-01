@@ -22,6 +22,7 @@ mod clang;
 mod flags;
 pub(crate) mod probes;
 pub mod seed;
+mod thinlto_bc;
 use crate::{
     cache_common::{
         ResponseFiles, for_each_makefile_prereq, is_native_executable_binary, lookup_action_oid, read_json_file, resolve_under,
@@ -241,32 +242,28 @@ enum DirectPrep {
 
 /// Metadata captured on a cache miss so the client can invoke the real compiler locally
 /// (preserving process group, stdio, and signals) and then hand the compiled `.o` back to store.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PreparedCompileMiss {
-    #[serde(default)]
     response_files: ResponseFiles,
     pub action_key: String,
     pub direct_key: String,
     pub cwd: PathBuf,
     pub input_file: PathBuf,
     pub output_file: PathBuf,
-    #[serde(default)]
     pub source_hash: String,
-    #[serde(default)]
     source_stat: Option<FileStatKey>,
-    #[serde(default)]
     headers: Vec<(String, String)>,
-    #[serde(default)]
     header_stats: Vec<FileStatKey>,
-    #[serde(default)]
     direct_prep: DirectPrep,
-    #[serde(default)]
     dep_file: Option<PathBuf>,
-    #[serde(default)]
     depfile: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    plugin_inputs: Vec<(String, Vec<(usize, String)>)>,
     #[serde(default)]
+    profile_inputs: Vec<(PathBuf, String)>,
+    #[serde(default)]
+    profile_stats: Vec<FileStatKey>,
+    #[serde(default)]
+    profile_link_stats: Vec<Vec<FileStatKey>>,
+    plugin_inputs: Vec<(String, Vec<(usize, String)>)>,
     action_cache_max_bytes: Option<u64>,
 }
 
@@ -339,6 +336,9 @@ impl ActionCache {
             Ok(parsed) => parsed,
             Err(reasons) => return passthrough(db, reasons),
         };
+        if let Some(idx_rel) = parsed.thinlto_index.clone() {
+            return lookup_thinlto(pool, db, compiler, &parsed, &idx_rel, ctx, remote);
+        }
 
         let pass = |r: &str| passthrough(db, vec![r.into()]);
         let prep = match CompilePrep::init(compiler, &parsed, ctx, ctx.disable_direct, || {
@@ -353,8 +353,8 @@ impl ActionCache {
             return Ok(Hit { key, object_id });
         }
 
-        let dep_file = parsed.dep_file.clone();
-        let prepared = match PreparedCompileMiss::prepare(compiler, parsed, ctx, prep, |_| true) {
+        let (dep_file, clang_pp) = (parsed.dep_file.clone(), prep.clang_pp);
+        let prepared = match PreparedCompileMiss::prepare(compiler, &parsed, ctx, prep, |_| true) {
             PrepOutcome::Ready(p) => p,
             PrepOutcome::Passthrough(r) => return pass(r),
             PrepOutcome::Stale => return pass("dependency list unreadable"),
@@ -362,9 +362,15 @@ impl ActionCache {
         let key = prepared.action_key.clone();
         let cap = effective_action_cache_budget(db, &ctx.cwd, ctx.action_cache_max_bytes);
         let restore = |obj_bytes: &[u8], store_local: bool| -> Result<()> {
-            restore_cc_outputs(&ctx.cwd, dep_file.as_deref(), prepared.depfile.as_deref(), &prepared.output_file, obj_bytes)?;
+            let owned_dep = (dep_file.is_some() && prepared.depfile.is_none())
+                .then(|| {
+                    resolve_mmd_dep(compiler, &parsed, ctx, &prepared.headers, clang_pp).context("generate valid -MMD depfile")
+                })
+                .transpose()?;
+            let dep_txt = prepared.depfile.as_deref().or(owned_dep.as_deref());
+            restore_cc_outputs(&ctx.cwd, dep_file.as_deref(), dep_txt, &prepared.output_file, obj_bytes)?;
             if store_local {
-                let mlen = store_direct_bytes(pool, db, &prepared, cap);
+                let mlen = store_direct_bytes(pool, db, &prepared, dep_txt, cap, false);
                 if mlen > 0 {
                     prune_action_budget(
                         db,
@@ -394,6 +400,7 @@ impl ActionCache {
     ) -> Result<Option<(String, ObjectId, Vec<u8>)>> {
         let _ = bump_counter(db, Miss);
         if !prepared.response_files.unchanged()
+            || !profile_inputs_unchanged(db, prepared)
             || !prepared
                 .plugin_inputs
                 .iter()
@@ -405,19 +412,30 @@ impl ActionCache {
         if !abs_output.is_file() || !inputs_unchanged(prepared) {
             return Ok(None);
         }
-        if let (Some(df_path), Some(want_dep)) = (&prepared.dep_file, &prepared.depfile) {
-            let Ok(got_dep) = read_to_string(resolve_under(&prepared.cwd, df_path)) else {
+        let got_dep = if let Some(df_path) = &prepared.dep_file {
+            let Ok(text) = read_to_string(resolve_under(&prepared.cwd, df_path)) else {
                 return Ok(None);
             };
-            if dep_path_set(&prepared.cwd, &got_dep) != dep_path_set(&prepared.cwd, want_dep) {
+            let ok = match &prepared.depfile {
+                Some(want) => dep_path_set(&prepared.cwd, &text) == dep_path_set(&prepared.cwd, want),
+                None => dep_subset_valid(&prepared.cwd, &prepared.input_file, &prepared.headers, &text),
+            };
+            if !ok {
                 return Ok(None);
             }
-        }
+            Some(text)
+        } else {
+            None
+        };
         let obj_bytes = read(&abs_output).with_context(|| format!("read compiled object {}", abs_output.display()))?;
+        if prepared.action_key.starts_with("tlto:") && !is_valid_object_bytes(&obj_bytes) {
+            return Ok(None);
+        }
         let cap = effective_action_cache_budget(db, &prepared.cwd, prepared.action_cache_max_bytes);
         let (local, oid, payload) = store_cc_object(pool, db, &prepared.action_key, &obj_bytes, cap)?;
         if local {
-            let manifest_len = store_direct_bytes(pool, db, prepared, cap);
+            let manifest_dep = prepared.depfile.as_deref().or(got_dep.as_deref());
+            let manifest_len = store_direct_bytes(pool, db, prepared, manifest_dep, cap, true);
             prune_action_budget(db, cap, &[(&prepared.action_key, payload.len() as u64), (&prepared.direct_key, manifest_len)]);
         }
         Ok(Some((prepared.action_key.clone(), oid, payload)))
@@ -474,9 +492,11 @@ impl ActionCache {
     pub fn stats(db: &ProjectDb) -> Result<ActionCacheStats> {
         let mut s: ActionCacheStats = read_json_file(&db.path().with_file_name(STATS_FILE_NAME));
         (s.stored_entries, s.stored_bytes) = db.read(|conn| {
-            Ok(conn.query_row("SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM action_cache WHERE key LIKE 'cc:%'", [], |r| {
-                Ok((r.get::<_, i64>(0)?.max(0) as usize, r.get::<_, i64>(1)?.max(0) as u64))
-            })?)
+            Ok(conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM action_cache WHERE key LIKE 'cc:%' OR key LIKE 'tlto:%'",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?.max(0) as usize, r.get::<_, i64>(1)?.max(0) as u64)),
+            )?)
         })?;
         s.last_remote_error = s.last_remote_error.as_deref().map(|e| truncate_diagnostic(e, MAX_REMOTE_ERROR_BYTES));
         Ok(s)
@@ -564,6 +584,9 @@ pub(super) struct ParsedCompile {
     /// Original spellings of content-keyed file flags. The compiler names these
     /// files in the depfile, so a direct hit must match them too.
     content_paths: Vec<String>,
+    profile_inputs: Vec<(PathBuf, String)>,
+    profile_stats: Vec<FileStatKey>,
+    profile_link_stats: Vec<Vec<FileStatKey>>,
     /// Key-only `-Xclang` plugin entries `(flag, raw_value, [(byte_offset, blake3_hex)])`.
     /// Kept out of `canonical_args` so plugin payloads are never parsed as driver options.
     plugin_args: Vec<(String, String, Vec<(usize, String)>)>,
@@ -572,6 +595,8 @@ pub(super) struct ParsedCompile {
     preprocess_args: Vec<String>,
     lang_mode: probes::LangMode,
     msvc_target: bool,
+    thinlto_index: Option<PathBuf>,
+    thinlto_raw_args: Option<Vec<String>>,
 }
 
 impl ParsedCompile {
@@ -587,7 +612,7 @@ impl ParsedCompile {
 struct PreprocessResult {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
-    depfile: String,
+    depfile: Option<String>,
     dependencies: Vec<String>,
 }
 
@@ -618,6 +643,173 @@ pub(crate) fn stat_tainted_during_prep(stat: &FileStatKey, started: SystemTime, 
     let m = (stat.mtime_secs, stat.mtime_nanos as i64);
     let c = (stat.ctime_secs, stat.ctime_nanos);
     (m > lo && m <= hi) || (c > lo && c <= hi)
+}
+
+fn is_llvm_bitcode(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"BC\xc0\xde") || bytes.starts_with(b"\xde\xc0\x17\x0b")
+}
+
+fn is_valid_object_bytes(b: &[u8]) -> bool {
+    let coff = b.len() >= 20
+        && (b.starts_with(b"\x00\x00\xff\xff")
+            || matches!(b[..2], [0x4c, 0x01] | [0x64, 0x86] | [0x64, 0xaa] | [0xc4, 0x01] | [0x41, 0xa6]));
+    coff || matches!(
+        b.get(..4),
+        Some(b"\x7fELF" | b"\xfe\xed\xfa\xce" | b"\xce\xfa\xed\xfe" | b"\xfe\xed\xfa\xcf" | b"\xcf\xfa\xed\xfe" | b"\x00asm")
+    )
+}
+
+fn thinlto_uses_codeview(compiler: &str, args: &[String], version: Option<&str>) -> bool {
+    let stem = bin_stem_lower(compiler);
+    if stem == "clang-cl" || stem.starts_with("clang-cl-") {
+        return true;
+    }
+    let (mut target, mut prev_target) = (None, false);
+    for a in args {
+        if replace(&mut prev_target, matches!(a.as_str(), "-target" | "--target")) {
+            target = Some(a.as_str());
+            continue;
+        }
+        if a == "-gcodeview" || a.starts_with("-gcodeview-") {
+            return true;
+        }
+        if let Some(t) = a.strip_prefix("--target=") {
+            target = Some(t);
+        }
+    }
+    if prev_target {
+        return true;
+    }
+    let default_target =
+        version.and_then(|v| v.lines().find_map(|l| l.trim().strip_prefix("Target:")).map(str::trim).filter(|s| !s.is_empty()));
+    let Some(t) = target.or(default_target) else { return true };
+    let t = t.to_ascii_lowercase();
+    const NON_WIN: &[&str] = &[
+        "darwin",
+        "macos",
+        "macosx",
+        "ios",
+        "tvos",
+        "watchos",
+        "xros",
+        "visionos",
+        "linux",
+        "android",
+        "freebsd",
+        "netbsd",
+        "openbsd",
+        "dragonfly",
+        "solaris",
+        "illumos",
+        "fuchsia",
+        "wasm",
+    ];
+    const WIN_COFF: &[&str] = &["windows", "win32", "mingw", "cygwin", "uefi", "msvc", "coff"];
+    !(NON_WIN.iter().any(|k| t.contains(k)) && !WIN_COFF.iter().any(|k| t.contains(k)))
+}
+
+fn lookup_thinlto(
+    pool: &ObjectPool,
+    db: &ProjectDb,
+    compiler: &str,
+    parsed: &ParsedCompile,
+    idx_rel: &Path,
+    ctx: &ActionExecCtx,
+    remote: Option<&dyn ActionCacheRemote>,
+) -> Result<ActionLookupOutcome> {
+    let pass = |r: &str| passthrough(db, vec![r.into()]);
+    let Some(v) = compiler_version_fingerprint(db, compiler, &ctx.cwd, &ctx.env) else {
+        return pass("compiler --version failed");
+    };
+    let version = format!("{compiler}\0{v}");
+    if !version_is_clang(&version) {
+        return pass("ThinLTO requires clang");
+    }
+    let snap = |p: &Path| {
+        let abs = normalize_lexical(&resolve_under(&ctx.cwd, p));
+        read_source_snapshot(&abs).ok().map(|(b, h, s)| (abs, b, h, s))
+    };
+    let Some(primary_spelling) = parsed.input_file.to_str() else { return pass("primary input path invalid") };
+    let Some((_, primary, p_hash, p_stat)) = snap(&parsed.input_file) else { return pass("primary input unreadable") };
+    if !is_llvm_bitcode(&primary) {
+        return pass("primary input is not LLVM bitcode");
+    }
+    let Some((abs_idx, idx_bytes, i_hash, i_stat)) = snap(idx_rel).filter(|(_, b, _, _)| is_llvm_bitcode(b)) else {
+        return pass("ThinLTO index unreadable");
+    };
+    let Some(module_paths) = thinlto_bc::parse_thinlto_module_paths(&idx_bytes) else {
+        return pass("ThinLTO index invalid");
+    };
+    if !module_paths.iter().any(|p| p == primary_spelling) {
+        return pass("primary input not in ThinLTO index");
+    }
+    let Some(abs_idx_s) = abs_idx.to_str() else { return pass("ThinLTO index path invalid") };
+    let (mut headers, mut header_stats) = (vec![(abs_idx_s.to_owned(), i_hash.to_hex().to_string())], vec![i_stat]);
+    let imports: BTreeSet<&str> = module_paths.iter().map(String::as_str).filter(|&p| p != primary_spelling).collect();
+    let cv = thinlto_uses_codeview(compiler, parsed.thinlto_raw_args.as_deref().unwrap_or(&[]), Some(&v));
+    let mut hasher = compile_key(
+        b"layr-tlto-v2\0",
+        &version,
+        parsed,
+        ctx,
+        !parsed.explicit_compilation_dir || cv,
+        cv.then_some(parsed.thinlto_raw_args.as_deref()).flatten(),
+    );
+    hasher.update(p_hash.as_bytes());
+    hasher.update(i_hash.as_bytes());
+    hasher.update(&(imports.len() as u64).to_le_bytes());
+    for line in imports {
+        let Some((abs, imp_bytes, h, s)) = snap(Path::new(line)) else { return pass("ThinLTO imported bitcode unreadable") };
+        if !is_llvm_bitcode(&imp_bytes) {
+            return pass("ThinLTO imported file is not LLVM bitcode");
+        }
+        let Some(abs_s) = abs.to_str() else { return pass("ThinLTO imported path invalid") };
+        hash_sized(&mut hasher, line.as_bytes());
+        hasher.update(h.as_bytes());
+        headers.push((abs_s.to_owned(), h.to_hex().to_string()));
+        header_stats.push(s);
+    }
+    let key = format!("tlto:{}", hex::encode(hasher.finalize().as_bytes()));
+    let restore = |obj: &[u8], _: bool| restore_cc_outputs(&ctx.cwd, None, None, &parsed.output_file, obj);
+    if let Some(object_id) = lookup_or_fetch_artifact(pool, db, remote, ctx, &key, None, &restore)? {
+        return Ok(ActionLookupOutcome::Hit { key, object_id });
+    }
+    Ok(ActionLookupOutcome::Miss(Box::new(PreparedCompileMiss {
+        response_files: parsed.response_files.clone(),
+        action_key: key,
+        cwd: ctx.cwd.clone(),
+        input_file: parsed.input_file.clone(),
+        output_file: parsed.output_file.clone(),
+        source_hash: p_hash.to_hex().to_string(),
+        source_stat: Some(p_stat),
+        headers,
+        header_stats,
+        direct_prep: DirectPrep::Disabled,
+        profile_inputs: parsed.profile_inputs.clone(),
+        profile_stats: parsed.profile_stats.clone(),
+        profile_link_stats: parsed.profile_link_stats.clone(),
+        action_cache_max_bytes: ctx.action_cache_max_bytes,
+        ..Default::default()
+    })))
+}
+
+pub(super) fn dep_subset_valid(cwd: &Path, input_file: &Path, headers: &[(String, String)], got_dep: &str) -> bool {
+    let got = dep_path_set(cwd, got_dep);
+    let input = normalize_lexical(&resolve_under(cwd, input_file));
+    let hdrs: HashSet<&Path> = headers.iter().map(|(h, _)| Path::new(h.as_str())).collect();
+    got.contains(&input) && got.iter().all(|p| *p == input || hdrs.contains(p.as_path()))
+}
+
+pub(super) fn resolve_mmd_dep(
+    compiler: &str,
+    parsed: &ParsedCompile,
+    ctx: &ActionExecCtx,
+    headers: &[(String, String)],
+    clang_pp: bool,
+) -> Option<String> {
+    preprocess(compiler, parsed, ctx, "-MMD", false, false, clang_pp)
+        .map(|(_, d)| d)
+        .filter(|d| dep_subset_valid(&ctx.cwd, &parsed.input_file, headers, d))
 }
 
 fn dep_path_set(cwd: &Path, text: &str) -> BTreeSet<PathBuf> {
@@ -741,7 +933,7 @@ enum PrepOutcome {
 impl PreparedCompileMiss {
     fn prepare(
         compiler: &str,
-        parsed: ParsedCompile,
+        parsed: &ParsedCompile,
         ctx: &ActionExecCtx,
         prep: CompilePrep,
         deps_ok: impl FnOnce(&[String]) -> bool,
@@ -754,7 +946,7 @@ impl PreparedCompileMiss {
             let _ = create_dir_all(p);
         }
         let prep_started = SystemTime::now();
-        let Some(pp) = run_preprocessor(compiler, &parsed, ctx, parsed.trace_eligible(), clang_pp) else {
+        let Some(pp) = run_preprocessor(compiler, parsed, ctx, parsed.trace_eligible(), clang_pp) else {
             return Passthrough("preprocessor failed");
         };
         if probes::stderr_has_date_time(&pp.stderr) {
@@ -766,7 +958,7 @@ impl PreparedCompileMiss {
         if !deps_ok(&pp.dependencies) {
             return Stale;
         }
-        let scan = match compute_action_key(&version, &parsed, &pp, &source_hash, &source_stat, prep_started, ctx) {
+        let scan = match compute_action_key(&version, parsed, &pp, &source_hash, &source_stat, prep_started, ctx) {
             AK::Ok(s) => s,
             AK::TimeMacro => return Passthrough(TIME_REASON),
             AK::Unreadable => return Passthrough("dependency list unreadable"),
@@ -778,46 +970,50 @@ impl PreparedCompileMiss {
         } else if is_direct_uncacheable(&direct_key, &scan.action_key) {
             Uncacheable(None)
         } else {
-            match trace_from_pp(&parsed, &pp, ctx, prep_started) {
+            match trace_from_pp(parsed, &pp, ctx, prep_started) {
                 Err(TE::Retryable) => Retryable,
                 Err(TE::Uncacheable) => Uncacheable(None),
                 Ok(mut t) => 'dp: {
-                    let ok = if clang_pp {
-                        match (!source_flags.has_rewrite_sentinel && !scan.any_sentinel)
-                            .then(|| from_utf8(&pp.stdout).ok())
-                            .flatten()
-                        {
-                            Some(dd) => match run_clang_rewrite_includes(compiler, &parsed, ctx) {
-                                Ok(rw) => {
-                                    let (found, mut ok) = probes::scan_clang_rewrite(&ctx.cwd, dd, &rw, parsed.lang_mode);
-                                    for p in &found {
-                                        match t.record_probe(p) {
-                                            Ok(()) => {}
-                                            Err(TE::Retryable) => break 'dp Retryable,
-                                            Err(TE::Uncacheable) => ok = false,
-                                        }
+                    let ok = if !clang_pp {
+                        source_flags.gcc_raw_safe && scan.all_gcc_safe && gcc_defines_safe(&parsed.canonical_args)
+                    } else if source_flags.has_rewrite_sentinel || scan.any_sentinel {
+                        false
+                    } else if source_flags.no_probes && scan.all_no_probes && gcc_defines_safe(&parsed.canonical_args) {
+                        true
+                    } else if let Ok(dd) = from_utf8(&pp.stdout) {
+                        match run_clang_rewrite_includes(compiler, parsed, ctx) {
+                            Ok(rw) => {
+                                let (found, mut ok) = probes::scan_clang_rewrite(&ctx.cwd, dd, &rw, parsed.lang_mode);
+                                for p in &found {
+                                    match t.record_probe(p) {
+                                        Ok(()) => {}
+                                        Err(TE::Retryable) => break 'dp Retryable,
+                                        Err(TE::Uncacheable) => ok = false,
                                     }
-                                    if let Err(TE::Retryable) = t.verify_tainted_probes(|| {
-                                        let filtered = parsed.dep_flags.iter().any(|f| f == "-MMD");
-                                        let dep = if filtered && !(parsed.is_clang && parsed.has_sys_header_deps) {
-                                            preprocess(compiler, &parsed, ctx, "-M", false, false, clang_pp)?.1
-                                        } else {
-                                            let mode = if filtered { "-MMD" } else { "-MD" };
-                                            preprocess(compiler, &parsed, ctx, mode, false, true, clang_pp)?.1
-                                        };
-                                        Some(dep_path_set(&ctx.cwd, &dep))
-                                    }) {
-                                        break 'dp Retryable;
-                                    }
-                                    ok
                                 }
-                                Err(TE::Retryable) => break 'dp Retryable,
-                                Err(TE::Uncacheable) => false,
-                            },
-                            None => false,
+                                if let Err(TE::Retryable) = t.verify_tainted_probes(|| {
+                                    let mode = if parsed.is_clang
+                                        && parsed.has_sys_header_deps
+                                        && parsed.dep_flags.iter().any(|f| f == "-MMD")
+                                    {
+                                        "-MMD"
+                                    } else {
+                                        "-MD"
+                                    };
+                                    Some(dep_path_set(
+                                        &ctx.cwd,
+                                        &preprocess(compiler, parsed, ctx, mode, false, false, clang_pp)?.1,
+                                    ))
+                                }) {
+                                    break 'dp Retryable;
+                                }
+                                ok
+                            }
+                            Err(TE::Retryable) => break 'dp Retryable,
+                            Err(TE::Uncacheable) => false,
                         }
                     } else {
-                        source_flags.gcc_raw_safe && scan.all_gcc_safe && gcc_defines_safe(&parsed.canonical_args)
+                        false
                     };
                     if !ok {
                         break 'dp Uncacheable(Some(Box::new(t.into_search())));
@@ -830,25 +1026,35 @@ impl PreparedCompileMiss {
                 }
             }
         };
+        let mut depfile = pp.depfile;
+        if depfile.is_none() && parsed.dep_file.is_some() && !matches!(dp, DirectPrep::Ready(_) | Retryable) {
+            depfile = resolve_mmd_dep(compiler, parsed, ctx, &scan.headers, clang_pp);
+            if depfile.is_none() {
+                return Passthrough("dependency list unreadable");
+            }
+        }
         PrepOutcome::Ready(Box::new(Self {
-            response_files: parsed.response_files,
+            response_files: parsed.response_files.clone(),
             action_key: scan.action_key,
             direct_key,
             cwd: ctx.cwd.clone(),
-            input_file: parsed.input_file,
-            output_file: parsed.output_file,
+            input_file: parsed.input_file.clone(),
+            output_file: parsed.output_file.clone(),
             source_hash: source_hash.to_hex().to_string(),
             source_stat: Some(source_stat),
             headers: scan.headers,
             header_stats: scan.header_stats,
             direct_prep: dp,
             dep_file: parsed.dep_file.clone(),
-            depfile: parsed.dep_file.is_some().then_some(pp.depfile),
+            depfile,
+            profile_inputs: parsed.profile_inputs.clone(),
+            profile_stats: parsed.profile_stats.clone(),
+            profile_link_stats: parsed.profile_link_stats.clone(),
             plugin_inputs: parsed
                 .plugin_args
-                .into_iter()
+                .iter()
                 .filter(|(f, v, _)| f != "-add-plugin" && !v.is_empty())
-                .map(|(_, v, fs)| (v, fs))
+                .map(|(_, v, fs)| (v.clone(), fs.clone()))
                 .collect(),
             action_cache_max_bytes: ctx.action_cache_max_bytes,
         }))
@@ -934,9 +1140,12 @@ fn observe_plugin_value(db: &ProjectDb, cwd: &Path, next: &str, val: &str) -> Re
     {
         let abs = resolve_under(cwd, Path::new(c));
         match metadata(&abs) {
-            Ok(m) if m.is_file() => {
-                files.push((off, profile_input_digest(db, &abs).ok_or_else(|| format!("unreadable file in -Xclang {next}"))?))
-            }
+            Ok(m) if m.is_file() => files.push((
+                off,
+                profile_input_stat_and_digest(db, &abs)
+                    .map(|(h, _)| h)
+                    .ok_or_else(|| format!("unreadable file in -Xclang {next}"))?,
+            )),
             Ok(_) => return Err(format!("non-file path in -Xclang {next}")),
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
             Err(_) => return Err(format!("inaccessible path in -Xclang {next}")),
@@ -1021,10 +1230,21 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
     };
     let (mut saw_unknown, mut has_c, mut explicit_compilation_dir, mut has_sys_header_deps, mut has_md) =
         (false, false, false, false, false);
-    let (mut direct_allowed, mut g_record, mut f_record) = (true, false, false);
-    let (mut output_spelling, mut dep_file, mut input_file, mut isysroot, mut ac_cfg) = (None, None, None, None, None);
-    let (mut dep_flags, mut dep_target_flags, mut canonical_args, mut preprocess_args, mut content_paths, mut plugin_args) =
-        (vec![], vec![], vec![], vec![], vec![], vec![]);
+    let (mut direct_allowed, mut g_record, mut f_record, mut thinlto_blocked) = (true, false, false, false);
+    let (mut output_spelling, mut dep_file, mut input_file, mut isysroot, mut ac_cfg, mut thinlto_index) =
+        (None, None, None, None, None, None);
+    let has_thinlto_arg = is_clang && args.iter().any(|x| x.starts_with("-fthinlto-index="));
+    let (
+        mut dep_flags,
+        mut dep_target_flags,
+        mut canonical_args,
+        mut preprocess_args,
+        mut content_paths,
+        mut profile_inputs,
+        mut profile_stats,
+        mut profile_link_stats,
+        mut plugin_args,
+    ) = (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
     let (mut x_lang, mut objc_cpp, mut std_opt, mut target, mut ms_compat) = (None, None, None, None, None);
 
     let mut i = 0;
@@ -1032,11 +1252,19 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
         let a = &args[i];
         let content = file_flag(CONTENT_FLAGS, a);
         let (step, keep) = if let Some((prefix, raw_path)) = content.or_else(|| file_flag(PROFILE_FLAGS, a)) {
-            if let Some(digest) = profile_input_digest(db, &resolve_under(cwd, Path::new(raw_path))) {
-                canonical_args.push(format!("{prefix}blake3:{digest}"));
+            let abs = resolve_under(cwd, Path::new(raw_path));
+            if let Some((digest, stat)) = profile_input_stat_and_digest(db, &abs) {
                 if content.is_some() {
+                    canonical_args.push(format!("{prefix}blake3:{digest}"));
                     preprocess_args.push(a.clone());
                     content_paths.push(a.clone());
+                } else if let Some(links) = profile_symlink_stats(&abs) {
+                    canonical_args.push(format!("{prefix}blake3:{digest}"));
+                    profile_inputs.push((abs, digest));
+                    profile_stats.push(stat);
+                    profile_link_stats.push(links);
+                } else {
+                    push(format!("unreadable file in {prefix}"));
                 }
             } else {
                 push(format!("unreadable file in {prefix}"));
@@ -1107,21 +1335,30 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
                 push(if step == 1 { unsupported(a) } else { unsupported(&format!("-Xclang {next}")) });
                 (step, false)
             }
+        } else if is_clang && let Some(idx) = a.strip_prefix("-fthinlto-index=") {
+            if idx.is_empty() || thinlto_index.replace(PathBuf::from(idx)).is_some() {
+                push(unsupported(a));
+            }
+            (1, false)
         } else if let Some(rest) = a.strip_prefix("-x") {
             let Some((lang, step)) = split_val(&args, i, rest) else { return miss_val(a) };
-            let ok = supported_language(lang);
+            let ok = supported_language(lang) || (lang == "ir" && has_thinlto_arg);
             if !ok {
                 push(if step == 1 { unsupported(a) } else { unsupported(&format!("-x {lang}")) });
-            } else if input_file.is_none() {
-                x_lang = match lang {
-                    "c++" | "objective-c++" => Some(true),
-                    "c" | "objective-c" => Some(false),
-                    _ => None,
-                };
+            } else {
+                thinlto_blocked |= !matches!(lang, "ir" | "none");
+                if input_file.is_none() {
+                    x_lang = match lang {
+                        "c++" | "objective-c++" => Some(true),
+                        "c" | "objective-c" => Some(false),
+                        _ => None,
+                    };
+                }
             }
             (step, ok)
         } else if flag_takes_separate_arg(a) {
             let Some(next) = args.get(i + 1) else { return miss_val(a) };
+            thinlto_blocked |= matches!(a.as_str(), "-include" | "-imacros" | "-B");
             if ["-isysroot", "--sysroot"].contains(&a.as_str()) {
                 isysroot = Some(resolve_under(cwd, Path::new(next)));
             } else if a == "-target" {
@@ -1194,7 +1431,18 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
         return Err(obstacles);
     }
     let Some(input_file) = input_file else { return err("no input file") };
-    if source_ext_is_cpp(&input_file).is_none() {
+    if let Some(ref idx) = thinlto_index {
+        if has_md
+            || dep_file.is_some()
+            || !plugin_args.is_empty()
+            || !content_paths.is_empty()
+            || thinlto_blocked
+            || objc_cpp.is_some()
+            || source_ext_is_cpp(&input_file).is_some()
+        {
+            return Err(vec![unsupported(&format!("-fthinlto-index={}", idx.display()))]);
+        }
+    } else if source_ext_is_cpp(&input_file).is_none() {
         let ext = input_file.extension().map_or_default(|e| e.to_string_lossy());
         return Err(vec![format!("input is not a C/C++ source (.{ext})")]);
     }
@@ -1223,6 +1471,7 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
     let lang_mode = probes::LangMode::from_std(is_cpp, std_opt);
     let msvc_target =
         ms_compat.unwrap_or_else(|| target.map_or(cfg!(target_env = "msvc"), |t| t.to_ascii_lowercase().contains("-msvc")));
+    let thinlto_raw_args = thinlto_index.is_some().then(|| args.to_vec());
     Ok(ParsedCompile {
         recorded_args: (g_record || f_record).then(|| args.into_owned()),
         response_files,
@@ -1238,11 +1487,16 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
         direct_allowed,
         isysroot,
         content_paths,
+        profile_inputs,
+        profile_stats,
+        profile_link_stats,
         plugin_args,
         canonical_args,
         preprocess_args,
         lang_mode,
         msvc_target,
+        thinlto_index,
+        thinlto_raw_args,
     })
 }
 
@@ -1258,13 +1512,11 @@ fn run_preprocessor(
     // with `-Xclang -sys-header-deps`, its `-MMD` output already includes
     // system headers, so a second `-E -M` invocation is unnecessary.
     let filtered = parsed.dep_flags.iter().any(|f| f == "-MMD");
-    let mode = if filtered { "-MMD" } else { "-MD" };
-    let (out, depfile) = preprocess(compiler, parsed, ctx, mode, trace, true, clang_pp)?;
-    let dependencies = if filtered && !(parsed.is_clang && parsed.has_sys_header_deps) {
-        parse_makefile_deps(&preprocess(compiler, parsed, ctx, "-M", false, false, clang_pp)?.1)
-    } else {
-        parse_makefile_deps(&depfile)
-    };
+    let deferred_mmd = filtered && !(parsed.is_clang && parsed.has_sys_header_deps);
+    let mode = if filtered && !deferred_mmd { "-MMD" } else { "-MD" };
+    let (out, raw_dep) = preprocess(compiler, parsed, ctx, mode, trace, true, clang_pp)?;
+    let dependencies = parse_makefile_deps(&raw_dep);
+    let depfile = (parsed.dep_file.is_some() && !deferred_mmd).then_some(raw_dep);
     Some(PreprocessResult { stdout: out.stdout, stderr: out.stderr, depfile, dependencies })
 }
 
@@ -1332,7 +1584,14 @@ fn hash_strs<'a>(h: &mut Hasher, items: impl IntoIterator<Item = &'a String>) {
     }
 }
 
-fn compile_key(domain: &[u8], version: &str, parsed: &ParsedCompile, ctx: &ActionExecCtx, include_cwd: bool) -> Hasher {
+fn compile_key(
+    domain: &[u8],
+    version: &str,
+    parsed: &ParsedCompile,
+    ctx: &ActionExecCtx,
+    include_cwd: bool,
+    recorded_override: Option<&[String]>,
+) -> Hasher {
     let mut hasher = Hasher::new();
     hasher.update(domain);
     hasher.update(version.as_bytes());
@@ -1357,7 +1616,7 @@ fn compile_key(domain: &[u8], version: &str, parsed: &ParsedCompile, ctx: &Actio
 
     // Output and dependency flags normally do not affect the object.
     // Once embedded, the complete argument sequence is part of its contents.
-    if let Some(recorded) = &parsed.recorded_args {
+    if let Some(recorded) = parsed.recorded_args.as_deref().or(recorded_override) {
         hasher.update(b"\0recorded\0");
         hash_strs(&mut hasher, recorded);
     }
@@ -1383,6 +1642,7 @@ struct ActionKeyScan {
     header_stats: Vec<FileStatKey>,
     prep_tainted: bool,
     any_sentinel: bool,
+    all_no_probes: bool,
     all_gcc_safe: bool,
 }
 
@@ -1402,7 +1662,7 @@ fn compute_action_key(
     ctx: &ActionExecCtx,
 ) -> ActionKeyOutcome {
     use ActionKeyOutcome::{TimeMacro, Unreadable};
-    let mut hasher = compile_key(b"layr-cc-v4\0", version, parsed, ctx, !parsed.explicit_compilation_dir);
+    let mut hasher = compile_key(b"layr-cc-v4\0", version, parsed, ctx, !parsed.explicit_compilation_dir, None);
     hash_sized(&mut hasher, &pp.stdout);
 
     // -E can discard columns used by debug info and __builtin_COLUMN().
@@ -1410,7 +1670,7 @@ fn compute_action_key(
     let input = normalize_lexical(&resolve_under(&ctx.cwd, &parsed.input_file));
     let mut found = false;
     let mut headers = BTreeMap::new();
-    let (mut any_sentinel, mut all_gcc_safe) = (false, true);
+    let (mut any_sentinel, mut all_no_probes, mut all_gcc_safe) = (false, true, true);
     for dep in &pp.dependencies {
         let path = normalize_lexical(&resolve_under(&ctx.cwd, Path::new(dep)));
         if path == input {
@@ -1424,6 +1684,7 @@ fn compute_action_key(
                 return TimeMacro;
             }
             any_sentinel |= flags.has_rewrite_sentinel;
+            all_no_probes &= flags.no_probes;
             all_gcc_safe &= flags.gcc_raw_safe;
             hasher.update(hex.as_bytes());
             let key = path.to_string_lossy().into_owned();
@@ -1449,13 +1710,14 @@ fn compute_action_key(
         header_stats,
         prep_tainted,
         any_sentinel,
+        all_no_probes,
         all_gcc_safe,
     })
 }
 
 fn compute_direct_key(version: &str, parsed: &ParsedCompile, source_hash: &Hash, ctx: &ActionExecCtx) -> String {
     // Clang-native direct manifest format (invalidates pre-Round-6 manifests).
-    let mut hasher = compile_key(b"layr-cc-direct-v11\0", version, parsed, ctx, true);
+    let mut hasher = compile_key(b"layr-cc-direct-v11\0", version, parsed, ctx, true, None);
     // Direct hits replay the exact depfile. Object reuse across other target names
     // remains possible through the preprocessed key.
     hasher.update(b"\0deps\0");
@@ -1491,8 +1753,19 @@ enum DirectStoreOutcome {
     Retryable,
 }
 
-fn store_direct_bytes(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedCompileMiss, cap: Option<u64>) -> u64 {
-    if let Ok(DirectStoreOutcome::Stored(n)) = store_direct_manifest(pool, db, prepared, cap) { n } else { 0 }
+fn store_direct_bytes(
+    pool: &ObjectPool,
+    db: &ProjectDb,
+    prepared: &PreparedCompileMiss,
+    depfile_override: Option<&str>,
+    cap: Option<u64>,
+    verified: bool,
+) -> u64 {
+    if let Ok(DirectStoreOutcome::Stored(n)) = store_direct_manifest(pool, db, prepared, depfile_override, cap, verified) {
+        n
+    } else {
+        0
+    }
 }
 
 fn store_cc_object(
@@ -1548,10 +1821,12 @@ fn store_direct_manifest(
     pool: &ObjectPool,
     db: &ProjectDb,
     prepared: &PreparedCompileMiss,
+    depfile_override: Option<&str>,
     cap: Option<u64>,
+    verified: bool,
 ) -> Result<DirectStoreOutcome> {
     use DirectStoreOutcome as O;
-    if !inputs_unchanged(prepared) {
+    if !verified && !inputs_unchanged(prepared) {
         return Ok(O::Retryable);
     }
     if is_direct_uncacheable(&prepared.direct_key, &prepared.action_key) {
@@ -1566,7 +1841,7 @@ fn store_direct_manifest(
         action_key: prepared.action_key.clone(),
         headers: prepared.headers.clone(),
         search: (**search).clone(),
-        depfile: prepared.depfile.clone(),
+        depfile: depfile_override.map(str::to_owned),
     })?;
     if cap.is_some_and(|c| bytes.len() as u64 > c) {
         return Ok(O::Retryable);
@@ -1627,9 +1902,11 @@ fn lookup_or_fetch_artifact(
     restore: &dyn Fn(&[u8], bool) -> Result<()>,
 ) -> Result<Option<ObjectId>> {
     let direct = direct_key.is_some();
+    let is_tlto = key.starts_with("tlto:");
     if let Some(oid) = lookup_action_oid(db, key)?
         && let Ok(raw) = pool.get_blob(&oid)
         && let Ok(obj) = decode_artifact(&raw)
+        && (!is_tlto || is_valid_object_bytes(obj))
     {
         restore(obj, true)?;
         let k2 = [key, direct_key.unwrap_or(key)];
@@ -1650,6 +1927,9 @@ fn lookup_or_fetch_artifact(
         Ok(None)
     };
     let Ok(obj) = decode_artifact(&raw) else { return fail("corrupt remote artifact") };
+    if is_tlto && !is_valid_object_bytes(obj) {
+        return fail("invalid remote ThinLTO object");
+    }
     if ObjectPool::blob_object_id(&raw).ok() != Some(oid) {
         return fail("remote artifact object id mismatch");
     }
@@ -1687,6 +1967,27 @@ struct CachedFileDigest {
     version_output: Option<String>,
 }
 
+pub(super) fn profile_symlink_stats(path: &Path) -> Option<Vec<FileStatKey>> {
+    let mut out = Vec::new();
+    for anc in path.ancestors() {
+        let meta = std::fs::symlink_metadata(anc).ok()?;
+        if meta.file_type().is_symlink() {
+            out.push(FileStatKey::of(&meta));
+        }
+    }
+    Some(out)
+}
+
+pub(super) fn profile_inputs_unchanged(db: &ProjectDb, p: &PreparedCompileMiss) -> bool {
+    p.profile_inputs.iter().enumerate().all(|(i, (path, exp))| {
+        profile_input_stat_and_digest(db, path).is_some_and(|(got, stat)| {
+            got == *exp
+                && p.profile_stats.get(i).is_none_or(|w| *w == stat)
+                && p.profile_link_stats.get(i).is_none_or(|w| profile_symlink_stats(path).as_deref() == Some(w.as_slice()))
+        })
+    })
+}
+
 /// Racy-safe BLAKE3 digest for large read-only PGO profile files (`.profdata`, `.afdo`, etc.).
 /// Uses a two-tier memo on Unix: process-local memory cache (shared across requests in the daemon)
 /// and `profile_digests.json` alongside `meta.sqlite` (avoids re-hashing 300+ MiB `.profdata`
@@ -1695,7 +1996,7 @@ struct CachedFileDigest {
 /// edits with a restored mtime invalidate immediately, and always re-hashes inside the 1-second
 /// racy window for both `mtime` and `ctime`. On non-Unix platforms without reliable `ctime`,
 /// always re-hashes conservatively. Returns `None` for non-files (e.g. directories).
-fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
+fn profile_input_stat_and_digest(db: &ProjectDb, path: &Path) -> Option<(String, FileStatKey)> {
     let canon = canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let cache_path = db.path().with_file_name(PROFILE_DIGESTS_FILE_NAME);
     let path_key = canon.to_string_lossy().into_owned();
