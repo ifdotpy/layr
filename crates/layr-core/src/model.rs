@@ -1,8 +1,6 @@
 use layr_objects::{GitOid, ObjectId, WrappedLayerKey};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::fmt;
-use std::time;
+use std::{collections::BTreeMap, fmt, path::Path, time};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum LayerVisibility {
@@ -96,7 +94,7 @@ pub struct RefRecord {
     pub updated_at: i64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LineRecord {
     pub name: String,
     pub path: String,
@@ -130,6 +128,9 @@ pub struct LineRecord {
 impl LineRecord {
     pub fn storage_key(&self) -> &str {
         self.storage_id.as_deref().unwrap_or(&self.name)
+    }
+    pub fn root(&self) -> &Path {
+        Path::new(&self.path)
     }
 }
 
@@ -266,7 +267,7 @@ pub enum SyncRefOutcome {
     Refused(String),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MergeResult {
     pub commit_oid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1,12 +1,7 @@
 //! Seed `layr-cc` action cache (`cc:` + `dm:` Direct Mode) directly from existing warm
 //! `.o` objects in a Ninja/GN out-dir or `compile_commands.json` without recompiling.
 
-use super::{
-    ActionExecCtx, ParsedCompile, PreparedCompileMiss, action_row_bytes, bin_stem_lower, clang, compiler_version_fingerprint,
-    compute_action_key, compute_direct_key, contains_time_macro, effective_action_cache_budget, encode_artifact,
-    env_action_cache_max_bytes, has_include_probe, is_supported_cc_binary, load_valid_manifest, parse_cacheable_compile,
-    parse_makefile_deps, prune_action_budget, run_preprocessor, store_direct_manifest,
-};
+use super::*;
 use crate::cache_common::{lookup_action_oid, resolve_under, upsert_action_row};
 use EntryOutcome::*;
 use WorkItem::*;
@@ -15,11 +10,13 @@ use layr_core::ProjectDb;
 use layr_objects::ObjectPool;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::{self, metadata, read},
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 /// One compilation database record (`compile_commands.json` or `ninja -t compdb`).
 #[derive(Clone, Debug, Deserialize)]
@@ -80,23 +77,12 @@ struct NinjaDepsEntry {
     deps: Vec<String>,
 }
 
-impl NinjaDepsEntry {
-    fn matches_mtime(&self, obj_mtime: SystemTime) -> bool {
-        if self.whole_sec {
-            obj_mtime.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
-                == self.recorded_mtime.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
-        } else {
-            obj_mtime == self.recorded_mtime
-        }
-    }
-}
-
 #[derive(Default)]
 struct NinjaDepsMap(HashMap<String, NinjaDepsEntry>);
 
 impl NinjaDepsMap {
     fn load(dir: &Path) -> Self {
-        fs::read(dir.join(".ninja_deps")).ok().and_then(|raw| Self::parse(&raw)).unwrap_or_default()
+        read(dir.join(".ninja_deps")).ok().and_then(|raw| Self::parse(&raw)).unwrap_or_default()
     }
 
     fn parse(raw: &[u8]) -> Option<Self> {
@@ -270,7 +256,7 @@ pub fn load_compdb_from_ninja(ninja_dir: &Path, ninja_bin: Option<&Path>) -> Res
 
 /// Read compilation database entries from a `compile_commands.json` file.
 pub fn load_compdb_from_file(path: &Path) -> Result<Vec<CompDbEntry>> {
-    let raw = fs::read(path).with_context(|| format!("read compdb {}", path.display()))?;
+    let raw = read(path).with_context(|| format!("read compdb {}", path.display()))?;
     serde_json::from_slice(&raw).with_context(|| format!("parse compdb JSON {}", path.display()))
 }
 
@@ -344,7 +330,7 @@ fn classify_entry(entry: &CompDbEntry, canon_dirs: &HashMap<&str, PathBuf>) -> O
 /// Seed `layr-cc` action cache (`cc:` + `dm:`) from compilation database entries without recompiling.
 pub fn seed_compdb(pool: &ObjectPool, db: &ProjectDb, entries: &[CompDbEntry], opts: &SeedOptions) -> Result<SeedReport> {
     let started = Instant::now();
-    let mut canon_dirs: HashMap<&str, PathBuf> = HashMap::new();
+    let mut canon_dirs = HashMap::new();
     for entry in entries {
         canon_dirs.entry(entry.directory.as_str()).or_insert_with(|| {
             let raw = PathBuf::from(&entry.directory);
@@ -353,7 +339,7 @@ pub fn seed_compdb(pool: &ObjectPool, db: &ProjectDb, entries: &[CompDbEntry], o
     }
 
     let run_pipeline = || -> Vec<EntryOutcome> {
-        let mut work: Vec<WorkItem> = entries.par_iter().filter_map(|e| classify_entry(e, &canon_dirs)).collect();
+        let mut work: Vec<_> = entries.par_iter().filter_map(|e| classify_entry(e, &canon_dirs)).collect();
         if let Some(lim) = opts.limit {
             let (mut built, mut keep) = (0usize, 0usize);
             for item in &work {
@@ -367,7 +353,7 @@ pub fn seed_compdb(pool: &ObjectPool, db: &ProjectDb, entries: &[CompDbEntry], o
             }
             work.truncate(keep);
         }
-        let mut ninja_deps: HashMap<PathBuf, NinjaDepsMap> = HashMap::new();
+        let mut ninja_deps = HashMap::new();
         for item in &work {
             if let Compile { dir, .. } = item {
                 ninja_deps.entry(dir.clone()).or_insert_with(|| NinjaDepsMap::load(dir));
@@ -409,7 +395,7 @@ pub fn seed_compdb(pool: &ObjectPool, db: &ProjectDb, entries: &[CompDbEntry], o
 
 fn all_deps_not_newer(cwd: &Path, deps: &[String], obj_mtime: SystemTime) -> bool {
     deps.iter().all(|dep| {
-        fs::metadata(resolve_under(cwd, Path::new(dep)))
+        metadata(resolve_under(cwd, Path::new(dep)))
             .ok()
             .filter(|m| m.is_file())
             .and_then(|m| m.modified().ok())
@@ -418,12 +404,12 @@ fn all_deps_not_newer(cwd: &Path, deps: &[String], obj_mtime: SystemTime) -> boo
 }
 
 fn check_object_fresh(cwd: &Path, parsed: &ParsedCompile, ninja_deps: &HashMap<PathBuf, NinjaDepsMap>) -> Option<SystemTime> {
-    let obj_meta = fs::metadata(resolve_under(cwd, &parsed.output_file)).ok()?;
+    let obj_meta = metadata(resolve_under(cwd, &parsed.output_file)).ok()?;
     if !obj_meta.is_file() {
         return None;
     }
     let obj_mtime = obj_meta.modified().ok()?;
-    if fs::metadata(resolve_under(cwd, &parsed.input_file)).ok()?.modified().ok()? > obj_mtime {
+    if metadata(resolve_under(cwd, &parsed.input_file)).ok()?.modified().ok()? > obj_mtime {
         return None;
     }
     if let Some(dep_rel) = &parsed.dep_file {
@@ -435,7 +421,13 @@ fn check_object_fresh(cwd: &Path, parsed: &ParsedCompile, ninja_deps: &HashMap<P
             }
         } else {
             let entry = ninja_deps.get(cwd).and_then(|m| m.get(&parsed.output_file))?;
-            if !entry.matches_mtime(obj_mtime) || !all_deps_not_newer(cwd, &entry.deps, obj_mtime) {
+            let mtime_ok = if entry.whole_sec {
+                obj_mtime.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+                    == entry.recorded_mtime.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+            } else {
+                obj_mtime == entry.recorded_mtime
+            };
+            if !mtime_ok || !all_deps_not_newer(cwd, &entry.deps, obj_mtime) {
                 return None;
             }
         }
@@ -474,14 +466,6 @@ fn memoized_compiler_version(
     probed
 }
 
-fn extract_output_arg(args: &[String]) -> Option<&str> {
-    let i = args.iter().position(|a| a.starts_with("-o"))?;
-    match &args[i][2..] {
-        "" => args.get(i + 1).map(String::as_str),
-        joined => Some(joined),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn seed_one(
     pool: &ObjectPool,
@@ -494,7 +478,14 @@ fn seed_one(
     version_memo: &Mutex<HashMap<(String, PathBuf), Option<String>>>,
 ) -> EntryOutcome {
     let (compiler, compiler_args) = (&argv[0], &argv[1..]);
-    if let Some(out) = entry_output.or_else(|| extract_output_arg(compiler_args))
+    let out = entry_output.or_else(|| {
+        let i = compiler_args.iter().position(|a| a.starts_with("-o"))?;
+        match &compiler_args[i][2..] {
+            "" => compiler_args.get(i + 1).map(String::as_str),
+            joined => Some(joined),
+        }
+    });
+    if let Some(out) = out
         && !resolve_under(cwd, Path::new(out)).is_file()
     {
         return SkippedStale;
@@ -504,7 +495,7 @@ fn seed_one(
         Err(reasons) => return SkippedPassthrough(reasons.join("; ")),
     };
     let Some(obj_mtime) = check_object_fresh(cwd, &parsed, ninja_deps) else { return SkippedStale };
-    let Ok(raw_source) = fs::read(resolve_under(cwd, &parsed.input_file)) else { return SkippedStale };
+    let Ok(raw_source) = read(resolve_under(cwd, &parsed.input_file)) else { return SkippedStale };
     if contains_time_macro(&raw_source) {
         return SkippedPassthrough("source uses __DATE__, __TIME__ or __TIMESTAMP__".into());
     }
@@ -547,8 +538,8 @@ fn seed_one(
     let cap = effective_action_cache_budget(db, cwd, ctx.action_cache_max_bytes);
     let obj_len = if !cc_already {
         let abs_output = resolve_under(cwd, &prepared.output_file);
-        let Ok(obj_bytes) = fs::read(&abs_output) else { return SkippedStale };
-        if fs::metadata(&abs_output).and_then(|m| m.modified()).ok() != Some(obj_mtime) {
+        let Ok(obj_bytes) = read(&abs_output) else { return SkippedStale };
+        if metadata(&abs_output).and_then(|m| m.modified()).ok() != Some(obj_mtime) {
             return SkippedStale;
         }
         let payload = encode_artifact(&obj_bytes);
@@ -616,10 +607,10 @@ mod tests {
         assert_eq!(toks[3], "-Werror=#pragma");
         assert_eq!(toks[4], "-fmodule-name=//base:base");
         assert_eq!(strip_compiler_wrappers(&toks)[0], "../../bin/clang++");
-        let layr_cc: Vec<String> =
+        let layr_cc: Vec<_> =
             ["/usr/local/bin/layr-cc", "clang++", "-c", "a.cc", "-o", "a.o"].into_iter().map(String::from).collect();
         assert_eq!(strip_compiler_wrappers(&layr_cc)[0], "clang++");
-        let layr_sub: Vec<String> =
+        let layr_sub: Vec<_> =
             ["layr", "cache", "cc", "--", "clang++", "-c", "a.cc", "-o", "a.o"].into_iter().map(String::from).collect();
         assert_eq!(strip_compiler_wrappers(&layr_sub)[0], "clang++");
         assert!(split_shell_command(r#"clang++ "unterminated"#).is_none());
@@ -678,8 +669,7 @@ mod tests {
         assert_eq!((rep2.seeded, rep2.already_cached), (0, 1));
 
         // `.ninja_deps` v4 allows seeding b.o even after Ninja deleted b.o.d!
-        let b_ns =
-            fs::metadata(build.join("b.o")).unwrap().modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+        let b_ns = metadata(build.join("b.o")).unwrap().modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
         fs::write(build.join(".ninja_deps"), build_ninja_deps_v4(&["b.o", "b.cc"], 0, b_ns, &[1])).unwrap();
         let rep_nd = seed_compdb(&repo.pool, &repo.db, &entries[1..2], &opts).unwrap();
         assert_eq!((rep_nd.seeded, rep_nd.skipped_stale), (1, 0));
@@ -703,19 +693,19 @@ mod tests {
         assert_eq!((rep_hdr.seeded, rep_hdr.skipped_stale), (0, 1));
 
         // Delete a.o and verify layr-cc gets an instant Direct Mode hit even with a mutated PATH!
-        let orig_obj = fs::read(build.join("a.o")).unwrap();
+        let orig_obj = read(build.join("a.o")).unwrap();
         fs::remove_file(build.join("a.o")).unwrap();
         let mut ctx = ActionExecCtx { cwd: fs::canonicalize(&build).unwrap(), ..ActionExecCtx::from_current_process() };
         let orig_path = ctx.env.get("PATH").cloned().unwrap_or_else(|| "/usr/bin:/bin".into());
         ctx.env.insert("PATH".into(), format!("/mutated/path/dir:{orig_path}"));
-        let argv: Vec<String> =
+        let argv: Vec<_> =
             ["clang++", "-MMD", "-MF", "a.o.d", "-O2", "-c", "a.cc", "-o", "a.o"].into_iter().map(String::from).collect();
         ActionCache::zero_stats(&repo.db).unwrap();
         match ActionCache::lookup_in_ctx(&repo.pool, &repo.db, &argv, &ctx, None).unwrap() {
             crate::ActionLookupOutcome::Hit { .. } => {}
             other => panic!("expected Direct Mode hit from seeded cache, got {other:?}"),
         }
-        assert_eq!(fs::read(build.join("a.o")).unwrap(), orig_obj);
+        assert_eq!(read(build.join("a.o")).unwrap(), orig_obj);
         assert_eq!(ActionCache::stats(&repo.db).unwrap().direct_hits, 1);
 
         let _ = fs::remove_dir_all(&root);

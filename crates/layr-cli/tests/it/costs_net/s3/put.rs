@@ -9,6 +9,7 @@ fn contract() {
         let url = format!("s3://b/p?endpoint={}", s3.url(""));
         sb.layr(layr_bin(), Some(&main), ["trust", "remote", "add", "s3hub", &url]).ok().unwrap();
         let (_, c) = sb.layr(layr_bin(), Some(&main), ["push", "s3hub"]).measure().unwrap();
-        assert_cost!(c, { NetRequests <= 24, NetObjectsSent >= 1, NetBytesSent >= 64 });
+        assert_cost!(c, { NetRequests <= 17, NetObjectsSent >= 1, NetBytesSent >= 64 });
+        assert_eq!(c.net_op_count("s3/get"), 1);
     });
 }

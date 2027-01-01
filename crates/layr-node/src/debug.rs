@@ -5,23 +5,33 @@
 //! `DebugSnapshotManifest`, returning a single 32-byte `state_id`. Any developer or agent can then
 //! run `layr debug restore <state_id> --out <dir>` to materialize the exact failed state in `<2s`.
 
-use crate::block_store::{BlockBackend, ChunkStats, ChunkedBlockDevice, RemoteChunkFetcher};
-use crate::client::{node_freeze, node_mount};
-use crate::daemon::{FreezeRequest, MountRequest};
+use crate::block_store::{
+    BlockBackend, ChunkStats, ChunkedBlockDevice, RemoteChunkFetcher, peer_client_from_cfg, push_tree_closure_to_peer,
+};
 use crate::erofs::{
     BlockImageManifest, DEFAULT_IMAGE_CHUNK_SIZE, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_MANIFEST, build_mapped_tree, extract_erofs_bytes,
 };
+use crate::{
+    client::{node_freeze, node_mount},
+    daemon::{FreezeRequest, MountRequest},
+};
 use anyhow::{Context, Result, anyhow, bail};
-use layr_core::{GlobalConfig, now_unix, verify_peer_signature};
+use layr_core::{
+    GlobalConfig,
+    git::{LocalGitSubcmd, local_git_cmd},
+    now_unix, verify_peer_signature,
+};
 use layr_net::PeerClient;
 use layr_objects::{ObjectId, ObjectPool, Tree};
 use serde::{Deserialize, Serialize};
-use serde_json::{to_vec, to_vec_pretty};
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Instant;
+use serde_json::{from_slice, to_vec, to_vec_pretty};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DebugFreezeSpec {
@@ -96,8 +106,8 @@ pub fn debug_freeze_with_managed(
     let t0 = Instant::now();
     let cfg = GlobalConfig::load_or_init(layr_home)?;
 
-    let mut overlay_tree_id: Option<String> = None;
-    let mut capture_tree_id: Option<String> = None;
+    let mut overlay_tree_id = None;
+    let mut capture_tree_id = None;
     let mut total_bytes: u64 = 0;
     let mut file_count: u64 = 0;
 
@@ -132,17 +142,14 @@ pub fn debug_freeze_with_managed(
         file_count += rep.manifest.file_count;
 
         if let Some(ref remote_url) = spec.remote_url
-            && let Some(client) =
-                crate::block_store::peer_client_from_cfg(&cfg, remote_url, Some(std::time::Duration::from_secs(120)))
-                    .ok()
-                    .flatten()
+            && let Some(client) = peer_client_from_cfg(&cfg, remote_url, Some(Duration::from_secs(120))).ok().flatten()
         {
-            crate::block_store::push_tree_closure_to_peer(pool, client, rep.tree_id, None)?;
+            push_tree_closure_to_peer(pool, client, rep.tree_id, None)?;
         }
     }
 
     let git_head = spec.workspace.as_deref().and_then(|w| {
-        layr_core::git::local_git_cmd(Some(w), layr_core::git::LocalGitSubcmd::RevParse)
+        local_git_cmd(Some(w), LocalGitSubcmd::RevParse)
             .arg("HEAD")
             .output()
             .ok()
@@ -179,8 +186,7 @@ pub fn debug_freeze_with_managed(
     fs::create_dir_all(&local_dir)?;
     fs::write(local_dir.join(format!("{state_id}.json")), &manifest_bytes)?;
     if let Some(ref remote_url) = spec.remote_url
-        && let Some(client) =
-            crate::block_store::peer_client_from_cfg(&cfg, remote_url, Some(std::time::Duration::from_secs(30))).ok().flatten()
+        && let Some(client) = peer_client_from_cfg(&cfg, remote_url, Some(Duration::from_secs(30))).ok().flatten()
     {
         let _ = client.put_action_blocking(&spec.project, &format!("debug-snap:{state_id}"), &state_oid, &manifest_bytes);
     }
@@ -208,8 +214,7 @@ pub fn debug_restore(
 ) -> Result<DebugRestoreReport> {
     let t0 = Instant::now();
     let cfg = GlobalConfig::load_or_init(layr_home)?;
-    let client = remote_url
-        .and_then(|u| crate::block_store::peer_client_from_cfg(&cfg, u, Some(std::time::Duration::from_secs(30))).ok().flatten());
+    let client = remote_url.and_then(|u| peer_client_from_cfg(&cfg, u, Some(Duration::from_secs(30))).ok().flatten());
 
     let local_file = layr_home.join("debug_snapshots").join(format!("{state_id}.json"));
     let manifest_bytes = if local_file.is_file() {
@@ -228,7 +233,7 @@ pub fn debug_restore(
         bail!("invalid state_id '{state_id}'");
     };
 
-    let manifest: DebugSnapshotManifest = serde_json::from_slice(&manifest_bytes).context("decode DebugSnapshotManifest JSON")?;
+    let manifest: DebugSnapshotManifest = from_slice(&manifest_bytes).context("decode DebugSnapshotManifest JSON")?;
     if !verify_peer_signature(&manifest.signer_pub_b64, &to_vec(&manifest.body)?, &manifest.signature)? {
         bail!("Ed25519 signature verification FAILED for debug snapshot {state_id}");
     }
@@ -271,7 +276,7 @@ pub fn debug_restore(
             };
             let (img_oid, man_oid) = (entry_oid(IMAGE_ENTRY_EROFS)?, entry_oid(IMAGE_ENTRY_MANIFEST)?);
             ensure_blob(&man_oid)?;
-            let img_manifest: BlockImageManifest = serde_json::from_slice(&pool.get_blob(&man_oid)?)?;
+            let img_manifest: BlockImageManifest = from_slice(&pool.get_blob(&man_oid)?)?;
             ensure_blob(&img_oid)?;
             let cm = pool.get_chunk_manifest(&img_oid)?;
             let dev = Arc::new(ChunkedBlockDevice::new(

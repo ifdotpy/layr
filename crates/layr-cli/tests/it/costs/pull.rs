@@ -7,6 +7,6 @@ fn contract() {
         let main = init_cost_repo(sb);
         let _bare = init_cost_origin(sb, &main);
         let (_, c) = sb.layr(layr_bin(), Some(&main), ["pull", "origin", "--fetch-only"]).measure().unwrap();
-        assert_cost!(c, { FilesHashed == 0, DbOpens <= 8, SqlWriteTxns <= 4 });
+        assert_cost!(c, { FilesHashed == 0, DbOpens <= 3, SqlWriteTxns <= 3 });
     });
 }

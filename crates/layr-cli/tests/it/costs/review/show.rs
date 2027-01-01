@@ -9,6 +9,6 @@ fn contract() {
             sb.layr(layr_bin(), Some(&main), ["review", "open", "--title", "t", "--json"]).ok().unwrap().json_value().unwrap();
         let id = opened["id"].as_str().unwrap().to_string();
         let (_, c) = sb.layr(layr_bin(), Some(&main), ["review", "show", &id, "--json"]).measure().unwrap();
-        assert_cost!(c, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 5 });
+        assert_cost!(c, { FilesHashed == 0, ObjectsWritten == 0, SqlWriteTxns == 0, DbOpens <= 3 });
     });
 }

@@ -72,10 +72,12 @@ mod imp {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::HeldPath;
-    use std::ffi::{CStr, c_int, c_void};
+    use libc::*;
+    use std::ffi::{CStr, OsStr};
     use std::mem::{size_of, zeroed};
     use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
+    use std::ptr::null_mut;
 
     // From <sys/proc_info.h>. The libc crate does not define these two.
     const PROC_PIDFDVNODEPATHINFO: c_int = 2;
@@ -90,26 +92,25 @@ mod imp {
     #[repr(C)]
     struct VnodeFdInfoWithPath {
         pfi: ProcFileInfo,
-        pvip: libc::vnode_info_path,
+        pvip: vnode_info_path,
     }
 
-    fn path_of(vip: &libc::vnode_info_path) -> Option<PathBuf> {
-        let raw = &vip.vip_path as *const _ as *const libc::c_char;
+    fn path_of(vip: &vnode_info_path) -> Option<PathBuf> {
+        let raw = &vip.vip_path as *const _ as *const c_char;
         // SAFETY: the kernel writes a NUL-terminated string into the MAXPATHLEN buffer.
-        let s = unsafe { CStr::from_ptr(raw) };
-        let bytes = s.to_bytes();
-        (!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+        let bytes = unsafe { CStr::from_ptr(raw) }.to_bytes();
+        (!bytes.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(bytes)))
     }
 
     pub fn held_paths() -> Option<Vec<HeldPath>> {
         // SAFETY: plain libproc calls with buffers sized from their own answers.
         unsafe {
-            let n = libc::proc_listallpids(std::ptr::null_mut(), 0);
+            let n = proc_listallpids(null_mut(), 0);
             if n <= 0 {
                 return None;
             }
             let mut pids = vec![0 as c_int; n as usize * 2 + 64];
-            let n = libc::proc_listallpids(pids.as_mut_ptr() as *mut c_void, (pids.len() * size_of::<c_int>()) as c_int);
+            let n = proc_listallpids(pids.as_mut_ptr() as *mut c_void, (pids.len() * size_of::<c_int>()) as c_int);
             if n <= 0 {
                 return None;
             }
@@ -117,41 +118,40 @@ mod imp {
             let me = std::process::id() as c_int;
             let mut out = vec![];
             for pid in pids.into_iter().filter(|&p| p > 0 && p != me) {
-                let mut vpi: libc::proc_vnodepathinfo = zeroed();
-                let sz = size_of::<libc::proc_vnodepathinfo>() as c_int;
-                if libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, &mut vpi as *mut _ as *mut c_void, sz) == sz
+                let mut vpi: proc_vnodepathinfo = zeroed();
+                let sz = size_of::<proc_vnodepathinfo>() as c_int;
+                if proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &mut vpi as *mut _ as *mut c_void, sz) == sz
                     && let Some(p) = path_of(&vpi.pvi_cdir)
                 {
                     out.push(HeldPath { pid, kind: "cwd", path: p });
                 }
-                let mut exe = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-                let len = libc::proc_pidpath(pid, exe.as_mut_ptr() as *mut c_void, exe.len() as u32);
+                let mut exe = vec![0u8; PROC_PIDPATHINFO_MAXSIZE as usize];
+                let len = proc_pidpath(pid, exe.as_mut_ptr() as *mut c_void, exe.len() as u32);
                 if len > 0 {
                     exe.truncate(len as usize);
-                    out.push(HeldPath { pid, kind: "executable", path: PathBuf::from(std::ffi::OsStr::from_bytes(&exe)) });
+                    out.push(HeldPath { pid, kind: "executable", path: PathBuf::from(OsStr::from_bytes(&exe)) });
                 }
-                let bytes = libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0);
+                let bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, null_mut(), 0);
                 if bytes <= 0 {
                     continue;
                 }
-                let cap = bytes as usize / size_of::<libc::proc_fdinfo>() + 32;
-                let mut fds: Vec<libc::proc_fdinfo> = vec![zeroed(); cap];
-                let bytes = libc::proc_pidinfo(
+                let cap = bytes as usize / size_of::<proc_fdinfo>() + 32;
+                let mut fds: Vec<proc_fdinfo> = vec![zeroed(); cap];
+                let bytes = proc_pidinfo(
                     pid,
-                    libc::PROC_PIDLISTFDS,
+                    PROC_PIDLISTFDS,
                     0,
                     fds.as_mut_ptr() as *mut c_void,
-                    (cap * size_of::<libc::proc_fdinfo>()) as c_int,
+                    (cap * size_of::<proc_fdinfo>()) as c_int,
                 );
                 if bytes <= 0 {
                     continue;
                 }
-                fds.truncate(bytes as usize / size_of::<libc::proc_fdinfo>());
-                for fd in fds.iter().filter(|f| f.proc_fdtype == libc::PROX_FDTYPE_VNODE as u32) {
+                fds.truncate(bytes as usize / size_of::<proc_fdinfo>());
+                for fd in fds.iter().filter(|f| f.proc_fdtype == PROX_FDTYPE_VNODE as u32) {
                     let mut info: VnodeFdInfoWithPath = zeroed();
                     let sz = size_of::<VnodeFdInfoWithPath>() as c_int;
-                    if libc::proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &mut info as *mut _ as *mut c_void, sz)
-                        == sz
+                    if proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &mut info as *mut _ as *mut c_void, sz) == sz
                         && let Some(p) = path_of(&info.pvip)
                     {
                         out.push(HeldPath { pid, kind: "open file", path: p });

@@ -6,6 +6,6 @@ fn contract() {
     cost::contract(|sb| {
         let main = init_cost_repo(sb);
         let (_, c) = sb.layr(layr_bin(), Some(&main), ["run", "--", "true"]).measure().unwrap();
-        assert_cost!(c, { DbOpens <= 10, SqlWriteTxns <= 6 });
+        assert_cost!(c, { DbOpens <= 3, SqlWriteTxns <= 2 });
     });
 }

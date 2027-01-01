@@ -4,39 +4,48 @@
 
 pub mod recovery;
 
-use crate::context::open_lock_file;
-use crate::sync_loop::{SyncCoordinator, SyncStatusSnapshot};
+use crate::{
+    context::open_lock_file,
+    sync_loop::{SyncCoordinator, SyncStatusSnapshot},
+};
 use Detach::*;
 use Ordering::*;
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
-use hyper::service::service_fn;
+use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 use layr_core::Repo;
-use layr_objects::fsutil::{http1_exchange, parse_query, percent_encode};
-use layr_objects::{GitOid, ObjectId, ObjectPool};
-use layr_vfs_core::overlap::{collect_line_overlaps, collect_line_who_else};
-use layr_vfs_core::{LayerSpec, LineConfig, LineVfs, OverlapRegistry, TreeCache, WritePolicy};
+use layr_core::now_unix;
+use layr_objects::{
+    GitOid, ObjectId, ObjectPool,
+    fsutil::{http1_exchange, parse_query, percent_encode},
+};
+use layr_vfs_core::{
+    LayerSpec, LineConfig, LineVfs, OverlapRegistry, TreeCache, WritePolicy,
+    overlap::{collect_line_overlaps, collect_line_who_else},
+};
 use layr_vfs_fuse::{FuseHub, FuseMountConfig, UnmountStatus, fuse_uring_available};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, from_slice, from_str, from_value, json, to_string, to_vec, to_vec_pretty};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::convert::Infallible;
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::process::{self, Stdio};
+use std::fs::File;
+use std::fs::create_dir_all;
+use std::process::id;
 use std::result::Result as StdResult;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
-use std::{env, fmt, fs, thread};
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
-use tokio::task::spawn_blocking;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    convert::Infallible,
+    env, fmt, fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::atomic::{AtomicBool, Ordering},
+    sync::{Arc, Condvar, Mutex},
+    thread,
+    time::Duration,
+};
+use tokio::{net::TcpListener, sync::oneshot, task::spawn_blocking};
 
 macro_rules! dto {
     ($($(#[$meta:meta])* $vis:vis struct $name:ident { $($body:tt)* })*) => {
@@ -109,6 +118,8 @@ dto! {
         pub project: String,
         pub line_name: String,
         pub baseline_mtime: i64,
+        #[serde(default)]
+        pub keep_baseline: bool,
         pub layer_heads: BTreeMap<String, String>,
         #[serde(default = "default_true")]
         pub reset_upper: bool,
@@ -175,12 +186,12 @@ impl HostStateFile {
             version: Some(env!("CARGO_PKG_VERSION").to_owned()),
             autoupdate_interval_secs: None,
             recovery_errors: Default::default(),
-            pid: process::id(),
+            pid: id(),
             listen_addr,
             control_addr,
             vfs_backend,
             uring_available: fuse_uring_available(),
-            started_at: layr_core::now_unix(),
+            started_at: now_unix(),
         }
     }
 
@@ -496,7 +507,7 @@ async fn handle_control_req(state: Arc<VfsHostState>, req: Request<Incoming>) ->
     match (method.as_str(), path.as_str()) {
         ("GET", "/_host/health") => ok_resp(&HostHealthResponse {
             version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-            pid: process::id(),
+            pid: id(),
             vfs_backend: state.vfs_backend.clone(),
             uring_available: fuse_uring_available(),
             mounted_lines: state.hub.list_mounted(),
@@ -558,11 +569,10 @@ async fn handle_control_req(state: Arc<VfsHostState>, req: Request<Incoming>) ->
         ("POST", "/_host/switch-base") => {
             let r = body_json!(SwitchBaseRequest);
             let (key, vfs) = mounted_vfs!(&r.project, &r.line_name);
+            let baseline = (!r.keep_baseline).then_some(r.baseline_mtime);
             ok_or_500(
                 resolve_layer_specs(&state.home, &r.project, &r.layer_heads)
-                    .and_then(|specs| {
-                        state.hub.switch_base_line(&key, specs, Some(r.baseline_mtime), r.reset_upper, &r.clear_paths)
-                    })
+                    .and_then(|specs| state.hub.switch_base_line(&key, specs, baseline, r.reset_upper, &r.clear_paths))
                     .and_then(|_| recovery::save_baseline(&vfs))
                     .map(|_| json!({ "ok": true })),
             )
@@ -612,18 +622,18 @@ async fn handle_control_req(state: Arc<VfsHostState>, req: Request<Incoming>) ->
     }
 }
 
-pub fn mount_gate(home: &Path) -> Result<fs::File> {
+pub fn mount_gate(home: &Path) -> Result<File> {
     Ok(open_lock_file(&home.join("host.mounts.lock"))?)
 }
 
-fn lock_mount_gate(home: &Path) -> Result<fs::File> {
+fn lock_mount_gate(home: &Path) -> Result<File> {
     let g = mount_gate(home)?;
     g.lock_shared()?;
     Ok(g)
 }
 
 fn is_draining_predecessor(home: &Path) -> bool {
-    load_host_state(home).is_some_and(|s| s.predecessor.is_some_and(|p| p.pid == process::id()))
+    load_host_state(home).is_some_and(|s| s.predecessor.is_some_and(|p| p.pid == id()))
 }
 
 fn apply_links_and_mount(
@@ -666,11 +676,12 @@ fn mount_line_blocking(state: &VfsHostState, req: MountLineRequest, recovery_ino
         bail!("missing layer heads for '{key}'");
     }
     let (state_dir, mount_point) = (PathBuf::from(&req.state_dir), PathBuf::from(&req.mount_point));
-    fs::create_dir_all(&state_dir)?;
-    fs::create_dir_all(&mount_point)?;
+    create_dir_all(&state_dir)?;
+    create_dir_all(&mount_point)?;
 
     let cfg = LineConfig::new(key.clone(), &state_dir, pool, state.hub.tree_cache().clone(), layers, req.baseline_mtime)
-        .with_write_policy(req.write_policy);
+        .with_write_policy(req.write_policy)
+        .with_mount_path(&mount_point);
     let vfs = Arc::new(LineVfs::open(cfg)?);
     apply_links_and_mount(state, key, vfs, &mount_point, &req.managed_links, req.use_uring, recovery_inode)
 }
@@ -680,10 +691,11 @@ fn fork_line_blocking(state: &VfsHostState, req: ForkLineRequest) -> Result<()> 
     let (src_key, dst_key) = (hub_key(&req.project, &req.src_line), hub_key(&req.project, &req.dst_line));
     let src_vfs = state.hub.get_line(&src_key).ok_or_else(|| anyhow!("source line '{src_key}' is not live-mounted"))?;
     let (dst_state_dir, dst_mount) = (PathBuf::from(&req.dst_state_dir), PathBuf::from(&req.dst_mount_point));
-    fs::create_dir_all(&dst_state_dir)?;
-    fs::create_dir_all(&dst_mount)?;
+    create_dir_all(&dst_state_dir)?;
+    create_dir_all(&dst_mount)?;
 
     let forked = Arc::new(src_vfs.fork_state(&dst_state_dir, dst_key.clone())?);
+    forked.set_mount_path(&dst_mount);
     // Only the source host can snapshot dirty state. During handoff let the
     // successor open the child's journal, so the fork doesn't extend the drain.
     if is_draining_predecessor(&state.home) {
@@ -1123,9 +1135,9 @@ pub fn host_try_fork(home: &Path, req: &ForkLineRequest) -> Result<bool> {
     host_post_fuse_ok(line_owner(home, &req.project, &req.src_line), "/_host/fork", req, "host fork failed")
 }
 
-fn lock_fskit_manifest(home: &Path, project: &str) -> Result<(PathBuf, fs::File)> {
+fn lock_fskit_manifest(home: &Path, project: &str) -> Result<(PathBuf, File)> {
     let proj_dir = project_dir(home, project);
-    fs::create_dir_all(&proj_dir)?;
+    create_dir_all(&proj_dir)?;
     let lock = open_lock_file(&proj_dir.join("layrfs2-project.json.lock"))?;
     lock.lock()?;
     Ok((proj_dir.join("layrfs2-project.json"), lock))
@@ -1163,7 +1175,7 @@ fn update_macos_fskit_manifest_heads(
     home: &Path,
     project: &str,
     line_name: &str,
-    baseline_mtime: i64,
+    baseline_mtime: Option<i64>,
     layers: &str,
 ) -> Result<()> {
     edit_fskit_lines(
@@ -1180,7 +1192,9 @@ fn update_macos_fskit_manifest_heads(
                 config = from_str(layers)?;
             }
             entry["layersJSON"] = config.to_string().into();
-            entry["baselineMtime"] = baseline_mtime.into();
+            if let Some(bm) = baseline_mtime {
+                entry["baselineMtime"] = bm.into();
+            }
             Ok(true)
         },
         || Ok(()),
@@ -1208,7 +1222,7 @@ pub fn host_try_switch_base(
     home: &Path,
     project: &str,
     line_name: &str,
-    baseline_mtime: i64,
+    baseline_mtime: Option<i64>,
     layer_heads: BTreeMap<String, String>,
     reset_upper: bool,
     clear_paths: Vec<String>,
@@ -1217,10 +1231,17 @@ pub fn host_try_switch_base(
     #[cfg(unix)]
     {
         if let Some(sock) = fskit_control(home, project) {
-            if !reset_upper {
+            let mut effective_bm = baseline_mtime;
+            if !reset_upper || effective_bm.is_none() {
                 match unix_http_status_json::<(), Value>(&sock, "GET", "/_host/health", None) {
-                    Some((200..300, Some(v))) if v["partial_switch_base"] == true => {}
-                    Some((200..300, _)) => return UnsupportedHost,
+                    Some((200..300, Some(v))) if !reset_upper && v["partial_switch_base"] != true => return UnsupportedHost,
+                    Some((200..300, Some(v))) => {
+                        if effective_bm.is_none() && v["keep_baseline"] != true {
+                            effective_bm = Some(now_unix());
+                        }
+                    }
+                    Some((200..300, None)) if !reset_upper => return UnsupportedHost,
+                    Some((200..300, None)) => effective_bm = effective_bm.or_else(|| Some(now_unix())),
                     _ => return Failed,
                 }
             }
@@ -1228,12 +1249,13 @@ pub fn host_try_switch_base(
                 return Failed;
             };
             let body = json!({
-                "line_name": line_name, "layers_json": layers_json, "baseline_mtime": baseline_mtime,
+                "line_name": line_name, "layers_json": layers_json, "baseline_mtime": effective_bm,
                 "reset_upper": reset_upper, "clear_paths": clear_paths,
             });
             return match unix_http_status_json::<_, Value>(&sock, "POST", "/_host/switch-base", Some(&body)) {
-                Some((200..300, _)) => {
-                    if update_macos_fskit_manifest_heads(home, project, line_name, baseline_mtime, &layers_json).is_ok() {
+                Some((200..300, reply)) => {
+                    let manifest_bm = reply.and_then(|v| v["baseline_mtime"].as_i64()).or(effective_bm);
+                    if update_macos_fskit_manifest_heads(home, project, line_name, manifest_bm, &layers_json).is_ok() {
                         Switched
                     } else {
                         Failed
@@ -1263,7 +1285,8 @@ pub fn host_try_switch_base(
         &SwitchBaseRequest {
             project: project.into(),
             line_name: line_name.into(),
-            baseline_mtime,
+            baseline_mtime: baseline_mtime.unwrap_or_else(now_unix),
+            keep_baseline: baseline_mtime.is_none(),
             layer_heads,
             reset_upper,
             clear_paths,
@@ -1280,13 +1303,13 @@ pub fn host_try_switch_base(
 #[cfg(test)]
 pub fn host_try_who_else(home: &Path, project: &str, rel_path: &str) -> Option<HashMap<String, bool>> {
     let out = host_try_who_else_raw(home, project, rel_path)?;
-    let dirty_set: HashSet<String> = out.dirty_lines.into_iter().collect();
+    let dirty_set: HashSet<_> = out.dirty_lines.into_iter().collect();
     Some(out.covered_lines.into_iter().map(|line| (line.clone(), dirty_set.contains(&line))).collect())
 }
 
 pub fn host_try_who_else_verified(repo: &Repo, rel_path: &str) -> Option<HashMap<String, bool>> {
     let out = host_try_who_else_raw(&repo.home, &repo.project, rel_path)?;
-    let dirty_set: HashSet<String> = out.dirty_lines.into_iter().collect();
+    let dirty_set: HashSet<_> = out.dirty_lines.into_iter().collect();
     let mut map = HashMap::new();
     for line in out.covered_lines {
         let Some(lower) = out.lower_by_line.get(&line) else {

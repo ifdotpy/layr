@@ -6,25 +6,31 @@
 //! `containerd.io/snapshot/layr.*` annotations so `layr-snapshotter` on EKS AL2023 mounts
 //! the rootfs via lazy-paged NBD+EROFS in `<50 ms` without downloading multi-GB tarballs.
 
-use crate::block_store::{peer_client_from_url, push_tree_closure_to_peer};
-use crate::erofs::{DEFAULT_IMAGE_CHUNK_SIZE, build_erofs_tree_to_pool};
+use crate::{
+    block_store::{peer_client_from_url, push_tree_closure_to_peer},
+    erofs::{DEFAULT_IMAGE_CHUNK_SIZE, build_erofs_tree_to_pool},
+};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use http::Method;
 use layr_core::now_unix;
 use layr_net::{MeteredHttpClient, run_aws};
-use layr_objects::ObjectPool;
-use layr_objects::cost::net_op::oci;
-use layr_objects::fsutil::{LocalTool, local_tool_cmd};
+use layr_objects::{
+    ObjectPool,
+    cost::net_op::oci,
+    fsutil::{LocalTool, local_tool_cmd, sha256_hex},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, to_vec};
-use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::io::Write;
-use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-use std::{env, fs, process};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    io::Write,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+    process,
+    time::{Duration, Instant},
+};
 
 pub const ANNO_LAYR_TREE_ID: &str = "containerd.io/snapshot/layr.tree_id";
 pub const ANNO_LAYR_PROJECT: &str = "containerd.io/snapshot/layr.project";
@@ -73,7 +79,7 @@ pub fn compose_and_publish_image(layr_home: &Path, pool: &ObjectPool, spec: &Ima
 
     // If a single directory is provided, compile EROFS directly with zero temp copy!
     let temp_stage: Option<PathBuf>;
-    let root_dir: PathBuf = if spec.layers.len() == 1 && spec.layers[0].is_dir() {
+    let root_dir = if spec.layers.len() == 1 && spec.layers[0].is_dir() {
         temp_stage = None;
         spec.layers[0].clone()
     } else {
@@ -158,7 +164,7 @@ fn copy_dir_merge(src: &Path, dst: &Path) -> Result<()> {
 }
 
 fn sha256_digest(bytes: &[u8]) -> String {
-    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+    format!("sha256:{}", sha256_hex(bytes))
 }
 
 fn oci_headers<'a>(ct: Option<&'a str>, auth: Option<&'a str>) -> Vec<(&'a str, &'a str)> {
@@ -205,7 +211,7 @@ pub fn build_layr_oci_artifacts(
     let config_bytes = to_vec(&config_obj)?;
     let config_digest = sha256_digest(&config_bytes);
 
-    let mut annos: BTreeMap<&str, String> = BTreeMap::from([
+    let mut annos: BTreeMap<_, _> = BTreeMap::from([
         (ANNO_LAYR_TREE_ID, tree_id.into()),
         (ANNO_LAYR_PROJECT, spec.project.clone()),
         (ANNO_LAYR_TOTAL_BYTES, total_bytes.to_string()),
@@ -294,7 +300,7 @@ fn resolve_oci_auth_header(host: &str, explicit_token: Option<&str>) -> Result<O
     }
     // Auto-fetch ECR auth token if host matches `<acct>.dkr.ecr.<region>.amazonaws.com`
     if host.contains(".dkr.ecr.") && host.ends_with(".amazonaws.com") {
-        let parts: Vec<&str> = host.split('.').collect();
+        let parts: Vec<_> = host.split('.').collect();
         if parts.len() >= 6 {
             let region = parts[3];
             let out = run_aws(&["ecr", "get-login-password", "--region", region], &[]);

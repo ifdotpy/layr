@@ -13,12 +13,14 @@ use layr_objects::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, to_vec};
-use std::collections::{BTreeMap, BTreeSet};
-use std::env;
-use std::fs;
-use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    fs::{self, read, symlink_metadata, write},
+    path::{Component, Path, PathBuf},
+    process::Stdio,
+    time::{Duration, Instant},
+};
 
 const MAX_ATTESTATIONS_PER_SEED: usize = 8;
 const MAX_STORED_OUTPUT_BYTES: usize = 512 * 1024;
@@ -151,7 +153,7 @@ pub fn run_memoized_with_vfs_trace(
 
     let mut env_with_home = vec![("LAYR_HOME".to_string(), layr_home.to_string_lossy().into_owned())];
     env_with_home.extend(spec.extra_env.iter().cloned());
-    let override_map: BTreeMap<&str, &str> = env_with_home.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let override_map: BTreeMap<_, _> = env_with_home.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let mut env_map = BTreeMap::new();
     for k in &spec.env_keys {
         if let Some(v) = override_map.get(k.as_str()) {
@@ -175,7 +177,7 @@ pub fn run_memoized_with_vfs_trace(
     fs::create_dir_all(&local_store_dir)?;
 
     // 1. Lookup existing attestations for `action_seed` and verify Ed25519 + reads + ENOENT + dirs!
-    let mut last_miss_reason: Option<String> = None;
+    let mut last_miss_reason = None;
     if !spec.no_cache {
         let candidates = load_candidate_attestations(&local_store_dir, peer_client.as_deref(), &spec.project, &action_seed);
         for (att_id, att) in candidates {
@@ -201,8 +203,7 @@ pub fn run_memoized_with_vfs_trace(
     let exec_ms = exec_start.elapsed().as_millis() as u64;
 
     // Combine explicit extra inputs + traced reads, excluding outputs written by the command itself.
-    let mut read_candidates: Vec<String> =
-        traced.read_paths.iter().filter(|p| !traced.written_paths.contains(*p)).cloned().collect();
+    let mut read_candidates: Vec<_> = traced.read_paths.iter().filter(|p| !traced.written_paths.contains(*p)).cloned().collect();
     for extra in &spec.extra_inputs {
         if let Some(rel) = normalize_rel_path(extra)
             && !read_candidates.contains(&rel)
@@ -221,10 +222,10 @@ pub fn run_memoized_with_vfs_trace(
     };
     let read_files = hash_all(&read_candidates, &|rel| hash_path_content(&workspace.join(rel)));
     // Negative lookups: exclude anything the command itself created during execution.
-    let negative_paths: Vec<String> =
+    let negative_paths: Vec<_> =
         traced.negative_paths.into_iter().filter(|p| !traced.written_paths.contains(p) && !workspace.join(p).exists()).collect();
     // Directory listings (sorted entry names hash) for sound `readdir`/`glob` invalidation.
-    let dir_vec: Vec<String> = traced.dir_paths.into_iter().collect();
+    let dir_vec: Vec<_> = traced.dir_paths.into_iter().collect();
     let dir_entries =
         hash_all(&dir_vec, &|rel| hash_dir_listing(&if rel.is_empty() { workspace.clone() } else { workspace.join(rel) }));
 
@@ -302,7 +303,7 @@ pub fn verify_attestation_against_workspace(workspace: &Path, att: &VfsAttestati
         return Err("Ed25519 signature verification FAILED".into());
     }
     for neg in &att.body.negative_paths {
-        if fs::symlink_metadata(workspace.join(neg)).is_ok() {
+        if symlink_metadata(workspace.join(neg)).is_ok() {
             return Err(format!("ENOENT path now exists: {neg}"));
         }
     }
@@ -359,7 +360,7 @@ fn compute_action_seed(
 }
 
 fn hash_path_content(path: &Path) -> Result<String> {
-    let meta = fs::symlink_metadata(path)?;
+    let meta = symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
         let mut h = blake3::Hasher::new();
         h.update(b"symlink\0");
@@ -367,13 +368,13 @@ fn hash_path_content(path: &Path) -> Result<String> {
         return Ok(h.finalize().to_hex().to_string());
     }
     if meta.is_file() {
-        return Ok(blake3::hash(&fs::read(path)?).to_hex().to_string());
+        return Ok(blake3::hash(&read(path)?).to_hex().to_string());
     }
     bail!("not a file or symlink: {}", path.display())
 }
 
 fn hash_dir_listing(dir: &Path) -> Result<String> {
-    let mut names: Vec<String> =
+    let mut names: Vec<_> =
         fs::read_dir(dir)?.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect::<Result<_>>()?;
     names.sort();
     let mut h = blake3::Hasher::new();
@@ -399,7 +400,7 @@ fn load_candidate_attestations(
     project: &str,
     action_seed: &str,
 ) -> Vec<(String, VfsAttestation)> {
-    let mut ids: Vec<String> = vec![];
+    let mut ids = vec![];
     let mut merge_idx = |bytes: &[u8]| {
         if let Ok(rec) = from_slice::<MemoIndexRecord>(bytes) {
             for id in rec.attestation_ids {
@@ -409,7 +410,7 @@ fn load_candidate_attestations(
             }
         }
     };
-    if let Ok(bytes) = fs::read(local_dir.join(format!("idx-{action_seed}.json"))) {
+    if let Ok(bytes) = read(local_dir.join(format!("idx-{action_seed}.json"))) {
         merge_idx(&bytes);
     }
     if let Some(p) = peer
@@ -422,9 +423,9 @@ fn load_candidate_attestations(
         .take(MAX_ATTESTATIONS_PER_SEED)
         .filter_map(|id| {
             let att_path = local_dir.join(format!("att-{id}.json"));
-            let bytes = fs::read(&att_path).ok().or_else(|| {
+            let bytes = read(&att_path).ok().or_else(|| {
                 peer?.get_action_blocking(project, &format!("memo-att:{id}")).ok()?.map(|(_, b)| {
-                    let _ = fs::write(&att_path, &b);
+                    let _ = write(&att_path, &b);
                     b
                 })
             })?;
@@ -442,14 +443,14 @@ fn store_attestation(
     att_bytes: &[u8],
 ) -> Result<()> {
     let att_id = att_oid.to_hex();
-    fs::write(local_dir.join(format!("att-{att_id}.json")), att_bytes)?;
+    write(local_dir.join(format!("att-{att_id}.json")), att_bytes)?;
     let idx_path = local_dir.join(format!("idx-{action_seed}.json"));
-    let mut idx = fs::read(&idx_path).ok().and_then(|b| from_slice::<MemoIndexRecord>(&b).ok()).unwrap_or_default();
+    let mut idx = read(&idx_path).ok().and_then(|b| from_slice::<MemoIndexRecord>(&b).ok()).unwrap_or_default();
     idx.attestation_ids.retain(|x| x != &att_id);
     idx.attestation_ids.insert(0, att_id.clone());
     idx.attestation_ids.truncate(MAX_ATTESTATIONS_PER_SEED);
     let idx_bytes = to_vec(&idx)?;
-    fs::write(&idx_path, &idx_bytes)?;
+    write(&idx_path, &idx_bytes)?;
     if let Some(p) = peer {
         let _ = p.put_action_blocking(project, &format!("memo-att:{att_id}"), att_oid, att_bytes);
         let idx_oid = ObjectId::hash_tagged(b"RAW1", &idx_bytes);
@@ -577,7 +578,7 @@ fn run_with_workspace_manifest_fallback(
     let mut after_dirs = BTreeSet::new();
     walk_workspace(workspace, workspace, exclude_prefixes, &mut after_files, &mut after_dirs);
 
-    let written_paths: BTreeSet<String> = after_files.difference(&before_files).cloned().collect();
+    let written_paths: BTreeSet<_> = after_files.difference(&before_files).cloned().collect();
 
     Ok(TraceResult {
         backend: "workspace-manifest".to_string(),
@@ -604,7 +605,7 @@ fn walk_workspace(root: &Path, dir: &Path, excludes: &[String], files: &mut BTre
         let Some(rel) = workspace_rel(root, &p, excludes) else {
             continue;
         };
-        let Ok(meta) = fs::symlink_metadata(&p) else {
+        let Ok(meta) = symlink_metadata(&p) else {
             continue;
         };
         if meta.is_dir() && !meta.file_type().is_symlink() {
@@ -624,16 +625,12 @@ fn walk_workspace(root: &Path, dir: &Path, excludes: &[String], files: &mut BTre
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod linux_tracer {
     use super::*;
-    use libc::{
-        _exit, AT_FDCWD, EINTR, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_EXCL, O_RDWR, O_TRUNC, O_WRONLY, SIGKILL, SIGSTOP,
-        SIGTRAP, SYS_process_vm_readv, SYS_ptrace, WEXITSTATUS, WIFEXITED, WIFSIGNALED, WIFSTOPPED, WSTOPSIG, WTERMSIG, c_int,
-        c_long, c_ulong, close, iovec, kill, pid_t, pipe2, syscall, waitpid,
-    };
+    use libc::*;
     use std::collections::HashSet;
     use std::ffi::CString;
     use std::io::{Error, ErrorKind, Read};
-    use std::mem::size_of;
     use std::os::unix::io::FromRawFd;
+    use std::ptr::null;
     use std::thread;
 
     const BPF_LD: u16 = 0x00;
@@ -809,13 +806,13 @@ mod linux_tracer {
     ) -> Result<TraceResult> {
         // Prepare CStrings before fork so the child does zero heap allocation after fork!
         let c_prog = CString::new(command[0].as_str())?;
-        let c_args: Vec<CString> = command.iter().map(|a| CString::new(a.as_str())).collect::<std::result::Result<_, _>>()?;
-        let mut c_argv: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
-        c_argv.push(std::ptr::null());
-        let mut c_env_owned: Vec<CString> = vec![];
+        let c_args: Vec<_> = command.iter().map(|a| CString::new(a.as_str())).collect::<std::result::Result<_, _>>()?;
+        let mut c_argv: Vec<_> = c_args.iter().map(|s| s.as_ptr()).collect();
+        c_argv.push(null());
+        let mut c_env_owned = vec![];
         if !extra_env.is_empty() {
             use std::os::unix::ffi::OsStrExt;
-            let overrides: BTreeSet<&str> = extra_env.iter().map(|(k, _)| k.as_str()).collect();
+            let overrides: BTreeSet<_> = extra_env.iter().map(|(k, _)| k.as_str()).collect();
             for (k, v) in env::vars_os() {
                 if k.to_str().is_some_and(|ks| overrides.contains(ks) || ks == "LAYR_PROJECT" || ks == "LAYR_LINE") {
                     continue;
@@ -826,9 +823,9 @@ mod linux_tracer {
                 c_env_owned.push(CString::new(format!("{k}={v}"))?);
             }
         }
-        let mut c_envp: Vec<*const libc::c_char> = c_env_owned.iter().map(|s| s.as_ptr()).collect();
+        let mut c_envp: Vec<_> = c_env_owned.iter().map(|s| s.as_ptr()).collect();
         if !c_envp.is_empty() {
-            c_envp.push(std::ptr::null());
+            c_envp.push(null());
         }
         let c_cwd = CString::new(workspace.to_string_lossy().as_bytes())?;
         let bpf = build_seccomp_bpf();
@@ -847,7 +844,7 @@ mod linux_tracer {
             bail!("pipe2(stderr) failed");
         }
 
-        let pid = unsafe { libc::fork() };
+        let pid = unsafe { fork() };
         if pid < 0 {
             let err = Error::last_os_error();
             unsafe {
@@ -863,31 +860,31 @@ mod linux_tracer {
             unsafe {
                 close(out_pipe[0]);
                 close(err_pipe[0]);
-                libc::dup2(out_pipe[1], libc::STDOUT_FILENO);
-                libc::dup2(err_pipe[1], libc::STDERR_FILENO);
+                dup2(out_pipe[1], STDOUT_FILENO);
+                dup2(err_pipe[1], STDERR_FILENO);
                 close(out_pipe[1]);
                 close(err_pipe[1]);
 
-                if libc::chdir(c_cwd.as_ptr()) != 0 {
+                if chdir(c_cwd.as_ptr()) != 0 {
                     _exit(126);
                 }
                 if syscall(SYS_ptrace, PTRACE_TRACEME, 0, 0, 0) != 0 {
                     _exit(125);
                 }
                 // Stop so parent can attach PTRACE_O_TRACESECCOMP before we install the filter!
-                libc::raise(SIGSTOP);
+                raise(SIGSTOP);
 
-                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     _exit(124);
                 }
                 let fprog = SockFprog { len: bpf.len() as u16, filter: bpf.as_ptr() };
-                if libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &fprog as *const SockFprog, 0, 0) != 0 {
+                if prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog as *const SockFprog, 0, 0) != 0 {
                     _exit(123);
                 }
                 if c_envp.is_empty() {
-                    libc::execvp(c_prog.as_ptr(), c_argv.as_ptr());
+                    execvp(c_prog.as_ptr(), c_argv.as_ptr());
                 } else {
-                    libc::execvpe(c_prog.as_ptr(), c_argv.as_ptr(), c_envp.as_ptr());
+                    execvpe(c_prog.as_ptr(), c_argv.as_ptr(), c_envp.as_ptr());
                 }
                 _exit(127);
             }
@@ -1040,7 +1037,7 @@ mod linux_tracer {
             return;
         }
 
-        match fs::symlink_metadata(&abs_path) {
+        match symlink_metadata(&abs_path) {
             Ok(meta) => {
                 if meta.is_dir() && !meta.file_type().is_symlink() {
                     res.dir_paths.insert(rel);
@@ -1068,7 +1065,7 @@ mod linux_tracer {
     fn openat2_write_flags(pid: pid_t, how_ptr: u64) -> (bool, bool) {
         let mut flags = 0u64;
         let local = iovec { iov_base: (&mut flags as *mut u64).cast(), iov_len: size_of::<u64>() };
-        let remote = iovec { iov_base: how_ptr as *mut libc::c_void, iov_len: size_of::<u64>() };
+        let remote = iovec { iov_base: how_ptr as *mut c_void, iov_len: size_of::<u64>() };
         let n = unsafe {
             syscall(SYS_process_vm_readv, pid, &local as *const iovec, 1usize, &remote as *const iovec, 1usize, 0usize)
         };
@@ -1119,7 +1116,7 @@ mod linux_tracer {
         let page_rem = 4096 - ((addr as usize) & 4095);
         let first_len = page_rem.min(buf.len());
         let local_iov = iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: first_len };
-        let remote_iov = iovec { iov_base: addr as *mut libc::c_void, iov_len: first_len };
+        let remote_iov = iovec { iov_base: addr as *mut c_void, iov_len: first_len };
         let n = unsafe {
             syscall(SYS_process_vm_readv, pid, &local_iov as *const iovec, 1usize, &remote_iov as *const iovec, 1usize, 0usize)
         };
@@ -1166,7 +1163,7 @@ mod memo_ptrace_regression_tests {
         let base = env::temp_dir().join(format!("layr-memo-untraced-{}-{}", std::process::id(), now_unix()));
         let (home, ws) = (base.join("home"), base.join("ws"));
         fs::create_dir_all(&ws).unwrap();
-        fs::write(ws.join("in.txt"), "hello\n").unwrap();
+        write(ws.join("in.txt"), "hello\n").unwrap();
 
         // 1. Live untraced child (reproduces bash `2> >(tee ...)`) + exiting sibling child (exit 42).
         #[expect(clippy::disallowed_methods)]
@@ -1209,7 +1206,7 @@ mod memo_ptrace_regression_tests {
         let base = env::temp_dir().join(format!("layr-memo-mt-{}-{}", std::process::id(), now_unix()));
         let (home, ws) = (base.join("home"), base.join("ws"));
         fs::create_dir_all(&ws).unwrap();
-        fs::write(ws.join("data.txt"), "v1\n").unwrap();
+        write(ws.join("data.txt"), "v1\n").unwrap();
         #[expect(clippy::disallowed_methods)]
         let _bg = KillOnDrop(Command::new("sleep").arg("60").spawn().expect("spawn sleep"));
 
@@ -1225,7 +1222,7 @@ mod memo_ptrace_regression_tests {
         assert_eq!(r1.stdout.trim(), "v1");
         assert!(r1.read_file_count >= 1);
         assert!(run_memoized(&home, &spec).unwrap().hit);
-        fs::write(ws.join("data.txt"), "v2\n").unwrap();
+        write(ws.join("data.txt"), "v2\n").unwrap();
         let r3 = run_memoized(&home, &spec).unwrap();
         assert!(!r3.hit);
         assert_eq!(r3.stdout.trim(), "v2");
@@ -1247,27 +1244,27 @@ mod memo_ptrace_regression_tests {
         assert_eq!(rt.stdout.trim(), "1");
 
         // 4. Ambiguous R/W opens (r+, append+r+, initially absent a+) must never serve stale hits.
-        fs::write(ws.join("rw.txt"), "A").unwrap();
+        write(ws.join("rw.txt"), "A").unwrap();
         let rw_py =
             "open('rw.txt', 'a').close(); f = open('rw.txt', 'r+'); s = f.read(); f.seek(0); f.write(s); f.close(); print(s)";
         let rw_spec = memo_spec(&ws, "rdwr", vec!["python3", "-u", "-c", rw_py]);
         assert_eq!(run_memoized(&home, &rw_spec).unwrap().stdout.trim(), "A");
-        fs::write(ws.join("rw.txt"), "B").unwrap();
+        write(ws.join("rw.txt"), "B").unwrap();
         let rw2 = run_memoized(&home, &rw_spec).unwrap();
         assert!(!rw2.hit, "append + r+ on existing file must not serve stale cache hit");
         assert_eq!(rw2.stdout.trim(), "B");
         let aplus_py = "f = open('ap.txt', 'a+'); f.seek(0); print(f.read()); f.close()";
         let ap_spec = memo_spec(&ws, "aplus", vec!["python3", "-u", "-c", aplus_py]);
         assert_eq!(run_memoized(&home, &ap_spec).unwrap().stdout.trim(), "");
-        fs::write(ws.join("ap.txt"), "C").unwrap();
+        write(ws.join("ap.txt"), "C").unwrap();
         let ap2 = run_memoized(&home, &ap_spec).unwrap();
         assert!(!ap2.hit, "initially absent a+ must not serve stale cache hit");
         assert_eq!(ap2.stdout.trim(), "C");
         // 5. O_CREAT without O_TRUNC (touch + cat, O_RDONLY|O_CREAT, O_WRONLY|O_CREAT) must never serve stale hits.
-        fs::write(ws.join("oc.txt"), "B").unwrap();
+        write(ws.join("oc.txt"), "B").unwrap();
         let touch_spec = memo_spec(&ws, "touch-cat", vec!["sh", "-c", "touch oc.txt && cat oc.txt"]);
         assert_eq!(run_memoized(&home, &touch_spec).unwrap().stdout.trim(), "B");
-        fs::write(ws.join("oc.txt"), "C").unwrap();
+        write(ws.join("oc.txt"), "C").unwrap();
         let t2 = run_memoized(&home, &touch_spec).unwrap();
         assert!(!t2.hit, "touch + cat must not serve stale cache hit");
         assert_eq!(t2.stdout.trim(), "C");
@@ -1277,24 +1274,24 @@ mod memo_ptrace_regression_tests {
                          os.close(fd)";
         let oc_spec = memo_spec(&ws, "rdonly-creat", vec!["python3", "-u", "-c", ocreat_py]);
         assert_eq!(run_memoized(&home, &oc_spec).unwrap().stdout.trim(), "C");
-        fs::write(ws.join("oc.txt"), "D").unwrap();
+        write(ws.join("oc.txt"), "D").unwrap();
         let oc2 = run_memoized(&home, &oc_spec).unwrap();
         assert!(!oc2.hit, "O_RDONLY|O_CREAT must not serve stale cache hit");
         assert_eq!(oc2.stdout.trim(), "D");
         // 6. Failed O_WRONLY|O_CREAT|O_EXCL followed by read, and read-before-truncate, must not serve stale hits.
-        fs::write(ws.join("excl.txt"), "A").unwrap();
+        write(ws.join("excl.txt"), "A").unwrap();
         let excl_py = "import os\ntry:\n os.open('excl.txt', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)\nexcept FileExistsError:\n pass\nprint(open('excl.txt').read().strip())";
         let ex_spec = memo_spec(&ws, "excl-read", vec!["python3", "-u", "-c", excl_py]);
         assert_eq!(run_memoized(&home, &ex_spec).unwrap().stdout.trim(), "A");
-        fs::write(ws.join("excl.txt"), "B").unwrap();
+        write(ws.join("excl.txt"), "B").unwrap();
         let ex2 = run_memoized(&home, &ex_spec).unwrap();
         assert!(!ex2.hit, "failed O_CREAT|O_EXCL + read must not serve stale hit");
         assert_eq!(ex2.stdout.trim(), "B");
-        fs::write(ws.join("rt.txt"), "A").unwrap();
+        write(ws.join("rt.txt"), "A").unwrap();
         let rt_py = "s = open('rt.txt').read().strip(); open('rt.txt', 'w').write('X'); print(s)";
         let rt_spec = memo_spec(&ws, "read-then-trunc", vec!["python3", "-u", "-c", rt_py]);
         assert_eq!(run_memoized(&home, &rt_spec).unwrap().stdout.trim(), "A");
-        fs::write(ws.join("rt.txt"), "B").unwrap();
+        write(ws.join("rt.txt"), "B").unwrap();
         let rt2 = run_memoized(&home, &rt_spec).unwrap();
         assert!(!rt2.hit, "read-before-truncate must not serve stale hit");
         assert_eq!(rt2.stdout.trim(), "B");
@@ -1302,7 +1299,7 @@ mod memo_ptrace_regression_tests {
         let wtr_py = "import os\ntry:\n fd = os.open('wtr.txt', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)\n os.write(fd, b'A')\n os.close(fd)\nexcept PermissionError:\n pass\nprint(open('wtr.txt').read().strip())";
         let wtr_spec = memo_spec(&ws, "write-then-read", vec!["python3", "-u", "-c", wtr_py]);
         assert_eq!(run_memoized(&home, &wtr_spec).unwrap().stdout.trim(), "A");
-        fs::write(ws.join("wtr.txt"), "B").unwrap();
+        write(ws.join("wtr.txt"), "B").unwrap();
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(ws.join("wtr.txt"), fs::Permissions::from_mode(0o444)).unwrap();

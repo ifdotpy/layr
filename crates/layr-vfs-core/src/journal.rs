@@ -9,10 +9,13 @@
 //! - Atomic `temp + sync_data + rename` compaction.
 
 use crate::types::{VfsError, VfsResult as Result};
+use FrameStop::*;
 use layr_objects::fsutil::opt_io;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
 
 const JOURNAL_MAGIC: &[u8; 8] = b"LYRJ0002";
 /// Upper bound for a single `JournalOp` frame payload (only holds 1-2 paths + metadata).
@@ -34,6 +37,7 @@ const TAG_SET_MTIME: u8 = 12;
 const TAG_EPOCH_PUSH: u8 = 13;
 const TAG_EPOCH_ROLLBACK: u8 = 14;
 const TAG_DEMOTE: u8 = 15;
+const TAG_RETIRED_SYMLINK: u8 = 16;
 
 /// Durable metadata mutation record appended to `journal.bin`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,6 +118,7 @@ pub enum JournalOp {
         path: String,
         mtime: i64,
         mtime_nsec: u32,
+        snapped: bool,
     },
     EpochPush {
         epoch_id: u64,
@@ -128,6 +133,11 @@ pub enum JournalOp {
     /// journals that retain earlier frozen checkpoints).
     Demote {
         path: String,
+    },
+    /// Remembered target of a deleted tracked symlink so re-adding the path stamps both targets.
+    RetiredSymlink {
+        path: String,
+        target: String,
     },
 }
 
@@ -164,7 +174,7 @@ impl MetadataJournal {
             (vec![], 0)
         } else if let Some(body) = raw.strip_prefix(JOURNAL_MAGIC) {
             let (ops, valid, stop) = decode_frames(body);
-            if let FrameStop::Corrupt(reason) = stop {
+            if let Corrupt(reason) = stop {
                 return Err(preserve_corrupt_journal(&path, &raw, reason));
             }
             (ops, (JOURNAL_MAGIC.len() + valid) as u64)
@@ -223,7 +233,7 @@ impl MetadataJournal {
             return Err(VfsError::Io(format!("corrupt journal header in {}", path.display())));
         };
         let (ops, valid, stop) = decode_frames(body);
-        if stop != FrameStop::Eof || valid != body.len() {
+        if stop != Eof || valid != body.len() {
             return Err(VfsError::Io(format!("incomplete journal in {}", path.display())));
         }
         Ok(ops)
@@ -340,31 +350,31 @@ fn decode_frames(buf: &[u8]) -> (Vec<JournalOp>, usize, FrameStop) {
     let mut valid = 0;
     while !rest.is_empty() {
         if rest.len() < 8 {
-            return (ops, valid, FrameStop::TruncatedTail);
+            return (ops, valid, TruncatedTail);
         }
         let len = u32::from_le_bytes(rest[0..4].try_into().unwrap()) as usize;
         let expected_crc = u32::from_le_bytes(rest[4..8].try_into().unwrap());
         let Some(frame_len) = (1..=MAX_FRAME_LEN).contains(&len).then(|| 8usize.checked_add(len)).flatten() else {
-            return (ops, valid, FrameStop::Corrupt("invalid frame length"));
+            return (ops, valid, Corrupt("invalid frame length"));
         };
         if frame_len > rest.len() {
-            if rest.len() > 8 && !(TAG_WRITE..=TAG_DEMOTE).contains(&rest[8]) {
-                return (ops, valid, FrameStop::Corrupt("invalid frame tag"));
+            if rest.len() > 8 && !(TAG_WRITE..=TAG_RETIRED_SYMLINK).contains(&rest[8]) {
+                return (ops, valid, Corrupt("invalid frame tag"));
             }
-            return (ops, valid, FrameStop::TruncatedTail);
+            return (ops, valid, TruncatedTail);
         }
         let payload = &rest[8..frame_len];
         if crc32fast::hash(payload) != expected_crc {
-            return (ops, valid, FrameStop::Corrupt("frame checksum mismatch"));
+            return (ops, valid, Corrupt("frame checksum mismatch"));
         }
         let Some(op) = decode_op(payload) else {
-            return (ops, valid, FrameStop::Corrupt("invalid frame payload"));
+            return (ops, valid, Corrupt("invalid frame payload"));
         };
         ops.push(op);
         rest = &rest[frame_len..];
         valid = buf.len() - rest.len();
     }
-    (ops, valid, FrameStop::Eof)
+    (ops, valid, Eof)
 }
 
 trait JournalField: Sized {
@@ -451,10 +461,11 @@ journal_op_codec! {
     TAG_REMOVE_MANAGED_LINK => RemoveManagedLink { path; mtime_ns, whiteout },
     TAG_CHMOD => Chmod { path, mode },
     TAG_TRUNCATE => Truncate { path, upper_file, epoch, size, mtime; mtime_nsec },
-    TAG_SET_MTIME => SetMtime { path, mtime, mtime_nsec },
+    TAG_SET_MTIME => SetMtime { path, mtime, mtime_nsec; snapped },
     TAG_EPOCH_PUSH => EpochPush { epoch_id, label, timestamp },
     TAG_EPOCH_ROLLBACK => EpochRollback { target_epoch, new_active_epoch },
     TAG_DEMOTE => Demote { path },
+    TAG_RETIRED_SYMLINK => RetiredSymlink { path, target },
 }
 
 #[cfg(test)]
@@ -494,6 +505,7 @@ mod tests {
                 mtime: 1_750_000_003,
                 mtime_nsec: 999_999_999,
             },
+            JournalOp::RetiredSymlink { path: "cur".into(), target: "pkg/a".into() },
         ];
 
         {
@@ -507,10 +519,12 @@ mod tests {
             assert!(j.offset > 8);
         }
 
-        // Simulate a torn crash write at the tail
+        // Simulate a torn crash write of a trailing RetiredSymlink (tag 16) frame at EOF.
         {
+            let mut partial = vec![];
+            encode_frame(&JournalOp::RetiredSymlink { path: "torn".into(), target: "dst".into() }, &mut partial);
             let mut f = OpenOptions::new().append(true).open(&path).unwrap();
-            f.write_all(&[0xFF, 0x00, 0x11, 0x22, 0x33]).unwrap();
+            f.write_all(&partial[..11]).unwrap();
         }
 
         assert!(MetadataJournal::has_records(&path).unwrap());
@@ -541,8 +555,8 @@ mod tests {
         assert!(j.is_torn());
         assert!(j.append(&ops[0]).is_err());
 
-        // Compact down to just ManagedLink + Truncate and clear torn flag.
-        let compacted = vec![ops[0].clone(), ops[4].clone()];
+        // Compact down to ManagedLink + Truncate + RetiredSymlink and clear torn flag.
+        let compacted = vec![ops[0].clone(), ops[4].clone(), ops[5].clone()];
         j.compact(&compacted).unwrap();
         assert!(!j.is_torn());
         drop(j);

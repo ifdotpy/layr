@@ -3,11 +3,12 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use super::{PlatformKey, adapter_for_name};
 
@@ -154,7 +155,7 @@ impl CacheOriginMeta {
     pub fn save(&self, cache_dir: &Path) -> Result<()> {
         let p = cache_dir.join(CACHE_META_FILE);
         let bytes = serde_json::to_vec_pretty(self)?;
-        if p.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+        if p.is_symlink() {
             bail!("unsafe cache metadata link {}", p.display());
         }
         let dir_mtime = fs::metadata(cache_dir).ok().and_then(|m| m.modified().ok());

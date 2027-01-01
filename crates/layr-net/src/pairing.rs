@@ -5,19 +5,19 @@
 //! `POST /v2/pair`, receives X25519-wrapped private layer keys, configures `~/.layr/config.toml`
 //! with `priority = 10`, `caches = Auto`, and stores unlocked layer metadata in `meta.sqlite`.
 
-use crate::http_client::MeteredHttpClient;
-use crate::peer::{decode_box_public, derive_peer_id, register_peer_in_home};
-use crate::protocol::block_on_net;
-use crate::remote::{cloud_base_url, peer_base_url};
-use crate::util::project_db_path;
+use crate::{
+    http_client::MeteredHttpClient,
+    peer::{decode_box_public, derive_peer_id, register_peer_in_home},
+    protocol::block_on_net,
+    remote::{cloud_base_url, peer_base_url},
+    util::project_db_path,
+};
 use anyhow::{Context, Result, bail};
 use layr_core::{CacheSyncPolicy, GlobalConfig, LayerVisibility, PeerRecord, RemotePolicyConfig, Repo, now_unix};
 use layr_objects::{WrappedLayerKey, unwrap_layer_key};
 use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
-use std::path::Path;
-use std::sync::Mutex;
+use std::{collections::BTreeSet, path::Path, sync::Mutex};
 
 const CROCKFORD: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -107,9 +107,9 @@ impl PeerPairState {
     ) -> Self {
         let display_code = code.into();
         let normalized_code = normalize_code(&display_code);
-        let mut caps: BTreeSet<String> =
+        let mut caps: BTreeSet<_> =
             base_caps.into_iter().map(|c| c.trim().to_string()).filter(|c| !c.is_empty() && !c.starts_with("layer:")).collect();
-        let clean_layers: Vec<String> = granted_layers
+        let clean_layers: Vec<_> = granted_layers
             .into_iter()
             .map(|l| l.trim().to_string())
             .filter(|l| !l.is_empty() && l != "main" && l != "*")
@@ -252,18 +252,18 @@ pub fn handle_pair_request(home: &Path, pair_state: &PeerPairState, req: PairReq
     }
 
     // 3. Determine effective private layers and capabilities (never implicitly grant `layer:*` or `run`).
-    let requested_private: BTreeSet<String> =
+    let requested_private: BTreeSet<_> =
         req.requested_layers.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && s != "main").collect();
-    let effective_layers: Vec<String> = if requested_private.is_empty() {
+    let effective_layers: Vec<_> = if requested_private.is_empty() {
         grant.granted_layers.clone()
     } else {
         grant.granted_layers.iter().filter(|l| requested_private.contains(*l)).cloned().collect()
     };
-    let mut caps: BTreeSet<String> = grant.granted_caps.iter().filter(|c| !c.starts_with("layer:")).cloned().collect();
+    let mut caps: BTreeSet<_> = grant.granted_caps.iter().filter(|c| !c.starts_with("layer:")).cloned().collect();
     for l in &effective_layers {
         caps.insert(format!("layer:{l}"));
     }
-    let granted_caps: Vec<String> = caps.into_iter().collect();
+    let granted_caps: Vec<_> = caps.into_iter().collect();
 
     let joining_peer = PeerRecord {
         peer_id: req.peer_id.clone(),
@@ -275,7 +275,7 @@ pub fn handle_pair_request(home: &Path, pair_state: &PeerPairState, req: PairReq
     };
 
     // 4. Target projects on server + peer registration.
-    let target_projects: Vec<String> = if let Some(p) = grant.project.as_deref() {
+    let target_projects = if let Some(p) = grant.project.as_deref() {
         vec![p.to_string()]
     } else if let Some(p) = req.project.as_deref()
         && project_db_path(home, p).is_file()
@@ -406,7 +406,7 @@ pub async fn pair_with_peer_async(
 
     // Verify & unwrap all granted private layer keys and store them into local meta.sqlite.
     let my_box_sec = cfg.peer.box_secret_bytes()?;
-    let mut layers_allowed: BTreeSet<String> = ["main".to_string()].into_iter().collect();
+    let mut layers_allowed: BTreeSet<_> = ["main".to_string()].into_iter().collect();
     let mut unlocked_layers = vec![];
 
     for gl in &pair_resp.granted_layers {
@@ -449,7 +449,7 @@ pub async fn pair_with_peer_async(
 
     // Save the remote into `~/.layr/config.toml` with symmetric LAN defaults.
     let remote_name = sanitize_remote_name(&pair_resp.name, &pair_resp.peer_id);
-    let remote_layers: Vec<String> = layers_allowed.into_iter().collect();
+    let remote_layers: Vec<_> = layers_allowed.into_iter().collect();
     let remote_policy = RemotePolicyConfig {
         url: remote_url,
         priority: 10,

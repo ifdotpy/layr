@@ -13,19 +13,27 @@ use crate::erofs::{BlockImageManifest, erofs_file_chunk_ranges};
 use anyhow::{Context, Result, anyhow, bail};
 use layr_core::GlobalConfig;
 use layr_net::{PeerClient, RemoteTransport, S3Store};
-use layr_objects::cost::{self, Cost};
-use layr_objects::{DecodedBlobFrame, ObjectId, ObjectPool, decode_and_verify_blob_frame};
+use layr_objects::{
+    DecodedBlobFrame, ObjectId, ObjectPool,
+    cost::{self, Cost},
+    decode_and_verify_blob_frame,
+};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{File, OpenOptions};
-use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
-use tokio::{runtime::Handle, task::spawn_blocking};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs::{self, File, OpenOptions},
+    os::unix::fs::FileExt,
+    path::{Path, PathBuf},
+    sync::atomic::Ordering::Relaxed,
+    sync::atomic::{AtomicBool, AtomicU64},
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+use tokio::{
+    runtime::Handle,
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
+    task::spawn_blocking,
+};
 
 /// Abstract block device trait served by the NBD server.
 pub trait BlockBackend: Send + Sync {
@@ -117,7 +125,7 @@ impl RemoteChunkFetcher {
             Self::S3(s3) => Ok(fetch_s3_frames(s3, ids).await),
             Self::PeerWithS3 { peer, s3 } => {
                 let mut got = fetch_peer_frames(peer, ids).await.unwrap_or_default();
-                let missing: Vec<ObjectId> = ids.iter().copied().filter(|id| !got.contains_key(id)).collect();
+                let missing: Vec<_> = ids.iter().copied().filter(|id| !got.contains_key(id)).collect();
                 got.extend(fetch_s3_frames(s3, &missing).await);
                 Ok(got)
             }
@@ -384,8 +392,8 @@ pub fn hotset_paths_action_key(cache_name: &str) -> String {
 
 /// Encode a path-based hot-set list into the compact `LHS2` binary format.
 pub fn encode_hotset_paths(paths: &[String]) -> Vec<u8> {
-    let mut seen: HashSet<&str> = HashSet::new();
-    let kept: Vec<&String> = paths
+    let mut seen = HashSet::new();
+    let kept: Vec<_> = paths
         .iter()
         .filter(|p| !p.is_empty() && p.len() <= u16::MAX as usize && seen.insert(p.as_str()))
         .take(HOTSET_MAX_PATHS)
@@ -461,7 +469,7 @@ pub fn map_chunks_to_hotset_paths(indices: &[u32], ranges: &[(String, u32, u32)]
 /// Resolve cross-tree `LHS2` hot relative paths into chunk indices for a new EROFS tree (exact
 /// path match first, falling back to canonical Cargo artifact stem when a crate hash changed).
 pub fn resolve_hotset_paths_to_chunks(paths: &[String], ranges: &[(String, u32, u32)]) -> Vec<u32> {
-    let mut exact: HashMap<&str, (u32, u32)> = HashMap::with_capacity(ranges.len());
+    let mut exact = HashMap::with_capacity(ranges.len());
     let mut by_stem: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
     for (p, first, last) in ranges {
         exact.insert(p.as_str(), (*first, *last));
@@ -528,7 +536,7 @@ pub fn load_hotset_indices(path: &Path) -> Result<Vec<u32>> {
     if !path.exists() {
         return Ok(vec![]);
     }
-    let bytes = std::fs::read(path).with_context(|| format!("read hotset file {}", path.display()))?;
+    let bytes = fs::read(path).with_context(|| format!("read hotset file {}", path.display()))?;
     decode_hotset_indices(&bytes).with_context(|| format!("decode hotset file {}", path.display()))
 }
 
@@ -725,14 +733,17 @@ struct ChunkIo {
 }
 
 impl ChunkIo {
+    fn lru_l(&self) -> MutexGuard<'_, ChunkLru> {
+        self.lru.lock().unwrap()
+    }
     fn in_ram(&self, id: &ObjectId) -> bool {
-        self.lru.lock().unwrap().contains(id)
+        self.lru_l().contains(id)
     }
 
     /// Mark up to `limit` of `candidates` that no local tier holds and nobody is fetching as in
     /// flight, and return them for [`Self::spawn_batch`].
     fn reserve_missing(&self, candidates: &[ObjectId], limit: usize) -> Vec<ObjectId> {
-        let lru = self.lru.lock().unwrap();
+        let lru = self.lru_l();
         let mut inflight = self.inflight.lock().unwrap();
         let mut reserved = vec![];
         for id in candidates {
@@ -787,7 +798,7 @@ impl ChunkIo {
             }
         };
         {
-            let mut lru = self.lru.lock().unwrap();
+            let mut lru = self.lru_l();
             for (oid, (payload, frame, tier)) in &chunks {
                 self.stats.record_remote_hit(*tier, frame.len() as u64);
                 lru.insert(*oid, payload.clone());
@@ -938,7 +949,7 @@ impl ChunkedBlockDevice {
         let count = self.manifest.metadata_chunks.min(self.chunks.len());
         let mut meta_bytes = Vec::with_capacity(count * self.manifest.chunk_size);
         for oid in &self.chunks[..count] {
-            let cached = self.io.lru.lock().unwrap().get(oid);
+            let cached = self.io.lru_l().get(oid);
             match cached.map_or_else(|| self.io.pool.get_blob(oid).map(Arc::new), Ok) {
                 Ok(buf) => meta_bytes.extend_from_slice(&buf),
                 Err(_) => return,
@@ -996,7 +1007,7 @@ impl ChunkedBlockDevice {
     /// pipelined `batch-get` RPC with parallel `rayon` zstd decompression.
     pub fn prefetch_metadata(&self) -> Result<usize> {
         let count = self.manifest.metadata_chunks.min(self.chunks.len());
-        let missing: Vec<ObjectId> =
+        let missing: Vec<_> =
             self.chunks[..count].iter().copied().filter(|id| !self.io.pool.has_blob(id) && !self.io.in_ram(id)).collect();
         let mut fetched = 0usize;
         for batch in missing.chunks(64) {
@@ -1008,7 +1019,7 @@ impl ChunkedBlockDevice {
             for item in decoded {
                 let (oid, payload, frame, tier) = item?;
                 self.stats.record_remote_hit(tier, frame.len() as u64);
-                self.io.lru.lock().unwrap().insert(oid, payload);
+                self.io.lru_l().insert(oid, payload);
                 let _ = self.io.nvme_tx.try_send((oid, frame));
                 fetched += 1;
             }
@@ -1023,7 +1034,7 @@ impl ChunkedBlockDevice {
     /// Returns the ordered list of learned hot-set chunk indices enqueued for prefetch.
     pub fn prefetch_hot_chunks(&self) -> Vec<usize> {
         let mut seen = HashSet::new();
-        let mut learned_indices: Vec<usize> = vec![];
+        let mut learned_indices = vec![];
         if let Some(ref rec) = self.hotset
             && let Ok(saved) = load_hotset_indices(&rec.path())
         {
@@ -1034,12 +1045,12 @@ impl ChunkedBlockDevice {
                 .collect();
         }
         self.stats.hotset_prefetched_chunks.fetch_add(learned_indices.len() as u64, Relaxed);
-        let mut learned_ids: Vec<ObjectId> = learned_indices.iter().map(|&idx| self.chunks[idx]).collect();
+        let mut learned_ids: Vec<_> = learned_indices.iter().map(|&idx| self.chunks[idx]).collect();
 
         // Complement / fall back to existing static Tier-0 + Tier-1 hot-data heuristics.
         let start = self.manifest.metadata_chunks.min(self.chunks.len());
         let end = self.manifest.hot_data_chunks.min(self.chunks.len());
-        let heuristic_ids: Vec<ObjectId> = (start..end).filter(|&i| seen.insert(i)).map(|i| self.chunks[i]).collect();
+        let heuristic_ids: Vec<_> = (start..end).filter(|&i| seen.insert(i)).map(|i| self.chunks[i]).collect();
 
         // Without a local hot set, ask the peer for the one the cluster already learned.
         let remote_hotset = self.hotset.clone().filter(|rec| learned_ids.is_empty() && rec.peer_sync.is_some());
@@ -1071,8 +1082,7 @@ impl ChunkedBlockDevice {
             }
 
             // 1. Warm learned hot-set chunks that already reside in local NVMe into RAM LRU.
-            let local_warm: Vec<ObjectId> =
-                learned_ids.iter().copied().filter(|oid| !io.in_ram(oid) && io.pool.has_blob(oid)).collect();
+            let local_warm: Vec<_> = learned_ids.iter().copied().filter(|oid| !io.in_ram(oid) && io.pool.has_blob(oid)).collect();
             if !local_warm.is_empty() {
                 let (pool, lru) = (io.pool.clone(), io.lru.clone());
                 let _ = spawn_blocking(move || {
@@ -1112,7 +1122,7 @@ impl ChunkedBlockDevice {
         self.record_chunk_access(chunk_idx);
 
         // Tier 1: RAM LRU (fast path, zero actor hop)
-        if let Some(hit) = self.io.lru.lock().unwrap().get(&id) {
+        if let Some(hit) = self.io.lru_l().get(&id) {
             self.stats.mem_hits.fetch_add(1, Relaxed);
             return Ok(hit);
         }
@@ -1121,7 +1131,7 @@ impl ChunkedBlockDevice {
         if self.io.pool.has_blob(&id) {
             let data = Arc::new(self.io.pool.get_blob(&id)?);
             self.stats.nvme_hits.fetch_add(1, Relaxed);
-            self.io.lru.lock().unwrap().insert(id, data.clone());
+            self.io.lru_l().insert(id, data.clone());
             return Ok(data);
         }
 
@@ -1146,7 +1156,7 @@ impl CoalescedBatch {
 
     fn add(&mut self, io: &ChunkIo, req: FetchReq) {
         // Re-check RAM LRU first (a previous batch might have just resolved this chunk)
-        if let Some(hit) = io.lru.lock().unwrap().get(&req.id) {
+        if let Some(hit) = io.lru_l().get(&req.id) {
             io.stats.mem_hits.fetch_add(1, Relaxed);
             let _ = req.reply.send(Ok(hit));
             return;
@@ -1166,7 +1176,7 @@ impl CoalescedBatch {
 
 async fn run_coalescing_fetcher(mut rx: mpsc::UnboundedReceiver<FetchReq>, chunks: Arc<Vec<ObjectId>>, io: ChunkIo) {
     let sem = Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS));
-    let mut prev_tail_idx: Option<usize> = None;
+    let mut prev_tail_idx = None;
     let mut seq_window: usize = RANDOM_PREFETCH_NEIGHBORS;
 
     while let Some(first) = rx.recv().await {
@@ -1261,9 +1271,12 @@ struct CowState {
 }
 
 impl CowBlockDevice {
+    fn state_l(&self) -> MutexGuard<'_, CowState> {
+        self.state.lock().unwrap()
+    }
     pub fn create(base: Arc<ChunkedBlockDevice>, cow_path: PathBuf) -> Result<Self> {
         if let Some(parent) = cow_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent)?;
         }
         let file = OpenOptions::new()
             .create(true)
@@ -1278,7 +1291,7 @@ impl CowBlockDevice {
 
     #[cfg(test)]
     pub fn dirty_block_count(&self) -> usize {
-        self.state.lock().unwrap().map.len()
+        self.state_l().map.len()
     }
 }
 
@@ -1297,7 +1310,7 @@ impl BlockBackend for CowBlockDevice {
             let blk_idx = pos / bs;
             let in_blk = (pos % bs) as usize;
             let take = buf.len().min(self.block_size - in_blk);
-            let st = self.state.lock().unwrap();
+            let st = self.state_l();
             if let Some(slot) = st.map.get(&blk_idx) {
                 st.file.read_exact_at(&mut buf[..take], slot * bs + in_blk as u64)?;
             } else {
@@ -1318,7 +1331,7 @@ impl BlockBackend for CowBlockDevice {
             let in_blk = (pos % bs) as usize;
             let take = data.len().min(self.block_size - in_blk);
 
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state_l();
             let slot = if let Some(&existing) = st.map.get(&blk_idx) {
                 existing
             } else {
@@ -1327,7 +1340,7 @@ impl BlockBackend for CowBlockDevice {
                 if take < self.block_size {
                     drop(st);
                     self.base.read_at(blk_idx * bs, &mut full_blk)?;
-                    st = self.state.lock().unwrap();
+                    st = self.state_l();
                 }
                 if let Some(&existing) = st.map.get(&blk_idx) {
                     existing
@@ -1348,7 +1361,7 @@ impl BlockBackend for CowBlockDevice {
     }
 
     fn flush(&self) -> Result<()> {
-        self.state.lock().unwrap().file.sync_data()?;
+        self.state_l().file.sync_data()?;
         Ok(())
     }
 
@@ -1365,7 +1378,7 @@ mod push_closure_tests {
     #[test]
     fn push_tree_closure_handles_incomplete_has_404_batch_and_missing_local_frame() {
         let tmp = std::env::temp_dir().join(format!("layr-push-closure-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&tmp);
         let cfg = GlobalConfig::load_or_init(&tmp).unwrap();
         let pool = ObjectPool::open(tmp.join("objects")).unwrap();
         let b1 = pool.put_blob(b"hello-world").unwrap();
@@ -1437,18 +1450,18 @@ mod push_closure_tests {
         assert_eq!((bh3.load(Relaxed), ph3.load(Relaxed)), (0, 0));
 
         // 4. Missing local blob frame returns Err instead of silently skipping.
-        std::fs::remove_file(pool.blob_path(&b1)).unwrap();
+        fs::remove_file(pool.blob_path(&b1)).unwrap();
         let (u4, _, _) = spawn_peer(r#"{"have_blobs":[]}"#, 200);
         assert!(push_tree_closure_to_peer(&pool, mk_client(u4), tree_id, None).is_err());
-        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn concurrent_cow_writes_to_same_unallocated_block_preserve_both_halves() {
         let dir = std::env::temp_dir().join(format!("layr-cow-race-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
         let (img, pool) = (dir.join("base.ext4"), ObjectPool::open(dir.join("pool")).unwrap());
-        std::fs::write(&img, vec![0xAAu8; 256 * 1024]).unwrap();
+        fs::write(&img, vec![0xAAu8; 256 * 1024]).unwrap();
         let rep = crate::erofs::build_raw_ext4_tree_to_pool(&img, 1, 64 * 1024, &pool).unwrap();
         let cm = pool.get_chunk_manifest(&rep.image_oid).unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1473,7 +1486,7 @@ mod push_closure_tests {
         assert_eq!(&out[..4096], &[0x11u8; 4096]);
         assert_eq!(&out[4096..8192], &[0x22u8; 4096]);
         assert_eq!(&out[8192..], &[0xAAu8; 4096]);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

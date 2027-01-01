@@ -4,8 +4,7 @@
 //! orchestrators) can consume Layr's structured responses without pulling in core storage or VFS crates.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::ops::Not;
+use std::{collections::BTreeMap, ops::Not};
 
 /// Monotonic major schema version for `layr-api` DTOs.
 pub const API_MAJOR: u32 = 1;
@@ -70,7 +69,7 @@ pub struct ConflictHunk {
     pub after: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StatusReport {
     pub line: String,
     pub layer_heads: BTreeMap<String, String>,
@@ -298,7 +297,7 @@ pub struct WhyCheckEvidence {
     pub basis: WhyBasis,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WhyOrigin {
     #[serde(default, skip_serializing_if = "Not::not")]
     pub merge: bool,

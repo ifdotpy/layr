@@ -2,21 +2,27 @@
 //! not read again. An entry is settled when its `ctime` is older than a reading of the filesystem
 //! clock taken before the scan, so any later change gets a different `ctime`.
 
-use crate::model::{LineRecord, WriteActivity, now_unix};
-use crate::repo::{FlatFile, Repo};
+use crate::{
+    model::{LineRecord, WriteActivity, now_unix},
+    repo::{FlatFile, Repo},
+};
 use anyhow::Result;
-use layr_objects::cost::{self, Cost};
-use layr_objects::fsutil::{self, FileStatKey};
-use layr_objects::{GitHashAlgo, GitObjKind, GitOid, git_hash_with, hash_git_blob_file_with};
-use rusqlite::{Connection, Transaction, params};
-use std::collections::HashMap;
-use std::fs::{File, Metadata};
-use std::path::Path;
-
+use layr_objects::{
+    GitHashAlgo, GitObjKind, GitOid,
+    cost::{self, Cost},
+    fsutil::{self, FileStatKey},
+    git_hash_with, hash_git_blob_file_with,
+};
+use rusqlite::{Connection, Result as SqlResult, Row, Transaction, params, params_from_iter, types::Value};
 use serde_json::to_string;
-use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::{
+    collections::HashMap,
+    fs::{File, Metadata},
+    io,
+    path::Path,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StatEntry {
@@ -32,7 +38,7 @@ pub(crate) struct StatEntry {
 }
 
 impl StatEntry {
-    pub(crate) fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Self)> {
+    pub(crate) fn from_row(r: &Row<'_>) -> SqlResult<(String, Self)> {
         Ok((
             r.get(0)?,
             Self {
@@ -294,7 +300,7 @@ impl Repo {
                 sql.push_str("(?1,?,?,?,?,?,?,?,?,?,?)");
             }
             let mut stmt = tx.prepare(&sql)?;
-            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(1 + chunk.len() * 10);
+            let mut values: Vec<Value> = Vec::with_capacity(1 + chunk.len() * 10);
             values.push(line_name.to_owned().into());
             // `?1` binds `line_name`; subsequent `?` placeholders auto-increment from 2..=1+10*N.
             for (p, e) in chunk {
@@ -311,7 +317,7 @@ impl Repo {
                     e.git_oid.clone().into(),
                 ]);
             }
-            stmt.execute(rusqlite::params_from_iter(values))?;
+            stmt.execute(params_from_iter(values))?;
         }
         Ok(())
     }
@@ -503,7 +509,7 @@ mod tests {
         fs::write(&f, "AAAA\n").unwrap();
         let meta = fs::metadata(&f).unwrap();
         let stale = layr_objects::git_hash(GitObjKind::Blob, b"BBBB\n");
-        let map: HashMap<String, StatEntry> = [("a.txt".to_owned(), StatEntry::from_meta(&meta, stale.to_hex()))].into();
+        let map: HashMap<_, _> = [("a.txt".to_owned(), StatEntry::from_meta(&meta, stale.to_hex()))].into();
         let real = layr_objects::git_hash(GitObjKind::Blob, b"AAAA\n");
 
         // A fence at or before the file's ctime: the matching entry is ignored and nothing is stored.

@@ -12,6 +12,6 @@ fn contract() {
         std::fs::write(&note, "attached-note\n").unwrap();
         let (_, c) =
             sb.layr(layr_bin(), Some(&main), ["review", "attach", &id, "--file", &note.to_string_lossy()]).measure().unwrap();
-        assert_cost!(c, { FilesHashed == 0, ObjectsWritten >= 1, DbOpens <= 6, SqlWriteTxns <= 3 });
+        assert_cost!(c, { FilesHashed == 0, ObjectsWritten >= 1, DbOpens <= 3, SqlWriteTxns <= 2 });
     });
 }

@@ -64,9 +64,9 @@ fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], union: bool) -> (MergeOut
         return (MergeOutcome { content: marker, has_conflicts: true, auto_resolved: false }, 0);
     };
 
-    let base_lines: Vec<&str> = b_str.split_inclusive('\n').collect();
-    let ours_lines: Vec<&str> = o_str.split_inclusive('\n').collect();
-    let theirs_lines: Vec<&str> = t_str.split_inclusive('\n').collect();
+    let base_lines: Vec<_> = b_str.split_inclusive('\n').collect();
+    let ours_lines: Vec<_> = o_str.split_inclusive('\n').collect();
+    let theirs_lines: Vec<_> = t_str.split_inclusive('\n').collect();
     let eol = if b_str.contains("\r\n") || (!b_str.contains('\n') && (o_str.contains("\r\n") || t_str.contains("\r\n"))) {
         "\r\n"
     } else {
@@ -76,7 +76,7 @@ fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], union: bool) -> (MergeOut
     let ours_hunks = line_edits(&base_lines, &ours_lines);
     let theirs_hunks = line_edits(&base_lines, &theirs_lines);
 
-    let mut out: Vec<&str> = vec![];
+    let mut out = vec![];
     let mut has_conflicts = false;
     let mut base_pos = 0usize;
     let push_break = |out: &mut Vec<&str>| {
@@ -157,7 +157,7 @@ pub fn extract_conflict_hunks(path: &str, bytes: &[u8]) -> Vec<ConflictHunk> {
     let Ok(text) = str::from_utf8(bytes) else {
         return vec![];
     };
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<_> = text.lines().collect();
     let mut hunks = vec![];
     let cap_line =
         |s: &str| -> String { if s.len() <= 400 { s.to_string() } else { format!("{}…", &s[..s.floor_char_boundary(400)]) } };
@@ -166,7 +166,7 @@ pub fn extract_conflict_hunks(path: &str, bytes: &[u8]) -> Vec<ConflictHunk> {
         if !line.starts_with("<<<<<<< ") {
             continue;
         }
-        let before: Vec<String> = lines[start_idx.saturating_sub(2)..start_idx].iter().map(|s| cap_line(s)).collect();
+        let before: Vec<_> = lines[start_idx.saturating_sub(2)..start_idx].iter().map(|s| cap_line(s)).collect();
         let (mut secs, mut sec, mut end_idx) = ([vec![], vec![], vec![]], 0usize, None);
         for (idx, l) in iter.by_ref() {
             if l.starts_with("||||||| ") {
@@ -182,7 +182,7 @@ pub fn extract_conflict_hunks(path: &str, bytes: &[u8]) -> Vec<ConflictHunk> {
         }
         if let Some(end_idx) = end_idx {
             let [ours, base, theirs] = secs;
-            let after: Vec<String> =
+            let after: Vec<_> =
                 lines[end_idx + 1..].iter().take(2).take_while(|l| !l.starts_with("<<<<<<< ")).map(|s| cap_line(s)).collect();
             hunks.push(ConflictHunk { path: path.to_string(), line: start_idx + 1, before, ours, base, theirs, after });
         }

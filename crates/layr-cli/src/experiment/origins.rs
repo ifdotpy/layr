@@ -3,9 +3,11 @@
 use layr_api::{BlameAtRev, WhySpan};
 use layr_core::Repo;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
-use std::ops::Range;
-use std::time::Instant;
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    time::Instant,
+};
 
 #[derive(Serialize)]
 pub(super) struct Location {

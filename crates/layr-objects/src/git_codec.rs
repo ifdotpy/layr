@@ -1,14 +1,19 @@
-use crate::cost::{Cost, add};
-use crate::id::{GitHashAlgo, GitOid};
+use crate::{
+    cost::{Cost, add},
+    id::{GitHashAlgo, GitOid},
+};
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
-use std::cmp::Ordering;
-use std::fs::File;
-use std::io::{Cursor, Read, Write};
-use std::path::Path;
-use std::{iter, mem, str};
+use std::{
+    cmp::Ordering,
+    fs::File,
+    io::{Cursor, Read, Write},
+    iter, mem,
+    path::Path,
+    str,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GitObjKind {
@@ -216,7 +221,7 @@ pub fn git_tree_cmp(a: &GitTreeEntry, b: &GitTreeEntry) -> Ordering {
 }
 
 pub fn encode_git_tree(entries: &[GitTreeEntry]) -> Vec<u8> {
-    let mut sorted: Vec<GitTreeEntry> = entries.to_vec();
+    let mut sorted = entries.to_vec();
     sorted.sort_by(git_tree_cmp);
     let mut out = vec![];
     for e in sorted {

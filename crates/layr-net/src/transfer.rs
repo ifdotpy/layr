@@ -1,25 +1,27 @@
 //! Object transfer, unified tree-delta walking, `LID1` negotiation, `LBP1` Kind-3 batching,
 //! and pack-per-batch receive (`layr-net`, v2.2).
 
-use crate::negotiate::commit_ancestry;
-use crate::protocol::{MetaFetch, PeerClient, ProjectMetaSnapshot, WireCommitRecord, block_on_net};
-use crate::remote::{RemoteTransport, S3Store};
-use crate::util::run_blocking;
-use crate::wire::{
-    BATCH_KIND_BLOB, BATCH_KIND_GIT, BATCH_KIND_GIT_RAW, BatchFrame, MAX_BATCH_GET_BYTES, MAX_BATCH_GET_GIT_RAW_BYTES,
-    MAX_BATCH_GET_IDS, MAX_HAS_IDS, decode_git_raw, encode_batch_frames, encode_git_raw, validate_raw_blob_frame,
+use crate::{
+    negotiate::commit_ancestry,
+    protocol::{MetaFetch, PeerClient, ProjectMetaSnapshot, WireCommitRecord, block_on_net},
+    remote::{RemoteTransport, S3Store},
+    util::run_blocking,
+    wire::*,
 };
 use WireObject::*;
 use anyhow::{Result, anyhow, bail};
-use layr_objects::cost::{self, Cost};
-use layr_objects::{EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, decode_git_tree_with};
+use layr_objects::{
+    EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree,
+    cost::{Cost, add, inc},
+    decode_git_tree_with,
+};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
-use std::mem;
-use std::sync::Arc;
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs, mem,
+    sync::Arc,
+};
+use tokio::{sync::Semaphore, task::JoinSet};
 
 const HAS_JSON_BATCH: usize = 4096;
 const BATCH_PUT_MAX_ITEMS: usize = 256;
@@ -284,7 +286,7 @@ where
                             }
                         }
                         let Some((frames, absent)) = c.batch_get(&bs, &gs).await? else { return Ok((None, ch, false)) };
-                        cost::add(Cost::NetObjectsReceived, frames.len() as u64);
+                        add(Cost::NetObjectsReceived, frames.len() as u64);
                         let (r, got) = h(frames).await?;
                         Ok((
                             Some(r),
@@ -322,7 +324,7 @@ where
                 let (b, h) = (b.clone(), h.clone());
                 async move {
                     let Some(d) = b.get(w).await? else { return Ok(None) };
-                    cost::inc(Cost::NetObjectsReceived);
+                    inc(Cost::NetObjectsReceived);
                     let kind = if w.is_blob() { BATCH_KIND_BLOB } else { BATCH_KIND_GIT };
                     Ok(Some(h(vec![(kind, w.hex(), d)]).await?.0))
                 }
@@ -506,10 +508,10 @@ pub(crate) fn collect_push_objects(
     let (pool, mut blobs, mut git) = (&repo.pool, BTreeMap::new(), BTreeSet::new());
     let keys = repo.all_layer_keys().unwrap_or_default();
     let gl = git_backed_layers(snap.layers.iter().chain(&repo.list_layers().unwrap_or_default()));
-    let c_roots: HashSet<&str> = common.iter().map(String::as_str).collect();
+    let c_roots: HashSet<_> = common.iter().map(String::as_str).collect();
     let c_anc = if c_roots.is_empty() { HashSet::new() } else { commit_ancestry(&snap.commits, &c_roots) };
     let mut skipped = c_anc.len() * 2;
-    let trees: HashMap<&str, GitOid> = snap
+    let trees: HashMap<_, _> = snap
         .commits
         .iter()
         .filter(|c| is_git_commit(c, &gl))
@@ -620,7 +622,7 @@ pub(crate) async fn push_objects_s3(
             }
             let Some((_, f)) = load_single(obj, p).await? else { return Ok(None) };
             s.put_bytes_async(&key, f).await?;
-            cost::inc(Cost::NetObjectsSent);
+            inc(Cost::NetObjectsSent);
             Ok(Some((obj, true)))
         }
     })
@@ -687,7 +689,7 @@ async fn flush_put_batch(
     let ok = *sup != Some(false) && c.batch_put(&batch_frames).await?;
     *sup = Some(ok);
     if ok {
-        cost::add(Cost::NetObjectsSent, batch_frames.len() as u64);
+        add(Cost::NetObjectsSent, batch_frames.len() as u64);
         pushed.extend(batch_objs);
     } else {
         singles.extend(batch_objs);
@@ -801,7 +803,7 @@ pub(crate) async fn push_objects_peer(
                     Blob(id, pr) => c.put_blob(&id, &f, pr).await?,
                     Git(o) => c.put_git(&o, &f).await?,
                 }
-                cost::inc(Cost::NetObjectsSent);
+                inc(Cost::NetObjectsSent);
                 Ok(Some(obj))
             }
         })
@@ -954,7 +956,7 @@ impl ObjectPull {
                 }
             }
         }
-        let mut blobs: HashMap<GitOid, (String, usize)> = HashMap::new();
+        let mut blobs = HashMap::new();
         while !twave.is_empty() {
             self.ensure_git(twave.iter().map(|(o, ..)| *o).collect()).await?;
             for (tid, bases, pfx, hi) in mem::take(&mut twave) {
@@ -1012,7 +1014,7 @@ pub(crate) fn pull_missing_objects_parallel(
             .filter(|(_, layer, _)| newly_unlocked_layers.contains(layer))
             .collect()
     };
-    let ptrees: HashMap<String, GitOid> = if hydrated {
+    let ptrees: HashMap<_, _> = if hydrated {
         repo.db
             .read(|c| {
                 Ok(c.prepare(

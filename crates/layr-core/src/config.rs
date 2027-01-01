@@ -2,16 +2,19 @@ use crate::git_remotes;
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use layr_objects::decode_b64_array;
-use layr_objects::fsutil::{FileStatKey, lstat_opt, opt_io, write_file_atomic};
+use layr_objects::{
+    decode_b64_array,
+    fsutil::{FileStatKey, lstat_opt, opt_io, write_file_atomic},
+};
 use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
-use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process;
-use std::str;
+use std::{
+    collections::{BTreeMap, HashMap},
+    env,
+    fs::{self, canonicalize, create_dir_all, read_to_string},
+    path::{Path, PathBuf},
+    process, str,
+};
 use toml::{Table, Value, from_str};
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 
@@ -169,7 +172,7 @@ pub struct CacheLimits {
 pub fn take_cache_limits(tbl: &mut Table) -> Result<BTreeMap<String, CacheLimits>> {
     let mut out = BTreeMap::new();
     let Some(caches) = tbl.get_mut("caches").and_then(|v| v.as_table_mut()) else { return Ok(out) };
-    let partial: Vec<String> =
+    let partial: Vec<_> =
         caches.iter().filter(|(_, v)| v.as_table().is_some_and(|t| !t.contains_key("path"))).map(|(k, _)| k.clone()).collect();
     for name in partial {
         let value = caches.remove(&name).expect("listed above");
@@ -290,7 +293,7 @@ pub struct CacheDecl {
 /// workspace-relative stays as written for the mount's validation to reject.
 fn workspace_rel<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
     let raw = String::deserialize(d)?;
-    let parts: Vec<&str> = raw.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    let parts: Vec<_> = raw.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
     Ok(if raw.starts_with('/') || parts.is_empty() { raw } else { parts.join("/") })
 }
 
@@ -389,10 +392,10 @@ pub fn layr_home() -> PathBuf {
 
 impl GlobalConfig {
     pub fn load_or_init(home: &Path) -> Result<Self> {
-        fs::create_dir_all(home)?;
+        create_dir_all(home)?;
         let path = home.join("config.toml");
         if path.is_file() {
-            let text = fs::read_to_string(&path)?;
+            let text = read_to_string(&path)?;
             return from_str(&text).with_context(|| format!("parse {}", path.display()));
         }
         let host = hostname_fallback();
@@ -433,7 +436,7 @@ impl GlobalConfig {
     }
 
     pub fn save(&self, home: &Path) -> Result<()> {
-        fs::create_dir_all(home)?;
+        create_dir_all(home)?;
         write_file_atomic(&home.join("config.toml"), toml::to_string_pretty(self)?.as_bytes(), "config", Some(0o600), false)
     }
 }
@@ -475,8 +478,8 @@ impl RepoConfig {
             return Ok(None);
         };
         if meta.is_symlink() {
-            let root = fs::canonicalize(line_root)?;
-            let resolved = fs::canonicalize(&path).with_context(|| format!("resolve symlink {}", path.display()))?;
+            let root = canonicalize(line_root)?;
+            let resolved = canonicalize(&path).with_context(|| format!("resolve symlink {}", path.display()))?;
             if !resolved.starts_with(&root) || !resolved.is_file() {
                 bail!("refusing to load symlink {} outside {}", path.display(), line_root.display());
             }
@@ -492,7 +495,7 @@ impl RepoConfig {
         let Some(target) = Self::resolve_layr_toml(line_root)? else {
             return Ok(Self::default());
         };
-        let text = fs::read_to_string(&target)?;
+        let text = read_to_string(&target)?;
         Self::parse(&text).with_context(|| format!("parse {}", line_root.join("layr.toml").display()))
     }
 
@@ -533,7 +536,7 @@ impl RepoConfig {
             {
                 return v.clone();
             }
-            let val = fs::read_to_string(path)
+            let val = read_to_string(path)
                 .ok()
                 .and_then(|s| from_str::<ActionCacheOnly>(&s).ok())
                 .map(|c| c.action_cache)
@@ -652,7 +655,7 @@ fn try_git_global_identity_fast() -> Option<BTreeMap<String, String>> {
         return Some(BTreeMap::new());
     };
     let mut found = BTreeMap::new();
-    let Some(raw) = opt_io(fs::read_to_string(&path)).ok()? else { return Some(found) };
+    let Some(raw) = opt_io(read_to_string(&path)).ok()? else { return Some(found) };
     let ok = git_remotes::scan_simple_git_config(&raw, |sec, k, raw_v| {
         if sec != "user" || (k != "name" && k != "email") {
             return true;

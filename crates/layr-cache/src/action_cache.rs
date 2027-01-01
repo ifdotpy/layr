@@ -19,6 +19,7 @@
 //!   or non-deterministic `__DATE__`/`__TIME__`/`__TIMESTAMP__` macro usage.
 
 mod clang;
+use clang::{Search, TRACE_FLAGS, frameworks, hidden_probe, supported, trace};
 mod flags;
 pub mod seed;
 use crate::cache_common::{
@@ -29,20 +30,24 @@ use crate::digest_cache::{hash_file_blake3_cached, hash_open_file_blake3};
 use CounterKind::*;
 use anyhow::{Context, Result, bail};
 use layr_core::{ProjectDb, now_unix};
-use layr_objects::cost::{self, Cost};
-use layr_objects::fsutil::FileStatKey;
-use layr_objects::{ObjectId, ObjectPool};
+use layr_objects::{
+    ObjectId, ObjectPool,
+    cost::{self, Cost},
+    fsutil::FileStatKey,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::env;
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
-use std::process;
-use std::process::Command;
-use std::str;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    env,
+    fs::{self, File, canonicalize, read},
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    process,
+    process::Command,
+    str,
+    sync::atomic::{AtomicU64, Ordering},
+    sync::{Mutex, OnceLock, RwLock},
+};
 
 const ARTIFACT_MAGIC: &[u8; 4] = b"LCC2";
 const STATS_FILE_NAME: &str = "action_cache_stats.json";
@@ -157,7 +162,7 @@ struct DirectManifest {
     headers: Vec<(String, String)>,
     /// Other possible header paths that must not exist (prevents `#461` Case 3a).
     shadow_probes: Vec<String>,
-    framework_search: Option<Box<clang::Search>>,
+    framework_search: Option<Box<Search>>,
     /// The caller's exact dependency output, including targets and -MP phony rules.
     depfile: Option<String>,
 }
@@ -256,7 +261,7 @@ pub struct PreparedCompileMiss {
     pub canonical_args: Vec<String>,
     pub dep_paths: Option<Vec<String>>,
     #[serde(default)]
-    framework_search: Option<Box<clang::Search>>,
+    framework_search: Option<Box<Search>>,
     #[serde(default)]
     depfile: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -335,7 +340,7 @@ impl ActionCache {
         };
 
         let abs_input = resolve_under(&ctx.cwd, &parsed.input_file);
-        let raw_source = fs::read(&abs_input).with_context(|| format!("read input source {}", abs_input.display()))?;
+        let raw_source = read(&abs_input).with_context(|| format!("read input source {}", abs_input.display()))?;
         if contains_time_macro(&raw_source) {
             return passthrough(db, vec!["source uses __DATE__, __TIME__ or __TIMESTAMP__".into()]);
         }
@@ -348,7 +353,7 @@ impl ActionCache {
         // resolve to the same executable and report identical versions.
         let version = format!("{compiler}\0{version}");
 
-        let frameworks = clang::frameworks(&parsed.canonical_args);
+        let frameworks = frameworks(&parsed.canonical_args);
         let direct = !ctx.disable_direct && parsed.allows_direct_mode();
         let source_hash = blake3::hash(&raw_source);
         let direct_key = compute_direct_key(&version, &parsed, &source_hash, ctx);
@@ -407,7 +412,7 @@ impl ActionCache {
         if !abs_output.is_file() {
             return Ok(None);
         }
-        let obj_bytes = fs::read(&abs_output).with_context(|| format!("read compiled object {}", abs_output.display()))?;
+        let obj_bytes = read(&abs_output).with_context(|| format!("read compiled object {}", abs_output.display()))?;
         let payload = encode_artifact(&obj_bytes);
         let stored_len = payload.len() as u64;
         let cap = effective_action_cache_budget(db, &prepared.cwd, prepared.action_cache_max_bytes);
@@ -581,7 +586,7 @@ impl ParsedCompile {
     fn allows_direct_mode(&self) -> bool {
         self.direct_allowed
             && self.response_files.is_empty()
-            && (!clang::frameworks(&self.canonical_args) || clang::supported(&self.canonical_args))
+            && (!frameworks(&self.canonical_args) || supported(&self.canonical_args))
     }
 }
 
@@ -603,10 +608,10 @@ impl PreparedCompileMiss {
         direct_key: String,
         eligible: bool,
     ) -> Self {
-        let frameworks = clang::frameworks(&parsed.canonical_args);
+        let frameworks = frameworks(&parsed.canonical_args);
         let framework_search = if eligible && frameworks {
             let sdk = ctx.env.get("SDKROOT").map(String::as_str);
-            clang::trace(&ctx.cwd, &parsed.input_file, &pp.dependencies, &pp.stdout, &pp.stderr, sdk).map(Box::new)
+            trace(&ctx.cwd, &parsed.input_file, &pp.dependencies, &pp.stdout, &pp.stderr, sdk).map(Box::new)
         } else {
             None
         };
@@ -645,12 +650,6 @@ fn is_supported_cc_binary(compiler: &str) -> bool {
 
 fn is_clang_driver(compiler: &str) -> bool {
     Path::new(compiler).file_name().and_then(|s| s.to_str()).is_some_and(|base| base.starts_with("clang"))
-}
-
-fn is_c_cpp_source(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| matches!(ext, "c" | "cc" | "cpp" | "cxx" | "C" | "m" | "mm" | "i" | "ii"))
 }
 
 fn flag_takes_separate_arg(flag: &str) -> bool {
@@ -697,12 +696,6 @@ fn assembler_flag(arg: &str) -> Option<bool> {
         }
     }
     Some(has_comp_dir)
-}
-
-fn xclang_target_feature(value: &str) -> bool {
-    value.strip_prefix(['+', '-']).is_some_and(|feat| {
-        !feat.is_empty() && feat.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-    })
 }
 
 fn xclang_next(args: &[String], i: usize) -> Option<(&str, usize)> {
@@ -802,7 +795,7 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
 
     let (args, response_files) = ResponseFiles::expand(args, cwd).ok_or_else(|| vec!["unsupported response file".into()])?;
     let is_clang = is_clang_driver(compiler);
-    let mut obstacles: Vec<String> = vec![];
+    let mut obstacles = vec![];
     let mut push_obstacle = |reason: String| {
         if !obstacles.contains(&reason) {
             obstacles.push(reason);
@@ -814,15 +807,15 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
     let mut has_sys_header_deps = false;
     let mut direct_allowed = true;
     let (mut g_record, mut f_record) = (false, false);
-    let mut output_spelling: Option<String> = None;
-    let mut dep_file: Option<PathBuf> = None;
+    let mut output_spelling = None;
+    let mut dep_file = None;
     let mut has_md = false;
-    let mut dep_flags: Vec<String> = vec![];
-    let mut dep_target_flags: Vec<String> = vec![];
+    let mut dep_flags = vec![];
+    let mut dep_target_flags = vec![];
     let mut input_file = None;
-    let mut canonical_args: Vec<String> = vec![];
-    let mut preprocess_args: Vec<String> = vec![];
-    let mut content_paths: Vec<String> = vec![];
+    let mut canonical_args = vec![];
+    let mut preprocess_args = vec![];
+    let mut content_paths = vec![];
     let mut plugin_args: Vec<(String, String, Vec<(usize, String)>)> = vec![];
     let mut ac_cfg = None;
 
@@ -911,7 +904,9 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
                     i += step;
                     continue;
                 };
-                if !xclang_target_feature(feat) {
+                if !feat.strip_prefix(['+', '-']).is_some_and(|f| {
+                    !f.is_empty() && f.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+                }) {
                     push_obstacle(unsupported(&format!("-Xclang {next} -Xclang {feat}")));
                     i += step + step2;
                     continue;
@@ -1008,7 +1003,11 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
         return Err(obstacles);
     }
     let input_file = input_file.ok_or_else(|| vec!["no input file".into()])?;
-    if !is_c_cpp_source(&input_file) {
+    if !input_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext, "c" | "cc" | "cpp" | "cxx" | "C" | "m" | "mm" | "i" | "ii"))
+    {
         let ext = input_file.extension().map_or_default(|e| e.to_string_lossy());
         return Err(vec![format!("input is not a C/C++ source (.{ext})")]);
     }
@@ -1058,7 +1057,7 @@ fn contains_time_macro(bytes: &[u8]) -> bool {
 }
 
 fn has_include_probe(bytes: &[u8], frameworks: bool) -> bool {
-    str::from_utf8(bytes).map_or(true, |s| s.contains("__has_include") || (frameworks && clang::hidden_probe(s)))
+    str::from_utf8(bytes).map_or(true, |s| s.contains("__has_include") || (frameworks && hidden_probe(s)))
 }
 
 fn run_preprocessor(compiler: &str, parsed: &ParsedCompile, ctx: &ActionExecCtx, trace: bool) -> Option<PreprocessResult> {
@@ -1088,7 +1087,7 @@ fn preprocess(
     cmd.current_dir(&ctx.cwd).arg("-E");
     ActionExecCtx::apply_env(&mut cmd, &ctx.env);
     if trace {
-        cmd.args(clang::TRACE_FLAGS);
+        cmd.args(TRACE_FLAGS);
     }
     cmd.args(&parsed.preprocess_args);
 
@@ -1097,7 +1096,7 @@ fn preprocess(
     fs::create_dir_all(parent).ok()?;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let path = parent.join(format!(".layr-cc-dep.{}.{seq}.tmp", process::id()));
-    fs::File::create_new(&path).ok()?;
+    File::create_new(&path).ok()?;
     let tmp = TempFileGuard(path);
     cmd.arg(mode).arg("-MF").arg(&tmp.0);
     if parsed.dep_flags.iter().any(|f| f == "-MP") {
@@ -1205,7 +1204,7 @@ fn compute_action_key(
 fn compute_direct_key(version: &str, parsed: &ParsedCompile, source_hash: &blake3::Hash, ctx: &ActionExecCtx) -> String {
     // A manifest names absolute headers, even with remapped debug paths.
     // Older framework manifests lack the negative lookups. Keep unrelated hits warm.
-    let domain = if clang::frameworks(&parsed.canonical_args) { b"layr-cc-direct-v7\0" } else { b"layr-cc-direct-v6\0" };
+    let domain = if frameworks(&parsed.canonical_args) { b"layr-cc-direct-v7\0" } else { b"layr-cc-direct-v6\0" };
     let mut hasher = compile_key(domain, version, parsed, ctx, true);
     // Direct hits replay the exact depfile. Object reuse across other target names
     // remains possible through the preprocessed key.
@@ -1280,7 +1279,7 @@ fn store_direct_manifest(pool: &ObjectPool, db: &ProjectDb, prepared: &PreparedC
         if abs == abs_input {
             continue;
         }
-        let bytes = fs::read(&abs)?;
+        let bytes = read(&abs)?;
         if has_include_probe(&bytes, prepared.framework_search.is_some()) || contains_time_macro(&bytes) {
             return Ok(0);
         }
@@ -1337,7 +1336,7 @@ fn load_valid_manifest(
     let Ok(raw) = pool.get_blob(&oid) else { return Ok(None) };
     let Ok(manifest) = serde_json::from_slice::<DirectManifest>(&raw) else { return Ok(None) };
     // 1. A competing header may now take precedence (`#461` Case 3a).
-    let valid = (!clang::frameworks(canonical_args) || manifest.framework_search.as_deref().is_some_and(clang::Search::unchanged))
+    let valid = (!frameworks(canonical_args) || manifest.framework_search.as_deref().is_some_and(Search::unchanged))
         && manifest.shadow_probes.iter().all(|probe| matches!(Path::new(probe).try_exists(), Ok(false)))
         // 2. Verify content BLAKE3 of every included header (`#461` Case 5: mtime-restored edits!).
         && manifest.headers.iter().all(|(path, want)| hash_file_blake3_cached(Path::new(path)).is_ok_and(|got| got == *want));
@@ -1462,9 +1461,9 @@ struct CachedFileDigest {
 fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
     static MEM_CACHE: OnceLock<RwLock<HashMap<PathBuf, (FileStatKey, String)>>> = OnceLock::new();
 
-    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canon = canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let now = now_unix();
-    let mut file = fs::File::open(&canon).ok()?;
+    let mut file = File::open(&canon).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() {
         return None;
@@ -1507,7 +1506,7 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
         remember(canon, &digest);
         let lock = PROFILE_DIGESTS_LOCK.get_or_init(|| Mutex::new(()));
         if let Ok(_guard) = lock.lock() {
-            let mut map: BTreeMap<String, CachedFileDigest> = read_json_file(&cache_path);
+            let mut map: BTreeMap<_, _> = read_json_file(&cache_path);
             map.insert(path_key, CachedFileDigest { key: stat_key, blake3: digest.clone(), version_output: None });
             write_json_file(&cache_path, &map, "prof");
         }
@@ -1543,8 +1542,8 @@ fn compiler_version_fingerprint(db: &ProjectDb, compiler: &str, cwd: &Path, env:
         crate::adapters::executable_path(compiler, env.get("PATH")?, cwd)?
     };
     let now = now_unix();
-    let resolved = fs::canonicalize(path).ok()?;
-    let mut file = fs::File::open(&resolved).ok()?;
+    let resolved = canonicalize(path).ok()?;
+    let mut file = File::open(&resolved).ok()?;
     let meta = file.metadata().ok()?;
     let stat_key = FileStatKey::of(&meta);
     let safe_to_cache = stat_key.settled(now);

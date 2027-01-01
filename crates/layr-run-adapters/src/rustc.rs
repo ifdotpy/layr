@@ -5,9 +5,12 @@ use anyhow::{Result, anyhow};
 use layr_core::run_delta::RunDelta;
 use serde::{Deserialize, Serialize};
 use serde_json::from_str;
-use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
-use std::{iter, str, thread};
+use std::{
+    collections::{BTreeMap, HashMap},
+    iter,
+    path::Path,
+    str, thread,
+};
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 struct Site {
