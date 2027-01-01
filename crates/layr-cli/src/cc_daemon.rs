@@ -56,6 +56,7 @@ mod imp {
     /// effect automatically without restarting the daemon.
     const PROJECT_CACHE_TTL: Duration = Duration::from_secs(30);
     const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(120);
+    const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
     const MAX_INFLIGHT_REMOTE_PUTS: usize = 8;
 
     #[derive(Serialize, Deserialize)]
@@ -213,13 +214,13 @@ mod imp {
     /// Start the local compiler cache server on the current Tokio runtime.
     /// Returns `(socket_path, shutdown_tx)`.
     pub fn spawn_cc_uds_server(home: PathBuf) -> Result<(PathBuf, oneshot::Sender<()>)> {
-        spawn_cc_uds_server_with(home, 256, Duration::from_secs(300))
+        spawn_cc_uds_server_with(home, 256, IDLE_READ_TIMEOUT)
     }
 
     pub(super) fn spawn_cc_uds_server_with(
         home: PathBuf,
         max_pending: usize,
-        pending_timeout: Duration,
+        idle_timeout: Duration,
     ) -> Result<(PathBuf, oneshot::Sender<()>)> {
         let sock_path = cc_socket_path(&home);
         if let Some(parent) = sock_path.parent() {
@@ -266,10 +267,14 @@ mod imp {
                             let (read_half, mut write_half) = stream.into_split();
                             let mut reader = TokioBufReader::new(read_half);
                             let mut line = String::new();
-                            let mut pending = None;
+                            let (mut pending, mut waiting_store) = (None, false);
                             loop {
-                                let wait = if pending.is_some() { pending_timeout } else { Duration::from_secs(60) };
-                                if !matches!(tokio::time::timeout(wait, reader.read_line(&mut line)).await, Ok(Ok(n)) if n > 0) {
+                                let read_res = if waiting_store {
+                                    Ok(reader.read_line(&mut line).await)
+                                } else {
+                                    tokio::time::timeout(idle_timeout, reader.read_line(&mut line)).await
+                                };
+                                if !matches!(read_res, Ok(Ok(n)) if n > 0) {
                                     break;
                                 }
                                 let trimmed = line.trim();
@@ -290,9 +295,13 @@ mod imp {
                                         pending = next;
                                         r
                                     }
-                                    Err(e) => err_resp(format!("invalid request json: {e}")),
+                                    Err(e) => {
+                                        pending = None;
+                                        err_resp(format!("invalid request json: {e}"))
+                                    }
                                 };
                                 line.clear();
+                                waiting_store = matches!(resp.kind, Miss { .. });
                                 if let Ok(mut out) = to_vec(&resp) {
                                     out.push(b'\n');
                                     if write_half.write_all(&out).await.is_err() {
@@ -411,12 +420,7 @@ mod imp {
         };
         let exit_code = run_real_compiler(args);
         if exit_code == 0 {
-            let r = match send_req(&mut stream, &mut reader, &req(StoreV2)) {
-                Some(CcResp { kind: Error { .. }, .. }) if prepared.is_some() => {
-                    send_req(&mut stream, &mut reader, &req(Store { prepared }))
-                }
-                other => other,
-            };
+            let r = send_req(&mut stream, &mut reader, &req(if prepared.is_some() { Store { prepared } } else { StoreV2 }));
             match r {
                 Some(CcResp { kind: Stored, degraded: Some(m) }) => eprintln!("{m}"),
                 Some(CcResp { kind: Stored, .. }) => {}
@@ -632,7 +636,7 @@ mod tests {
     }
 
     #[test]
-    fn cc_daemon_pending_slot_cap_and_timeout_reclaim_slots() {
+    fn cc_daemon_pending_slot_cap_eof_reclaim_and_idle_timeout() {
         let Some(real_cc) = ["clang", "cc", "gcc"]
             .into_iter()
             .find(|c| std::process::Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false))
@@ -655,7 +659,14 @@ mod tests {
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (sock_path, shutdown_tx) =
-            rt.block_on(async { spawn_cc_uds_server_with(home.clone(), 1, Duration::from_millis(150)) }).unwrap();
+            rt.block_on(async { spawn_cc_uds_server_with(home.clone(), 1, Duration::from_millis(50)) }).unwrap();
+
+        // Idle connection before any lookup times out.
+        let idle = StdUnixStream::connect(&sock_path).unwrap();
+        let mut idle_rd = BufReader::new(idle);
+        std::thread::sleep(Duration::from_millis(120));
+        let mut eof_buf = String::new();
+        assert_eq!(idle_rd.read_line(&mut eof_buf).unwrap(), 0, "idle connection must time out");
 
         let lookup_defer = |args: &[String]| {
             let mut st = StdUnixStream::connect(&sock_path).unwrap();
@@ -667,30 +678,125 @@ mod tests {
             (st, rd, serde_json::from_str::<serde_json::Value>(&ln).unwrap())
         };
 
-        // Hold the sole pending slot without replying.
-        let (st1, mut rd1, r1) = lookup_defer(&a1);
+        // Hold the sole pending slot longer than idle_timeout without replying.
+        let (mut st1, mut rd1, r1) = lookup_defer(&a1);
         assert_eq!(r1["status"], "miss");
         assert!(r1.get("prepared").is_none(), "slot 1 should hold pending state on server");
+        std::thread::sleep(Duration::from_millis(120));
 
         // While slot 1 is held, a 2nd client must not block or leak; it gets prepared fallback inline.
         let (_st2, _rd2, r2) = lookup_defer(&a2);
         assert_eq!(r2["status"], "miss");
         assert!(r2["prepared"].is_object(), "saturated server must return prepared inline");
 
-        // After timeout, server drops stalled slot 1 and closes its connection.
-        std::thread::sleep(Duration::from_millis(250));
-        drop(st1);
-        let mut eof_buf = String::new();
-        assert_eq!(rd1.read_line(&mut eof_buf).unwrap(), 0);
+        // Slot 1 is still alive past idle_timeout: deferred StoreV2 succeeds.
+        assert!(std::process::Command::new(&a1[0]).args(&a1[1..]).status().unwrap().success());
+        writeln!(st1, r#"{{"op":"store_v2","project":"demo","local_only":false}}"#).unwrap();
+        let mut st_ln = String::new();
+        rd1.read_line(&mut st_ln).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&st_ln).unwrap()["status"], "stored");
 
-        // Slot is reclaimed: a fresh lookup stores pending state server-side again.
-        let (_st3, _rd3, r3) = lookup_defer(&a1);
+        // Idle timeout resumes after Store completes.
+        std::thread::sleep(Duration::from_millis(120));
+        eof_buf.clear();
+        assert_eq!(rd1.read_line(&mut eof_buf).unwrap(), 0, "idle post-store connection must time out");
+
+        // Dead client EOF immediately frees its pending slot.
+        let (st3, rd3, r3) = lookup_defer(&a2);
         assert_eq!(r3["status"], "miss");
-        assert!(r3.get("prepared").is_none(), "timed-out slot must be reclaimed");
+        assert!(r3.get("prepared").is_none(), "reclaimed slot must be held server-side");
+        drop(rd3);
+        drop(st3);
+        let mut reclaimed = false;
+        for _ in 0..50 {
+            let (_st4, _rd4, r4) = lookup_defer(&a2);
+            if r4.get("prepared").is_none() {
+                reclaimed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(reclaimed, "closed client must free pending slot immediately");
 
         let _ = shutdown_tx.send(());
         drop(rt);
         let _ = fs::remove_dir_all(&home);
         let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn cc_daemon_slow_compile_exceeding_idle_timeout_stores_deferred_and_inline() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(real_cc) = ["clang", "cc", "gcc"]
+            .into_iter()
+            .find(|c| std::process::Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false))
+        else {
+            return;
+        };
+        for slot_cap in [256usize, 0usize] {
+            let home = std::env::temp_dir().join(format!("layr-cc-slow-{slot_cap}-{}", uuid::Uuid::now_v7().simple()));
+            let work = std::env::temp_dir().join(format!("layr-cc-slow-work-{slot_cap}-{}", uuid::Uuid::now_v7().simple()));
+            fs::create_dir_all(&home).unwrap();
+            fs::create_dir_all(&work).unwrap();
+            let repo = Repo::init(&home, "demo").unwrap();
+            let (src, out, slow_cc) = (work.join("slow.c"), work.join("slow.o"), work.join("clang-slow"));
+            fs::write(&src, b"int slow(void) { return 42; }\n").unwrap();
+            fs::write(&slow_cc, format!("#!/bin/sh\nsleep 0.15\nexec '{real_cc}' \"$@\"\n")).unwrap();
+            fs::set_permissions(&slow_cc, fs::Permissions::from_mode(0o755)).unwrap();
+            let args = vec![
+                slow_cc.to_string_lossy().to_string(),
+                "-c".into(),
+                src.to_string_lossy().to_string(),
+                "-o".into(),
+                out.to_string_lossy().to_string(),
+            ];
+
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let (sock_path, shutdown_tx) =
+                rt.block_on(async { spawn_cc_uds_server_with(home.clone(), slot_cap, Duration::from_millis(50)) }).unwrap();
+
+            assert_eq!(try_exec_via_cc_daemon(&home, "demo", &args), Some(0));
+            let obj = fs::read(&out).unwrap();
+            assert_eq!(ActionCache::stats(&repo.db).unwrap().stored_entries, 1, "slot_cap={slot_cap} must store");
+            fs::remove_file(&out).unwrap();
+            assert_eq!(try_exec_via_cc_daemon(&home, "demo", &args), Some(0));
+            assert_eq!(fs::read(&out).unwrap(), obj);
+            assert_eq!(ActionCache::stats(&repo.db).unwrap().hits, 1, "slot_cap={slot_cap} second run must hit");
+
+            // Legacy inline client (no defer_prepared) sleeping past idle_timeout before Store also succeeds.
+            let src2 = work.join("legacy.c");
+            let out2 = work.join("legacy.o");
+            fs::write(&src2, b"int leg(void) { return 7; }\n").unwrap();
+            let args2 = vec![
+                real_cc.to_string(),
+                "-c".into(),
+                src2.to_string_lossy().to_string(),
+                "-o".into(),
+                out2.to_string_lossy().to_string(),
+            ];
+            let mut s = StdUnixStream::connect(&sock_path).unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let ctx = layr_cache::ActionExecCtx { cwd: work.clone(), ..layr_cache::ActionExecCtx::from_current_process() };
+            let req = serde_json::json!({"op":"lookup","project":"demo","args":args2,"ctx":ctx,"local_only":false});
+            writeln!(s, "{req}").unwrap();
+            let mut ln = String::new();
+            r.read_line(&mut ln).unwrap();
+            let miss: serde_json::Value = serde_json::from_str(&ln).unwrap();
+            assert_eq!(miss["status"], "miss");
+            assert!(miss["prepared"].is_object());
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(std::process::Command::new(&args2[0]).args(&args2[1..]).status().unwrap().success());
+            let store = serde_json::json!({"op":"store","project":"demo","prepared":miss["prepared"],"local_only":false});
+            writeln!(s, "{store}").unwrap();
+            ln.clear();
+            r.read_line(&mut ln).unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&ln).unwrap()["status"], "stored");
+            assert_eq!(ActionCache::stats(&repo.db).unwrap().stored_entries, 2);
+
+            let _ = shutdown_tx.send(());
+            drop(rt);
+            let _ = fs::remove_dir_all(&home);
+            let _ = fs::remove_dir_all(&work);
+        }
     }
 }

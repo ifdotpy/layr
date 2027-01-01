@@ -5,13 +5,13 @@ use super::{
     ActionExecCtx, CompilePrep, DirectPrep, ParsedCompile, PrepOutcome, PreparedCompileMiss, action_row_bytes, bin_stem_lower,
     compiler_version_fingerprint, effective_action_cache_budget, env_action_cache_max_bytes, inputs_unchanged,
     is_direct_uncacheable, is_supported_cc_binary, load_valid_manifest, parse_cacheable_compile, parse_makefile_deps,
-    prune_action_budget, resolve_mmd_dep, store_cc_object, store_direct_bytes,
+    profile_inputs_unchanged, prune_action_budget, resolve_mmd_dep, store_cc_object, store_direct_bytes,
 };
 use crate::cache_common::{lookup_action_oid, resolve_under};
 use anyhow::{Context, Result, bail};
 use layr_core::ProjectDb;
 use layr_objects::ObjectPool;
-use layr_objects::fsutil::user_exec_cmd;
+use layr_objects::fsutil::{FileStatKey, user_exec_cmd};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -386,9 +386,22 @@ fn all_deps_not_newer(cwd: &Path, deps: &[String], obj_mtime: SystemTime) -> boo
 }
 
 fn check_object_fresh(cwd: &Path, parsed: &ParsedCompile, ninja_deps: &HashMap<PathBuf, NinjaDepsMap>) -> Option<SystemTime> {
-    let obj_mtime = file_mtime(cwd, &parsed.output_file)?;
+    let obj_meta = metadata(resolve_under(cwd, &parsed.output_file)).ok().filter(|m| m.is_file())?;
+    let obj_mtime = obj_meta.modified().ok()?;
     if file_mtime(cwd, &parsed.input_file)? > obj_mtime {
         return None;
+    }
+    let obj_stat = FileStatKey::of(&obj_meta);
+    let obj_m = (obj_stat.mtime_secs, obj_stat.mtime_nanos as i64);
+    let obj_c = (obj_stat.ctime_secs, obj_stat.ctime_nanos);
+    for (prof_path, _) in &parsed.profile_inputs {
+        let pm = metadata(prof_path).ok().filter(|m| m.is_file())?;
+        let ps = FileStatKey::of(&pm);
+        let pm_t = (ps.mtime_secs, ps.mtime_nanos as i64);
+        let pc_t = (ps.ctime_secs, ps.ctime_nanos);
+        if pm_t > obj_m || (ps.ctime_secs > 0 && (pc_t > obj_m || pc_t > obj_c)) {
+            return None;
+        }
     }
     if let Some(dep_rel) = &parsed.dep_file {
         let abs_dep = resolve_under(cwd, dep_rel);
@@ -503,7 +516,7 @@ fn seed_one(
     if cc_already && !dm_needed {
         return AlreadyCached;
     }
-    if !inputs_unchanged(&prepared) {
+    if !inputs_unchanged(&prepared) || !profile_inputs_unchanged(db, &prepared) {
         return SkippedStale;
     }
     let owned_dep = if dm_needed && prepared.dep_file.is_some() && prepared.depfile.is_none() {
@@ -781,6 +794,89 @@ mod tests {
         let restored_dep = fs::read_to_string(build.join("obj/p.o.d")).unwrap();
         assert_eq!(restored_dep, expected_dep);
         assert!(!restored_dep.contains("WRONG.o"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn find_llvm_profdata() -> Option<PathBuf> {
+        if Command::new("llvm-profdata").arg("--help").output().is_ok_and(|o| o.status.success()) {
+            return Some(PathBuf::from("llvm-profdata"));
+        }
+        let out = Command::new("xcrun").args(["--find", "llvm-profdata"]).output().ok().filter(|o| o.status.success())?;
+        let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        p.is_file().then_some(p)
+    }
+
+    #[test]
+    fn seed_cc_skips_stale_object_when_profile_is_newer() {
+        if !has_clang() {
+            return;
+        }
+        let Some(profdata) = find_llvm_profdata() else {
+            eprintln!("skipping seed_cc_skips_stale_object_when_profile_is_newer: missing llvm-profdata");
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("layr-seed-prof-{}", rand::random::<u64>()));
+        let repo = Repo::init(root.join("home"), "seedprof").unwrap();
+        let build = root.join("out");
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join("a.cc"), "int a(int x) { return x + 1; }\n").unwrap();
+        let make_prof = |name: &str, count: u64| {
+            let txt = build.join(format!("{name}.proftext"));
+            let out = build.join(format!("{name}.profdata"));
+            fs::write(&txt, format!("a\n# Func Hash:\n0\n# Num Counters:\n1\n# Counter Values:\n{count}\n")).unwrap();
+            assert!(
+                Command::new(&profdata)
+                    .current_dir(&build)
+                    .args(["merge", "-output", out.to_str().unwrap(), txt.to_str().unwrap()])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            out
+        };
+        let p1 = make_prof("p1", 10);
+        let p2 = make_prof("p2", 9999);
+        let cur = build.join("cur");
+        fs::copy(&p1, &cur).unwrap();
+
+        let compile = || {
+            assert!(
+                Command::new("clang++")
+                    .current_dir(&build)
+                    .args(["-MMD", "-MF", "a.o.d", "-O2", "-fprofile-use=cur", "-c", "a.cc", "-o", "a.o"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        compile();
+        let entry = CompDbEntry {
+            directory: build.to_string_lossy().to_string(),
+            command: Some("clang++ -MMD -MF a.o.d -O2 -fprofile-use=cur -c a.cc -o a.o".into()),
+            arguments: None,
+            file: Some("a.cc".into()),
+            output: Some("a.o".into()),
+        };
+        let opts = SeedOptions { jobs: Some(1), ..SeedOptions::default() };
+
+        // Replace cur with newer profile (newer mtime and ctime) -> must skip seeding.
+        let _ = layr_objects::fsutil::advance_clock_marker(&build.join("a.o"));
+        fs::copy(&p2, &cur).unwrap();
+        let rep1 = seed_compdb(&repo.pool, &repo.db, std::slice::from_ref(&entry), &opts).unwrap();
+        assert_eq!((rep1.seeded, rep1.skipped_stale), (0, 1));
+
+        // Backdate cur mtime while ctime remains newer than a.o -> must still skip seeding.
+        let f = fs::File::open(&cur).unwrap();
+        layr_objects::fsutil::set_mtime(&f, SystemTime::now() - Duration::from_secs(60)).unwrap();
+        drop(f);
+        let rep2 = seed_compdb(&repo.pool, &repo.db, std::slice::from_ref(&entry), &opts).unwrap();
+        assert_eq!((rep2.seeded, rep2.skipped_stale), (0, 1));
+
+        // Recompile against current profile -> seeds cleanly.
+        compile();
+        let rep3 = seed_compdb(&repo.pool, &repo.db, std::slice::from_ref(&entry), &opts).unwrap();
+        assert_eq!((rep3.seeded, rep3.skipped_stale), (1, 0));
 
         let _ = fs::remove_dir_all(&root);
     }

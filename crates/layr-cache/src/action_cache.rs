@@ -257,6 +257,8 @@ pub struct PreparedCompileMiss {
     depfile: Option<String>,
     #[serde(default)]
     profile_inputs: Vec<(PathBuf, String)>,
+    #[serde(default)]
+    profile_stats: Vec<FileStatKey>,
     plugin_inputs: Vec<(String, Vec<(usize, String)>)>,
     action_cache_max_bytes: Option<u64>,
 }
@@ -394,7 +396,7 @@ impl ActionCache {
     ) -> Result<Option<(String, ObjectId, Vec<u8>)>> {
         let _ = bump_counter(db, Miss);
         if !prepared.response_files.unchanged()
-            || !prepared.profile_inputs.iter().all(|(p, exp)| profile_input_digest(db, p).as_deref() == Some(exp.as_str()))
+            || !profile_inputs_unchanged(db, prepared)
             || !prepared
                 .plugin_inputs
                 .iter()
@@ -579,6 +581,7 @@ pub(super) struct ParsedCompile {
     /// files in the depfile, so a direct hit must match them too.
     content_paths: Vec<String>,
     profile_inputs: Vec<(PathBuf, String)>,
+    profile_stats: Vec<FileStatKey>,
     /// Key-only `-Xclang` plugin entries `(flag, raw_value, [(byte_offset, blake3_hex)])`.
     /// Kept out of `canonical_args` so plugin payloads are never parsed as driver options.
     plugin_args: Vec<(String, String, Vec<(usize, String)>)>,
@@ -588,6 +591,7 @@ pub(super) struct ParsedCompile {
     lang_mode: probes::LangMode,
     msvc_target: bool,
     thinlto_index: Option<PathBuf>,
+    thinlto_codeview: bool,
 }
 
 impl ParsedCompile {
@@ -641,39 +645,60 @@ fn is_llvm_bitcode(bytes: &[u8]) -> bool {
 }
 
 fn is_valid_object_bytes(b: &[u8]) -> bool {
-    b.starts_with(b"\x7fELF")
-        || b.starts_with(b"\xfe\xed\xfa\xce")
-        || b.starts_with(b"\xce\xfa\xed\xfe")
-        || b.starts_with(b"\xfe\xed\xfa\xcf")
-        || b.starts_with(b"\xcf\xfa\xed\xfe")
-        || b.starts_with(b"\x00\x00\xff\xff")
-        || b.starts_with(b"\x4c\x01")
-        || b.starts_with(b"\x64\x86")
-        || b.starts_with(b"\x64\xaa")
-        || b.starts_with(b"\xc4\x01")
-        || b.starts_with(b"MZ")
+    let coff = b.len() >= 20
+        && (b.starts_with(b"\x00\x00\xff\xff")
+            || matches!(b[..2], [0x4c, 0x01] | [0x64, 0x86] | [0x64, 0xaa] | [0xc4, 0x01] | [0x41, 0xa6]));
+    coff || matches!(
+        b.get(..4),
+        Some(b"\x7fELF" | b"\xfe\xed\xfa\xce" | b"\xce\xfa\xed\xfe" | b"\xfe\xed\xfa\xcf" | b"\xcf\xfa\xed\xfe" | b"\x00asm")
+    )
 }
 
-fn thinlto_uses_codeview(args: &[String]) -> bool {
-    if cfg!(windows) {
+fn thinlto_uses_codeview(compiler: &str, args: &[String]) -> bool {
+    let stem = bin_stem_lower(compiler);
+    if stem == "clang-cl" || stem.starts_with("clang-cl-") {
         return true;
     }
-    let mut prev_target = false;
+    let (mut target, mut prev_target) = (None, false);
     for a in args {
-        if replace(&mut prev_target, a == "-target") {
-            if a.to_ascii_lowercase().contains("msvc") {
-                return true;
-            }
+        if replace(&mut prev_target, matches!(a.as_str(), "-target" | "--target")) {
+            target = Some(a.as_str());
             continue;
         }
-        if a == "-gcodeview"
-            || a.starts_with("-gcodeview-")
-            || a.strip_prefix("--target=").is_some_and(|t| t.to_ascii_lowercase().contains("msvc"))
-        {
+        if a == "-gcodeview" || a.starts_with("-gcodeview-") {
             return true;
         }
+        if let Some(t) = a.strip_prefix("--target=") {
+            target = Some(t);
+        }
     }
-    false
+    if prev_target {
+        return true;
+    }
+    let Some(t) = target else { return !cfg!(unix) };
+    let t = t.to_ascii_lowercase();
+    const NON_WIN: &[&str] = &[
+        "darwin",
+        "macos",
+        "macosx",
+        "ios",
+        "tvos",
+        "watchos",
+        "xros",
+        "visionos",
+        "linux",
+        "android",
+        "freebsd",
+        "netbsd",
+        "openbsd",
+        "dragonfly",
+        "solaris",
+        "illumos",
+        "fuchsia",
+        "wasm",
+    ];
+    const WIN_COFF: &[&str] = &["windows", "win32", "mingw", "cygwin", "uefi", "msvc", "coff"];
+    !(NON_WIN.iter().any(|k| t.contains(k)) && !WIN_COFF.iter().any(|k| t.contains(k)))
 }
 
 fn lookup_thinlto(
@@ -714,13 +739,8 @@ fn lookup_thinlto(
     let Some(abs_idx_s) = abs_idx.to_str() else { return pass("ThinLTO index path invalid") };
     let (mut headers, mut header_stats) = (vec![(abs_idx_s.to_owned(), i_hash.to_hex().to_string())], vec![i_stat]);
     let imports: BTreeSet<&str> = module_paths.iter().map(String::as_str).filter(|&p| p != primary_spelling).collect();
-    let codeview = thinlto_uses_codeview(&parsed.canonical_args);
-    let mut hasher = compile_key(b"layr-tlto-v2\0", &version, parsed, ctx, !parsed.explicit_compilation_dir || codeview);
-    if codeview {
-        hasher.update(b"\0codeview\0");
-        hash_sized(&mut hasher, idx_rel.as_os_str().as_encoded_bytes());
-        hash_sized(&mut hasher, parsed.output_spelling.as_bytes());
-    }
+    let mut hasher =
+        compile_key(b"layr-tlto-v2\0", &version, parsed, ctx, !parsed.explicit_compilation_dir || parsed.thinlto_codeview);
     hasher.update(p_hash.as_bytes());
     hasher.update(i_hash.as_bytes());
     hasher.update(&(imports.len() as u64).to_le_bytes());
@@ -752,6 +772,7 @@ fn lookup_thinlto(
         header_stats,
         direct_prep: DirectPrep::Disabled,
         profile_inputs: parsed.profile_inputs.clone(),
+        profile_stats: parsed.profile_stats.clone(),
         action_cache_max_bytes: ctx.action_cache_max_bytes,
         ..Default::default()
     })))
@@ -1013,6 +1034,7 @@ impl PreparedCompileMiss {
             dep_file: parsed.dep_file.clone(),
             depfile,
             profile_inputs: parsed.profile_inputs.clone(),
+            profile_stats: parsed.profile_stats.clone(),
             plugin_inputs: parsed
                 .plugin_args
                 .iter()
@@ -1104,9 +1126,12 @@ fn observe_plugin_value(db: &ProjectDb, cwd: &Path, next: &str, val: &str) -> Re
     {
         let abs = resolve_under(cwd, Path::new(c));
         match metadata(&abs) {
-            Ok(m) if m.is_file() => {
-                files.push((off, profile_input_digest(db, &abs).ok_or_else(|| format!("unreadable file in -Xclang {next}"))?))
-            }
+            Ok(m) if m.is_file() => files.push((
+                off,
+                profile_input_stat_and_digest(db, &abs)
+                    .map(|(h, _)| h)
+                    .ok_or_else(|| format!("unreadable file in -Xclang {next}"))?,
+            )),
             Ok(_) => return Err(format!("non-file path in -Xclang {next}")),
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
             Err(_) => return Err(format!("inaccessible path in -Xclang {next}")),
@@ -1202,8 +1227,9 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
         mut preprocess_args,
         mut content_paths,
         mut profile_inputs,
+        mut profile_stats,
         mut plugin_args,
-    ) = (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+    ) = (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
     let (mut x_lang, mut objc_cpp, mut std_opt, mut target, mut ms_compat) = (None, None, None, None, None);
 
     let mut i = 0;
@@ -1212,13 +1238,14 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
         let content = file_flag(CONTENT_FLAGS, a);
         let (step, keep) = if let Some((prefix, raw_path)) = content.or_else(|| file_flag(PROFILE_FLAGS, a)) {
             let abs = resolve_under(cwd, Path::new(raw_path));
-            if let Some(digest) = profile_input_digest(db, &abs) {
+            if let Some((digest, stat)) = profile_input_stat_and_digest(db, &abs) {
                 canonical_args.push(format!("{prefix}blake3:{digest}"));
                 if content.is_some() {
                     preprocess_args.push(a.clone());
                     content_paths.push(a.clone());
                 } else {
                     profile_inputs.push((abs, digest));
+                    profile_stats.push(stat);
                 }
             } else {
                 push(format!("unreadable file in {prefix}"));
@@ -1425,8 +1452,9 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
     let lang_mode = probes::LangMode::from_std(is_cpp, std_opt);
     let msvc_target =
         ms_compat.unwrap_or_else(|| target.map_or(cfg!(target_env = "msvc"), |t| t.to_ascii_lowercase().contains("-msvc")));
+    let thinlto_codeview = thinlto_index.is_some() && thinlto_uses_codeview(compiler, &args);
     Ok(ParsedCompile {
-        recorded_args: (g_record || f_record).then(|| args.into_owned()),
+        recorded_args: (g_record || f_record || thinlto_codeview).then(|| args.into_owned()),
         response_files,
         input_file,
         output_file,
@@ -1441,12 +1469,14 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
         isysroot,
         content_paths,
         profile_inputs,
+        profile_stats,
         plugin_args,
         canonical_args,
         preprocess_args,
         lang_mode,
         msvc_target,
         thinlto_index,
+        thinlto_codeview,
     })
 }
 
@@ -1920,7 +1950,14 @@ struct CachedFileDigest {
 /// edits with a restored mtime invalidate immediately, and always re-hashes inside the 1-second
 /// racy window for both `mtime` and `ctime`. On non-Unix platforms without reliable `ctime`,
 /// always re-hashes conservatively. Returns `None` for non-files (e.g. directories).
-fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
+pub(super) fn profile_inputs_unchanged(db: &ProjectDb, p: &PreparedCompileMiss) -> bool {
+    p.profile_inputs.iter().enumerate().all(|(i, (path, exp))| {
+        profile_input_stat_and_digest(db, path)
+            .is_some_and(|(got, stat)| got == *exp && p.profile_stats.get(i).is_none_or(|w| *w == stat))
+    })
+}
+
+fn profile_input_stat_and_digest(db: &ProjectDb, path: &Path) -> Option<(String, FileStatKey)> {
     let canon = canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let cache_path = db.path().with_file_name(PROFILE_DIGESTS_FILE_NAME);
     let path_key = canon.to_string_lossy().into_owned();

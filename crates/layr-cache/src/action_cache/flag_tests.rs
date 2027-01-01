@@ -4903,10 +4903,58 @@ fn thinlto_backend_parsing_fail_closed_and_toctou() {
         flags::check_user_allowed("-fthinlto-index=lto/a.o.thinlto.bc", &["-fthinlto-index=lto/a.o.thinlto.bc".into()]),
         flags::AllowVerdict::DeniedHazard
     );
-    assert!(thinlto_uses_codeview(&["-target".into(), "x86_64-pc-windows-msvc".into()]));
-    assert!(thinlto_uses_codeview(&["--target=x86_64-pc-windows-msvc".into()]));
-    assert!(thinlto_uses_codeview(&["-gcodeview".into()]));
-    assert_eq!(thinlto_uses_codeview(&["--target=arm64-apple-macos".into()]), cfg!(windows));
+    let cv = |cc: &str, a: &[&str]| thinlto_uses_codeview(cc, &a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+    for cc in ["clang-cl", "clang-cl.exe", "clang-cl-19"] {
+        assert!(cv(cc, &["--target=arm64-apple-macos"]), "{cc} must default to CodeView");
+    }
+    for flag in ["-gcodeview", "-gcodeview-ghash"] {
+        assert!(cv("clang++", &["--target=x86_64-unknown-linux-gnu", flag]), "{flag} must force CodeView");
+    }
+    for args in [
+        &["-target", "x86_64-pc-windows-msvc"][..],
+        &["--target=x86_64-pc-windows-msvc"][..],
+        &["--target", "x86_64-pc-win32"][..],
+        &["--target=x86_64-unknown-uefi"][..],
+        &["--target=x86_64-pc-windows-gnu"][..],
+        &["--target=x86_64-w64-mingw32"][..],
+        &["--target=x86_64-pc-cygwin"][..],
+        &["--target=x86_64-unknown-none-coff"][..],
+        &["--target=x86_64-unknown-unknown"][..],
+        &["-target"][..],
+    ] {
+        assert!(cv("clang++", args), "expected CodeView=true for {args:?}");
+    }
+    for args in [
+        &["--target=arm64-apple-macos"][..],
+        &["--target=x86_64-apple-darwin23"][..],
+        &["-target", "x86_64-unknown-linux-gnu"][..],
+        &["--target", "wasm32-unknown-unknown"][..],
+        &["--target=aarch64-linux-android"][..],
+    ] {
+        assert!(!cv("clang++", args), "expected CodeView=false for {args:?}");
+    }
+    assert_eq!(cv("clang++", &[]), !cfg!(unix));
+
+    // R2-5: ARM64EC COFF + Wasm accepted, MZ rejected, all COFF/BigObj require >= 20 bytes.
+    assert!(is_valid_object_bytes(b"\x00asm\x01\x00\x00\x00"));
+    assert!(!is_valid_object_bytes(b"MZ"));
+    assert!(!is_valid_object_bytes(&[b'M', b'Z', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    for magic in [
+        [0x4c, 0x01, 0, 0],
+        [0x64, 0x86, 0, 0],
+        [0x64, 0xaa, 0, 0],
+        [0xc4, 0x01, 0, 0],
+        [0x41, 0xa6, 0, 0],
+        [0x00, 0x00, 0xff, 0xff],
+    ] {
+        let mut short = vec![0u8; 19];
+        short[..4].copy_from_slice(&magic);
+        let mut full = vec![0u8; 20];
+        full[..4].copy_from_slice(&magic);
+        assert!(!is_valid_object_bytes(&magic[..2]), "2-byte {magic:02x?} must be rejected");
+        assert!(!is_valid_object_bytes(&short), "19-byte {magic:02x?} must be rejected");
+        assert!(is_valid_object_bytes(&full), "20-byte {magic:02x?} must be accepted");
+    }
 
     if !system_clang() {
         return;
@@ -5390,6 +5438,165 @@ fn thinlto_msvc_codeview_keys_raw_paths_and_cwd() {
     assert!(matches!(run_exec(&a2), ActionExecOutcome::Miss { exit_code: 0, .. }));
     assert_eq!(spy_calls(), 2);
     assert_eq!(strip_coff_ts(fs::read(work.join("out1.o")).unwrap()), strip_coff_ts(ref2));
+
+    // R2-1: win32, uefi, and windows-gnu (with -gcodeview only in bitcode) must key raw paths.
+    for (label, target, bc_extra) in [
+        ("win32", "--target=x86_64-pc-win32", &["-g"][..]),
+        ("uefi", "--target=x86_64-unknown-uefi", &["-g"][..]),
+        ("wingnu", "--target=x86_64-pc-windows-gnu", &["-g", "-gcodeview"][..]),
+    ] {
+        let sub = co.out(label);
+        fs::create_dir_all(sub.join("obj")).unwrap();
+        fs::create_dir_all(sub.join("lto")).unwrap();
+        fs::create_dir_all(sub.join("lto2")).unwrap();
+        fs::write(sub.join("a.cc"), "extern \"C\" int helper(int); extern \"C\" int entry(int x) { return helper(x) + 1; }\n")
+            .unwrap();
+        fs::write(sub.join("b.cc"), "extern \"C\" int helper(int x) { return x * 3 + 7; }\n").unwrap();
+        for name in ["a", "b"] {
+            let out = Command::new(&cr_cc)
+                .current_dir(&sub)
+                .arg(target)
+                .args(bc_extra)
+                .args(["-O2", "-flto=thin", "-c", &format!("{name}.cc"), "-o", &format!("obj/{name}.o")])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{label} {name}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        let ld = Command::new(&cr_lld_link)
+            .current_dir(&sub)
+            .args([
+                "/dll",
+                "/noentry",
+                "/export:entry",
+                "/thinlto-index-only:lto/index.txt",
+                "/thinlto-prefix-replace:obj/;lto/",
+                "obj/a.o",
+                "obj/b.o",
+            ])
+            .output()
+            .unwrap();
+        assert!(ld.status.success(), "{label} lld-link: {}", String::from_utf8_lossy(&ld.stderr));
+        fs::copy(sub.join("lto/a.o.thinlto.bc"), sub.join("lto2/a.o.thinlto.bc")).unwrap();
+        let fresh_t = |idx: &str| -> Vec<u8> {
+            let out = Command::new(&cr_cc)
+                .current_dir(&sub)
+                .args([target, "-x", "ir", "-O2", "-c", "obj/a.o", &format!("-fthinlto-index={idx}"), "-o", "out.o"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{label} backend: {}", String::from_utf8_lossy(&out.stderr));
+            let b = fs::read(sub.join("out.o")).unwrap();
+            fs::remove_file(sub.join("out.o")).unwrap();
+            b
+        };
+        let t_ref1 = fresh_t("lto/a.o.thinlto.bc");
+        let t_ref2 = fresh_t("lto2/a.o.thinlto.bc");
+        assert!(is_valid_object_bytes(&t_ref1) && is_valid_object_bytes(&t_ref2));
+        assert_ne!(strip_coff_ts(t_ref1.clone()), strip_coff_ts(t_ref2.clone()), "{label} must differ across lto/ vs lto2/");
+        let mk_t = |idx: &str| -> Vec<String> {
+            [
+                spy.to_string_lossy().as_ref(),
+                target,
+                "-x",
+                "ir",
+                "-O2",
+                "-c",
+                "obj/a.o",
+                &format!("-fthinlto-index={idx}"),
+                "-o",
+                "out.o",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect()
+        };
+        let before = spy_calls();
+        assert!(matches!(
+            run_in_cwd(&co.repo.pool, &co.repo.db, &sub, &mk_t("lto/a.o.thinlto.bc")),
+            ActionExecOutcome::Miss { exit_code: 0, .. }
+        ));
+        assert_eq!(strip_coff_ts(fs::read(sub.join("out.o")).unwrap()), strip_coff_ts(t_ref1));
+        assert!(matches!(
+            run_in_cwd(&co.repo.pool, &co.repo.db, &sub, &mk_t("lto2/a.o.thinlto.bc")),
+            ActionExecOutcome::Miss { exit_code: 0, .. }
+        ));
+        assert_eq!(spy_calls(), before + 2, "{label} lto2/ must miss");
+        assert_eq!(strip_coff_ts(fs::read(sub.join("out.o")).unwrap()), strip_coff_ts(t_ref2));
+    }
+
+    // R2-1: -fprofile-use=p1/x.profdata vs p2/x.profdata (identical bytes) on MSVC target must miss.
+    let profdata = Command::new("llvm-profdata")
+        .arg("--help")
+        .output()
+        .is_ok_and(|o| o.status.success())
+        .then(|| PathBuf::from("llvm-profdata"))
+        .or_else(|| {
+            let out = Command::new("xcrun").args(["--find", "llvm-profdata"]).output().ok().filter(|o| o.status.success())?;
+            let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+            p.is_file().then_some(p)
+        });
+    if let Some(profdata) = profdata {
+        fs::create_dir_all(work.join("p1")).unwrap();
+        fs::create_dir_all(work.join("p2")).unwrap();
+        fs::write(work.join("p.proftext"), "entry\n# Func Hash:\n0\n# Num Counters:\n1\n# Counter Values:\n10\n").unwrap();
+        let pd =
+            Command::new(&profdata).current_dir(&work).args(["merge", "-output=p1/x.profdata", "p.proftext"]).output().unwrap();
+        assert!(pd.status.success(), "{}", String::from_utf8_lossy(&pd.stderr));
+        fs::copy(work.join("p1/x.profdata"), work.join("p2/x.profdata")).unwrap();
+        let fresh_p = |pf: &str| -> Vec<u8> {
+            let out = Command::new(&cr_cc)
+                .current_dir(&work)
+                .args([
+                    "--target=x86_64-pc-windows-msvc",
+                    "-x",
+                    "ir",
+                    "-O2",
+                    "-g",
+                    &format!("-fprofile-use={pf}"),
+                    "-c",
+                    "obj/a.o",
+                    "-fthinlto-index=lto/a.o.thinlto.bc",
+                    "-o",
+                    "outp.o",
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let b = fs::read(work.join("outp.o")).unwrap();
+            fs::remove_file(work.join("outp.o")).unwrap();
+            b
+        };
+        let p_ref1 = fresh_p("p1/x.profdata");
+        let p_ref2 = fresh_p("p2/x.profdata");
+        assert_ne!(strip_coff_ts(p_ref1.clone()), strip_coff_ts(p_ref2.clone()));
+        let mk_p = |pf: &str| -> Vec<String> {
+            [
+                spy.to_string_lossy().as_ref(),
+                "--target=x86_64-pc-windows-msvc",
+                "-x",
+                "ir",
+                "-O2",
+                "-g",
+                &format!("-fprofile-use={pf}"),
+                "-c",
+                "obj/a.o",
+                "-fthinlto-index=lto/a.o.thinlto.bc",
+                "-o",
+                "outp.o",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect()
+        };
+        let before = spy_calls();
+        assert!(matches!(run_exec(&mk_p("p1/x.profdata")), ActionExecOutcome::Miss { exit_code: 0, .. }));
+        assert_eq!(strip_coff_ts(fs::read(work.join("outp.o")).unwrap()), strip_coff_ts(p_ref1));
+        assert!(matches!(run_exec(&mk_p("p1/x.profdata")), ActionExecOutcome::Hit { .. }));
+        assert!(matches!(run_exec(&mk_p("p2/x.profdata")), ActionExecOutcome::Miss { exit_code: 0, .. }));
+        assert_eq!(spy_calls(), before + 2, "p2/x.profdata must miss on MSVC target");
+        assert_eq!(strip_coff_ts(fs::read(work.join("outp.o")).unwrap()), strip_coff_ts(p_ref2));
+    } else {
+        eprintln!("skipping MSVC -fprofile-use= path test: missing llvm-profdata");
+    }
 }
 
 #[test]
@@ -5436,6 +5643,12 @@ if [ "$mode" = E ]; then cat "$src"; else printf 'OBJ:%s\n' "$(cat "$prof")" > "
             panic!("expected miss for {flag}");
         };
         assert_eq!(m.profile_inputs.len(), 1);
+        assert_eq!(m.profile_stats.len(), 1);
+        let mut compat_val = serde_json::to_value(&m).unwrap();
+        compat_val.as_object_mut().unwrap().remove("profile_stats");
+        let compat: PreparedCompileMiss = serde_json::from_value(compat_val).unwrap();
+        assert!(compat.profile_stats.is_empty());
+
         fs::write(&prof, "v2-profile-data").unwrap();
         compile(&a, &args);
         assert!(
@@ -5447,10 +5660,23 @@ if [ "$mode" = E ]; then cat "$src"; else printf 'OBJ:%s\n' "$(cat "$prof")" > "
         // Restoring v1 must still miss (neither cc: nor dm: poisoned).
         fs::write(&prof, "v1-profile-data").unwrap();
         let _ = fs::remove_file(a.join("obj/a.o"));
-        assert!(matches!(
-            ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &args, &ctx, None).unwrap(),
-            ActionLookupOutcome::Miss(_)
-        ));
+        let ActionLookupOutcome::Miss(m2) = ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &args, &ctx, None).unwrap()
+        else {
+            panic!("expected miss after restore for {flag}");
+        };
+        assert_eq!(m2.profile_stats.len(), 1);
+
+        // R2-4 swap-and-restore TOCTOU: lookup P -> swap to Q & compile -> restore P -> refuse store.
+        let _ = layr_objects::fsutil::advance_clock_marker(&prof);
+        fs::write(&prof, "v2-profile-data").unwrap();
+        compile(&a, &args);
+        let _ = layr_objects::fsutil::advance_clock_marker(&prof);
+        fs::write(&prof, "v1-profile-data").unwrap();
+        assert!(
+            ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m2).unwrap().is_none(),
+            "swap-and-restore profile file for {flag} must reject store_prepared"
+        );
+        assert_eq!(ActionCache::stats(&co.repo.db).unwrap().stored_entries, idx);
 
         // Unmutated compile stores and hits cleanly.
         assert_eq!(co.build(&a, &args), Ok("miss"));

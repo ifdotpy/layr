@@ -193,7 +193,8 @@ impl<'a> Bits<'a> {
                 Op::Array => {
                     let elt = *abbrev.get(i + 1)?;
                     let count = self.read_vbr(6)?;
-                    if count > MAX_ARRAY_ELTS || (elt.min_bits() > 0 && count > self.rem() / elt.min_bits()) {
+                    let mb = elt.min_bits();
+                    if count > MAX_ARRAY_ELTS || (count > 0 && (mb == 0 || count > self.rem() / mb)) {
                         return None;
                     }
                     if collect {
@@ -706,5 +707,33 @@ mod tests {
         let mut b1 = Bits::new(&[0xff; 16]).unwrap();
         assert!(b1.read_vbr(1).is_none());
         assert!(b1.read_vbr(6).is_none());
+    }
+
+    #[test]
+    fn rejects_zero_width_array_elements_immediately() {
+        use std::time::{Duration, Instant};
+        for (in_strtab, elem) in [(true, Op::Lit(b'a' as u64)), (true, Op::Fixed(0)), (false, Op::Lit(0))] {
+            let mut w = Writer::new();
+            w.enter(MODULE_ID, 3, 2);
+            if in_strtab {
+                w.enter(MODULE_STRTAB_ID, 3, 3);
+            }
+            w.define_abbrev(3, &[Op::Lit(1), Op::Vbr(4), Op::Array, elem]);
+            w.emit(4, 3);
+            w.emit_vbr(0, 4);
+            w.emit_vbr(MAX_ARRAY_ELTS, 6);
+            w.exit();
+            if in_strtab {
+                w.exit();
+            }
+            let bc = w.finish();
+            let started = Instant::now();
+            assert!(parse_thinlto_module_paths(&bc).is_none());
+            assert!(
+                started.elapsed() < Duration::from_millis(10),
+                "zero-width array took {:?} (in_strtab={in_strtab})",
+                started.elapsed()
+            );
+        }
     }
 }

@@ -142,29 +142,32 @@ pub(crate) fn hash_file_blake3_with_memo(
     path: &Path,
     on_miss: impl FnOnce(&FileStatKey) -> Option<String>,
     on_store: impl FnOnce(&FileStatKey, &str),
-) -> Result<String> {
+) -> Result<(String, FileStatKey)> {
     static CACHE: OnceLock<MemoMap<String>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     let (mut file, key_before, safe_before) = open_regular_stat(path)?;
     if safe_before && let Some(hex) = memo_get(cache, path, &key_before) {
-        return Ok(hex);
+        return Ok((hex, key_before));
     }
     if safe_before && let Some(hex) = on_miss(&key_before) {
         memo_put(cache, path, &key_before, hex.clone());
-        return Ok(hex);
+        return Ok((hex, key_before));
     }
     let hex = hash_open_file_blake3(&mut file)?;
-    if safe_before && file.metadata().is_ok_and(|m| FileStatKey::of(&m) == key_before) {
+    if !file.metadata().is_ok_and(|m| FileStatKey::of(&m) == key_before) {
+        bail!("file changed during read: {}", path.display());
+    }
+    if safe_before {
         memo_put(cache, path, &key_before, hex.clone());
         on_store(&key_before, &hex);
     }
-    Ok(hex)
+    Ok((hex, key_before))
 }
 
 /// Hash a file's contents using BLAKE3 with a process-local, racy-safe stat memo on trusted
 /// local filesystems. Always hashes directly on FUSE/FSKit, non-Unix, or within the 1s racy window.
 pub(crate) fn hash_file_blake3_cached(path: &Path) -> Result<String> {
-    hash_file_blake3_with_memo(path, |_| None, |_, _| {})
+    hash_file_blake3_with_memo(path, |_| None, |_, _| {}).map(|(h, _)| h)
 }
 
 pub(crate) fn hash_file_blake3(path: &Path) -> Result<String> {
