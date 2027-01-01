@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.24.4](https://github.com/ifdotpy/layr/compare/v2.24.3...v2.24.4) (2027-01-01)
+
+
+### Bug Fixes
+
+* **vfs:** Harden warm caches, FUSE snap/symlink mtimes, WAL probes, and sync costs ([#618](https://github.com/ifdotpy/layr/issues/618)) ([2149710](https://github.com/ifdotpy/layr/commit/21497101905191eb61d7f92b03daeb2dd3a09f91))
+
 ## [2.24.3](https://github.com/ifdotpy/layr/compare/v2.24.2...v2.24.3) (2027-01-01)
 
 
