@@ -292,3 +292,51 @@ fn cache_gc_reachable_preserves_open_lines_and_keeps_max_gb_compat() -> Result<(
     assert!(lru.get("evicted_cache_entries").is_some() && lru.get("remaining_bytes").is_some(), "{lru}");
     Ok(())
 }
+
+/// Saving external `--workspace` caches across commits and running reachability GC preserves aged entries.
+#[cfg(unix)]
+#[test]
+fn external_workspace_caches_survive_reachability_gc() -> Result<()> {
+    let sb = layr_testkit::Sandbox::new("ext-ws-gc")?;
+    let ws = sb.dir().join("extapp");
+    fs::create_dir_all(ws.join("out"))?;
+    fs::write(ws.join("layr.toml"), "[caches.build]\npath = \"out\"\nadapter = \"none\"\n")?;
+    let git = |args: &[&str]| {
+        sb.cmd("git", Some(&ws), args)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .ok()
+            .unwrap()
+            .stdout
+    };
+    git(&["init", "-q"]);
+    fs::write(ws.join("out/a.bin"), b"commit-a")?;
+    git(&["add", "layr.toml"]);
+    git(&["commit", "-qm", "A"]);
+    let sha_a = git(&["rev-parse", "HEAD"]).trim().to_string();
+    sb.layr(crate::support::layr_bin(), Some(&ws), ["cache", "save", "build", "--workspace", "."]).ok()?;
+
+    // Age commit A past EVICT_PROTECT_RECENT_SECS.
+    let repo = layr_core::Repo::open(sb.home(), "extapp")?;
+    let old_ts = layr_core::now_unix() - layr_cache::EVICT_PROTECT_RECENT_SECS - 120;
+    repo.db.write(|tx| {
+        tx.execute("UPDATE cache_entries SET created_at = ?1, last_used_at = ?1", [old_ts])?;
+        Ok(())
+    })?;
+
+    fs::write(ws.join("file.txt"), b"b")?;
+    fs::write(ws.join("out/a.bin"), b"commit-b")?;
+    git(&["add", "file.txt"]);
+    git(&["commit", "-qm", "B"]);
+    let sha_b = git(&["rev-parse", "HEAD"]).trim().to_string();
+    sb.layr(crate::support::layr_bin(), Some(&ws), ["cache", "save", "build", "--workspace", "."]).ok()?;
+    sb.layr(crate::support::layr_bin(), Some(&ws), ["-p", "extapp", "cache", "gc", "--json"]).ok()?;
+    sb.layr(crate::support::layr_bin(), Some(&ws), ["sys", "gc", "--grace-secs", "0", "--json"]).ok()?;
+
+    let commits: std::collections::BTreeSet<String> =
+        layr_cache::CacheManager::stats(&repo)?.entries.into_iter().map(|e| e.commit_oid).collect();
+    assert!(commits.contains(&sha_a) && commits.contains(&sha_b), "external caches must survive GC: {commits:?}");
+    Ok(())
+}

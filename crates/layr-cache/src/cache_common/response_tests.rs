@@ -231,33 +231,54 @@ fn cc_new_user_header_can_shadow_an_earlier_isystem_argument() -> Result<()> {
     Ok(())
 }
 
+fn compiler_is_clang(compiler: &str) -> Option<bool> {
+    let out = Command::new(compiler).arg("--version").output().ok().filter(|o| o.status.success())?;
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    Some(text.to_ascii_lowercase().contains("clang"))
+}
+
 #[test]
 fn cc_optional_header_appearance_invalidates_transitive_has_include() -> Result<()> {
-    if Command::new("cc").arg("--version").output().is_err() {
+    let mut compilers = Vec::new();
+    if let Some(cc_is_clang) = compiler_is_clang("cc") {
+        compilers.push(("cc", cc_is_clang));
+        if !cc_is_clang && compiler_is_clang("clang") == Some(true) {
+            compilers.push(("clang", true));
+        }
+    } else if compiler_is_clang("clang") == Some(true) {
+        compilers.push(("clang", true));
+    }
+    if compilers.is_empty() {
         return Ok(());
     }
     let flags = "-c source.c -o result.o -MMD -MF result.d";
-    for response in [true, false] {
-        let args = cc_args("cc", flags, response);
-        let (repo, cwd) = workspace()?;
-        fs::write(cwd.join("flags.rsp"), flags)?;
-        fs::write(cwd.join("source.c"), "#include \"helper.h\"\nint main(void) { return CODE; }\n")?;
-        fs::write(
-            cwd.join("helper.h"),
-            "#if __has_include(\"optional.h\")\n#include \"optional.h\"\n#else\n#define CODE 1\n#endif\n",
-        )?;
-        for value in [1, 2, 2] {
-            if value == 2 {
-                fs::write(cwd.join("optional.h"), "#define CODE 2\n")?;
+    for (compiler, is_clang) in compilers {
+        for response in [true, false] {
+            let args = cc_args(compiler, flags, response);
+            let (repo, cwd) = workspace()?;
+            fs::write(cwd.join("flags.rsp"), flags)?;
+            fs::write(cwd.join("source.c"), "#include \"helper.h\"\nint main(void) { return CODE; }\n")?;
+            fs::write(
+                cwd.join("helper.h"),
+                "#if __has_include(\"optional.h\")\n#include \"optional.h\"\n#else\n#define CODE 1\n#endif\n",
+            )?;
+            for value in [1, 2, 2] {
+                if value == 2 {
+                    fs::write(cwd.join("optional.h"), "#define CODE 2\n")?;
+                }
+                cached_compile(&repo, &cwd, &args)?;
+                compile(&[compiler, "result.o", "-o", "result"].map(String::from), &cwd)?;
+                assert_eq!(Command::new(cwd.join("result")).status()?.code(), Some(value), "{compiler}");
             }
-            cached_compile(&repo, &cwd, &args)?;
-            compile(&["cc", "result.o", "-o", "result"].map(String::from), &cwd)?;
-            assert_eq!(Command::new(cwd.join("result")).status()?.code(), Some(value));
+            let stats = ActionCache::stats(&repo.db)?;
+            assert_eq!(
+                (stats.misses, stats.hits, stats.direct_hits),
+                (2, 1, u64::from(!response && is_clang)),
+                "{compiler} response={response}"
+            );
+            drop(repo);
+            fs::remove_dir_all(cwd)?;
         }
-        let stats = ActionCache::stats(&repo.db)?;
-        assert_eq!((stats.misses, stats.hits, stats.direct_hits), (2, 1, 0));
-        drop(repo);
-        fs::remove_dir_all(cwd)?;
     }
     Ok(())
 }

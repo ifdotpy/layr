@@ -1,20 +1,23 @@
 //! Ownership and reachability-based build cache GC (no arbitrary size cap required).
 
-use crate::store::{
-    CacheEntryRecord, CacheManager, EVICT_PROTECT_RECENT_SECS, action_cache_totals, delete_cache_key_tx, is_real_dir,
-    probe_unpacked_lock_noncreating, query_cache_entries, remove_path_any, remove_unpacked_if_unused,
-};
 use crate::{
     adapters::{dir_disk_usage, raw_toolchain},
     cache_common::open_lock_file,
+    store::{
+        CacheEntryRecord, CacheManager, EVICT_PROTECT_RECENT_SECS, action_cache_totals, delete_cache_key_if_stale_tx,
+        find_warm_ancestor_conn, is_real_dir, probe_unpacked_lock_noncreating, query_cache_entries, remove_path_any,
+        remove_unpacked_if_unused, validated_unpacked_root,
+    },
 };
 use anyhow::Result;
 use layr_core::{MAIN_LAYER, Repo, WORK_SLOTS_DIR, now_unix};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Result as SqlResult};
 use serde::{Deserialize, Serialize};
+use serde_json::from_str;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    fs,
+    fs::{File, canonicalize, read_dir},
+    io::Result as IoResult,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -52,20 +55,15 @@ fn entry_key(r: &CacheEntryRecord) -> EntryKey {
 struct DbReachPlan {
     /// The counts the database alone can answer.
     report: ReachableGcReport,
+    root_commits: BTreeSet<String>,
     active_storage_keys: HashSet<String>,
     evicted: Vec<CacheEntryRecord>,
     remaining_tree_ids: HashSet<String>,
 }
 
-fn plan_reachable_entries(
-    conn: &rusqlite::Connection,
-    leased_trees: &HashSet<String>,
-    recent_cutoff: Option<i64>,
-) -> Result<DbReachPlan> {
-    let mut root_commits = BTreeSet::new();
-    let mut rollback_heads = BTreeSet::new();
-    let mut active_storage_keys = HashSet::new();
-    let mut active_lines = 0usize;
+fn collect_root_commits(conn: &Connection) -> Result<(usize, BTreeSet<String>, HashSet<String>)> {
+    let (mut root_commits, mut rollback_heads, mut active_storage_keys, mut active_lines) =
+        (BTreeSet::new(), BTreeSet::new(), HashSet::new(), 0);
 
     {
         let mut stmt = conn.prepare(
@@ -88,7 +86,7 @@ fn plan_reachable_entries(
             }
             active_storage_keys.insert(name.clone());
             for raw in [Some(heads_json), pending_json].into_iter().flatten() {
-                let map: BTreeMap<String, String> = serde_json::from_str(&raw)?;
+                let map: BTreeMap<String, String> = from_str(&raw)?;
                 if name == MAIN_LAYER
                     && let Some(h) = map.get(MAIN_LAYER)
                 {
@@ -109,36 +107,45 @@ fn plan_reachable_entries(
 
     // Protect immediate parent commit(s) of `main` for 1-step rollback.
     for head in rollback_heads {
-        if let Some(parents_json) = conn
-            .query_row("SELECT parents_json FROM commits WHERE oid = ?1", params![head], |r| r.get::<_, String>(0))
-            .optional()?
-            && let Ok(parents) = serde_json::from_str::<Vec<String>>(&parents_json)
+        if let Some(parents_json) =
+            conn.query_row("SELECT parents_json FROM commits WHERE oid = ?1", [&head], |r| r.get::<_, String>(0)).optional()?
+            && let Ok(parents) = from_str::<Vec<String>>(&parents_json)
         {
             root_commits.extend(parents);
         }
     }
+    Ok((active_lines, root_commits, active_storage_keys))
+}
+
+fn plan_reachable_entries(conn: &Connection, leased_trees: &HashSet<String>, recent_cutoff: Option<i64>) -> Result<DbReachPlan> {
+    let (active_lines, root_commits, active_storage_keys) = collect_root_commits(conn)?;
 
     let rows = query_cache_entries(conn, "", [])?;
     let (ac_count, ac_bytes) = action_cache_totals(conn)?;
 
-    let mut groups = BTreeSet::new();
-    let mut kept_keys = HashSet::new();
-    let mut leased_candidates = vec![];
+    let mut has_commit = conn.prepare("SELECT EXISTS(SELECT 1 FROM commits WHERE oid = ?1)")?;
+    let (mut groups, mut kept_keys, mut leased_candidates) = (BTreeSet::new(), HashSet::new(), vec![]);
     for r in &rows {
-        groups.insert((r.cache_name.clone(), r.os.clone(), r.arch.clone(), raw_toolchain(&r.toolchain).to_owned()));
         let recent = recent_cutoff.is_some_and(|cut| r.last_used_at >= cut || r.created_at >= cut);
-        if root_commits.contains(&r.commit_oid) || recent {
+        // External `--workspace` caches (commits not in `commits`) are preserved by reachability GC.
+        if root_commits.contains(&r.commit_oid)
+            || recent
+            || !has_commit.query_row([&r.commit_oid], |row| row.get::<_, bool>(0))?
+        {
             kept_keys.insert(entry_key(r));
-        } else if leased_trees.contains(&r.tree_id.to_hex()) {
-            leased_candidates.push((entry_key(r), r.tree_id.to_hex()));
+        } else {
+            groups.insert((r.cache_name.clone(), r.os.clone(), r.arch.clone(), raw_toolchain(&r.toolchain).to_owned()));
+            if leased_trees.contains(&r.tree_id.to_hex()) {
+                leased_candidates.push((entry_key(r), r.tree_id.to_hex()));
+            }
         }
     }
 
     // Keep the exact nearest warm ancestor `find_warm_cache` would resolve for every root commit
-    // and every `(cache_name, os, arch, toolchain)` group present in `cache_entries`.
+    // and every managed `(cache_name, os, arch, toolchain)` group candidate.
     for (cache_name, os, arch, raw_tc) in &groups {
         for root in &root_commits {
-            if let Some(rec) = crate::store::find_warm_ancestor_conn(conn, root, cache_name, os, arch, raw_tc)? {
+            if let Some(rec) = find_warm_ancestor_conn(conn, root, cache_name, os, arch, raw_tc)? {
                 kept_keys.insert(entry_key(&rec));
             }
         }
@@ -169,13 +176,13 @@ fn plan_reachable_entries(
             evicted.push(r);
         }
     }
-    Ok(DbReachPlan { report, active_storage_keys, evicted, remaining_tree_ids })
+    Ok(DbReachPlan { report, root_commits, active_storage_keys, evicted, remaining_tree_ids })
 }
 
 /// Finished trees in `_unpacked`, as `(tree id, path)`. Symlinks and `.tmp-` staging are left out.
-fn unpacked_trees(repo: &Repo) -> impl Iterator<Item = (String, PathBuf)> {
-    let root = repo.validated_caches_root().map(|caches| caches.join("_unpacked")).filter(|root| is_real_dir(root));
-    root.and_then(|root| fs::read_dir(root).ok())
+pub(crate) fn unpacked_trees(repo: &Repo) -> impl Iterator<Item = (String, PathBuf)> {
+    validated_unpacked_root(repo)
+        .and_then(|root| read_dir(root).ok())
         .into_iter()
         .flatten()
         .flatten()
@@ -199,19 +206,19 @@ fn sweep_orphan_work_slots(
         return Ok((0, 0));
     }
     let list_locks = |dir: &Path| {
-        fs::read_dir(dir)
-            .and_then(|rd| rd.map(|e| e.map(|e| e.path())).collect::<std::io::Result<BTreeSet<_>>>())
+        read_dir(dir)
+            .and_then(|rd| rd.map(|e| e.map(|e| e.path())).collect::<IoResult<BTreeSet<_>>>())
             .ok()
             .map(|paths| paths.into_iter().filter(|p| p.extension().is_some_and(|x| x == "lock")).collect::<BTreeSet<_>>())
     };
-    let (mut removed, mut freed) = (0usize, 0u64);
-    for store in fs::read_dir(&slots_root).into_iter().flatten().flatten() {
+    let (mut removed, mut freed) = (0, 0);
+    for store in read_dir(&slots_root).into_iter().flatten().flatten() {
         let key = store.file_name().to_string_lossy().into_owned();
         if active_storage_keys.contains(&key) || !store.file_type().is_ok_and(|ft| ft.is_dir()) {
             continue;
         }
         let Some(listed) = list_locks(&store.path()) else { continue };
-        let held: Option<Vec<fs::File>> = if dry_run {
+        let held: Option<Vec<File>> = if dry_run {
             let free = |p: &PathBuf| open_lock_file(p, false).is_ok_and(|f| f.is_none_or(|f| f.try_lock_shared().is_ok()));
             listed.iter().all(free).then(Vec::new)
         } else {
@@ -265,19 +272,34 @@ impl CacheManager {
                 leased_trees.insert(tree);
             }
         }
-        let recent_cutoff = (!grace.is_zero()).then(|| now_unix().saturating_sub(grace.as_secs().min(i64::MAX as u64) as i64));
-
-        let plan = if dry_run {
-            repo.db.read(|conn| plan_reachable_entries(conn, &leased_trees, recent_cutoff))?
-        } else {
-            repo.db.write(|tx| {
-                let plan = plan_reachable_entries(tx, &leased_trees, recent_cutoff)?;
+        let cutoff = || (!grace.is_zero()).then(|| now_unix().saturating_sub(grace.as_secs().min(i64::MAX as u64) as i64));
+        // Walk ancestry outside any write transaction; take a brief write lock solely to
+        // recheck roots/freshness and delete stale rows.
+        let mut plan = repo.db.read(|conn| plan_reachable_entries(conn, &leased_trees, cutoff()))?;
+        if !dry_run && !plan.evicted.is_empty() {
+            let (kept_back, kept_back_bytes, remaining) = repo.db.write(|tx| {
+                let (_, cur_roots, _) = collect_root_commits(tx)?;
+                let (mut n, mut b) = (0, 0);
+                let fresh_cutoff = cutoff();
+                let stale_ok = cur_roots.is_subset(&plan.root_commits);
                 for c in &plan.evicted {
-                    delete_cache_key_tx(tx, &c.commit_oid, &c.cache_name, &c.os, &c.arch, &c.toolchain)?;
+                    if !stale_ok || delete_cache_key_if_stale_tx(tx, c, fresh_cutoff)? == 0 {
+                        n += 1;
+                        b += c.bytes;
+                    }
                 }
-                Ok(plan)
-            })?
-        };
+                let live: HashSet<String> = tx
+                    .prepare("SELECT DISTINCT tree_id FROM cache_entries")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<SqlResult<_>>()?;
+                Ok((n, b, live))
+            })?;
+            plan.report.evicted_cache_entries -= kept_back;
+            plan.report.evicted_cache_bytes -= kept_back_bytes;
+            plan.report.kept_cache_entries += kept_back;
+            plan.report.kept_cache_bytes += kept_back_bytes;
+            plan.remaining_tree_ids = remaining;
+        }
 
         let mut report = ReachableGcReport { mode: "reachable".into(), dry_run, ..plan.report };
         for (tree, path) in unpacked_trees(repo) {
@@ -314,26 +336,36 @@ pub(crate) fn sweep_orphan_line_cache_dirs(
     dry_run: bool,
     in_use_skipped: &mut Vec<String>,
 ) -> Result<(usize, u64)> {
-    let (mut removed_dirs, mut freed_bytes) = (0usize, 0u64);
+    let (mut removed_dirs, mut freed_bytes) = (0, 0);
     let Some(canon_caches) = repo.validated_caches_root() else {
         return Ok((0, 0));
     };
-    let referenced = repo.referenced_cache_scopes(dry_run)?;
     let now = SystemTime::now();
-    for entry in fs::read_dir(&canon_caches).into_iter().flatten().flatten() {
+    let mut candidates = Vec::new();
+    for entry in read_dir(&canon_caches).into_iter().flatten().flatten() {
         let path = entry.path();
         let Ok(meta) = path.symlink_metadata() else { continue };
         if !meta.is_dir() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == "_unpacked" || name.starts_with('.') || name.starts_with("run-") || referenced.contains(&name) {
+        if name == "_unpacked" || name.starts_with('.') || name.starts_with("run-") {
             continue;
         }
         if !grace.is_zero() && !meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= grace) {
             continue;
         }
-        let Ok(canon_target) = fs::canonicalize(&path) else { continue };
+        candidates.push((name, path));
+    }
+    if candidates.is_empty() {
+        return Ok((0, 0));
+    }
+    let referenced = repo.referenced_cache_scopes(dry_run)?;
+    for (name, path) in candidates {
+        if referenced.contains(&name) {
+            continue;
+        }
+        let Ok(canon_target) = canonicalize(&path) else { continue };
         if canon_target.parent() != Some(canon_caches.as_path()) || layr_core::dir_contains_project_db(&canon_target) {
             continue;
         }

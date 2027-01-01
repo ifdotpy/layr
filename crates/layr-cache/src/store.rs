@@ -5,6 +5,7 @@ use crate::{
     action_cache::truncate_diagnostic,
     adapters::node::{InstallChecks, StagedInstall, installed, installed_at, installed_at_with, legacy_lockfile_sidecar},
     adapters::*,
+    gc::unpacked_trees,
     inputs::{InputFloor, capture_obligations, lower_to, stamp_of},
 };
 use Admission::*;
@@ -21,11 +22,10 @@ use layr_core::{
     git::{LocalGitSubcmd, local_git_cmd},
     normalize_repo_path, now_unix,
 };
-use layr_objects::fsutil::LstatExt;
 use layr_objects::{
     GitHashAlgo, GitObjKind, GitOid, ObjectId, Tree, TreeEntry,
     cost::{Cost, inc},
-    fsutil::{FileStatKey, advance_clock_marker, open_nofollow, set_link_mtime, set_mtime},
+    fsutil::{FileStatKey, LstatExt, advance_clock_marker, open_nofollow, set_link_mtime, set_mtime},
     git_hash_with,
     reflink::{make_tree_removable, reflink_file_exact, reflink_workspace},
     reflink_dir,
@@ -34,13 +34,15 @@ use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, Result as SqlResult, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env,
     fs::{
-        self, File, Metadata, TryLockError, canonicalize, create_dir_all, metadata, read_dir, read_link, remove_dir_all,
-        remove_file, rename,
+        File, Metadata, TryLockError, canonicalize, create_dir_all, metadata, read_dir, read_link, read_to_string,
+        remove_dir_all, remove_file, rename,
     },
     io::{self, Error as IoError, ErrorKind::*, Result as IoResult},
+    iter::{once, successors},
     mem,
     path::{Component, Path, PathBuf},
     process, slice,
@@ -97,18 +99,39 @@ pub(crate) fn action_cache_totals(conn: &Connection) -> SqlResult<(usize, u64)> 
     Ok((count.max(0) as usize, bytes.max(0) as u64))
 }
 
-pub(crate) fn delete_cache_key_tx(
-    tx: &Transaction<'_>,
-    commit_oid: &str,
-    cache_name: &str,
-    os: &str,
-    arch: &str,
-    toolchain: &str,
-) -> SqlResult<usize> {
+pub(crate) fn delete_cache_key_tx(tx: &Transaction<'_>, c: &CacheEntryRecord, toolchain: &str) -> rusqlite::Result<usize> {
     tx.execute(
         "DELETE FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain=?5",
-        params![commit_oid, cache_name, os, arch, toolchain],
+        params![c.commit_oid, c.cache_name, c.os, c.arch, toolchain],
     )
+}
+
+pub(crate) fn delete_cache_key_if_stale_tx(
+    tx: &Transaction<'_>,
+    c: &CacheEntryRecord,
+    fresh_cutoff: Option<i64>,
+) -> SqlResult<usize> {
+    tx.execute(
+        "DELETE FROM cache_entries
+         WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain=?5
+           AND tree_id=?6 AND created_at<=?7 AND last_used_at<=?8
+           AND (?9 IS NULL OR (created_at<?9 AND last_used_at<?9))",
+        params![
+            c.commit_oid,
+            c.cache_name,
+            c.os,
+            c.arch,
+            c.toolchain,
+            c.tree_id.to_hex(),
+            c.created_at,
+            c.last_used_at,
+            fresh_cutoff
+        ],
+    )
+}
+
+pub(crate) fn validated_unpacked_root(repo: &Repo) -> Option<PathBuf> {
+    repo.validated_caches_root().map(|c| c.join("_unpacked")).filter(|p| is_real_dir(p))
 }
 
 fn mk_relocate_ctx(
@@ -1168,7 +1191,7 @@ impl CacheManager {
             for rec in entries {
                 let raw = raw_toolchain(&rec.toolchain);
                 let sibling = if raw.len() == rec.toolchain.len() { format!("v{ORIGIN_VERSION}/{raw}") } else { raw.to_owned() };
-                delete_cache_key_tx(tx, &rec.commit_oid, &rec.cache_name, &rec.os, &rec.arch, &sibling)?;
+                delete_cache_key_tx(tx, rec, &sibling)?;
                 rec.warm_root().record_tx(tx, &rec.commit_oid, rec.created_at, rec.last_used_at)?;
             }
             Ok(())
@@ -1458,7 +1481,7 @@ impl CacheManager {
                     create_dir_all(p)?;
                 }
                 #[cfg(unix)]
-                std::os::unix::fs::symlink(&backing, &link)?;
+                symlink(&backing, &link)?;
             }
             Ok(MaterializeReport {
                 exact_hit: true,
@@ -1782,11 +1805,7 @@ impl CacheManager {
                     if uses_mtime { rep.replayed_obligations = batch.restored_graph(eff_baseline, newest); }
                     rep.warm_hit = true;
                     rep.exact_hit = entry.commit_oid == commit_oid;
-                    inc(if rep.exact_hit {
-                        Cost::CacheHitExact
-                    } else {
-                        Cost::CacheHitAncestor
-                    });
+                    inc(if rep.exact_hit { Cost::CacheHitExact } else { Cost::CacheHitAncestor });
                     rep.inherited_from = Some(entry.commit_oid);
                     rep.tree_id = Some(entry.tree_id);
                     rep.baseline_mtime = Some(eff_baseline);
@@ -1876,11 +1895,13 @@ impl CacheManager {
             repo.db.write(|tx| {
                 let rows = query_cache_entries(tx, "", [])?;
                 // ((last used, created, bytes), cache row or action key), the pool of the byte budget.
-                let mut pool: Vec<((i64, i64, u64), Result<CacheEntryRecord, String>)> = tx
+                let mut pool: Vec<_> = tx
                     .prepare("SELECT key, bytes, created_at, last_used_at FROM action_cache")?
-                    .query_map([], |r| Ok(((r.get(3)?, r.get(2)?, r.get::<_, i64>(1)?.max(0) as u64), Err(r.get(0)?))))?
+                    .query_map([], |r| {
+                        Ok(((r.get(3)?, r.get(2)?, r.get::<_, i64>(1)?.max(0) as u64), Err(r.get::<_, String>(0)?)))
+                    })?
                     .collect::<SqlResult<_>>()?;
-                let mut groups: BTreeMap<(String, String, String, String), Vec<CacheEntryRecord>> = BTreeMap::new();
+                let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
                 for r in rows {
                     groups
                         .entry((r.cache_name.clone(), r.os.clone(), r.arch.clone(), raw_toolchain(&r.toolchain).to_owned()))
@@ -1916,15 +1937,14 @@ impl CacheManager {
                     }
                 }
                 for c in &evict {
-                    delete_cache_key_tx(tx, &c.commit_oid, &c.cache_name, &c.os, &c.arch, &c.toolchain)?;
+                    delete_cache_key_tx(tx, c, &c.toolchain)?;
                 }
                 Ok((evict.len(), actions, freed, total, remaining))
             })?;
 
-        let (mut cleaned_unpacked_dirs, mut in_use_skipped) = (0usize, vec![]);
-        for e in read_dir(unpacked_root(repo)).into_iter().flatten().flatten() {
-            let fname = e.file_name().to_string_lossy().to_string();
-            if !fname.starts_with(".tmp-") && !remaining_tree_ids.contains(&fname) && e.path().is_dir() {
+        let (mut cleaned_unpacked_dirs, mut in_use_skipped) = (0, vec![]);
+        for (fname, _) in unpacked_trees(repo) {
+            if !remaining_tree_ids.contains(&fname) {
                 match remove_unpacked_if_unused(repo, &fname) {
                     Ok(true) => cleaned_unpacked_dirs += 1,
                     Ok(false) => in_use_skipped.push(format!("_unpacked/{fname}")),
@@ -2095,7 +2115,7 @@ fn copy_slot_dir_contained(src: &Path, dst: &Path, skip: &[&str]) -> Result<Opti
                     bail!("unsafe symlink in cache slot: {}", sp.display());
                 }
                 #[cfg(unix)]
-                std::os::unix::fs::symlink(&target, &dp)?;
+                symlink(&target, &dp)?;
                 set_link_mtime(&dp, meta.modified()?)?;
             }
         }
@@ -2413,7 +2433,7 @@ pub fn lock_unpacked_shared(repo: &Repo, tree_hex: &str) -> Result<UnpackedLock>
 /// concurrent builds/saves are never disrupted; with `shared_only = false`, tests exclusive lock
 /// to detect active shared restore leases. Returns `true` when the lock is currently held.
 pub(crate) fn probe_unpacked_lock_noncreating(repo: &Repo, tree_hex: &str, shared_only: bool) -> Result<bool> {
-    let Some(unpacked_root) = repo.validated_caches_root().map(|c| c.join("_unpacked")).filter(|p| is_real_dir(p)) else {
+    let Some(unpacked_root) = validated_unpacked_root(repo) else {
         return Ok(false);
     };
     let file = match crate::cache_common::open_lock_file(&unpacked_root.join(format!("{tree_hex}.lock")), !shared_only) {
@@ -2606,7 +2626,7 @@ impl CacheManager {
                 |r: &CacheEntryRecord| entry_key(r) == entry_key(saved) || r.last_used_at >= now - EVICT_PROTECT_RECENT_SECS;
             let mut evict: BTreeMap<_, (&CacheEntryRecord, &'static str)> = BTreeMap::new();
             if let Some(keep) = history {
-                let mut groups: BTreeMap<_, Vec<&CacheEntryRecord>> = BTreeMap::new();
+                let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
                 for r in &rows {
                     groups.entry((&r.os, &r.arch, raw_toolchain(&r.toolchain))).or_default().push(r);
                 }
@@ -2619,7 +2639,7 @@ impl CacheManager {
             }
             if let Some(gb) = limit_gb {
                 let limit = gb.saturating_mul(1024 * 1024 * 1024);
-                let mut left: Vec<&CacheEntryRecord> = rows.iter().filter(|r| !evict.contains_key(&entry_key(r))).collect();
+                let mut left: Vec<_> = rows.iter().filter(|r| !evict.contains_key(&entry_key(r))).collect();
                 let mut total: u64 = left.iter().map(|r| r.bytes).sum();
                 left.sort_by(|a, b| newest_first(b, a));
                 for r in left.into_iter().filter(|r| !protected(r)) {
@@ -2632,7 +2652,7 @@ impl CacheManager {
             }
             let mut trees = BTreeSet::new();
             for (r, reason) in evict.into_values() {
-                delete_cache_key_tx(tx, &r.commit_oid, &r.cache_name, &r.os, &r.arch, &r.toolchain)?;
+                delete_cache_key_tx(tx, r, &r.toolchain)?;
                 trees.insert(r.tree_id.to_hex());
                 out.freed_bytes += r.bytes;
                 out.evicted.push(EvictedEntry {
@@ -2663,7 +2683,7 @@ impl CacheManager {
 }
 
 /// Most recently used first; ties by creation, then commit.
-fn newest_first(a: &CacheEntryRecord, b: &CacheEntryRecord) -> std::cmp::Ordering {
+fn newest_first(a: &CacheEntryRecord, b: &CacheEntryRecord) -> Ordering {
     b.last_used_at
         .cmp(&a.last_used_at)
         .then_with(|| b.created_at.cmp(&a.created_at))
@@ -2804,7 +2824,7 @@ fn settle_restored_outputs(
             if !replayed.is_empty() {
                 hit_exact.insert(modified);
                 if path.file_name().is_some_and(|n| n == ".ninja_log")
-                    && let Ok(text) = fs::read_to_string(&path)
+                    && let Ok(text) = read_to_string(&path)
                 {
                     let v5 = text.lines().next() == Some("# ninja log v5");
                     for line in text.lines().skip(1) {
@@ -3263,7 +3283,7 @@ impl RestoreBatch {
         // An uncertain path may be a directory whose entries changed: it and every directory above it.
         let fixed_d: BTreeSet<_> = uncertain
             .iter()
-            .flat_map(|p| std::iter::once(p.as_str()).chain(ancestors(p)))
+            .flat_map(|p| once(p.as_str()).chain(ancestors(p)))
             .chain(self.untracked.iter().flat_map(|p| ancestors(p)))
             .map(str::to_owned)
             .collect();
@@ -3781,7 +3801,7 @@ fn raise_time(times: &mut BTreeMap<String, SystemTime>, path: &str, time: System
 }
 
 fn ancestors(rel: &str) -> impl Iterator<Item = &str> {
-    std::iter::successors(Some(rel), |p| (!p.is_empty()).then(|| p.rfind('/').map_or("", |i| &p[..i]))).skip(1)
+    successors(Some(rel), |p| (!p.is_empty()).then(|| p.rfind('/').map_or("", |i| &p[..i]))).skip(1)
 }
 
 /// The directories whose entries changed between `old` and `new` for the changed `paths`: the
@@ -4037,11 +4057,16 @@ enum OpenRegular {
 /// Pinned workspace root descriptor (`O_NOFOLLOW`) reused across all files in a batch so replacing
 /// the workspace root cannot redirect timestamp updates outside the workspace.
 #[cfg(unix)]
-use std::ffi::CString;
-#[cfg(unix)]
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-#[cfg(unix)]
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::{
+    ffi::{CString, OsString},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::{PermissionsExt, symlink},
+        },
+    },
+};
 #[cfg(unix)]
 struct RootDir(OwnedFd);
 
@@ -4123,7 +4148,7 @@ fn read_link_nofollow(root: &RootDir, rel: &Path) -> IoResult<PathBuf> {
         let n = n as usize;
         if n < buf.len() {
             buf.truncate(n);
-            return Ok(PathBuf::from(std::ffi::OsString::from_vec(buf)));
+            return Ok(PathBuf::from(OsString::from_vec(buf)));
         }
         buf.resize(buf.len().saturating_mul(2), 0);
     }
@@ -4202,7 +4227,7 @@ fn set_regular_file_mtime(
     let Some(after) = try_lower_mtime(&file, current, target, expected)? else {
         return Ok(SetMtime::Skipped);
     };
-    let mode = std::os::unix::fs::PermissionsExt::mode(&after.permissions()) & 0o777;
+    let mode = PermissionsExt::mode(&after.permissions()) & 0o777;
     Ok(Updated(Some((FileStatKey::of(&meta), FileStatKey::of(&after), mode))))
 }
 

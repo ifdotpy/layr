@@ -1447,10 +1447,13 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
              done\n\
              if [ \"$mode\" = \"E\" ]; then\n\
                if [ -n \"$mf\" ]; then printf 'out.o: %s\\n' \"$src\" > \"$mf\"; fi\n\
+               printf '#include \"...\" search starts here:\\n#include <...> search starts here:\\nEnd of search list.\\n' >&2\n\
+               printf '# 1 \"%s\"\\n' \"$src\"\n\
                cat \"$src\"\n\
                exit 0\n\
              fi\n\
              if [ \"$mode\" = \"C\" ]; then\n\
+               if [ -n \"$mf\" ]; then printf 'out.o: %s\\n' \"$src\" > \"$mf\"; fi\n\
                prof_data=\"\"\n\
                if [ -n \"$prof\" ] && [ -f \"$prof\" ]; then prof_data=$(cat \"$prof\"); fi\n\
                printf 'OBJ:%s:%s' \"$(cat \"$src\")\" \"$prof_data\" > \"$out\"\n\

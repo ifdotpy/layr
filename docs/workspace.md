@@ -308,12 +308,15 @@ dependencies or run project hooks.
 
 `layr-cc` accepts simple UTF-8 response files (`@args.rsp`).
 It preprocesses each response-file invocation before reusing an
-object. For Clang framework searches (`-F`, `-iframework`, or an explicit
-Darwin SDK root), the cache adapter records the search paths and expanded
-includes during preprocessing. On a repeat build, it checks for newly
+object. For Direct Mode hits, the cache adapter traces the compiler's real
+search paths (`-v -dI`) and expanded includes during preprocessing (covering
+system headers, `CPATH`, quote vs angle search order, `#include_next`, and
+Apple frameworks). On a repeat build, it checks for newly
 available headers and framework bundles,
-changed symlink targets and edits to any dependency before restoring the
-object and its dependency file. Header maps, `__has_include`, token pasting
+changed symlink targets, directory-vs-file replacements and edits to any
+dependency before restoring the
+object and its dependency file. Header maps, macro-computed `__has_include`,
+`__has_embed`, unsafe token pasting
 and incomplete search traces still require preprocessing. Layr hashes the
 source and all included headers, since preprocessing can lose column
 positions used by the compiler. Layr caches only recognized C/C++ options
@@ -336,8 +339,10 @@ Projects that need additional deterministic single-token flags may opt them in
 under `[action_cache] allow_flags = [...]` in tracked or project-local
 `layr.toml` (soundness-hazard flags such as sidecar outputs, config files,
 plugins, or coverage options are always rejected). Local action-cache storage
-is capped by `[action_cache] max_mb` (default `4096`, `0` disables) or the
-`LAYR_ACTION_CACHE_MAX_BYTES` environment variable without evicting workspace
+is unlimited by default when global `defaults.cache_limit_gb = 0` (the
+default). When a positive `defaults.cache_limit_gb` is set, it falls back to
+`4096` MiB unless overridden by `[action_cache] max_mb` (`0` disables) or the
+`LAYR_ACTION_CACHE_MAX_BYTES` environment variable, without evicting workspace
 build caches.
 Objective-C sources (`.m`, `.mm`) are cached with `-fobjc-arc`, `-fno-objc-arc`,
 `-fobjc-arc-exceptions`, `-fno-objc-arc-exceptions`, `-fobjc-weak`, `-fblocks`
@@ -372,8 +377,21 @@ uncached command. `layr-cc --version` prints the Layr version, and
 
 ## Cache limits and cleanup
 
-Saved cache entries are not evicted automatically unless you set a limit for
-that cache:
+Without per-cache limits, Layr runs automatic reachability GC for line-owned
+caches after saves without limits, during `layr sys gc`, and when the host
+reaper runs. Reachability GC keeps entries reachable from open or archived
+lines, `main`'s immediate parent commit (1-step rollback), active `_unpacked`
+leases, and entries created or used within the grace period (`10 minutes`
+default for `layr cache save`, `layr cache gc`, and the host reaper; `1 hour`
+default `--grace-secs 3600` for `layr sys gc`). Because `cache_entries` has no
+separate external-origin column, reachability GC preserves entries whose commit
+OID is absent from Layr's `commits` table (the typical case for external
+`--workspace` saves from commits outside Layr), whereas a `--workspace` save
+for a commit already present in Layr's `commits` table follows the same
+reachability and grace-period rules as line-owned entries. Preserved entries
+are removed only by explicit per-cache limits, `--max-gb` / `--max-cache-gb`,
+or explicit prune/delete. Set explicit limits
+for a cache when you want history or size caps:
 
 ```toml
 [caches.cargo]
