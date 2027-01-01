@@ -562,8 +562,8 @@ pub fn check_non_check_gate(repo: &Repo, target_ref: &str, change_id: Option<&st
         return Ok(vec![]);
     }
     let approved = match change_id.and_then(|cid| get_change(repo, cid).transpose()).transpose()? {
-        Some(ch) => repo.has_commit_approval(&ch.head_oid)?,
-        None => false,
+        Some(ch) if ch.target_ref == target_ref && ch.status != ChangeStatus::Closed => repo.has_commit_approval(&ch.head_oid)?,
+        _ => false,
     };
     Ok(if approved { vec![] } else { vec!["review:approve".to_string()] })
 }
@@ -590,7 +590,13 @@ pub fn check_merge_gate(repo: &Repo, target_ref: &str, commit_oid: &str, change_
             missing.push(format!("check:{req}"));
         }
     }
-    missing.extend(check_non_check_gate(repo, target_ref, change_id)?);
+    if prot.require_approval {
+        if change_id.is_some() {
+            missing.extend(check_non_check_gate(repo, target_ref, change_id)?);
+        } else if !repo.has_commit_approval(commit_oid)? {
+            missing.push("review:approve".to_string());
+        }
+    }
     Ok(missing)
 }
 
@@ -701,6 +707,32 @@ pub fn atomic_merge_with_warm_cache_cas(
         let cur_oid = cur_row.map(|(o, _)| o);
         if change.target_ref == "refs/heads/main" {
             repo.verify_main_commit_routing_and_sync_tx(tx, cur_oid.as_deref(), &merged_commit.oid, true, true)?;
+        }
+        if let Some((checks_json, req_app)) = tx
+            .query_row(
+                "SELECT checks_json, require_approval FROM protections WHERE ref_name = ?1",
+                params![change.target_ref],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?
+        {
+            if merged_commit.has_conflicts {
+                bail!("ref '{}' is protected and refuses commit with unresolved conflicts", change.target_ref);
+            }
+            let checks: Vec<String> = from_str(&checks_json).unwrap_or_default();
+            if !checks.is_empty() {
+                let trusted_cfg = repo.load_effective_config_at_commit_conn(tx, cur_oid.as_deref())?;
+                let missing = Repo::missing_required_checks_conn(tx, &checks, &trusted_cfg, &merged_commit.oid)?;
+                if !missing.is_empty() {
+                    bail!("ref '{}' requires passing checks: {}", change.target_ref, missing.join(", "));
+                }
+            }
+            if req_app != 0
+                && !Repo::has_commit_approval_conn(tx, &change.head_oid)?
+                && !Repo::has_commit_approval_conn(tx, &merged_commit.oid)?
+            {
+                bail!("ref '{}' requires review approval", change.target_ref);
+            }
         }
         match expected_old {
             Some(Some(exp)) => {
@@ -872,6 +904,35 @@ mod tests {
             })
             .unwrap();
         assert_eq!(has_cache, 1);
+
+        // Protection TOCTOU: require_approval = true rejects check_merge_gate without approval
+        // (even when change_id is None) and atomic_merge_with_warm_cache_cas inside the tx!
+        repo.protect_ref("refs/heads/main", vec!["fast".into()], true).unwrap();
+        fs::write(Path::new(&feat.path).join("a.txt"), "v3\n").unwrap();
+        let c3 = repo.commit("feat", CommitOptions { message: "v3".into(), ..Default::default() }).unwrap();
+        let ch3 = open_change(&repo, &c3[0].oid, "refs/heads/main", "Update v3", "v3 change").unwrap();
+        assert!(check_merge_gate(&repo, "refs/heads/main", &c3[0].oid, None).unwrap().contains(&"review:approve".to_string()));
+        assert!(
+            check_merge_gate(&repo, "refs/heads/main", &c3[0].oid, Some(&ch3.id))
+                .unwrap()
+                .contains(&"review:approve".to_string())
+        );
+        // Queue after check passes, then revoke approval via request-changes -> atomic_merge must fail inside tx.
+        attach_with_blobs(
+            &repo,
+            "commit",
+            &c3[0].oid,
+            AttachmentKind::Check,
+            serde_json::json!({ "check": "fast", "exit_code": 0 }),
+            Vec::new(),
+        )
+        .unwrap();
+        add_review(&repo, &ch3.id, "approve", "ok").unwrap();
+        let ch3_q = queue_change(&repo, &ch3.id).unwrap();
+        add_review(&repo, &ch3.id, "request-changes", "revoked").unwrap();
+        let err = atomic_merge_with_warm_cache_cas(&repo, &ch3_q, &c3[0], ch3_q.expected_target_oid.as_deref().map(Some), &[])
+            .unwrap_err();
+        assert!(err.to_string().contains("approval"), "expected approval gate failure inside tx: {err:#}");
 
         let _ = fs::remove_dir_all(&home);
     }

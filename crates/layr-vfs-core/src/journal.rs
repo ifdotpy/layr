@@ -253,7 +253,7 @@ impl MetadataJournal {
             )));
         }
         self.scratch.clear();
-        encode_frame(op, &mut self.scratch);
+        encode_frame(op, &mut self.scratch)?;
         if let Err(e) = self.file.write_all(&self.scratch) {
             // A frame can be written in part (`EFBIG`, `ENOSPC`): cut it off, so later frames replay.
             self.torn = self.file.set_len(self.offset).and_then(|()| self.file.seek(SeekFrom::Start(self.offset))).is_err();
@@ -290,7 +290,7 @@ impl MetadataJournal {
             tmp.write_all(JOURNAL_MAGIC)?;
             for op in ops {
                 frame.clear();
-                encode_frame(op, &mut frame);
+                encode_frame(op, &mut frame)?;
                 tmp.write_all(&frame)?;
                 total_bytes = total_bytes.saturating_add(frame.len() as u64);
             }
@@ -314,12 +314,16 @@ impl MetadataJournal {
     }
 }
 
-fn encode_frame(op: &JournalOp, buf: &mut Vec<u8>) {
+fn encode_frame(op: &JournalOp, buf: &mut Vec<u8>) -> Result<()> {
     buf.resize(8, 0);
     encode_op_into(op, buf);
     let (hdr, payload) = buf.split_at_mut(8);
+    if payload.len() > MAX_FRAME_LEN {
+        return Err(VfsError::InvalidInput(format!("journal frame length {} exceeds maximum {MAX_FRAME_LEN}", payload.len())));
+    }
     hdr[..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
     hdr[4..].copy_from_slice(&crc32fast::hash(payload).to_le_bytes());
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -522,7 +526,7 @@ mod tests {
         // Simulate a torn crash write of a trailing RetiredSymlink (tag 16) frame at EOF.
         {
             let mut partial = vec![];
-            encode_frame(&JournalOp::RetiredSymlink { path: "torn".into(), target: "dst".into() }, &mut partial);
+            encode_frame(&JournalOp::RetiredSymlink { path: "torn".into(), target: "dst".into() }, &mut partial).unwrap();
             let mut f = OpenOptions::new().append(true).open(&path).unwrap();
             f.write_all(&partial[..11]).unwrap();
         }
@@ -668,5 +672,12 @@ mod tests {
         assert!(count_backups("torn_tail.bin.corrupt.").is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encode_frame_rejects_oversized_payload_above_max_frame_len() {
+        let huge = JournalOp::Symlink { path: "link".into(), target: "x".repeat(MAX_FRAME_LEN + 16), mtime: 1, mtime_nsec: 0 };
+        let mut buf = Vec::new();
+        assert!(encode_frame(&huge, &mut buf).is_err(), "oversized journal frame must fail closed");
     }
 }

@@ -146,6 +146,8 @@ impl MeteredHttpClient {
                             && !k.eq_ignore_ascii_case("x-layr-sig")
                             && !k.eq_ignore_ascii_case("x-layr-peer")
                             && !k.eq_ignore_ascii_case("x-layr-ts")
+                            && !k.eq_ignore_ascii_case("x-amz-security-token")
+                            && !k.eq_ignore_ascii_case("cookie")
                     })
                     .collect()
             } else {
@@ -286,6 +288,9 @@ impl MeteredResponse {
     pub async fn text(self) -> Result<String> {
         Ok(lossy(&self.bytes().await?).into_owned())
     }
+    pub async fn text_bounded(self, max_len: usize) -> Result<String> {
+        Ok(lossy(&self.bytes_bounded(max_len).await?).into_owned())
+    }
     pub async fn json<T: DeserializeOwned>(self) -> Result<T> {
         Ok(from_slice(&self.bytes().await?)?)
     }
@@ -294,7 +299,7 @@ impl MeteredResponse {
         if status.is_success() {
             return Ok(self);
         }
-        let body = self.text().await.unwrap_or_default();
+        let body = self.text_bounded(64 * 1024).await.unwrap_or_default();
         let hint = if body.contains("unknown v2 endpoint") {
             "; a Layr Cloud remote URL must name this project: <origin>/v2/p/<project>"
         } else {
@@ -332,10 +337,11 @@ impl MeteredBufferedResponse {
 }
 
 /// Loopback-only HTTP/1.1 IPC client over `TcpStream` (never touches external hosts or `reqwest`).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct LocalLoopbackClient {
     connect_timeout: Duration,
     timeout: Duration,
+    bearer: Option<String>,
 }
 
 #[derive(Debug)]
@@ -403,7 +409,11 @@ impl Write for DeadlineStream {
 
 impl LocalLoopbackClient {
     pub fn new(connect_timeout: Duration, timeout: Duration) -> Result<Self> {
-        Ok(Self { connect_timeout, timeout })
+        Ok(Self { connect_timeout, timeout, bearer: None })
+    }
+    pub fn with_bearer(mut self, token: Option<&str>) -> Self {
+        self.bearer = token.map(str::to_owned);
+        self
     }
     pub fn connect_stream(&self, addr: &str) -> LoopbackResult<TcpStream> {
         let sa =
@@ -429,7 +439,7 @@ impl LocalLoopbackClient {
             .map_err(LoopbackError)
     }
     fn exchange(&self, method: &str, addr: &str, path: &str, payload: &[u8]) -> LoopbackResult<LoopbackResponse> {
-        let (code, body) = self.exchange_raw(method, addr, path, None, payload, false)?;
+        let (code, body) = self.exchange_raw(method, addr, path, self.bearer.as_deref(), payload, false)?;
         Ok(LoopbackResponse { status: StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), body })
     }
     pub fn get(&self, addr: &str, path: &str) -> LoopbackResult<LoopbackResponse> {
@@ -441,5 +451,55 @@ impl LocalLoopbackClient {
     }
     pub fn post_empty(&self, addr: &str, path: &str) -> LoopbackResult<LoopbackResponse> {
         self.exchange("POST", addr, path, &[])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn cross_origin_redirect_strips_auth_cookie_and_amz_security_token() {
+        let dst = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dst_port = dst.local_addr().unwrap().port();
+        let src = TcpListener::bind("127.0.0.1:0").unwrap();
+        let src_port = src.local_addr().unwrap().port();
+
+        let t_src = std::thread::spawn(move || {
+            let (mut s, _) = src.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{dst_port}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+        });
+        let t_dst = std::thread::spawn(move || {
+            let (mut s, _) = dst.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+            req
+        });
+
+        let client = MeteredHttpClient::new(Duration::from_secs(5), None).unwrap();
+        let resp = client
+            .send_blocking(
+                layr_objects::cost::net_op::peer::HEALTH,
+                Method::GET,
+                &format!("http://127.0.0.1:{src_port}/start"),
+                &[("authorization", "Bearer secret"), ("cookie", "sid=secret"), ("x-amz-security-token", "aws-session-secret")],
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let received = t_dst.join().unwrap();
+        t_src.join().unwrap();
+        assert!(!received.contains("authorization:"), "leaked authorization header: {received}");
+        assert!(!received.contains("cookie:"), "leaked cookie header: {received}");
+        assert!(!received.contains("x-amz-security-token:"), "leaked x-amz-security-token header: {received}");
     }
 }

@@ -51,6 +51,7 @@ pub fn stream_fetch_and_warm_cache(
     fallback_latest: bool,
 ) -> Result<StreamWarmReport> {
     let t_total = Instant::now();
+    Repo::validate_open_project_name(project)?;
     let workspace = fs::canonicalize(workspace).with_context(|| format!("canonicalize {}", workspace.display()))?;
     if cache_path.contains('\\') {
         bail!("invalid cache path '{cache_path}'");

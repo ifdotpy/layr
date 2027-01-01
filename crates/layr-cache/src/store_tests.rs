@@ -824,3 +824,92 @@ fn phase2_b011_b016_b061_live_dirty_scoped_floor_and_empty_cache_reject() {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[cfg(unix)]
+#[test]
+fn verify_dir_symlinks_contained_rejects_escape_and_allows_internal() {
+    let root = tmp_ws("cache-sym-contained");
+    let outside = tmp_ws("cache-sym-outside");
+    std::fs::write(outside.join("secret"), b"x").unwrap();
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/ok.txt"), b"ok").unwrap();
+    std::os::unix::fs::symlink("sub/ok.txt", root.join("good_link")).unwrap();
+    crate::promote::verify_dir_symlinks_contained(&root).unwrap();
+
+    std::os::unix::fs::symlink(outside.join("secret"), root.join("bad_link")).unwrap();
+    assert!(crate::promote::verify_dir_symlinks_contained(&root).is_err(), "escaping symlink must be rejected");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn adopt_live_rejects_degraded_cache_and_merges_obligations_preserving_zero() {
+    let home = tmp_ws("adopt-live-guard");
+    let repo = Repo::init(&home, "demo").unwrap();
+    let main_line = repo.get_line("main").unwrap().unwrap();
+    let main_dir = PathBuf::from(&main_line.path);
+    std::fs::write(main_dir.join("a.c"), "int a = 1;\n").unwrap();
+    let head =
+        repo.commit("main", layr_core::CommitOptions { message: "init".into(), ..Default::default() }).unwrap()[0].oid.clone();
+    let feat_line = repo.line_new("feat", Some(&head), None).unwrap();
+    let feat_dir = PathBuf::from(&feat_line.path);
+    let decl = CacheDecl { path: "out".into(), adapter: "ninja".into(), history: None, limit_gb: None };
+    let plat = PlatformKey::for_workspace("ninja", &main_dir);
+
+    // 1. Degraded pre-v3 cache (missing obligations) must not be adopted.
+    let old_dir = main_dir.join("out");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::fs::write(old_dir.join("build.ninja"), "rule c\n  command = true\nbuild r: c ../a.c\n").unwrap();
+    std::fs::write(old_dir.join("r"), b"ok").unwrap();
+    let degraded = CacheOriginMeta {
+        version: 2,
+        adapter: "ninja".into(),
+        graph_path: Some("out".into()),
+        source_commit: Some(head.clone()),
+        platform: Some(plat.clone()),
+        obligations: None,
+        ..Default::default()
+    };
+    degraded.save(&old_dir).unwrap();
+    let copy_old = home.join("copy-old");
+    std::fs::create_dir_all(&copy_old).unwrap();
+    for f in ["build.ninja", "r", ".layr-cache-meta.json"] {
+        std::fs::copy(old_dir.join(f), copy_old.join(f)).unwrap();
+    }
+    let mut batch = RestoreBatch::for_workspace(&feat_line);
+    let rep_old = CacheManager::adopt_live(&repo, "feat", "out", &decl, &copy_old, &main_dir, &feat_dir, &mut batch).unwrap();
+    assert!(!rep_old.warm_hit, "degraded cache must not attach as warm hit: {rep_old:?}");
+    assert!(
+        rep_old.diagnostic.as_deref().is_some_and(|d| d.contains("degraded")),
+        "expected degraded diagnostic, got: {:?}",
+        rep_old.diagnostic
+    );
+
+    // 2. Merging obligations preserves `(0, 0)` unknown-time entries instead of overwriting with a later stamp.
+    let mut meta = CacheOriginMeta::verified(&head, "ninja", &plat, Path::new("out"));
+    meta.platform = None;
+    meta.obligations.as_mut().unwrap().insert("a.c".into(), (0, 0));
+    meta.save(&old_dir).unwrap();
+    // Touch a.c newer than outputs so capture_obligations also returns a non-zero stamp for a.c.
+    let now = layr_core::now_unix() as u64;
+    let out_t = UNIX_EPOCH + Duration::from_secs(now.saturating_sub(100));
+    let src_t = UNIX_EPOCH + Duration::from_secs(now.saturating_sub(10));
+    for f in ["build.ninja", "r"] {
+        set_mtime(&old_dir, f, out_t);
+    }
+    set_mtime(&main_dir, "a.c", src_t);
+    let copy_ok = home.join("copy-ok");
+    std::fs::create_dir_all(&copy_ok).unwrap();
+    for f in ["build.ninja", "r", ".layr-cache-meta.json"] {
+        std::fs::copy(old_dir.join(f), copy_ok.join(f)).unwrap();
+        if f != ".layr-cache-meta.json" {
+            set_mtime(&copy_ok, f, out_t);
+        }
+    }
+    let mut batch2 = RestoreBatch::for_workspace(&feat_line);
+    let rep = CacheManager::adopt_live(&repo, "feat", "out", &decl, &copy_ok, &main_dir, &feat_dir, &mut batch2).unwrap();
+    assert!(rep.preserved, "expected live adoption to preserve cache: {rep:?}");
+    let merged = CacheOriginMeta::load(&copy_ok).unwrap().unwrap().obligations.unwrap();
+    assert_eq!(merged.get("a.c"), Some(&(0, 0)), "(0, 0) must remain unknown-time after merge");
+    let _ = std::fs::remove_dir_all(&home);
+}

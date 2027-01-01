@@ -36,6 +36,26 @@ use tokio::{
     task::spawn_blocking,
 };
 
+pub(crate) fn validate_block_image_manifest(
+    manifest: &BlockImageManifest,
+    chunk_count: usize,
+    max_extract_bytes: Option<u64>,
+) -> Result<()> {
+    if manifest.chunk_size == 0 || manifest.chunk_size > (64 << 20) {
+        bail!("invalid block image chunk_size {}", manifest.chunk_size);
+    }
+    let cap = (chunk_count as u64).saturating_mul(manifest.chunk_size as u64);
+    if manifest.total_bytes > cap {
+        bail!("block image total_bytes {} exceeds chunk capacity {cap}", manifest.total_bytes);
+    }
+    if let Some(limit) = max_extract_bytes
+        && manifest.total_bytes > limit
+    {
+        bail!("block image total_bytes {} exceeds extraction limit {limit}", manifest.total_bytes);
+    }
+    Ok(())
+}
+
 /// Abstract block device trait served by the NBD server.
 pub trait BlockBackend: Send + Sync {
     fn total_bytes(&self) -> u64;
@@ -75,17 +95,19 @@ pub(crate) fn peer_client_from_cfg(
     let (RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url }) = RemoteTransport::parse(peer_url)? else {
         return Ok(None);
     };
-    let tok = cfg
-        .remotes
-        .values()
-        .find(|r| r.url == peer_url)
-        .and_then(|r| r.auth_token.clone())
-        .or_else(|| std::env::var("LAYR_AUTH_TOKEN").ok().filter(|s| !s.is_empty()));
+    let matched = cfg.remotes.values().find(|r| r.url == peer_url);
     let c = match timeout {
         Some(t) => PeerClient::new_with_timeout(base_url, cfg.peer.clone(), t)?,
         None => PeerClient::new(base_url, cfg.peer.clone())?,
     };
-    Ok(Some(Arc::new(c.with_bearer_token(tok))))
+    let c = match matched {
+        Some(r) => {
+            let tok = r.auth_token.clone().or_else(|| std::env::var("LAYR_AUTH_TOKEN").ok().filter(|s| !s.is_empty()));
+            c.with_bearer_token(tok)
+        }
+        None => c.without_bearer_token(),
+    };
+    Ok(Some(Arc::new(c)))
 }
 
 pub(crate) fn peer_client_from_url(home: &Path, peer_url: &str) -> Result<Option<Arc<PeerClient>>> {
@@ -1547,5 +1569,40 @@ mod push_closure_tests {
         l.insert(huge, Arc::new(vec![0u8; (64 << 20) + 1]));
         assert!(l.contains(&id), "oversized entry must not evict live cache entries");
         assert!(!l.contains(&huge), "oversized entry must not be admitted");
+    }
+
+    #[test]
+    fn peer_client_from_cfg_omits_bearer_token_for_unconfigured_peer() {
+        let dir = std::env::temp_dir().join(format!("layr-bs-auth-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = GlobalConfig::load_or_init(&dir).unwrap();
+        cfg.remotes.insert(
+            "trusted".into(),
+            layr_core::RemotePolicyConfig {
+                url: "http://127.0.0.1:9900".into(),
+                auth_token: Some("secret-tok".into()),
+                ..Default::default()
+            },
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = std::io::Read::read(&mut s, &mut buf).unwrap();
+            let raw = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            let body = r#"{"ok":true,"peer_id":"p","version":"2","protocol":"2.2"}"#;
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = std::io::Write::write_all(&mut s, resp.as_bytes());
+            raw
+        });
+        let untrusted_url = format!("http://{addr}");
+        let client = peer_client_from_cfg(&cfg, &untrusted_url, Some(Duration::from_secs(5))).unwrap().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _ = rt.block_on(client.health());
+        let received = server.join().unwrap();
+        assert!(!received.contains("authorization:"), "unconfigured peer must not receive bearer token: {received}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

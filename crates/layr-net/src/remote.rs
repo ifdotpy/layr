@@ -97,18 +97,23 @@ impl RemoteTransport {
             let (bucket, prefix) = trimmed
                 .split_once('/')
                 .map_or_else(|| (trimmed.to_string(), String::new()), |(b, p)| (b.to_string(), p.trim_matches('/').to_string()));
-            if bucket.is_empty() {
-                bail!("invalid s3:// URL '{url}': missing bucket name");
+            if bucket.is_empty()
+                || bucket.contains(['\0', '\\'])
+                || matches!(bucket.as_str(), "." | "..")
+                || bucket.starts_with('-')
+                || prefix.split('/').any(|s| matches!(s, "." | "..") || s.contains(['\0', '\\']))
+            {
+                bail!("invalid s3:// URL '{url}': unsafe bucket or prefix");
             }
             let mut endpoint = env::var("LAYR_S3_ENDPOINT").ok().filter(|s| !s.is_empty());
-            let mut local_dir = env::var("LAYR_S3_LOCAL_DIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+            let local_dir = env::var("LAYR_S3_LOCAL_DIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
             for (k, v) in
                 query_part.into_iter().flat_map(|q| q.split('&')).filter_map(|p| p.split_once('=')).filter(|(_, v)| !v.is_empty())
             {
                 if k == "endpoint" {
                     endpoint = Some(v.to_string());
                 } else if k == "local_dir" {
-                    local_dir = Some(PathBuf::from(v));
+                    bail!("invalid s3:// URL '{url}': local_dir query parameter is not permitted; use s3+file://");
                 }
             }
             return Ok(Self::S3 { bucket, prefix, endpoint, local_dir });
@@ -234,14 +239,25 @@ impl S3Store {
         if self.prefix.is_empty() { rel.to_string() } else { format!("{}/{}", self.prefix.trim_matches('/'), rel) }
     }
 
-    fn local_path(&self, rel: &str) -> Option<PathBuf> {
-        let dir = self.local_dir.as_ref()?;
+    fn local_path(&self, rel: &str) -> Result<Option<PathBuf>> {
+        let Some(dir) = self.local_dir.as_ref() else { return Ok(None) };
         let base = if dir.file_name().map(|n| n.to_string_lossy() == self.bucket).unwrap_or(false) {
             dir.clone()
         } else {
+            if self.bucket.is_empty() || matches!(self.bucket.as_str(), "." | "..") || self.bucket.contains(['/', '\\', '\0']) {
+                bail!("invalid S3 bucket '{}'", self.bucket);
+            }
             dir.join(&self.bucket)
         };
-        Some(base.join(self.key(rel)))
+        let key = self.key(rel);
+        let mut out = base;
+        for c in Path::new(&key).components() {
+            match c {
+                std::path::Component::Normal(seg) if !seg.to_string_lossy().contains('\0') => out.push(seg),
+                _ => bail!("invalid S3 key path '{key}'"),
+            }
+        }
+        Ok(Some(out))
     }
 
     fn http_url(&self, rel: &str) -> Option<String> {
@@ -271,7 +287,7 @@ impl S3Store {
     }
 
     pub async fn has_key_async(&self, rel: &str) -> Result<bool> {
-        if let Some(p) = self.local_path(rel) {
+        if let Some(p) = self.local_path(rel)? {
             return Ok(p.is_file());
         }
         if let Some((url, bearer)) = self.http_target(rel) {
@@ -296,7 +312,7 @@ impl S3Store {
     }
 
     pub async fn get_bytes_with_etag_async(&self, rel: &str) -> Result<Option<(Vec<u8>, Option<String>)>> {
-        if let Some(p) = self.local_path(rel) {
+        if let Some(p) = self.local_path(rel)? {
             return match opt_io(read(&p))? {
                 Some(b) => {
                     let etag = Self::local_file_etag(&b);
@@ -318,7 +334,7 @@ impl S3Store {
                 bail!("S3 GET {url} failed ({status})");
             }
             let etag = resp.header("etag").map(str::to_string);
-            return Ok(Some((resp.bytes().await?, etag)));
+            return Ok(Some((resp.bytes_bounded(crate::wire::MAX_SINGLE_GIT_BODY_BYTES).await?, etag)));
         }
         if let Some(ref sigv4) = self.sigv4 {
             return sigv4.get_object_with_etag(&self.key(rel)).await;
@@ -348,7 +364,7 @@ impl S3Store {
     }
 
     pub async fn put_bytes_if_match_async(&self, rel: &str, bytes: Vec<u8>, cond: Option<&str>) -> Result<bool> {
-        if let Some(p) = self.local_path(rel) {
+        if let Some(p) = self.local_path(rel)? {
             if let Some(expected) = cond {
                 if let Some(parent) = p.parent() {
                     fs::create_dir_all(parent)?;
@@ -433,10 +449,12 @@ impl S3Store {
         Ok(self.get_project_meta_with_etag(project)?.map(|(s, _)| s))
     }
     pub fn get_project_meta_with_etag(&self, project: &str) -> Result<Option<(ProjectMetaSnapshot, Option<String>)>> {
+        Repo::validate_open_project_name(project)?;
         let (s, r) = (self.clone(), format!("projects/{project}/meta.json"));
         block_on_net(async move { s.get_bytes_with_etag_async(&r).await })?.map(|(b, e)| Ok((from_slice(&b)?, e))).transpose()
     }
     pub fn put_project_meta_if_match(&self, project: &str, snap: &ProjectMetaSnapshot, cond: Option<&str>) -> Result<bool> {
+        Repo::validate_open_project_name(project)?;
         let (s, r, b, c) =
             (self.clone(), format!("projects/{project}/meta.json"), to_vec_pretty(snap)?, cond.map(str::to_string));
         block_on_net(async move { s.put_bytes_if_match_async(&r, b, c.as_deref()).await })
@@ -1991,5 +2009,22 @@ mod git_url_tests {
         super::prune_meta_snapshot_caches(&mut base, 1, None);
         assert_eq!(base.cache_entries.len(), 1);
         assert_eq!(base.cache_entries[0].commit_oid, "c1");
+    }
+
+    #[test]
+    fn s3_url_and_project_validation_rejects_local_dir_and_traversal() {
+        assert!(RemoteTransport::parse("s3://bucket/prefix?local_dir=/tmp/evil").is_err());
+        assert!(RemoteTransport::parse("s3://bucket/../escape").is_err());
+        assert!(RemoteTransport::parse("s3://-bad/prefix").is_err());
+        assert!(RemoteTransport::parse("s3://bucket/ok/prefix").is_ok());
+        let tr = RemoteTransport::parse("s3+file:///tmp/layr-s3-sec-test").unwrap();
+        let store = crate::S3Store::from_transport(&tr, None).unwrap();
+        assert!(store.get_project_meta_with_etag("../other").is_err());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let home = std::env::temp_dir().join(format!("layr-peer-proj-{}", rand::random::<u64>()));
+        let cfg = layr_core::GlobalConfig::load_or_init(&home).unwrap();
+        let client = crate::PeerClient::new("http://127.0.0.1:9", cfg.peer).unwrap();
+        assert!(rt.block_on(client.get_project_meta("../other", None, false)).is_err());
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

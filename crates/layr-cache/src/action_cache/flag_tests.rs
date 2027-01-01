@@ -1293,11 +1293,12 @@ fn m160_flags_are_accepted_and_malformed_variants_rejected() {
         }
     }
 
-    // -Wa,-fdebug-compilation-dir,<dir> sets explicit_compilation_dir = true
+    // -Wa,-fdebug-compilation-dir,<dir> is kept in canonical_args, but does NOT suppress cwd for
+    // C/C++ or ThinLTO IR because Clang appends -fdebug-compilation-dir=<cwd> after it in -cc1.
     let wa_plain = checkout.parse(&command("clang++", &["-Wa,--crel"])).unwrap();
     assert!(!wa_plain.explicit_compilation_dir);
     let wa_dir = checkout.parse(&command("clang++", &["-Wa,-fdebug-compilation-dir,."])).unwrap();
-    assert!(wa_dir.explicit_compilation_dir);
+    assert!(!wa_dir.explicit_compilation_dir);
     assert!(!wa_dir.preprocess_args.iter().any(|a| a.starts_with("-Wa,")));
 
     // -Xclang -sys-header-deps and -Xclang=-sys-header-deps set has_sys_header_deps
@@ -5955,4 +5956,16 @@ if [ "$mode" = E ]; then cat "$src"; else printf 'OBJ:%s\n' "$(cat "$prof")" > "
     let opts = SeedOptions { jobs: Some(1), ..SeedOptions::default() };
     let rep = seed_compdb(&co.repo.pool, &co.repo.db, &[entry], &opts).unwrap();
     assert_eq!((rep.seeded, rep.skipped_stale), (0, 1));
+}
+
+#[test]
+fn dash_b_search_dir_passes_through_uncached() {
+    let co = Checkout::new("dash-b-pass");
+    let out = co.out("A");
+    let ctx = ActionExecCtx { cwd: out, ..ActionExecCtx::from_current_process() };
+    let args = command("cc", &["-B", "/tmp/custom-tools"]);
+    assert!(matches!(
+        ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &args, &ctx, None).unwrap(),
+        ActionLookupOutcome::Passthrough { .. }
+    ));
 }

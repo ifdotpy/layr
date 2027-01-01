@@ -181,7 +181,7 @@ pub fn run_memoized_with_vfs_trace(
     if !spec.no_cache {
         let candidates = load_candidate_attestations(&local_store_dir, peer_client.as_deref(), &spec.project, &action_seed);
         for (att_id, att) in candidates {
-            match verify_attestation_against_workspace(&workspace, &att) {
+            match verify_attestation_for_run(layr_home, &workspace, spec, &action_seed, &env_map, &att) {
                 Ok(()) => {
                     return Ok(MemoRunReport { action_seed, ..MemoRunReport::from_attestation(att, att_id, true, t0, None) });
                 }
@@ -220,7 +220,7 @@ pub fn run_memoized_with_vfs_trace(
         unhashable_input |= map.len() != items.len();
         map
     };
-    let read_files = hash_all(&read_candidates, &|rel| hash_path_content(&workspace.join(rel)));
+    let read_files = hash_all(&read_candidates, &|rel| hash_path_content(&workspace, &workspace.join(rel)));
     // Negative lookups: exclude anything the command itself created during execution.
     let negative_paths: Vec<_> =
         traced.negative_paths.into_iter().filter(|p| !traced.written_paths.contains(p) && !workspace.join(p).exists()).collect();
@@ -297,26 +297,84 @@ impl MemoRunReport {
     }
 }
 
+fn validate_memo_rel_path(rel: &str, allow_empty: bool) -> std::result::Result<(), String> {
+    if rel.is_empty() {
+        return if allow_empty { Ok(()) } else { Err("empty path in attestation".into()) };
+    }
+    if rel.contains('\0') || rel.starts_with('/') || rel.starts_with('\\') {
+        return Err(format!("unsafe path in attestation: '{rel}'"));
+    }
+    let mut has_normal = false;
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            _ => return Err(format!("unsafe path component in attestation: '{rel}'")),
+        }
+    }
+    if has_normal { Ok(()) } else { Err(format!("empty path in attestation: '{rel}'")) }
+}
+
+fn verify_attestation_for_run(
+    layr_home: &Path,
+    workspace: &Path,
+    spec: &MemoRunSpec,
+    action_seed: &str,
+    env_map: &BTreeMap<String, String>,
+    att: &VfsAttestation,
+) -> std::result::Result<(), String> {
+    let trusted_pub = layr_net::find_peer_in_home(layr_home, Some(&spec.project), &att.signer_peer_id)
+        .map_err(|e| format!("peer lookup failed: {e}"))?
+        .ok_or_else(|| format!("untrusted attestation signer '{}'", att.signer_peer_id))?
+        .pub_sign;
+    if trusted_pub != att.signer_pub_b64 {
+        return Err(format!("attestation signer key mismatch for '{}'", att.signer_peer_id));
+    }
+    if att.body.schema != 1
+        || att.body.project != spec.project
+        || att.body.name != spec.name
+        || att.body.action_seed != action_seed
+        || att.body.command != spec.command
+        || &att.body.env != env_map
+        || att.body.arch != env::consts::ARCH
+        || att.body.os != env::consts::OS
+    {
+        return Err("attestation metadata does not match requested action".into());
+    }
+    if att.body.exit_code != 0 && !spec.cache_failures {
+        return Err(format!("attestation recorded non-zero exit {}", att.body.exit_code));
+    }
+    verify_attestation_against_workspace(workspace, att)
+}
+
 pub fn verify_attestation_against_workspace(workspace: &Path, att: &VfsAttestation) -> std::result::Result<(), String> {
     let canonical = to_vec(&att.body).map_err(|e| format!("serialize body: {e}"))?;
     if !verify_peer_signature(&att.signer_pub_b64, &canonical, &att.signature).map_err(|e| format!("signature error: {e}"))? {
         return Err("Ed25519 signature verification FAILED".into());
     }
     for neg in &att.body.negative_paths {
+        validate_memo_rel_path(neg, false)?;
         if symlink_metadata(workspace.join(neg)).is_ok() {
             return Err(format!("ENOENT path now exists: {neg}"));
         }
     }
     let reads: Vec<_> = att.body.read_files.iter().collect();
-    if let Some(reason) = reads.par_iter().find_map_any(|(rel, expected)| match hash_path_content(&workspace.join(rel)) {
-        Ok(actual) if actual == **expected => None,
-        Ok(_) => Some(format!("modified read input: {rel}")),
-        Err(_) => Some(format!("missing read input: {rel}")),
-    }) {
+    for (rel, _) in &reads {
+        validate_memo_rel_path(rel, false)?;
+    }
+    if let Some(reason) =
+        reads.par_iter().find_map_any(|(rel, expected)| match hash_path_content(workspace, &workspace.join(rel)) {
+            Ok(actual) if actual == **expected => None,
+            Ok(_) => Some(format!("modified read input: {rel}")),
+            Err(_) => Some(format!("missing read input: {rel}")),
+        })
+    {
         return Err(reason);
     }
 
     let dirs: Vec<_> = att.body.dir_entries.iter().collect();
+    for (rel, _) in &dirs {
+        validate_memo_rel_path(rel, true)?;
+    }
     if let Some(reason) = dirs.par_iter().find_map_any(|(rel, expected)| {
         let full = if rel.is_empty() { workspace.to_path_buf() } else { workspace.join(rel) };
         let label = if rel.is_empty() { "." } else { rel.as_str() };
@@ -359,12 +417,30 @@ fn compute_action_seed(
     h.finalize().to_hex().to_string()
 }
 
-fn hash_path_content(path: &Path) -> Result<String> {
+fn hash_path_content(workspace: &Path, path: &Path) -> Result<String> {
     let meta = symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
         let mut h = blake3::Hasher::new();
         h.update(b"symlink\0");
         h.update(fs::read_link(path)?.to_string_lossy().as_bytes());
+        match fs::canonicalize(path) {
+            Ok(real) => {
+                if !real.starts_with(workspace) {
+                    bail!("symlink escapes workspace: {}", path.display());
+                }
+                let rmeta = fs::metadata(&real)?;
+                if rmeta.is_file() {
+                    h.update(b"\0file\0");
+                    h.update(&read(&real)?);
+                } else {
+                    bail!("symlink target is not a regular file: {}", real.display());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                h.update(b"\0dangling");
+            }
+            Err(e) => return Err(e.into()),
+        }
         return Ok(h.finalize().to_hex().to_string());
     }
     if meta.is_file() {
@@ -423,11 +499,14 @@ fn load_candidate_attestations(
         .take(MAX_ATTESTATIONS_PER_SEED)
         .filter_map(|id| {
             let att_path = local_dir.join(format!("att-{id}.json"));
-            let bytes = read(&att_path).ok().or_else(|| {
-                peer?.get_action_blocking(project, &format!("memo-att:{id}")).ok()?.map(|(_, b)| {
-                    let _ = write(&att_path, &b);
-                    b
-                })
+            let verify_digest = |b: &[u8]| ObjectId::hash_tagged(b"RAW1", b).to_hex() == id;
+            let bytes = read(&att_path).ok().filter(|b| verify_digest(b)).or_else(|| {
+                let (_, b) = peer?.get_action_blocking(project, &format!("memo-att:{id}")).ok()??;
+                if !verify_digest(&b) {
+                    return None;
+                }
+                let _ = write(&att_path, &b);
+                Some(b)
             })?;
             from_slice::<VfsAttestation>(&bytes).ok().map(|att| (id, att))
         })
@@ -684,11 +763,16 @@ mod linux_tracer {
 
     #[cfg(target_arch = "aarch64")]
     const TRACED_SYSCALLS: &[u32] = &[
+        35,  // unlinkat
+        37,  // linkat
+        38,  // renameat
+        45,  // truncate
         48,  // faccessat
         56,  // openat
         78,  // readlinkat
         79,  // newfstatat
         221, // execve
+        276, // renameat2
         291, // statx
         437, // openat2
         439, // faccessat2
@@ -701,11 +785,19 @@ mod linux_tracer {
         6,   // lstat
         21,  // access
         59,  // execve
+        76,  // truncate
+        82,  // rename
+        86,  // link
+        87,  // unlink
         89,  // readlink
         257, // openat
         262, // newfstatat
+        263, // unlinkat
+        264, // renameat
+        265, // linkat
         267, // readlinkat
         269, // faccessat
+        316, // renameat2
         332, // statx
         437, // openat2
         439, // faccessat2
@@ -998,23 +1090,41 @@ mod linux_tracer {
             return;
         }
 
-        let Some((dirfd, path_ptr, is_write, ambiguous_rw)) =
-            extract_syscall_path_args(pid, &regs).filter(|(_, ptr, _, _)| *ptr != 0)
-        else {
-            return;
-        };
-        let Some(raw_path) = read_tracee_cstr(pid, path_ptr).filter(|p| !p.is_empty()) else {
-            return;
-        };
+        for item in extract_syscall_path_args(pid, &regs).into_iter().flatten() {
+            let (dirfd, path_ptr, is_write, ambiguous_rw) = item;
+            if path_ptr == 0 {
+                continue;
+            }
+            let Some(raw_path) = read_tracee_cstr(pid, path_ptr) else {
+                res.uncacheable = true;
+                continue;
+            };
+            if raw_path.is_empty() {
+                continue;
+            }
+            record_traced_path(pid, dirfd, &raw_path, is_write, ambiguous_rw, workspace, excludes, res);
+        }
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn record_traced_path(
+        pid: pid_t,
+        dirfd: i32,
+        raw_path: &str,
+        is_write: bool,
+        ambiguous_rw: bool,
+        workspace: &Path,
+        excludes: &[String],
+        res: &mut TraceResult,
+    ) {
         let abs_path = if raw_path.starts_with('/') {
-            PathBuf::from(&raw_path)
+            PathBuf::from(raw_path)
         } else {
             let base_link = if dirfd == AT_FDCWD { format!("/proc/{pid}/cwd") } else { format!("/proc/{pid}/fd/{dirfd}") };
             let Ok(base_dir) = fs::read_link(base_link) else {
                 return;
             };
-            base_dir.join(&raw_path)
+            base_dir.join(raw_path)
         };
 
         let Some(rel) = workspace_rel(workspace, &abs_path, excludes) else {
@@ -1073,58 +1183,83 @@ mod linux_tracer {
     }
 
     #[cfg(target_arch = "aarch64")]
-    fn extract_syscall_path_args(pid: pid_t, regs: &UserRegs) -> Option<(i32, u64, bool, bool)> {
+    fn extract_syscall_path_args(pid: pid_t, regs: &UserRegs) -> [Option<(i32, u64, bool, bool)>; 2] {
         match regs.regs[8] as u32 {
             56 => {
                 let (w, a) = open_write_flags(regs.regs[2]);
-                Some((regs.regs[0] as i32, regs.regs[1], w, a))
+                [Some((regs.regs[0] as i32, regs.regs[1], w, a)), None]
             }
             437 => {
                 let (w, a) = openat2_write_flags(pid, regs.regs[2]);
-                Some((regs.regs[0] as i32, regs.regs[1], w, a))
+                [Some((regs.regs[0] as i32, regs.regs[1], w, a)), None]
             }
-            79 | 78 | 48 | 439 | 291 => Some((regs.regs[0] as i32, regs.regs[1], false, false)),
-            221 => Some((AT_FDCWD, regs.regs[0], false, false)),
-            _ => None,
+            35 => [Some((regs.regs[0] as i32, regs.regs[1], true, true)), None],
+            45 => [Some((AT_FDCWD, regs.regs[0], true, true)), None],
+            37 | 38 | 276 => {
+                [Some((regs.regs[0] as i32, regs.regs[1], true, true)), Some((regs.regs[2] as i32, regs.regs[3], true, true))]
+            }
+            79 | 78 | 48 | 439 | 291 => [Some((regs.regs[0] as i32, regs.regs[1], false, false)), None],
+            221 => [Some((AT_FDCWD, regs.regs[0], false, false)), None],
+            _ => [None, None],
         }
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn extract_syscall_path_args(pid: pid_t, regs: &UserRegs) -> Option<(i32, u64, bool, bool)> {
+    fn extract_syscall_path_args(pid: pid_t, regs: &UserRegs) -> [Option<(i32, u64, bool, bool)>; 2] {
         match regs.orig_rax as u32 {
             2 => {
                 let (w, a) = open_write_flags(regs.rsi);
-                Some((AT_FDCWD, regs.rdi, w, a))
+                [Some((AT_FDCWD, regs.rdi, w, a)), None]
             }
-            4 | 6 | 21 | 59 | 89 => Some((AT_FDCWD, regs.rdi, false, false)),
+            76 | 87 => [Some((AT_FDCWD, regs.rdi, true, true)), None],
+            82 | 86 => [Some((AT_FDCWD, regs.rdi, true, true)), Some((AT_FDCWD, regs.rsi, true, true))],
+            4 | 6 | 21 | 59 | 89 => [Some((AT_FDCWD, regs.rdi, false, false)), None],
             257 => {
                 let (w, a) = open_write_flags(regs.rdx);
-                Some((regs.rdi as i32, regs.rsi, w, a))
+                [Some((regs.rdi as i32, regs.rsi, w, a)), None]
             }
             437 => {
                 let (w, a) = openat2_write_flags(pid, regs.rdx);
-                Some((regs.rdi as i32, regs.rsi, w, a))
+                [Some((regs.rdi as i32, regs.rsi, w, a)), None]
             }
-            262 | 267 | 269 | 332 | 439 => Some((regs.rdi as i32, regs.rsi, false, false)),
-            _ => None,
+            263 => [Some((regs.rdi as i32, regs.rsi, true, true)), None],
+            264 | 265 | 316 => [Some((regs.rdi as i32, regs.rsi, true, true)), Some((regs.rdx as i32, regs.r10, true, true))],
+            262 | 267 | 269 | 332 | 439 => [Some((regs.rdi as i32, regs.rsi, false, false)), None],
+            _ => [None, None],
         }
     }
 
-    fn read_tracee_cstr(pid: pid_t, addr: u64) -> Option<String> {
-        let mut buf = [0u8; 4096];
-        // Read up to page boundary first so we never fault on an unmapped next page!
-        let page_rem = 4096 - ((addr as usize) & 4095);
-        let first_len = page_rem.min(buf.len());
-        let local_iov = iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: first_len };
-        let remote_iov = iovec { iov_base: addr as *mut c_void, iov_len: first_len };
-        let n = unsafe {
-            syscall(SYS_process_vm_readv, pid, &local_iov as *const iovec, 1usize, &remote_iov as *const iovec, 1usize, 0usize)
-        };
-        if n <= 0 {
-            return None;
+    fn read_tracee_cstr(pid: pid_t, mut addr: u64) -> Option<String> {
+        let mut out = Vec::with_capacity(128);
+        let mut page = [0u8; 4096];
+        while out.len() < 4096 {
+            let page_rem = 4096 - ((addr as usize) & 4095);
+            let want = page_rem.min(4096 - out.len());
+            let local_iov = iovec { iov_base: page.as_mut_ptr().cast(), iov_len: want };
+            let remote_iov = iovec { iov_base: addr as *mut c_void, iov_len: want };
+            let n = unsafe {
+                syscall(
+                    SYS_process_vm_readv,
+                    pid,
+                    &local_iov as *const iovec,
+                    1usize,
+                    &remote_iov as *const iovec,
+                    1usize,
+                    0usize,
+                )
+            };
+            if n <= 0 {
+                return None;
+            }
+            let slice = &page[..(n as usize)];
+            if let Some((head, _)) = slice.split_once(|&b| b == 0) {
+                out.extend_from_slice(head);
+                return Some(lossy(&out).to_string());
+            }
+            out.extend_from_slice(slice);
+            addr = addr.checked_add(n as u64)?;
         }
-        let slice = &buf[..(n as usize)];
-        Some(lossy(slice.split_once(|&b| b == 0).map_or(slice, |p| p.0)).to_string())
+        None
     }
 }
 
@@ -1310,6 +1445,104 @@ mod memo_ptrace_regression_tests {
         }
         assert!(!wtr2.hit, "write-then-read must not serve stale hit when target becomes read-only");
         assert_eq!(wtr2.stdout.trim(), "B");
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod memo_security_tests {
+    use super::*;
+
+    #[test]
+    fn attestation_trust_binding_path_validation_and_symlink_hashing() {
+        let base = env::temp_dir().join(format!("layr-memo-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (home, ws, outside) = (base.join("home"), base.join("ws"), base.join("outside"));
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let cfg = GlobalConfig::load_or_init(&home).unwrap();
+        write(ws.join("in.txt"), "v1").unwrap();
+
+        // 1. validate_memo_rel_path rejects traversal, absolute, NUL, and backslash-prefixed paths.
+        assert!(validate_memo_rel_path("src/a.rs", false).is_ok());
+        assert!(validate_memo_rel_path("", true).is_ok());
+        for bad in ["", "../secret", "a/../../b", "/etc/passwd", "\\windows\\sys", "a\0b"] {
+            assert!(validate_memo_rel_path(bad, false).is_err(), "must reject '{bad}'");
+        }
+
+        // 2. Build a signed attestation from an untrusted peer -> rejected by verify_attestation_for_run.
+        let untrusted = layr_core::LocalPeerConfig::generate("rogue");
+        let spec = MemoRunSpec {
+            project: "demo".into(),
+            name: "test".into(),
+            workspace: ws.clone(),
+            command: vec!["echo".into(), "ok".into()],
+            env_keys: vec![],
+            exclude_prefixes: vec![],
+            remote_url: None,
+            cache_failures: false,
+            no_cache: false,
+            extra_inputs: vec![],
+            extra_env: vec![],
+        };
+        let env_map = BTreeMap::new();
+        let seed = "seed-1";
+        let sign_with = |peer: &layr_core::LocalPeerConfig, body: VfsAttestationBody| -> VfsAttestation {
+            let bytes = to_vec(&body).unwrap();
+            let sig = peer.sign_bytes(&bytes).unwrap();
+            VfsAttestation { signer_peer_id: peer.id.clone(), signer_pub_b64: peer.sign_public_b64.clone(), signature: sig, body }
+        };
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let in_hash = hash_path_content(&ws_canon, &ws_canon.join("in.txt")).unwrap();
+        let base_body = VfsAttestationBody {
+            schema: 1,
+            project: "demo".into(),
+            name: "test".into(),
+            action_seed: seed.into(),
+            command: spec.command.clone(),
+            env: env_map.clone(),
+            arch: env::consts::ARCH.into(),
+            os: env::consts::OS.into(),
+            trace_backend: "test".into(),
+            exit_code: 0,
+            duration_ms: 1,
+            stdout: "ok\n".into(),
+            stderr: String::new(),
+            read_files: BTreeMap::from([("in.txt".into(), in_hash)]),
+            dir_entries: BTreeMap::new(),
+            negative_paths: vec![],
+            created_at: now_unix(),
+        };
+        let rogue_att = sign_with(&untrusted, base_body.clone());
+        assert!(verify_attestation_for_run(&home, &ws_canon, &spec, seed, &env_map, &rogue_att).is_err());
+
+        // 3. Trusted peer's bound attestation passes; wrong seed, wrong command, or traversal path fails.
+        let good_att = sign_with(&cfg.peer, base_body.clone());
+        assert!(verify_attestation_for_run(&home, &ws_canon, &spec, seed, &env_map, &good_att).is_ok());
+        assert!(verify_attestation_for_run(&home, &ws_canon, &spec, "other-seed", &env_map, &good_att).is_err());
+        let mut wrong_cmd = base_body.clone();
+        wrong_cmd.command = vec!["false".into()];
+        let wrong_cmd_att = sign_with(&cfg.peer, wrong_cmd);
+        assert!(verify_attestation_for_run(&home, &ws_canon, &spec, seed, &env_map, &wrong_cmd_att).is_err());
+        let mut traversal = base_body;
+        traversal.negative_paths = vec!["../outside".into()];
+        let trav_att = sign_with(&cfg.peer, traversal);
+        assert!(verify_attestation_against_workspace(&ws_canon, &trav_att).is_err());
+
+        // 4. hash_path_content includes symlink target bytes and rejects symlinks escaping workspace.
+        #[cfg(unix)]
+        {
+            write(ws_canon.join("target.txt"), "alpha").unwrap();
+            std::os::unix::fs::symlink("target.txt", ws_canon.join("link.txt")).unwrap();
+            let h1 = hash_path_content(&ws_canon, &ws_canon.join("link.txt")).unwrap();
+            write(ws_canon.join("target.txt"), "beta").unwrap();
+            let h2 = hash_path_content(&ws_canon, &ws_canon.join("link.txt")).unwrap();
+            assert_ne!(h1, h2, "symlink hash must change when target file contents change");
+
+            write(outside.join("secret.txt"), "nope").unwrap();
+            std::os::unix::fs::symlink(outside.join("secret.txt"), ws_canon.join("escape.txt")).unwrap();
+            assert!(hash_path_content(&ws_canon, &ws_canon.join("escape.txt")).is_err());
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }

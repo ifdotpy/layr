@@ -784,3 +784,15 @@ fn git_depth3_sibling_assume_unchanged_legacy_log_and_stamp_overflow() {
     #[cfg(unix)]
     assert_eq!(owed.get("selected"), Some(&(0, 0)), "hidden retargeted symlink must be recorded as obligation: {owed:?}");
 }
+
+#[test]
+fn is_foreign_abs_path_handles_windows_paths_and_sibling_prefixes() {
+    use super::log::is_foreign_abs_path;
+    assert!(is_foreign_abs_path(r"C:\Users\other\proj\a.h", None, r"C:\work\repo"));
+    assert!(is_foreign_abs_path(r"\\server\share\a.h", None, r"C:\work\repo"));
+    assert!(!is_foreign_abs_path(r"C:\Windows\System32\kernel32.h", None, r"C:\work\repo"));
+    assert!(!is_foreign_abs_path(r"C:\work\repo\src\a.h", None, r"C:\work\repo"));
+    assert!(is_foreign_abs_path(r"C:\work\repo-other\src\a.h", None, r"C:\work\repo"));
+    assert!(is_foreign_abs_path("/repo/lines/main-other/a.h", None, "/repo/lines/main"));
+    assert!(!is_foreign_abs_path("/repo/lines/main/a.h", None, "/repo/lines/main"));
+}

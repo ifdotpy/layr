@@ -1606,9 +1606,15 @@ impl CacheManager {
         let backing = validated_backing_dir(repo, scope, name, &decl.path)?;
         let mut rep = MaterializeReport::empty(scope, name, dir.into(), to.join(&decl.path));
         let res = (|| {
+            if handler.evidence() != Install {
+                crate::promote::verify_dir_symlinks_contained(dir)?;
+            }
             let loaded = load_origin(dir)?;
             let unmarked = loaded.is_none();
             let mut meta = loaded.unwrap_or_default();
+            if !unmarked && uses_mtime && (meta.version != ORIGIN_VERSION || meta.obligations.is_none()) {
+                bail!("degraded: donor cache has unknown build history");
+            }
             if handler.evidence() == Install {
                 let (alias, rel) = (decl.adapter.to_ascii_lowercase(), Path::new(&decl.path));
                 // Check the donor's own directory: a copied managed tree already had workspace
@@ -1637,7 +1643,19 @@ impl CacheManager {
                     .map_err(obligation_err)?;
                 meta.version = ORIGIN_VERSION;
                 meta.source_commit.get_or_insert(commit);
-                meta.obligations.get_or_insert_default().extend(captured);
+                let owed = meta.obligations.get_or_insert_default();
+                for (k, v) in captured {
+                    owed.entry(k)
+                        .and_modify(|cur| {
+                            if *cur != (0, 0) && (v == (0, 0) || v > *cur) {
+                                *cur = v;
+                            }
+                        })
+                        .or_insert(v);
+                }
+                if owed.len() > MAX_OBLIGATIONS {
+                    bail!("pending_inputs: donor has too many changed inputs");
+                }
             }
             meta.origin_root = Some(from.to_string_lossy().into_owned());
             meta.baseline_mtime = floor.as_ref().map(|f| f.min_output.0.min(clamp_baseline_mtime(0))).unwrap_or_else(now_unix);
@@ -2189,6 +2207,9 @@ fn stage_warm_entry(
             reflink_dir(&unpacked, &staging, adapter_is_mtime_based(&decl.adapter))
                 .with_context(|| format!("reflink_dir {} -> {}", unpacked.display(), staging.display()))?;
         }
+        if adapter_for_name(&decl.adapter).evidence() != Install {
+            crate::promote::verify_dir_symlinks_contained(&staging)?;
+        }
         let origin = check_row(
             &staging,
             workspace_root,
@@ -2336,6 +2357,9 @@ pub fn install_git_cache(
     validate_rel(root, &path_norm)?;
     let norm_decl = CacheDecl { path: path_norm.clone(), ..decl.clone() };
     let adapter = norm_decl.adapter.as_str();
+    if adapter_for_name(adapter).evidence() != Install {
+        crate::promote::verify_dir_symlinks_contained(staged)?;
+    }
     let origin = check_row(staged, root, Git(root), warm, platform, &norm_decl)?;
     let dst = root.join(&path_norm);
     let _mtime_lock = (adapter_is_mtime_based(adapter) && root.is_dir()).then(|| lock_git_cache(root)).transpose()?;

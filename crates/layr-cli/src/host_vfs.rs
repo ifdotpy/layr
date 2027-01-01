@@ -13,7 +13,7 @@ use Ordering::*;
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 use layr_core::Repo;
@@ -67,6 +67,8 @@ dto! {
         pub pid: u32,
         pub listen_addr: String,
         pub control_addr: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub control_token: Option<String>,
         pub vfs_backend: String,
         pub uring_available: bool,
         pub started_at: i64,
@@ -190,6 +192,7 @@ impl HostStateFile {
             pid: id(),
             listen_addr,
             control_addr,
+            control_token: None,
             vfs_backend,
             uring_available: fuse_uring_available(),
             started_at: now_unix(),
@@ -333,6 +336,7 @@ pub struct VfsHostState {
     pub home: PathBuf,
     pub hub: Arc<FuseHub>,
     pub vfs_backend: String,
+    pub control_token: String,
     pub sync: Arc<SyncCoordinator>,
     pub trash_reaper: Arc<TrashReaperSignal>,
 }
@@ -351,7 +355,8 @@ impl VfsHostState {
                 "materialized"
             }
             .into();
-        Self { home, hub, vfs_backend, sync, trash_reaper: Arc::default() }
+        let control_token = layr_objects::fsutil::sha256_hex(&layr_objects::LayerKey::generate().0);
+        Self { home, hub, vfs_backend, control_token, sync, trash_reaper: Arc::default() }
     }
 }
 
@@ -483,13 +488,50 @@ fn project_mounted_lines(hub: &FuseHub, project: &str) -> Vec<(String, Arc<LineV
     hub.list_mounted().into_iter().filter_map(|k| k.strip_prefix(&prefix).map(ToOwned::to_owned).zip(hub.get_line(&k))).collect()
 }
 
+const MAX_HOST_CONTROL_BODY_BYTES: usize = 16 << 20;
+
+fn token_eq_ct(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (&x, &y)| d | (x ^ y)) == 0
+}
+
+fn verify_state_dir_in_project(home: &Path, project: &str, state_dir: &Path) -> Result<()> {
+    Repo::validate_open_project_name(project)?;
+    let expected_root = home.join("projects").join(project);
+    let norm = |p: &Path| -> Result<PathBuf> {
+        let mut out = PathBuf::new();
+        for c in p.components() {
+            match c {
+                std::path::Component::ParentDir => bail!("path traversal not allowed in host control request"),
+                std::path::Component::CurDir => {}
+                other => out.push(other),
+            }
+        }
+        Ok(out)
+    };
+    let n_root = norm(&expected_root)?;
+    let n_dir = norm(state_dir)?;
+    if !n_dir.starts_with(&n_root) {
+        bail!("state_dir '{}' escapes project directory '{}'", state_dir.display(), expected_root.display());
+    }
+    Ok(())
+}
+
 async fn handle_control_req(state: Arc<VfsHostState>, req: Request<Incoming>) -> Response<Full<Bytes>> {
+    let auth_ok = req
+        .headers()
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .is_some_and(|tok| token_eq_ct(tok.trim().as_bytes(), state.control_token.as_bytes()));
+    if !auth_ok {
+        return err_resp(StatusCode::UNAUTHORIZED, "missing or invalid host control bearer token");
+    }
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
-    let body_bytes = match req.into_body().collect().await {
+    let body_bytes = match Limited::new(req.into_body(), MAX_HOST_CONTROL_BODY_BYTES).collect().await {
         Ok(b) => b.to_bytes(),
-        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+        Err(e) => return err_resp(StatusCode::PAYLOAD_TOO_LARGE, e),
     };
     let params = (!query.is_empty()).then(|| parse_query(&query));
     let param = |k: &str| params.as_ref().and_then(|m| m.get(k)).map_or("", String::as_str);
@@ -684,6 +726,7 @@ fn mount_line_blocking(state: &VfsHostState, req: MountLineRequest, recovery_ino
         bail!("missing layer heads for '{key}'");
     }
     let (state_dir, mount_point) = (PathBuf::from(&req.state_dir), PathBuf::from(&req.mount_point));
+    verify_state_dir_in_project(&state.home, &req.project, &state_dir)?;
     create_dir_all(&state_dir)?;
     create_dir_all(&mount_point)?;
 
@@ -699,6 +742,7 @@ fn fork_line_blocking(state: &VfsHostState, req: ForkLineRequest) -> Result<()> 
     let (src_key, dst_key) = (hub_key(&req.project, &req.src_line), hub_key(&req.project, &req.dst_line));
     let src_vfs = state.hub.get_line(&src_key).ok_or_else(|| anyhow!("source line '{src_key}' is not live-mounted"))?;
     let (dst_state_dir, dst_mount) = (PathBuf::from(&req.dst_state_dir), PathBuf::from(&req.dst_mount_point));
+    verify_state_dir_in_project(&state.home, &req.project, &dst_state_dir)?;
     create_dir_all(&dst_state_dir)?;
     create_dir_all(&dst_mount)?;
 
@@ -739,11 +783,12 @@ pub fn load_host_state(home: &Path) -> Option<HostStateFile> {
 }
 
 pub fn save_host_state(home: &Path, st: &HostStateFile) -> Result<()> {
-    write_file_atomic(&home.join("host.json"), &to_vec_pretty(st)?)
+    layr_objects::fsutil::write_file_atomic(&home.join("host.json"), &to_vec_pretty(st)?, "host", Some(0o600), false)
 }
 
-fn loopback_client() -> Result<layr_net::LocalLoopbackClient> {
-    layr_net::LocalLoopbackClient::new(Duration::from_millis(500), Duration::from_secs(10))
+fn loopback_client_for(st: &HostStateFile) -> Result<layr_net::LocalLoopbackClient> {
+    Ok(layr_net::LocalLoopbackClient::new(Duration::from_millis(500), Duration::from_secs(10))?
+        .with_bearer(st.control_token.as_deref()))
 }
 
 fn has_loopback_control(st: &HostStateFile) -> bool {
@@ -913,7 +958,7 @@ fn host_post_fuse_ok(st: Option<HostStateFile>, path: &str, body: &impl Serializ
     let Some(st) = st.filter(HostStateFile::is_linux_fuse3) else {
         return Ok(false);
     };
-    let resp = loopback_client()?.post_json(&st.control_addr, path, body)?;
+    let resp = loopback_client_for(&st)?.post_json(&st.control_addr, path, body)?;
     if !resp.status().is_success() {
         bail!("{what} ({}): {}", resp.status(), resp.text().unwrap_or_default());
     }
@@ -984,7 +1029,7 @@ pub fn host_unmount_checked(home: &Path, project: &str, line_name: &str, expecte
     let Some(health) = health_at(&st) else {
         return Ok(Absent);
     };
-    let client = loopback_client()?;
+    let client = loopback_client_for(&st)?;
     let payload = UnmountLineRequest {
         project: project.into(),
         line_name: line_name.into(),
@@ -1020,7 +1065,7 @@ pub fn host_try_recover_line(home: &Path, project: &str, line_name: &str) -> Res
     let Some(st) = load_host_state(home).filter(HostStateFile::is_linux_fuse3).filter(|s| health_at(s).is_some()) else {
         return Ok(false);
     };
-    let resp = match loopback_client()?.post_json(
+    let resp = match loopback_client_for(&st)?.post_json(
         &st.control_addr,
         "/_host/recover",
         &RecoverLineRequest { project: project.into(), line_name: line_name.into() },
@@ -1049,7 +1094,8 @@ pub fn host_notify_reap(home: &Path) -> bool {
         return false;
     };
     has_loopback_control(&st)
-        && loopback_client().is_ok_and(|c| c.post_empty(&st.control_addr, "/_host/reap").is_ok_and(|r| r.status().is_success()))
+        && loopback_client_for(&st)
+            .is_ok_and(|c| c.post_empty(&st.control_addr, "/_host/reap").is_ok_and(|r| r.status().is_success()))
 }
 
 /// Drain `<project>/.layr-trash` asynchronously via the live host reaper, or a detached
@@ -1099,12 +1145,12 @@ fn fskit_try_json<Req: Serialize, Resp: DeserializeOwned>(
 }
 
 fn host_get_json<Resp: DeserializeOwned>(st: &HostStateFile, path_and_query: &str) -> Option<Resp> {
-    let resp = loopback_client().ok()?.get(&st.control_addr, path_and_query).ok()?;
+    let resp = loopback_client_for(st).ok()?.get(&st.control_addr, path_and_query).ok()?;
     resp.status().is_success().then(|| resp.json().ok()).flatten()
 }
 
 fn host_post_json<Req: Serialize, Resp: DeserializeOwned>(st: &HostStateFile, path: &str, body: &Req) -> Option<Resp> {
-    let resp = loopback_client().ok()?.post_json(&st.control_addr, path, body).ok()?;
+    let resp = loopback_client_for(st).ok()?.post_json(&st.control_addr, path, body).ok()?;
     resp.status().is_success().then(|| resp.json().ok()).flatten()
 }
 
@@ -1290,7 +1336,7 @@ pub fn host_try_switch_base(
             None => return Failed,
         }
     }
-    let Ok(client) = loopback_client() else {
+    let Ok(client) = loopback_client_for(&st) else {
         return Failed;
     };
     match client.post_json(
@@ -1500,5 +1546,32 @@ mod detach_unit_tests {
         assert_eq!(reconcile_timeout_health(Some(&empty), "p/a", "a").unwrap(), Detach::Unchecked);
         assert!(reconcile_timeout_health(Some(&mounted), "p/a", "a").unwrap_err().to_string().contains("still mounted"));
         assert!(reconcile_timeout_health(None, "p/a", "a").unwrap_err().to_string().contains("stopped responding"));
+    }
+
+    #[test]
+    fn control_server_enforces_bearer_token_and_state_dir_containment() {
+        let base = std::env::temp_dir().join(format!("layr-host-auth-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        fs::create_dir_all(home.join("projects/demo/vfs")).unwrap();
+
+        // State dir containment accepts paths inside `<home>/projects/<project>` and rejects escapes.
+        assert!(verify_state_dir_in_project(&home, "demo", &home.join("projects/demo/vfs/l1")).is_ok());
+        assert!(verify_state_dir_in_project(&home, "demo", &base.join("outside")).is_err());
+        assert!(verify_state_dir_in_project(&home, "demo", &home.join("projects/other/vfs/l1")).is_err());
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let state = Arc::new(VfsHostState::new(home.clone()));
+        let token = state.control_token.clone();
+        let (addr, shutdown) = rt.block_on(bind_host_control_server(state)).unwrap();
+        let addr_s = addr.to_string();
+        let unauth = layr_net::LocalLoopbackClient::new(Duration::from_secs(2), Duration::from_secs(2)).unwrap();
+        assert_eq!(unauth.get(&addr_s, "/_host/health").unwrap().status(), StatusCode::UNAUTHORIZED);
+        let wrong = unauth.clone().with_bearer(Some("wrong-token"));
+        assert_eq!(wrong.get(&addr_s, "/_host/health").unwrap().status(), StatusCode::UNAUTHORIZED);
+        let authed = unauth.with_bearer(Some(&token));
+        assert_eq!(authed.get(&addr_s, "/_host/health").unwrap().status(), StatusCode::OK);
+        let _ = shutdown.send(());
+        let _ = fs::remove_dir_all(&base);
     }
 }

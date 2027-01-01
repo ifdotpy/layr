@@ -498,13 +498,30 @@ fn infer_home_from_cwd(
 }
 
 fn detect_from_marker(cwd: &Path) -> Option<(String, Option<String>)> {
-    cwd.ancestors().find_map(|dir| {
-        let raw = fs::read_to_string(dir.join(".layr-project")).ok()?;
-        let mut parts = raw.trim().split(':');
-        let p = parts.next().filter(|s| !s.is_empty())?;
-        let l = parts.next().filter(|s| !s.is_empty()).map(str::to_string);
-        Some((p.to_string(), l))
-    })
+    let tmp = canon_or(&env::temp_dir());
+    for dir in cwd.ancestors() {
+        let cdir = canon_or(dir);
+        if dir.parent().is_none() || cdir == tmp {
+            break;
+        }
+        let marker = dir.join(".layr-project");
+        if owned_by_euid(&marker, true)
+            && fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file() && m.len() <= 4096)
+            && let Ok(raw) = fs::read_to_string(&marker)
+        {
+            let mut parts = raw.trim().split(':');
+            if let Some(p) = parts.next().filter(|s| !s.is_empty() && Repo::validate_open_project_name(s).is_ok()) {
+                let l = parts.next().filter(|s| !s.is_empty()).map(str::to_string);
+                return Some((p.to_string(), l));
+            }
+        }
+        // Do not walk above a Git checkout boundary into parent/shared directories.
+        let g = dir.join(".git");
+        if g.symlink_metadata().is_ok_and(|m| !m.is_dir() || g.join("HEAD").lstat_exists()) {
+            break;
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -772,6 +789,19 @@ mod tests {
         let mut ctx_dup = CliCtx::explicit(Some(default_home.clone()), Some("dup".into()), None, false, dup_cus_main).unwrap();
         ctx_dup.discover_from_cwd(true).unwrap();
         assert_eq!(ctx_dup.home, default_home, "indeterminate default-home project must not redirect -p dup to custom home");
+
+        // 7. `.layr-project` stops at `.git` checkout boundaries and ignores markers in temp_dir.
+        let marker_parent = base.join("marker_parent");
+        let git_repo_dir = marker_parent.join("repo");
+        fs::create_dir_all(git_repo_dir.join(".git")).unwrap();
+        fs::write(git_repo_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(git_repo_dir.join("sub")).unwrap();
+        fs::write(marker_parent.join(".layr-project"), "hijacked:main\n").unwrap();
+        assert_eq!(detect_from_marker(&git_repo_dir.join("sub")), None, "marker walk must stop at .git boundary");
+        // Marker inside temp_dir itself is skipped (cannot poison all subdirectories of /tmp).
+        let direct_sub = base.join("no_marker_here");
+        fs::create_dir_all(&direct_sub).unwrap();
+        assert!(detect_from_marker(&direct_sub).is_none());
 
         let _ = fs::remove_dir_all(&base);
     }

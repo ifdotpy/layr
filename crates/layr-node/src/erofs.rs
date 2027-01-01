@@ -18,7 +18,7 @@ use serde_json::to_vec_pretty;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     io::Read,
     mem,
@@ -780,7 +780,7 @@ impl<'a> ErofsReader<'a> {
         let off = (self.meta_blkaddr as usize)
             .checked_mul(EROFS_BLOCK_SIZE)?
             .checked_add((nid as usize).checked_mul(EROFS_INODE_SLOT_SIZE)?)?;
-        if off + 20 > self.img.len() {
+        if off.checked_add(20).is_none_or(|e| e > self.img.len()) {
             return None;
         }
         let fmt = u16::from_le_bytes(self.img[off..off + 2].try_into().ok()?);
@@ -905,7 +905,17 @@ pub(crate) fn verify_erofs_bytes(img: &[u8], rel_path: &str) -> Result<Vec<u8>> 
 /// Works on macOS and Linux with zero root privileges or kernel mount required.
 pub fn extract_erofs_bytes(img: &[u8], dst: &Path) -> Result<u64> {
     let r = ErofsReader::parse(img, false)?;
-    fn walk_extract(r: &ErofsReader<'_>, nid: u64, out_dir: &Path, extracted: &mut u64) -> Result<()> {
+    fn walk_extract(
+        r: &ErofsReader<'_>,
+        nid: u64,
+        out_dir: &Path,
+        depth: usize,
+        seen: &mut HashSet<u64>,
+        extracted: &mut u64,
+    ) -> Result<()> {
+        if depth > 64 || !seen.insert(nid) {
+            bail!("EROFS directory cycle or max depth exceeded at nid {nid}");
+        }
         if out_dir.is_symlink() {
             bail!("refusing to extract EROFS through symlink directory {}", out_dir.display());
         }
@@ -923,7 +933,7 @@ pub fn extract_erofs_bytes(img: &[u8], dst: &Path) -> Result<u64> {
             let child_path = out_dir.join(name.as_ref());
             let (cmode, csize, cblk) = r.inode(enid)?;
             match cmode & 0o170000 {
-                S_IFDIR => walk_extract(r, enid, &child_path, extracted)?,
+                S_IFDIR => walk_extract(r, enid, &child_path, depth + 1, seen, extracted)?,
                 S_IFLNK => {
                     let target = lossy(r.checked_slice(cblk, csize)?);
                     let _ = fs::remove_file(&child_path);
@@ -945,7 +955,7 @@ pub fn extract_erofs_bytes(img: &[u8], dst: &Path) -> Result<u64> {
                     }
                     fs::write(&child_path, data)?;
                     #[cfg(unix)]
-                    let _ = fs::set_permissions(&child_path, fs::Permissions::from_mode((cmode & 0o7777) as u32));
+                    let _ = fs::set_permissions(&child_path, fs::Permissions::from_mode((cmode & 0o0777) as u32));
                     #[cfg(not(unix))]
                     let _ = cmode;
                     *extracted += 1;
@@ -955,8 +965,8 @@ pub fn extract_erofs_bytes(img: &[u8], dst: &Path) -> Result<u64> {
         })
     }
 
-    let mut extracted = 0u64;
-    walk_extract(&r, r.root_nid, dst, &mut extracted)?;
+    let (mut extracted, mut seen) = (0u64, HashSet::new());
+    walk_extract(&r, r.root_nid, dst, 0, &mut seen, &mut extracted)?;
     Ok(extracted)
 }
 
@@ -1045,6 +1055,71 @@ mod alignment_tests {
         let out = dir.join("out");
         extract_erofs_bytes(&pool.get_blob(&r2.image_oid).unwrap(), &out).unwrap();
         assert_eq!(fs::read(out.join("b_big.rlib")).unwrap(), big);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_bounds_and_erofs_extract_strip_suid_and_reject_cycles() {
+        let mk = |total_bytes, chunk_size| BlockImageManifest {
+            version: 1,
+            kind: BlockImageKind::Erofs,
+            total_bytes,
+            chunk_size,
+            baseline_mtime: 0,
+            file_count: 1,
+            dir_count: 1,
+            metadata_chunks: 1,
+            hot_data_chunks: 0,
+            origin_root: None,
+        };
+        use crate::block_store::validate_block_image_manifest;
+        assert!(validate_block_image_manifest(&mk(4096, 0), 1, None).is_err());
+        assert!(validate_block_image_manifest(&mk(8192, 4096), 1, None).is_err());
+        assert!(validate_block_image_manifest(&mk(8192, 4096), 2, Some(4096)).is_err());
+        assert!(validate_block_image_manifest(&mk(4096, 4096), 1, Some(4096)).is_ok());
+
+        // Build a minimal EROFS image, flip SUID/SGID bits on its file inode, and verify extraction strips them.
+        let dir = std::env::temp_dir().join(format!("layr-erofs-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (src, pool) = (dir.join("src"), ObjectPool::open(dir.join("pool")).unwrap());
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("bin.sh"), b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(src.join("bin.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        let rep = build_erofs_tree_to_pool(&src, 1_700_000_000, 1000, 1000, DEFAULT_CACHE_CHUNK_SIZE, None, &pool).unwrap();
+        let mut img = pool.get_blob(&rep.image_oid).unwrap();
+        let (root_nid, meta_blkaddr, rblk, cnid) = {
+            let r = ErofsReader::parse(&img, true).unwrap();
+            let (_, rsz, rblk) = r.inode(r.root_nid).unwrap();
+            let mut child_nid = None;
+            r.for_each_dirent(rsz, rblk, true, |name, enid| {
+                if name == b"bin.sh" {
+                    child_nid = Some(enid);
+                }
+                Ok(true)
+            })
+            .unwrap();
+            (r.root_nid, r.meta_blkaddr, rblk, child_nid.unwrap())
+        };
+        let off = (meta_blkaddr as usize) * EROFS_BLOCK_SIZE + (cnid as usize) * EROFS_INODE_SLOT_SIZE;
+        let orig_mode = u16::from_le_bytes(img[off + 4..off + 6].try_into().unwrap());
+        img[off + 4..off + 6].copy_from_slice(&(orig_mode | 0o6000).to_le_bytes());
+
+        let out = dir.join("out");
+        extract_erofs_bytes(&img, &out).unwrap();
+        let mode = fs::metadata(out.join("bin.sh")).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o0755, "SUID/SGID bits must be stripped on extract, got {mode:#o}");
+
+        // Point a directory entry back to root_nid to create a directory cycle -> must error cleanly.
+        let mut cyc = img.clone();
+        let dir_off = (rblk as usize) * EROFS_BLOCK_SIZE;
+        let table_len = u16::from_le_bytes([cyc[dir_off + 8], cyc[dir_off + 9]]) as usize;
+        for i in 0..(table_len / EROFS_DIRENT_SIZE) {
+            let d = dir_off + i * EROFS_DIRENT_SIZE;
+            if u64::from_le_bytes(cyc[d..d + 8].try_into().unwrap()) == cnid {
+                cyc[d..d + 8].copy_from_slice(&root_nid.to_le_bytes());
+            }
+        }
+        assert!(extract_erofs_bytes(&cyc, &dir.join("out-cyc")).is_err(), "cyclic directory must be rejected");
         let _ = fs::remove_dir_all(&dir);
     }
 }

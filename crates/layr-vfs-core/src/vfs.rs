@@ -950,6 +950,22 @@ impl LineVfs {
         self.write_with_attr(ino, offset, data).map(|(n, _)| n)
     }
 
+    /// Check open lifecycle and write policy for Linux FUSE `open()`.
+    pub fn check_open(&self, ino: u64, writable: bool) -> VfsResult<()> {
+        let _eg = self.read_epoch();
+        if !writable {
+            let _ = self.open_node(ino)?;
+            return Ok(());
+        }
+        let _ns = self.ns_r();
+        let node = self.node(ino)?;
+        if node.kind == Directory {
+            return Err(IsDir);
+        }
+        let rel_path = self.slab.path_of(ino);
+        self.check_inode_write_allowed(rel_path.as_deref())
+    }
+
     /// 6b. `write_with_attr`: like `write`, returning the updated `FileAttr` in the same call.
     pub fn write_with_attr(&self, ino: u64, offset: u64, data: &[u8]) -> VfsResult<(usize, FileAttr)> {
         let _eg = self.read_epoch();
@@ -958,6 +974,9 @@ impl LineVfs {
         require_regular(&node, "write to")?;
         let rel_path = self.slab.path_of(ino);
         self.check_inode_write_allowed(rel_path.as_deref())?;
+        if data.is_empty() {
+            return Ok((0, self.attr(&node)));
+        }
 
         let _wg = node.write_lock.lock().unwrap();
         let (upper_rel, upper_epoch, upper_abs) = self.ensure_writable_upper(&node)?;
@@ -1241,6 +1260,18 @@ impl LineVfs {
 
     /// 11. `rename`: move/replace an entry atomically (supporting case-only renames even on macOS APFS!).
     pub fn rename(&self, old_parent: u64, old_name: &str, new_parent: u64, new_name: &str) -> VfsResult<()> {
+        self.rename_with_flags(old_parent, old_name, new_parent, new_name, false)
+    }
+
+    /// Atomic rename with optional `noreplace` (`RENAME_NOREPLACE`) checked under `namespace_lock`.
+    pub fn rename_with_flags(
+        &self,
+        old_parent: u64,
+        old_name: &str,
+        new_parent: u64,
+        new_name: &str,
+        noreplace: bool,
+    ) -> VfsResult<()> {
         validate_name("entry", old_name)?;
         validate_name("entry", new_name)?;
 
@@ -1255,15 +1286,28 @@ impl LineVfs {
         self.check_child_write_allowed(new_parent, new_name, false)?;
 
         if old_parent == new_parent && old_name == new_name {
-            return Ok(());
+            return if noreplace { Err(AlreadyExists) } else { Ok(()) };
         }
 
         let src = self.resolve_child(old_parent, old_name, false)?;
-        if src.kind == Directory && self.slab.is_ancestor(src.ino, new_parent) {
-            return Err(InvalidInput("cannot rename directory into its own descendant".into()));
+        if src.kind == Directory {
+            if self.has_write_policy.load(Acquire) {
+                let (old_p, new_p) =
+                    (self.slab.path_of(old_parent).ok_or(ReadOnly)?, self.slab.path_of(new_parent).ok_or(ReadOnly)?);
+                let (old_rel, new_rel) = (join_rel(&old_p, old_name), join_rel(&new_p, new_name));
+                if !self.wp_r().is_dir_rename_allowed(&old_rel, &new_rel) {
+                    return Err(ReadOnly);
+                }
+            }
+            if self.slab.is_ancestor(src.ino, new_parent) {
+                return Err(InvalidInput("cannot rename directory into its own descendant".into()));
+            }
         }
         let dst_opt = self.find_child(new_parent, new_name)?;
         if let Some(ref dst) = dst_opt {
+            if noreplace {
+                return Err(AlreadyExists);
+            }
             if dst.ino == src.ino {
                 return Ok(());
             }
@@ -1364,6 +1408,9 @@ impl LineVfs {
     }
 
     pub fn symlink_with_parent(&self, parent: u64, name: &str, target: &str) -> VfsResult<(FileAttr, FileAttr)> {
+        if target.contains('\0') || target.len() > 4096 {
+            return Err(InvalidInput("invalid symlink target".into()));
+        }
         let target = target.to_string();
         self.create_child_entry(parent, name, false, || {
             let init =
@@ -4113,6 +4160,14 @@ impl LineVfs {
         mode: u32,
         (mtime, mtime_nsec): (i64, u32),
     ) -> VfsResult<()> {
+        if upper_file.is_empty()
+            || upper_file.contains('\0')
+            || upper_file.starts_with('/')
+            || upper_file.starts_with('\\')
+            || !Path::new(upper_file).components().all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(InvalidInput(format!("unsafe upper_file path in journal: '{upper_file}'")));
+        }
         let (parent, base) = self.resolve_parent_dir(rel_path, Some((mtime, mtime_nsec)))?;
         if let Ok(existing) = self.resolve_child(parent.ino, &base, false) {
             if existing.kind == Regular {
@@ -4594,4 +4649,117 @@ fn normalize_rel_path(path: &str) -> VfsResult<String> {
         validate_name("entry", p)?;
     }
     Ok(parts.join("/"))
+}
+
+#[cfg(test)]
+mod wave4_vfs_tests {
+    use super::*;
+    use crate::journal::{JournalOp, MetadataJournal};
+    use crate::types::WritePolicy;
+    use layr_objects::{EntryKind, ObjectId, ObjectPool, Tree, TreeEntry};
+
+    fn mk_file(name: &str, oid: ObjectId, size: u64) -> TreeEntry {
+        TreeEntry {
+            name: name.into(),
+            kind: EntryKind::File,
+            mode: 0o100644,
+            size,
+            mtime: 1_700_000_000,
+            mtime_nsec: 0,
+            epoch_mtime: false,
+            git_oid: None,
+            object_id: Some(oid),
+            symlink_target: None,
+        }
+    }
+
+    fn mk_dir(name: &str, oid: ObjectId) -> TreeEntry {
+        TreeEntry {
+            name: name.into(),
+            kind: EntryKind::Dir,
+            mode: 0o040755,
+            size: 0,
+            mtime: 1_700_000_000,
+            mtime_nsec: 0,
+            epoch_mtime: false,
+            git_oid: None,
+            object_id: Some(oid),
+            symlink_target: None,
+        }
+    }
+
+    #[test]
+    fn write_policy_dir_rename_zero_len_write_check_open_noreplace_and_upper_file_guard() {
+        let base = std::env::temp_dir().join(format!("layr-vfs-w4-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let pool = ObjectPool::open(base.join("objects")).unwrap();
+        let file_oid = pool.put_blob(b"hello").unwrap();
+        let mut wf_tree = Tree::default();
+        wf_tree.entries.insert("ci.yml".into(), mk_file("ci.yml", file_oid, 5));
+        let wf_oid = pool.put_blob(&wf_tree.encode().unwrap()).unwrap();
+        let mut gh_tree = Tree::default();
+        gh_tree.entries.insert("workflows".into(), mk_dir("workflows", wf_oid));
+        let gh_oid = pool.put_blob(&gh_tree.encode().unwrap()).unwrap();
+        let mut root_tree = Tree::default();
+        root_tree.entries.insert(".github".into(), mk_dir(".github", gh_oid));
+        root_tree.entries.insert("a.txt".into(), mk_file("a.txt", file_oid, 5));
+        root_tree.entries.insert("b.txt".into(), mk_file("b.txt", file_oid, 5));
+        let root_oid = pool.put_blob(&root_tree.encode().unwrap()).unwrap();
+
+        let state_dir = base.join("state");
+        let policy = WritePolicy { read_only: false, allow_write: vec![], deny_write: vec![".github/workflows/**".into()] };
+        let cfg = LineConfig::new(
+            "main",
+            &state_dir,
+            pool.clone(),
+            Arc::new(TreeCache::new()),
+            vec![LayerSpec { name: "main".into(), source: LayerSource::LayrTree { root_tree: root_oid } }],
+            1_700_000_000,
+        )
+        .with_write_policy(policy);
+        let vfs = LineVfs::open(cfg.clone()).unwrap();
+
+        // 1. Renaming an ancestor of a denied subtree (`.github` -> `.github-old`) must be blocked.
+        let err = vfs.rename(ROOT_INO, ".github", ROOT_INO, ".github-old").unwrap_err();
+        assert!(matches!(err, VfsError::ReadOnly), "expected ReadOnly, got {err:?}");
+
+        // 2. check_open(writable=true) must deny opening a policy-protected file for write.
+        let gh = vfs.lookup(ROOT_INO, ".github").unwrap();
+        let wf = vfs.lookup(gh.ino, "workflows").unwrap();
+        let ci = vfs.lookup(wf.ino, "ci.yml").unwrap();
+        assert!(matches!(vfs.check_open(ci.ino, true), Err(VfsError::ReadOnly)));
+        assert!(vfs.check_open(ci.ino, false).is_ok());
+
+        // 3. Zero-length write past EOF must NOT extend file size.
+        let a = vfs.lookup(ROOT_INO, "a.txt").unwrap();
+        let (written, attr) = vfs.write_with_attr(a.ino, 4096, &[]).unwrap();
+        assert_eq!(written, 0);
+        assert_eq!(attr.size, 5, "zero-length write past EOF must preserve file size");
+
+        // 4. Atomic rename_with_flags(..., noreplace=true) fails with AlreadyExists when dst exists.
+        let err = vfs.rename_with_flags(ROOT_INO, "a.txt", ROOT_INO, "b.txt", true).unwrap_err();
+        assert!(matches!(err, VfsError::AlreadyExists), "expected AlreadyExists, got {err:?}");
+        drop(vfs);
+
+        // 5. Replaying a journal entry with a path-traversing upper_file must fail closed.
+        let bad_state = base.join("bad-state");
+        fs::create_dir_all(&bad_state).unwrap();
+        {
+            let (mut j, _) = MetadataJournal::open_and_replay(bad_state.join("journal.bin")).unwrap();
+            j.append(&JournalOp::Write {
+                path: "ok.txt".into(),
+                upper_file: "../outside.txt".into(),
+                epoch: 0,
+                size: 1,
+                mtime: 1,
+                mode: 0o100644,
+                mtime_nsec: 0,
+            })
+            .unwrap();
+        }
+        let mut bad_cfg = cfg;
+        bad_cfg.state_dir = bad_state;
+        assert!(LineVfs::open(bad_cfg).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
 }

@@ -52,6 +52,9 @@ pub fn build_sandboxed_command(
     policy: &SandboxPolicy,
 ) -> Result<Command> {
     let mut cmd = if !policy.enabled {
+        if policy.no_network {
+            bail!("--no-net requires --sandbox to enforce OS network isolation");
+        }
         let mut c = user_exec_cmd(program);
         c.args(args);
         c
@@ -179,10 +182,13 @@ fn build_linux_landlock_command(
     const ACCESS_MAKE_SYM: u64 = 1 << 12;
     const ACCESS_REFER: u64 = 1 << 13;
     const ACCESS_TRUNCATE: u64 = 1 << 14;
+    const ACCESS_NET_BIND_TCP: u64 = 1 << 0;
+    const ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
 
     #[repr(C)]
     struct LandlockRulesetAttr {
         handled_access_fs: u64,
+        handled_access_net: u64,
     }
 
     #[repr(C, packed)]
@@ -198,6 +204,11 @@ fn build_linux_landlock_command(
     if abi < 1 {
         bail!("Linux kernel Landlock LSM unavailable (abi={abi}); cannot enforce --sandbox");
     }
+    if policy.no_network && abi < 4 {
+        bail!("Linux kernel Landlock ABI v4+ is required to enforce --no-net (current abi={abi})");
+    }
+    let handled_net = if policy.no_network { ACCESS_NET_BIND_TCP | ACCESS_NET_CONNECT_TCP } else { 0 };
+    let attr_size = if handled_net != 0 { size_of::<LandlockRulesetAttr>() } else { size_of::<u64>() };
 
     let mut handled_fs: u64 = ACCESS_EXECUTE
         | ACCESS_WRITE_FILE
@@ -245,10 +256,8 @@ fn build_linux_landlock_command(
     // SAFETY: only async-signal-safe syscalls (`open`, `close`, `prctl`, `syscall`) are called inside `pre_exec`.
     unsafe {
         cmd.pre_exec(move || {
-            let attr = LandlockRulesetAttr { handled_access_fs: handled_fs };
-            let ruleset_fd =
-                syscall(SYS_landlock_create_ruleset, &attr as *const LandlockRulesetAttr, size_of::<LandlockRulesetAttr>(), 0u32)
-                    as i32;
+            let attr = LandlockRulesetAttr { handled_access_fs: handled_fs, handled_access_net: handled_net };
+            let ruleset_fd = syscall(SYS_landlock_create_ruleset, &attr as *const LandlockRulesetAttr, attr_size, 0u32) as i32;
             if ruleset_fd < 0 {
                 return Err(Error::last_os_error());
             }
@@ -280,4 +289,16 @@ fn build_linux_landlock_command(
     }
 
     Ok(cmd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_network_without_sandbox_fails_closed() {
+        let policy = SandboxPolicy { enabled: false, no_network: true, ..Default::default() };
+        let err = build_sandboxed_command("/bin/echo", &[], Path::new("/tmp"), Path::new("/tmp"), &policy).unwrap_err();
+        assert!(err.to_string().contains("--no-net"), "unexpected error: {err:#}");
+    }
 }

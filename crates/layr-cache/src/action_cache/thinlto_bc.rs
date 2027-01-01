@@ -169,11 +169,11 @@ impl<'a> Bits<'a> {
         if id == 3 {
             let code = self.read_vbr(6)?;
             let count = self.read_vbr(6)?;
-            if count > self.rem() {
+            if count > self.rem() / 6 || count > MAX_ARRAY_ELTS {
                 return None;
             }
             if collect {
-                vals.reserve(usize::try_from(count).ok()?);
+                vals.reserve(usize::try_from(count).ok()?.min(4096));
             }
             for _ in 0..count {
                 let v = self.read_vbr(6)?;
@@ -735,5 +735,19 @@ mod tests {
                 started.elapsed()
             );
         }
+    }
+
+    #[test]
+    fn rejects_unabbrev_record_with_huge_operand_count_without_oom() {
+        let mut w = Writer::new();
+        w.enter(MODULE_ID, 3, 2);
+        w.enter(MODULE_STRTAB_ID, 3, 3);
+        // Emit UNABBREV_RECORD (id=3), code=1, count=1_000_000_000, with no trailing operands.
+        w.emit(3, 3);
+        w.emit_vbr(1, 6);
+        w.emit_vbr(1_000_000_000, 6);
+        w.exit();
+        w.exit();
+        assert!(parse_thinlto_module_paths(&w.finish()).is_none());
     }
 }

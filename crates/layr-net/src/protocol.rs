@@ -1618,17 +1618,19 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
     let auth_target = if is_public {
         None
     } else {
-        let peer_id = headers
-            .get(HEADER_PEER)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| unauthorized(format!("missing {HEADER_PEER} header")))?;
+        let hdr = |n: &'static str| {
+            headers.get(n).and_then(|v| v.to_str().ok()).ok_or_else(|| unauthorized(format!("missing {n} header")))
+        };
+        let (peer_id, ts, sig) = (hdr(HEADER_PEER)?, hdr(HEADER_TS)?, hdr(HEADER_SIG)?);
+        crate::peer::precheck_request_headers(ts, sig).map_err(|e| unauthorized(e.to_string()))?;
         let project_opt = path
             .strip_prefix("/v2/projects/")
             .and_then(|r| r.split('/').next())
             .filter(|s| !s.is_empty() && Repo::validate_open_project_name(s).is_ok());
-        find_peer_cached(&state.home, project_opt, peer_id, Some(&state.peers_db))
+        let peer = find_peer_cached(&state.home, project_opt, peer_id, Some(&state.peers_db))
             .map_err(internal_err)?
             .ok_or_else(|| unauthorized(format!("unknown peer '{peer_id}'")))?;
+        crate::peer::precheck_method_cap(&peer, method.as_str(), &path).map_err(|e| forbidden(e.to_string()))?;
         Some((peer_id.to_owned(), project_opt.map(str::to_owned)))
     };
     let body_cap = if method == Method::GET && is_public {
@@ -2016,6 +2018,13 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
                     };
                     let raw_body = maybe_decompress_body(&headers, &body_bytes, MAX_REQUEST_BODY_BYTES).map_err(bad_req)?;
                     let mut run_req: RemoteRunRequest = parse_body_json(&raw_body, "RemoteRunRequest")?;
+                    crate::peer::check_remote_run_caps(
+                        &peer,
+                        project,
+                        run_req.save_caches,
+                        run_req.layers.keys().map(String::as_str),
+                    )
+                    .map_err(|e| forbidden(e.to_string()))?;
                     run_req.project = project.to_string();
                     run_req.requester_peer_id = Some(peer.peer_id);
                     let run_resp = spawn_http(move || handler(run_req).map_err(internal_err)).await?;
@@ -2104,6 +2113,11 @@ impl PeerClient {
     /// falling back to `LAYR_GATEWAY_TOKEN` / `LAYR_GATEWAY_TOKEN_FILE` if `None`.
     pub fn with_bearer_token(mut self, token: Option<String>) -> Self {
         self.bearer_token = resolve_bearer_token(token.as_deref());
+        self
+    }
+
+    pub fn without_bearer_token(mut self) -> Self {
+        self.bearer_token = None;
         self
     }
 
@@ -2203,7 +2217,8 @@ impl PeerClient {
     pub async fn health(&self) -> Result<HealthResponse> {
         let resp = self.client.send(peer::HEALTH, Method::GET, &format!("{}/v2/health", self.base_url), &[], vec![]).await?;
         self.note_proto(&resp);
-        resp.ensure_ok("GET /v2/health").await?.json().await.context("decode HealthResponse")
+        let raw = resp.ensure_ok("GET /v2/health").await?.bytes_bounded(64 * 1024).await?;
+        from_slice(&raw).context("decode HealthResponse")
     }
     #[cfg(test)]
     pub async fn metrics(&self) -> Result<String> {
@@ -2347,6 +2362,7 @@ impl PeerClient {
         have: &[String],
         allow_404: bool,
     ) -> Result<Option<MetaFetch>> {
+        Repo::validate_open_project_name(project)?;
         let path = Self::project_meta_path(project, layers, include_caches, have);
         let extra = match etag {
             Some(e) => vec![("accept-encoding", "zstd"), ("if-none-match", e)],
@@ -2399,15 +2415,23 @@ impl PeerClient {
             _ => Ok(None),
         }
     }
+    fn project_path(project: &str, suffix: &str) -> Result<String> {
+        Repo::validate_open_project_name(project)?;
+        Ok(format!("/v2/projects/{project}/{suffix}"))
+    }
     pub async fn push_project_meta(&self, project: &str, req: &ProjectPushRequest) -> Result<ProjectPushResponse> {
-        self.post_signed_json(peer::PUSH, &format!("/v2/projects/{project}/push"), req, "decode ProjectPushResponse").await
+        self.post_signed_json(peer::PUSH, &Self::project_path(project, "push")?, req, "decode ProjectPushResponse").await
     }
     pub async fn remote_run(&self, project: &str, req: &RemoteRunRequest) -> Result<RemoteRunResponse> {
-        self.post_signed_json(peer::RUN, &format!("/v2/projects/{project}/run"), req, "decode RemoteRunResponse").await
+        self.post_signed_json(peer::RUN, &Self::project_path(project, "run")?, req, "decode RemoteRunResponse").await
     }
     pub async fn get_action(&self, project: &str, key: &str) -> Result<Option<(ObjectId, Vec<u8>)>> {
         let Some(resp) = self
-            .get_opt_extra(peer::ACTION_GET, &format!("/v2/projects/{project}/action/{key}"), &[("accept", BATCH_MEDIA_TYPE)])
+            .get_opt_extra(
+                peer::ACTION_GET,
+                &Self::project_path(project, &format!("action/{key}"))?,
+                &[("accept", BATCH_MEDIA_TYPE)],
+            )
             .await?
         else {
             return Ok(None);
@@ -2419,7 +2443,7 @@ impl PeerClient {
         Ok(Some((oid, if bundle { decode_action_bundle(&oid, &raw)? } else { raw })))
     }
     pub async fn put_action(&self, project: &str, key: &str, object_id: &ObjectId, payload: &[u8]) -> Result<()> {
-        let (path, hex) = (format!("/v2/projects/{project}/action/{key}"), object_id.to_hex());
+        let (path, hex) = (Self::project_path(project, &format!("action/{key}"))?, object_id.to_hex());
         if self.is_v22() {
             let resp = self
                 .send_signed_extra(
