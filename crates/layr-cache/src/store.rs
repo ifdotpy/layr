@@ -1612,6 +1612,9 @@ impl CacheManager {
             let loaded = load_origin(dir)?;
             let unmarked = loaded.is_none();
             let mut meta = loaded.unwrap_or_default();
+            if !unmarked && uses_mtime && (meta.version != ORIGIN_VERSION || meta.obligations.is_none()) {
+                bail!("degraded: donor cache has unknown build history");
+            }
             if handler.evidence() == Install {
                 let (alias, rel) = (decl.adapter.to_ascii_lowercase(), Path::new(&decl.path));
                 // Check the donor's own directory: a copied managed tree already had workspace
@@ -1640,7 +1643,19 @@ impl CacheManager {
                     .map_err(obligation_err)?;
                 meta.version = ORIGIN_VERSION;
                 meta.source_commit.get_or_insert(commit);
-                meta.obligations.get_or_insert_default().extend(captured);
+                let owed = meta.obligations.get_or_insert_default();
+                for (k, v) in captured {
+                    owed.entry(k)
+                        .and_modify(|cur| {
+                            if *cur != (0, 0) && (v == (0, 0) || v > *cur) {
+                                *cur = v;
+                            }
+                        })
+                        .or_insert(v);
+                }
+                if owed.len() > MAX_OBLIGATIONS {
+                    bail!("pending_inputs: donor has too many changed inputs");
+                }
             }
             meta.origin_root = Some(from.to_string_lossy().into_owned());
             meta.baseline_mtime = floor.as_ref().map(|f| f.min_output.0.min(clamp_baseline_mtime(0))).unwrap_or_else(now_unix);

@@ -48,6 +48,14 @@ pub struct SigV4S3Client {
     client: MeteredHttpClient,
 }
 
+fn is_valid_aws_region(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && s.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+}
+
 impl SigV4S3Client {
     /// Attempt to construct a native SigV4 S3 client using ambient AWS credentials.
     /// Returns `None` if no AWS credentials can be resolved (callers fall back to `aws` CLI).
@@ -101,8 +109,10 @@ impl SigV4S3Client {
         // Auto-follow AWS S3 bucket region redirect header (`x-amz-bucket-region`) once
         if self.custom_endpoint.is_none()
             && matches!(resp.status(), StatusCode::MOVED_PERMANENTLY | StatusCode::BAD_REQUEST | StatusCode::TEMPORARY_REDIRECT)
-            && let Some(actual) =
-                resp.header("x-amz-bucket-region").map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && *s != region)
+            && let Some(actual) = resp
+                .header("x-amz-bucket-region")
+                .map(|s| s.trim().to_string())
+                .filter(|s| *s != region && is_valid_aws_region(s))
         {
             *self.region.write().unwrap() = actual.clone();
             return self.send_signed_once(op, method, key, &body, &actual, extra).await;
@@ -491,5 +501,14 @@ mod tests {
         let data = b"Hi There";
         let mac = hmac_sha256(&key, data);
         assert_eq!(hex::encode(mac), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+    }
+
+    #[test]
+    fn aws_region_redirect_validation_rejects_malformed_values() {
+        assert!(is_valid_aws_region("us-east-1"));
+        assert!(is_valid_aws_region("eu-central-2"));
+        for bad in ["", "-us-east-1", "us-east-1-", "US-EAST-1", "us-east-1.evil.com", "us/east", "us east", &"a".repeat(33)] {
+            assert!(!is_valid_aws_region(bad), "must reject '{bad}'");
+        }
     }
 }

@@ -1293,11 +1293,12 @@ fn m160_flags_are_accepted_and_malformed_variants_rejected() {
         }
     }
 
-    // -Wa,-fdebug-compilation-dir,<dir> sets explicit_compilation_dir = true
+    // -Wa,-fdebug-compilation-dir,<dir> is kept in canonical_args, but does NOT suppress cwd for
+    // C/C++ or ThinLTO IR because Clang appends -fdebug-compilation-dir=<cwd> after it in -cc1.
     let wa_plain = checkout.parse(&command("clang++", &["-Wa,--crel"])).unwrap();
     assert!(!wa_plain.explicit_compilation_dir);
     let wa_dir = checkout.parse(&command("clang++", &["-Wa,-fdebug-compilation-dir,."])).unwrap();
-    assert!(wa_dir.explicit_compilation_dir);
+    assert!(!wa_dir.explicit_compilation_dir);
     assert!(!wa_dir.preprocess_args.iter().any(|a| a.starts_with("-Wa,")));
 
     // -Xclang -sys-header-deps and -Xclang=-sys-header-deps set has_sys_header_deps

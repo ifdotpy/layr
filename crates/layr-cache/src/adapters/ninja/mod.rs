@@ -13,7 +13,7 @@ use crate::cache_common::{dep_matches_unbumpable, find_ninja_rule_colon, tokeniz
 
 mod log;
 pub(crate) use log::bound_by_ninja_log;
-use log::verify_ninja_deps;
+use log::{is_foreign_abs_path, verify_ninja_deps};
 
 /// reports `baseline_mtime` for `LayrFS` deterministic `mtime` (ADR-0005, ADR-0006).
 #[derive(Clone, Copy, Debug, Default)]
@@ -436,18 +436,4 @@ fn verify_ninja_file_recursive(
         verify_ninja_file_recursive(&inc_path, ctx, old_prefix, new_prefix, base_rel, unbumpable, scan, false)?;
     }
     Ok(())
-}
-
-fn is_foreign_abs_path(p: &str, old_prefix: Option<&str>, new_prefix: &str) -> bool {
-    if !p.starts_with('/') {
-        return false;
-    }
-    if old_prefix.is_some_and(|old| !old.is_empty() && old != new_prefix && p.starts_with(old)) {
-        return true;
-    }
-    if !new_prefix.is_empty() && p.starts_with(new_prefix) {
-        return false;
-    }
-    const SYS: &[&str] = &["/usr/", "/lib/", "/lib64/", "/Library/", "/System/", "/Applications/", "/opt/", "/nix/"];
-    !SYS.iter().any(|s| p.starts_with(s))
 }

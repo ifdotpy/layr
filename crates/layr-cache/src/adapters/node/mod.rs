@@ -103,7 +103,12 @@ impl CacheAdapter for NodeAdapter {
             .collect::<Result<Vec<_>>>()?;
         let canon_root = canonicalize(&ctx.new_root).unwrap_or_else(|_| ctx.new_root.clone());
         let canon_cache = canonicalize(&ctx.cache_dir).unwrap_or_else(|_| ctx.cache_dir.clone());
-        let canon_scope = ctx.cache_dir.parent().and_then(Path::parent).and_then(|p| canonicalize(p).ok());
+        let is_scope_dir = |p: &Path| p.parent().and_then(Path::file_name).is_some_and(|n| n == "caches");
+        let canon_scope = ctx
+            .cache_dir
+            .parent()
+            .and_then(|p| if is_scope_dir(p) { Some(p) } else { p.parent().filter(|pp| is_scope_dir(pp)) })
+            .and_then(|p| canonicalize(p).ok());
         symlinks.par_iter().zip(&rewrites).try_for_each(|(link, rewrite)| -> Result<()> {
             let target = read_link(link)?;
             // Paths inside the destination cache are checked in `cache_dir`, which may not be

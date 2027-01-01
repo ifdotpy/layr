@@ -577,18 +577,16 @@ impl Filesystem for LayrFuseFs {
         }
         let rename = || {
             let (name, newname) = (utf8(name)?, utf8(newname)?);
-            if flags.contains(RenameFlags::RENAME_NOREPLACE)
-                && let Ok(existing) = self.vfs.lookup(newparent.0, newname)
-            {
-                self.vfs.forget(existing.ino, 1);
-                return Err(VfsError::AlreadyExists);
-            }
-            self.vfs.rename(parent.0, name, newparent.0, newname)
+            self.vfs.rename_with_flags(parent.0, name, newparent.0, newname, flags.contains(RenameFlags::RENAME_NOREPLACE))
         };
         Self::send_empty(rename(), reply);
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, kill_suid_gid: bool, reply: ReplyOpen) {
+        let writable = flags.0 & libc::O_ACCMODE != libc::O_RDONLY;
+        if let Err(e) = self.vfs.check_open(ino.0, writable) {
+            return reply.error(vfs_err_to_errno(e));
+        }
         if let Err(e) = self.kill_suid_sgid(ino.0, kill_suid_gid) {
             return reply.error(vfs_err_to_errno(e));
         }

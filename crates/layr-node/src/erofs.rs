@@ -18,7 +18,7 @@ use serde_json::to_vec_pretty;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     io::Read,
     mem,
@@ -903,38 +903,17 @@ pub(crate) fn verify_erofs_bytes(img: &[u8], rel_path: &str) -> Result<Vec<u8>> 
 
 /// Extract all files, directories, and symlinks from an EROFS v1 byte slice into `dst`.
 /// Works on macOS and Linux with zero root privileges or kernel mount required.
-pub(crate) fn validate_block_image_manifest(
-    manifest: &BlockImageManifest,
-    chunk_count: usize,
-    max_extract_bytes: Option<u64>,
-) -> Result<()> {
-    if manifest.chunk_size == 0 || manifest.chunk_size > (64 << 20) {
-        bail!("invalid block image chunk_size {}", manifest.chunk_size);
-    }
-    let cap = (chunk_count as u64).saturating_mul(manifest.chunk_size as u64);
-    if manifest.total_bytes > cap {
-        bail!("block image total_bytes {} exceeds chunk capacity {cap}", manifest.total_bytes);
-    }
-    if let Some(limit) = max_extract_bytes
-        && manifest.total_bytes > limit
-    {
-        bail!("block image total_bytes {} exceeds extraction limit {limit}", manifest.total_bytes);
-    }
-    Ok(())
-}
-
 pub fn extract_erofs_bytes(img: &[u8], dst: &Path) -> Result<u64> {
-    const MAX_DEPTH: usize = 64;
     let r = ErofsReader::parse(img, false)?;
     fn walk_extract(
         r: &ErofsReader<'_>,
         nid: u64,
         out_dir: &Path,
         depth: usize,
-        visited: &mut std::collections::HashSet<u64>,
+        seen: &mut HashSet<u64>,
         extracted: &mut u64,
     ) -> Result<()> {
-        if depth > MAX_DEPTH || !visited.insert(nid) {
+        if depth > 64 || !seen.insert(nid) {
             bail!("EROFS directory cycle or max depth exceeded at nid {nid}");
         }
         if out_dir.is_symlink() {
@@ -954,7 +933,7 @@ pub fn extract_erofs_bytes(img: &[u8], dst: &Path) -> Result<u64> {
             let child_path = out_dir.join(name.as_ref());
             let (cmode, csize, cblk) = r.inode(enid)?;
             match cmode & 0o170000 {
-                S_IFDIR => walk_extract(r, enid, &child_path, depth + 1, visited, extracted)?,
+                S_IFDIR => walk_extract(r, enid, &child_path, depth + 1, seen, extracted)?,
                 S_IFLNK => {
                     let target = lossy(r.checked_slice(cblk, csize)?);
                     let _ = fs::remove_file(&child_path);
@@ -986,9 +965,8 @@ pub fn extract_erofs_bytes(img: &[u8], dst: &Path) -> Result<u64> {
         })
     }
 
-    let mut extracted = 0u64;
-    let mut visited = std::collections::HashSet::new();
-    walk_extract(&r, r.root_nid, dst, 0, &mut visited, &mut extracted)?;
+    let (mut extracted, mut seen) = (0u64, HashSet::new());
+    walk_extract(&r, r.root_nid, dst, 0, &mut seen, &mut extracted)?;
     Ok(extracted)
 }
 
@@ -1094,6 +1072,7 @@ mod alignment_tests {
             hot_data_chunks: 0,
             origin_root: None,
         };
+        use crate::block_store::validate_block_image_manifest;
         assert!(validate_block_image_manifest(&mk(4096, 0), 1, None).is_err());
         assert!(validate_block_image_manifest(&mk(8192, 4096), 1, None).is_err());
         assert!(validate_block_image_manifest(&mk(8192, 4096), 2, Some(4096)).is_err());

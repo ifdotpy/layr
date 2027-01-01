@@ -1271,4 +1271,43 @@ mod tests {
 
         let _ = fs::remove_dir_all(work.parent().unwrap());
     }
+
+    #[test]
+    fn clang_gnu_driver_targeting_msvc_enforces_codeview_and_msvc_env_hashing() {
+        let work = std::env::temp_dir().join(format!("layr-clang-msvc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("a.cc"), "int f() { return 1; }\n").unwrap();
+        let db = layr_core::ProjectDb::open(work.join("meta.sqlite")).unwrap();
+
+        let args = sv(&["--target=x86_64-pc-windows-msvc", "-c", "-g", "a.cc", "-o", "a.obj"]);
+        let p = parse_cacheable_compile(&db, "clang++", &args, &work).unwrap();
+        assert!(p.msvc_target);
+        assert!(p.key_output_spelling, "clang++ targeting MSVC with -g emits CodeView S_OBJNAME");
+        assert!(p.recorded_args.is_some(), "clang++ targeting MSVC with -g records command line in CodeView");
+        assert!(!direct_pinned(p.msvc_pins, &BTreeMap::new()), "unpinned MSVC target must not allow direct mode");
+
+        // Bare -g0 on GNU-driver clang++ disables debug info (unlike clang-cl).
+        let args_g0 = sv(&["--target=x86_64-pc-windows-msvc", "-c", "-g", "-g0", "a.cc", "-o", "a.obj"]);
+        let p_g0 = parse_cacheable_compile(&db, "clang++", &args_g0, &work).unwrap();
+        assert!(!p_g0.key_output_spelling && p_g0.recorded_args.is_none());
+
+        // INCLUDE env var changes compile_key for clang++ targeting MSVC.
+        let ctx1 = ActionExecCtx {
+            cwd: work.clone(),
+            env: BTreeMap::from([("INCLUDE".into(), r"C:\sdk1\include".into())]),
+            disable_direct: false,
+            action_cache_max_bytes: None,
+        };
+        let ctx2 = ActionExecCtx {
+            cwd: work.clone(),
+            env: BTreeMap::from([("INCLUDE".into(), r"C:\sdk2\include".into())]),
+            disable_direct: false,
+            action_cache_max_bytes: None,
+        };
+        let k1 = super::super::compile_key(b"test", "clang++\x0019", &p, &ctx1, true, None).finalize();
+        let k2 = super::super::compile_key(b"test", "clang++\x0019", &p, &ctx2, true, None).finalize();
+        assert_ne!(k1, k2, "INCLUDE env var must affect key for clang++ targeting MSVC");
+        let _ = fs::remove_dir_all(&work);
+    }
 }

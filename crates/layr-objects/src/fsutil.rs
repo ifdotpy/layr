@@ -595,6 +595,18 @@ pub fn http1_exchange<S: Read + Write>(
     payload: &[u8],
     verify_content_length: bool,
 ) -> IoResult<(u16, Vec<u8>)> {
+    const MAX_HTTP1_RESP_BYTES: u64 = 64 << 20;
+    let has_ctl = |s: &str| s.bytes().any(|b| b < 0x20 || b == 0x7f);
+    if method.is_empty()
+        || has_ctl(method)
+        || method.contains(' ')
+        || path_and_query.is_empty()
+        || has_ctl(path_and_query)
+        || path_and_query.contains(' ')
+        || auth_bearer.is_some_and(has_ctl)
+    {
+        return Err(IoError::new(std::io::ErrorKind::InvalidInput, "invalid HTTP/1.1 request line or header"));
+    }
     let auth = auth_bearer.map_or_default(|t| format!("Authorization: Bearer {t}\r\n"));
     let mut head = format!(
         "{method} {path_and_query} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -617,7 +629,10 @@ pub fn http1_exchange<S: Read + Write>(
     };
     let mut raw = vec![];
     // Closing with an unread body also resets the read. The answer then counts if `Content-Length` shows it is whole.
-    let read = stream.read_to_end(&mut raw);
+    let read = Read::by_ref(stream).take(MAX_HTTP1_RESP_BYTES + 1).read_to_end(&mut raw);
+    if raw.len() as u64 > MAX_HTTP1_RESP_BYTES {
+        return Err(IoError::new(InvalidData, "HTTP response exceeds size limit"));
+    }
     let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         sent.and(read)?;
         return Err(IoError::new(InvalidData, "malformed HTTP response"));
@@ -630,10 +645,21 @@ pub fn http1_exchange<S: Read + Write>(
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| IoError::new(InvalidData, "missing HTTP status code"))?;
     let body = &raw[pos + 4..];
-    let declared_len: Option<usize> = hdr.lines().skip(1).find_map(|l| {
-        let (k, v) = l.split_once(':')?;
-        k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
-    });
+    let mut declared_len: Option<usize> = None;
+    for l in hdr.lines().skip(1) {
+        if let Some((k, v)) = l.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("transfer-encoding") {
+                return Err(IoError::new(InvalidData, "unsupported Transfer-Encoding in local HTTP/1.1 response"));
+            }
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                let parsed: usize = v.trim().parse().map_err(|_| IoError::new(InvalidData, "malformed Content-Length"))?;
+                if declared_len.is_some_and(|prev| prev != parsed) {
+                    return Err(IoError::new(InvalidData, "conflicting Content-Length headers"));
+                }
+                declared_len = Some(parsed);
+            }
+        }
+    }
     if verify_content_length || read.is_err() || declared_len.is_some() {
         let expected = declared_len.ok_or_else(|| IoError::new(InvalidData, "missing Content-Length"))?;
         if body.len() != expected {
@@ -948,6 +974,52 @@ mod tests {
             long_unc.as_str(),
         ] {
             assert_eq!(strip_win_verbatim_str(input), None, "expected None for {input}");
+        }
+    }
+
+    #[test]
+    fn http1_exchange_rejects_crlf_injection_and_ambiguous_framing() {
+        struct DummyStream(std::io::Cursor<Vec<u8>>);
+        impl std::io::Read for DummyStream {
+            fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl std::io::Write for DummyStream {
+            fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> IoResult<()> {
+                Ok(())
+            }
+        }
+        let ok_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+        // Reject CRLF/control chars in method, path, and bearer token.
+        assert!(
+            http1_exchange(&mut DummyStream(std::io::Cursor::new(ok_resp.clone())), "GET\r\n", "/x", None, &[], true).is_err()
+        );
+        assert!(
+            http1_exchange(
+                &mut DummyStream(std::io::Cursor::new(ok_resp.clone())),
+                "GET",
+                "/x HTTP/1.1\r\nX: 1",
+                None,
+                &[],
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            http1_exchange(&mut DummyStream(std::io::Cursor::new(ok_resp)), "GET", "/x", Some("tok\r\nX: 1"), &[], true).is_err()
+        );
+        // Reject Transfer-Encoding and conflicting Content-Length headers.
+        for bad_resp in [
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\nok".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: notanumber\r\n\r\nok".as_slice(),
+        ] {
+            let mut s = DummyStream(std::io::Cursor::new(bad_resp.to_vec()));
+            assert!(http1_exchange(&mut s, "GET", "/x", None, &[], true).is_err());
         }
     }
 }

@@ -348,7 +348,11 @@ mod tests {
         let home = PathBuf::from("a".repeat(100));
         let full = home.join(format!("cc-{}.sock", env!("CARGO_PKG_VERSION")));
         let tag = &layr_objects::fsutil::sha256_hex(full.as_os_str().as_encoded_bytes())[..16];
-        assert_eq!(cc_socket_path(&home), std::env::temp_dir().join(format!("layr-cc-{tag}.sock")));
+        #[cfg(unix)]
+        let expected = std::env::temp_dir().join(format!("layr-cc-{}", unsafe { libc::geteuid() })).join(format!("{tag}.sock"));
+        #[cfg(not(unix))]
+        let expected = std::env::temp_dir().join(format!("layr-cc-{tag}.sock"));
+        assert_eq!(cc_socket_path(&home), expected);
     }
 
     #[test]

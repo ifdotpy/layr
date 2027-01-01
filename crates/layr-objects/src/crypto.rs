@@ -172,6 +172,9 @@ pub fn wrap_layer_key(
     let eph_pub = X25519Public::from(&eph_secret);
     let peer_pub = X25519Public::from(*peer_x25519_pub);
     let shared = eph_secret.diffie_hellman(&peer_pub);
+    if !shared.was_contributory() {
+        bail!("non-contributory X25519 public key for peer '{peer_id}'");
+    }
     let kek = derive_wrap_key(shared.as_bytes(), layer_name, peer_id);
 
     let (nonce_bytes, ct) = seal(&kek, &format!("layr:v2:wrap:{layer_name}:{peer_id}"), &layer_key.0)
@@ -194,6 +197,9 @@ pub fn unwrap_layer_key(wrapped: &WrappedLayerKey, layer_name: &str, my_x25519_s
     let ct_raw = B64.decode(&wrapped.ciphertext)?;
     let secret = X25519Secret::from(*my_x25519_secret);
     let shared = secret.diffie_hellman(&X25519Public::from(eph_arr));
+    if !shared.was_contributory() {
+        bail!("non-contributory X25519 ephemeral key for layer '{layer_name}'");
+    }
     let kek = derive_wrap_key(shared.as_bytes(), layer_name, &wrapped.peer_id);
 
     let pt = unseal(&kek, &nonce_arr, &format!("layr:v2:wrap:{layer_name}:{}", wrapped.peer_id), &ct_raw)
@@ -341,5 +347,11 @@ mod tests {
         let wrapped = wrap_layer_key(&layer_key, "secrets", "peer-a", &peer_pub).unwrap();
         assert_eq!(unwrap_layer_key(&wrapped, "secrets", &peer_sec).unwrap(), layer_key);
         assert!(unwrap_layer_key(&wrapped, "secrets", &other_sec).is_err());
+
+        // Low-order X25519 keys (all zeros) produce a non-contributory shared secret and must be rejected.
+        assert!(wrap_layer_key(&layer_key, "secrets", "peer-a", &[0u8; 32]).is_err());
+        let mut low_order = wrapped;
+        low_order.ephemeral_pub = B64.encode([0u8; 32]);
+        assert!(unwrap_layer_key(&low_order, "secrets", &peer_sec).is_err());
     }
 }

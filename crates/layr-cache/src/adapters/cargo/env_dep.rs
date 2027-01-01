@@ -77,6 +77,22 @@ pub(super) fn replace_pairs<'a>(text: &'a str, pairs: &[(String, String)]) -> Co
             }
         }
         let Some((pos, len, new)) = best else { break };
+        let ends_sep = text.as_bytes()[pos + len - 1] == b'/' || text.as_bytes()[pos + len - 1] == b'\\';
+        let next_b = text.as_bytes().get(pos + len).copied();
+        let boundary = ends_sep
+            || matches!(
+                next_b,
+                None | Some(
+                    b'/' | b'\\' | b':' | b'"' | b'\'' | b',' | b';' | b' ' | b'\t' | b'\r' | b'\n' | b')' | b']' | b'}' | 0
+                )
+            );
+        if !boundary {
+            if let Some(buf) = &mut out {
+                buf.push_str(&text[cursor..pos + 1]);
+            }
+            cursor = pos + 1;
+            continue;
+        }
         let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
         buf.push_str(&text[cursor..pos]);
         buf.push_str(new);
@@ -243,4 +259,17 @@ pub(super) fn relocate_dep_info_file(path: &Path, pairs: &[(String, String)]) ->
     } else {
         Unchanged
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_pairs_respects_path_boundaries_on_sibling_prefixes() {
+        let pairs = vec![("/proj/lines/main".to_string(), "/proj/lines/feat".to_string())];
+        let line = "/proj/lines/main/out.rlib: /proj/lines/main/src/lib.rs /proj/lines/main-utils/src/lib.rs\n";
+        let got = replace_pairs(line, &pairs);
+        assert_eq!(got, "/proj/lines/feat/out.rlib: /proj/lines/feat/src/lib.rs /proj/lines/main-utils/src/lib.rs\n");
+    }
 }

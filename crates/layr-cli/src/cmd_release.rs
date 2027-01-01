@@ -93,11 +93,16 @@ pub fn host_platform_slug() -> Result<&'static str> {
     }
 }
 
+const MAX_RELEASE_TAR_BYTES: u64 = 512 << 20;
+
 /// Extract a single file matching `suffix` (e.g. `"/layr"` or `"layr"`) from a `.tar.gz` archive
 /// using pure Rust + `flate2` (zero external `tar` dependency).
 pub fn extract_tar_gz_member(tar_gz: &[u8], member_basename: &str) -> Result<Vec<u8>> {
     let mut tar = vec![];
-    GzDecoder::new(tar_gz).read_to_end(&mut tar).context("decompressing release tar.gz")?;
+    GzDecoder::new(tar_gz).take(MAX_RELEASE_TAR_BYTES + 1).read_to_end(&mut tar).context("decompressing release tar.gz")?;
+    if tar.len() as u64 > MAX_RELEASE_TAR_BYTES {
+        bail!("release tar.gz exceeds maximum decompressed size ({MAX_RELEASE_TAR_BYTES} bytes)");
+    }
     let (mut pos, mut pax_path, mut gnu_longname) = (0usize, None, None);
 
     while pos + 512 <= tar.len() {
@@ -427,8 +432,17 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
     };
     let exe_dir = exe_path.parent().ok_or_else(|| anyhow!("executable path has no parent: {}", exe_path.display()))?;
     fs::create_dir_all(exe_dir)?;
-    let tmp_path = exe_dir.join(format!(".layr-update-{}.tmp", std::process::id()));
-    fs::write(&tmp_path, &bin_bytes).with_context(|| format!("writing staging binary {}", tmp_path.display()))?;
+    let nonce = &layr_objects::fsutil::sha256_hex(&layr_objects::LayerKey::generate().0)[..16];
+    let tmp_path = exe_dir.join(format!(".layr-update-{}-{nonce}.tmp", std::process::id()));
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .with_context(|| format!("creating staging binary {}", tmp_path.display()))?;
+        f.write_all(&bin_bytes).with_context(|| format!("writing staging binary {}", tmp_path.display()))?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -548,5 +562,20 @@ mod tests {
 
         let extracted = extract_tar_gz_member(&gz, "layr").unwrap();
         assert_eq!(extracted, payload);
+    }
+
+    #[test]
+    fn extract_tar_gz_member_rejects_oversized_gzip_stream() {
+        // Compress a 1 MiB zero payload into a tiny gzip stream, then test a 513 MiB tar header claim.
+        let mut tar = vec![0u8; 512];
+        let name = b"layr";
+        tar[..name.len()].copy_from_slice(name);
+        let huge_oct = format!("{:011o}\0", (513u64 << 20));
+        tar[124..136].copy_from_slice(huge_oct.as_bytes());
+        tar[156] = b'0';
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&tar).unwrap();
+        let gz = enc.finish().unwrap();
+        assert!(extract_tar_gz_member(&gz, "layr").is_err(), "oversized tar member must be rejected");
     }
 }

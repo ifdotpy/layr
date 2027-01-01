@@ -913,6 +913,18 @@ mod tests {
             .collect();
         assert_eq!(kept.len(), 2);
 
+        // 3b. Active pod state dirs are never pruned even when older than max_keep.
+        let active_dir = states_root.join("state-active-old");
+        fs::create_dir_all(&active_dir).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        for i in 0..3 {
+            fs::create_dir_all(states_root.join(format!("state-new-{i}"))).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let active = std::collections::HashSet::from([active_dir.clone()]);
+        crate::daemon::prune_old_state_dirs_excluding(&states_root, 1, &active);
+        assert!(active_dir.is_dir(), "active pod state dir must be preserved across pruning");
+
         // 4. Lazy hot-set window does NOT expire during idle pre-build setup before first access.
         let encoded = crate::block_store::encode_hotset_indices(&[7, 2, 7, 9]);
         assert_eq!(crate::block_store::decode_hotset_indices(&encoded).unwrap(), vec![7, 2, 9]);

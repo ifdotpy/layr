@@ -514,6 +514,7 @@ fn run_local(
     };
     let mut layer_heads = match frozen {
         Some(w) => w.layer_heads.clone(),
+        None if remote_layers.is_some() => BTreeMap::new(),
         None => collect_visible_private_heads(repo, spec.sandbox.no_private),
     };
     if let Some(ov) = remote_layers
@@ -2252,5 +2253,30 @@ mod tests {
         assert!(err.to_string().contains("sentinel-host-invoked"), "{err:#}");
         assert!(host.0.load(std::sync::atomic::Ordering::Relaxed) >= 1, "bisect_with_host must call RunHost::mount");
         let _ = fs::remove_dir_all(&hb_dir);
+    }
+
+    #[test]
+    fn run_local_with_remote_layers_does_not_leak_host_private_layers() {
+        let home = tmp_home("remote-priv-iso");
+        let repo = Repo::init(&home, "demo").unwrap();
+        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        fs::write(main_dir.join("public.txt"), "public\n").unwrap();
+        let main_oid = repo.commit("main", CommitOptions { message: "pub".into(), ..Default::default() }).unwrap()[0].oid.clone();
+        repo.create_private_layer("secrets", vec!["secret.env".into()]).unwrap();
+        fs::write(main_dir.join("secret.env"), "TOP_SECRET_VALUE\n").unwrap();
+        repo.commit("main", CommitOptions { message: "sec".into(), layer: Some("secrets".into()), ..Default::default() })
+            .unwrap();
+
+        let spec = RunSpec {
+            rev: main_oid.clone(),
+            command: vec!["sh".into(), "-c".into(), "test ! -e secret.env && cat public.txt".into()],
+            sandbox: SandboxPolicy::default(),
+            save_caches: false,
+            ..Default::default()
+        };
+        let out = run_local(&repo, &main_oid, &spec, None, false, None, None, None, false, Some(&BTreeMap::new())).unwrap();
+        assert_eq!(out.exit_code, 0, "host private layer leaked into remote run: stdout={} stderr={}", out.stdout, out.stderr);
+        assert_eq!(out.stdout.trim(), "public");
+        let _ = fs::remove_dir_all(&home);
     }
 }

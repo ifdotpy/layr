@@ -294,7 +294,7 @@ pub fn debug_restore(
             let img_manifest: BlockImageManifest = from_slice(&pool.get_blob(&man_oid)?)?;
             ensure_blob(&img_oid)?;
             let cm = pool.get_chunk_manifest(&img_oid)?;
-            crate::erofs::validate_block_image_manifest(&img_manifest, cm.chunks.len(), Some(512 << 20))?;
+            crate::block_store::validate_block_image_manifest(&img_manifest, cm.chunks.len(), Some(512 << 20))?;
             let dev = Arc::new(ChunkedBlockDevice::new(
                 img_manifest.clone(),
                 cm.chunks,

@@ -752,17 +752,8 @@ pub unsafe extern "C" fn layr_vfs_rename(
                 return Err(Errno(libc::ENOTSUP));
             }
             let (old_str, new_str) = (bytes_to_str(old_name, old_len)?, bytes_to_str(new_name, new_len)?);
-            if flags & LAYR_VFS_RENAME_NOREPLACE != 0 {
-                match h.project.lookup(new_parent, new_str) {
-                    Ok(existing) => {
-                        h.project.forget(existing.ino, 1);
-                        return Err(Errno(libc::EEXIST));
-                    }
-                    Err(VfsError::NotFound) => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            Ok(h.project.rename(old_parent, old_str, new_parent, new_str)?)
+            let noreplace = flags & LAYR_VFS_RENAME_NOREPLACE != 0;
+            Ok(h.project.rename_with_flags(old_parent, old_str, new_parent, new_str, noreplace)?)
         })
     }
 }

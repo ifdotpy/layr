@@ -275,6 +275,11 @@ impl WritePolicy {
                 .iter()
                 .map(|p| strip_leading_root(p).split('/').filter(|s| !s.is_empty()).map(str::to_string).collect())
                 .collect(),
+            deny_segments: self
+                .deny_write
+                .iter()
+                .map(|p| strip_leading_root(p).split('/').filter(|s| !s.is_empty()).map(str::to_string).collect())
+                .collect(),
         }
     }
 }
@@ -289,6 +294,9 @@ pub(crate) struct CompiledWritePolicy {
     /// Normalized path segments for each `allow_write` pattern, used to allow
     /// creating intermediate parent directories (`mkdir`) leading to an allowed glob.
     allow_segments: Vec<Vec<String>>,
+    /// Normalized path segments for each `deny_write` pattern, used to block
+    /// renaming a parent directory to bypass subtree `deny_write` rules.
+    deny_segments: Vec<Vec<String>>,
 }
 
 impl CompiledWritePolicy {
@@ -320,6 +328,22 @@ impl CompiledWritePolicy {
                 .allow_set
                 .as_ref()
                 .is_none_or(|allow| matches_dir(allow) || is_intermediate_dir_for_any(norm, &self.allow_segments))
+    }
+
+    /// Renaming a directory must not move protected `deny_write` subtrees out from under their
+    /// rule, move entries into a `deny_write` subtree, or move an intermediate parent of
+    /// `allow_write` containing non-allowed siblings.
+    pub(crate) fn is_dir_rename_allowed(&self, old_rel: &str, new_rel: &str) -> bool {
+        if self.policy.read_only {
+            return false;
+        }
+        let (old_norm, new_norm) = (normalize_policy_path(old_rel), normalize_policy_path(new_rel));
+        if is_intermediate_dir_for_any(old_norm, &self.deny_segments)
+            || is_intermediate_dir_for_any(new_norm, &self.deny_segments)
+        {
+            return false;
+        }
+        self.is_write_allowed(old_norm) && self.is_write_allowed(new_norm)
     }
 }
 

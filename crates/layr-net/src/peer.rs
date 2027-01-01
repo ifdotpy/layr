@@ -448,6 +448,39 @@ pub(crate) fn precheck_request_headers(ts_str: &str, sig_b64: &str) -> Result<()
     Ok(())
 }
 
+pub(crate) fn precheck_method_cap(peer: &PeerRecord, method: &str, path: &str) -> Result<()> {
+    let need = if method == "PUT" || (method == "POST" && (path.ends_with("/push") || path == "/v2/objects/batch-put")) {
+        Some("write")
+    } else if method == "POST" && path.ends_with("/run") {
+        Some("run")
+    } else {
+        None
+    };
+    if let Some(cap) = need
+        && !has_cap(peer, cap)
+    {
+        bail!("peer '{}' lacks required capability '{cap}'", peer.peer_id);
+    }
+    Ok(())
+}
+
+pub(crate) fn check_remote_run_caps<'a>(
+    peer: &PeerRecord,
+    project: &str,
+    save_caches: bool,
+    layer_names: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    if save_caches && !has_cap(peer, "write") {
+        bail!("peer '{}' lacks required capability 'write' for save_caches", peer.peer_id);
+    }
+    for lname in layer_names {
+        if lname == "main" || !has_layer_cap_for_project(peer, project, lname) {
+            bail!("peer '{}' lacks layer capability for '{project}/{lname}'", peer.peer_id);
+        }
+    }
+    Ok(())
+}
+
 /// Verify an incoming HTTP request's Ed25519 signature (`X-Layr-Peer`, `X-Layr-Ts`, `X-Layr-Sig`)
 /// against a registered `PeerRecord`, checking both timestamp freshness and cryptographic validity.
 pub fn verify_request_sig(
@@ -495,5 +528,28 @@ mod tests {
     fn base64_64() -> String {
         use base64::Engine as _;
         base64::engine::general_purpose::STANDARD.encode([0u8; 64])
+    }
+
+    #[test]
+    fn remote_run_caps_enforce_write_and_layer_permissions() {
+        let mk_peer = |caps: &[&str]| PeerRecord {
+            peer_id: "p1".into(),
+            name: "p1".into(),
+            pub_sign: String::new(),
+            pub_box: String::new(),
+            caps: caps.iter().map(|s| (*s).to_owned()).collect(),
+            added_at: 0,
+        };
+        let run_only = mk_peer(&["read", "run"]);
+        assert!(check_remote_run_caps(&run_only, "demo", false, []).is_ok());
+        assert!(check_remote_run_caps(&run_only, "demo", true, []).is_err(), "save_caches requires write cap");
+        assert!(
+            check_remote_run_caps(&run_only, "demo", false, ["secrets"]).is_err(),
+            "private layer requires matching layer cap"
+        );
+        let with_layer = mk_peer(&["read", "write", "run", "layer:demo/secrets"]);
+        assert!(check_remote_run_caps(&with_layer, "demo", true, ["secrets"]).is_ok());
+        assert!(check_remote_run_caps(&with_layer, "other", true, ["secrets"]).is_err());
+        assert!(check_remote_run_caps(&with_layer, "demo", false, ["main"]).is_err(), "main cannot be passed as private layer");
     }
 }

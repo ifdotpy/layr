@@ -135,3 +135,42 @@ pub(super) fn verify_ninja_deps(
     }
     Ok(())
 }
+
+fn is_win_abs(p: &str) -> bool {
+    let b = p.as_bytes();
+    p.starts_with("\\\\") || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+}
+
+fn has_path_prefix(p: &str, prefix: &str, ci: bool) -> bool {
+    if prefix.is_empty() || p.len() < prefix.len() {
+        return false;
+    }
+    let head_ok = if ci {
+        p.is_char_boundary(prefix.len()) && p[..prefix.len()].eq_ignore_ascii_case(prefix)
+    } else {
+        p.starts_with(prefix)
+    };
+    if !head_ok {
+        return false;
+    }
+    prefix.ends_with(['/', '\\']) || matches!(p.as_bytes().get(prefix.len()), None | Some(b'/' | b'\\'))
+}
+
+pub(super) fn is_foreign_abs_path(p: &str, old_prefix: Option<&str>, new_prefix: &str) -> bool {
+    let win = is_win_abs(p);
+    if !p.starts_with('/') && !win {
+        return false;
+    }
+    if old_prefix.is_some_and(|old| !old.is_empty() && old != new_prefix && has_path_prefix(p, old, win)) {
+        return true;
+    }
+    if has_path_prefix(p, new_prefix, win) {
+        return false;
+    }
+    if win {
+        let lower = p.to_ascii_lowercase().replace('\\', "/");
+        return !["/windows/", "/program files/", "/program files (x86)/"].iter().any(|s| lower[2..].starts_with(s));
+    }
+    const SYS: &[&str] = &["/usr/", "/lib/", "/lib64/", "/Library/", "/System/", "/Applications/", "/opt/", "/nix/"];
+    !SYS.iter().any(|s| p.starts_with(s))
+}

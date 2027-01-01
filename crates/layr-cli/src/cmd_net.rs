@@ -1111,6 +1111,7 @@ pub fn cmd_host_start(
         let mut state_file = HostStateFile {
             predecessor: lease.previous.take(),
             autoupdate_interval_secs: enable_autoupdate.then_some(autoupdate_interval_secs),
+            control_token: Some(vfs_state.control_token.clone()),
             ..HostStateFile::for_this_process(listen.clone(), control_addr.to_string(), vfs_state.vfs_backend.clone())
         };
         if let Some(old) = &state_file.predecessor {

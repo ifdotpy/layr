@@ -339,6 +339,7 @@ struct PodMount {
     merged_path: PathBuf,
     upper_path: Option<PathBuf>,
     pod_dir: PathBuf,
+    state_dir: Option<PathBuf>,
     devices: Vec<Arc<ChunkedBlockDevice>>,
     ro_keys: Vec<String>,
     cow_dev: Option<AttachedBlockDevice>,
@@ -502,7 +503,7 @@ impl DaemonState {
             if manifest.kind != BlockImageKind::Erofs {
                 bail!("from_state tree {tree_id} has unsupported block image kind {:?}", manifest.kind);
             }
-            crate::erofs::validate_block_image_manifest(&manifest, chunks.len(), Some(512 << 20))?;
+            crate::block_store::validate_block_image_manifest(&manifest, chunks.len(), Some(512 << 20))?;
             self.engine.ensure_blobs_batch_local(&chunks, fetcher)?;
             let mut img_bytes = vec![0u8; manifest.total_bytes as usize];
             self.engine.open_chunked_device(manifest, chunks, fetcher.clone()).read_at(0, &mut img_bytes)?;
@@ -591,7 +592,9 @@ impl DaemonState {
             return Err(err)
                 .with_context(|| format!("publish materialized state {} -> {}", staging_dir.display(), state_dir.display()));
         }
-        prune_old_state_dirs(&states_root, MAX_CACHED_STATE_DIRS);
+        let active_states: std::collections::HashSet<PathBuf> =
+            self.pods_l().values().filter_map(|pm| pm.state_dir.clone()).collect();
+        prune_old_state_dirs_excluding(&states_root, MAX_CACHED_STATE_DIRS, &active_states);
         Ok(state_dir)
     }
 
@@ -627,6 +630,7 @@ impl DaemonState {
         let finish_mount = |merged_path: PathBuf,
                             upper_path: Option<PathBuf>,
                             pod_dir: PathBuf,
+                            state_dir: Option<PathBuf>,
                             devices: Vec<Arc<ChunkedBlockDevice>>,
                             ro_keys: Vec<String>,
                             cow_dev: Option<AttachedBlockDevice>,
@@ -647,15 +651,15 @@ impl DaemonState {
                 mode: req.mode.clone(),
                 mounted_at: layr_core::now_unix(),
             };
-            self.pod_mounts
-                .lock()
-                .unwrap()
-                .insert(req.pod_id.clone(), PodMount { info, merged_path, upper_path, pod_dir, devices, ro_keys, cow_dev });
+            self.pod_mounts.lock().unwrap().insert(
+                req.pod_id.clone(),
+                PodMount { info, merged_path, upper_path, pod_dir, state_dir, devices, ro_keys, cow_dev },
+            );
             MountResponse {
                 ok: true,
                 pod_id: req.pod_id.clone(),
                 tree_id: tree_id.to_hex(),
-                commit_oid: matched_commit,
+                commit_oid: matched_commit.clone(),
                 merged_path: merged_str,
                 upper_path: upper_str,
                 baseline_mtime: baseline,
@@ -673,6 +677,7 @@ impl DaemonState {
                 ro.mount_point.clone(),
                 None,
                 PathBuf::new(),
+                None,
                 vec![ro.device.clone()],
                 vec![tree_id.to_hex()],
                 None,
@@ -687,77 +692,102 @@ impl DaemonState {
         fs::create_dir_all(&pod_dir)?;
         fs::create_dir_all(&merged_path)?;
 
-        if req.mode == "cow-block" {
-            let (manifest, base_dev, prefetched) =
-                self.engine.load_block_device(tree_id, peer_url, s3_url, Some(&req.project), req.cache_name.as_deref())?;
-            let _ = base_dev.prefetch_hot_chunks();
-            self.engine.pin_tree_on_peer(peer_url, tree_id);
-            let cow_dev = Arc::new(CowBlockDevice::create(base_dev.clone(), pod_dir.join("cow.blk"))?);
-            let block_dev = self.engine.attach_block_device(cow_dev)?;
-            mount_fs("ext4", block_dev.dev_path(), &merged_path, "rw,noatime,nodiratime")?;
-            return Ok(finish_mount(
-                merged_path,
+        let res = (|| -> Result<MountResponse> {
+            if req.mode == "cow-block" {
+                let (manifest, base_dev, prefetched) =
+                    self.engine.load_block_device(tree_id, peer_url, s3_url, Some(&req.project), req.cache_name.as_deref())?;
+                let _ = base_dev.prefetch_hot_chunks();
+                self.engine.pin_tree_on_peer(peer_url, tree_id);
+                let cow_dev = Arc::new(CowBlockDevice::create(base_dev.clone(), pod_dir.join("cow.blk"))?);
+                let block_dev = self.engine.attach_block_device(cow_dev)?;
+                mount_fs("ext4", block_dev.dev_path(), &merged_path, "rw,noatime,nodiratime")?;
+                return Ok(finish_mount(
+                    merged_path.clone(),
+                    None,
+                    pod_dir.clone(),
+                    None,
+                    vec![base_dev],
+                    vec![],
+                    Some(block_dev),
+                    &manifest,
+                    false,
+                    prefetched,
+                ));
+            }
+
+            let (base_ro, ro_hit, mut prefetched) = ensure_ro(tree_id, base_cache)?;
+            let (mut devices, mut ro_keys) = (vec![], vec![tree_id.to_hex()]);
+            let mut add_ro = |id: ObjectId| -> Result<PathBuf> {
+                let (ro, _, pf) = ensure_ro(id, None)?;
+                prefetched += pf;
+                devices.push(ro.device.clone());
+                ro_keys.push(id.to_hex());
+                Ok(ro.mount_point.clone())
+            };
+
+            let mut pinned_state_dir = None;
+            let from_state_dir = req
+                .from_state
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| match self.resolve_from_state_erofs_tree_id(s, peer_url, s3_url)? {
+                    Some(id) => add_ro(id),
+                    None => {
+                        let d = self.resolve_from_state_dir(s, peer_url, s3_url)?;
+                        pinned_state_dir = Some(d.clone());
+                        Ok(d)
+                    }
+                })
+                .transpose()?;
+            let extra_lower_paths =
+                req.extra_lower_trees.iter().rev().map(|h| add_ro(ObjectId::from_hex(h)?)).collect::<Result<Vec<_>>>()?;
+            devices.push(base_ro.device.clone());
+            let lower_dirs: Vec<_> = build_overlay_lowerdirs(&base_ro.mount_point, from_state_dir.as_deref(), &extra_lower_paths)
+                .into_iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+
+            let (upper_dir, work_dir) = (pod_dir.join("upper"), pod_dir.join("work"));
+            fs::create_dir_all(&upper_dir)?;
+            fs::create_dir_all(&work_dir)?;
+
+            let uid = req.owner_uid.unwrap_or(self.cfg.default_uid as u32);
+            let gid = req.owner_gid.unwrap_or(self.cfg.default_gid as u32);
+            chown_path(&upper_dir, uid, gid);
+            chown_path(&merged_path, uid, gid);
+
+            let upper_s = upper_dir.to_string_lossy();
+            let work_s = work_dir.to_string_lossy();
+            if lower_dirs.iter().any(|d| d.contains([',', ':'])) || upper_s.contains([',', ':']) || work_s.contains([',', ':']) {
+                bail!("overlayfs mount path must not contain ',' or ':'");
+            }
+            let opts = format!(
+                "lowerdir={},upperdir={},workdir={},index=off,metacopy=off,nosuid,nodev",
+                lower_dirs.join(":"),
+                upper_s,
+                work_s
+            );
+            mount_fs("overlay", Path::new("overlay"), &merged_path, &opts)?;
+
+            Ok(finish_mount(
+                merged_path.clone(),
+                Some(upper_dir),
+                pod_dir.clone(),
+                pinned_state_dir,
+                devices,
+                ro_keys,
                 None,
-                pod_dir,
-                vec![base_dev],
-                vec![],
-                Some(block_dev),
-                &manifest,
-                false,
+                &base_ro.manifest,
+                ro_hit,
                 prefetched,
-            ));
+            ))
+        })();
+        if res.is_err() {
+            self.engine.release_ro_lease(&lease_holder, None);
+            let _ = fs::remove_dir_all(&merged_path);
+            let _ = fs::remove_dir_all(&pod_dir);
         }
-
-        let (base_ro, ro_hit, mut prefetched) = ensure_ro(tree_id, base_cache)?;
-        let (mut devices, mut ro_keys) = (vec![], vec![tree_id.to_hex()]);
-        let mut add_ro = |id: ObjectId| -> Result<PathBuf> {
-            let (ro, _, pf) = ensure_ro(id, None)?;
-            prefetched += pf;
-            devices.push(ro.device.clone());
-            ro_keys.push(id.to_hex());
-            Ok(ro.mount_point.clone())
-        };
-
-        let from_state_dir = req
-            .from_state
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| match self.resolve_from_state_erofs_tree_id(s, peer_url, s3_url)? {
-                Some(id) => add_ro(id),
-                None => self.resolve_from_state_dir(s, peer_url, s3_url),
-            })
-            .transpose()?;
-        let extra_lower_paths =
-            req.extra_lower_trees.iter().rev().map(|h| add_ro(ObjectId::from_hex(h)?)).collect::<Result<Vec<_>>>()?;
-        devices.push(base_ro.device.clone());
-        let lower_dirs: Vec<_> = build_overlay_lowerdirs(&base_ro.mount_point, from_state_dir.as_deref(), &extra_lower_paths)
-            .into_iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect();
-
-        let (upper_dir, work_dir) = (pod_dir.join("upper"), pod_dir.join("work"));
-        fs::create_dir_all(&upper_dir)?;
-        fs::create_dir_all(&work_dir)?;
-
-        let uid = req.owner_uid.unwrap_or(self.cfg.default_uid as u32);
-        let gid = req.owner_gid.unwrap_or(self.cfg.default_gid as u32);
-        chown_path(&upper_dir, uid, gid);
-        chown_path(&merged_path, uid, gid);
-
-        let upper_s = upper_dir.to_string_lossy();
-        let work_s = work_dir.to_string_lossy();
-        if lower_dirs.iter().any(|d| d.contains([',', ':'])) || upper_s.contains([',', ':']) || work_s.contains([',', ':']) {
-            bail!("overlayfs mount path must not contain ',' or ':'");
-        }
-        let opts = format!(
-            "lowerdir={},upperdir={},workdir={},index=off,metacopy=off,nosuid,nodev",
-            lower_dirs.join(":"),
-            upper_s,
-            work_s
-        );
-        mount_fs("overlay", Path::new("overlay"), &merged_path, &opts)?;
-
-        Ok(finish_mount(merged_path, Some(upper_dir), pod_dir, devices, ro_keys, None, &base_ro.manifest, ro_hit, prefetched))
+        res
     }
 
     fn handle_unmount(&self, pod_id: &str) -> Result<bool> {
@@ -871,6 +901,7 @@ impl DaemonState {
                 merged_path: ro_path,
                 upper_path: None,
                 pod_dir: PathBuf::new(),
+                state_dir: None,
                 devices: vec![],
                 ro_keys: vec!["deadbeef".into()],
                 cow_dev: None,
@@ -1125,7 +1156,12 @@ pub(crate) async fn handle_http(
     Ok(build_http_resp(handle_http_inner(req, state).await))
 }
 
+#[cfg(test)]
 pub(crate) fn prune_old_state_dirs(states_root: &Path, max_keep: usize) {
+    prune_old_state_dirs_excluding(states_root, max_keep, &std::collections::HashSet::new());
+}
+
+pub(crate) fn prune_old_state_dirs_excluding(states_root: &Path, max_keep: usize, active: &std::collections::HashSet<PathBuf>) {
     let Ok(rd) = fs::read_dir(states_root) else {
         return;
     };
@@ -1136,11 +1172,15 @@ pub(crate) fn prune_old_state_dirs(states_root: &Path, max_keep: usize) {
             if name.to_string_lossy().starts_with(".tmp-") {
                 return None;
             }
+            let path = e.path();
+            if active.contains(&path) {
+                return None;
+            }
             let meta = e.metadata().ok()?;
             if !meta.is_dir() {
                 return None;
             }
-            Some((meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH), e.path()))
+            Some((meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH), path))
         })
         .collect();
     if entries.len() <= max_keep {

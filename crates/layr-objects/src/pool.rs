@@ -782,7 +782,7 @@ impl ObjectPool {
     /// Whether a new write of blob `id` can reuse the stored copy: a pack (never for a private
     /// blob) or the loose file at `path` (ensuring mode 0600 when `private`).
     fn reuse_blob(&self, id: &ObjectId, path: &Path, private: bool) -> Result<bool> {
-        let _pin = self.lock_gc_shared().ok();
+        let _pin = self.lock_gc_shared()?;
         if !private && self.packs.touch_pack_if_contains(id) {
             return Ok(deduped(true));
         }
@@ -798,6 +798,7 @@ impl ObjectPool {
     /// Lock-free atomic write (temp file + rename, born mode 0600 for private blobs).
     /// Only deduplicates when the existing file is valid AND its mtime was successfully refreshed.
     fn atomic_write(&self, dst: &Path, bytes: &[u8], private: bool, min_len: u64) -> Result<()> {
+        let _gc_pin = self.lock_gc_shared()?;
         if Self::freshen_existing(dst, private, min_len)? {
             return Ok(());
         }
@@ -881,14 +882,16 @@ impl ObjectPool {
                 }
                 if m.chunk_lens.is_empty() {
                     let part = m.chunks.get(usize::try_from(pos)? / CHUNK_SIZE).context("short chunk manifest")?;
-                    let data = self.get_blob_depth(part, false, 1)?;
+                    let mut rem = MAX_BLOB_FRAME_RAW_LEN;
+                    let data = self.get_blob_depth(part, false, 1, &mut rem)?;
                     return Ok(slice(&data, pos as usize % CHUNK_SIZE));
                 }
                 let mut cur = 0u64;
                 for (cid, &len) in m.chunks.iter().zip(&m.chunk_lens) {
                     let end = cur.checked_add(u64::from(len)).context("chunk offset overflow")?;
                     if pos < end {
-                        let data = self.get_blob_depth(cid, false, 1)?;
+                        let mut rem = MAX_BLOB_FRAME_RAW_LEN;
+                        let data = self.get_blob_depth(cid, false, 1, &mut rem)?;
                         if data.len() != len as usize {
                             bail!("chunk {cid} length mismatch: manifest={len}, actual={}", data.len());
                         }
@@ -1036,10 +1039,12 @@ impl ObjectPool {
     }
 
     fn get_blob_inner(&self, id: &ObjectId, private: bool) -> Result<Vec<u8>> {
-        self.get_blob_depth(id, private, 0)
+        const MAX_REASSEMBLED_BLOB_BYTES: u64 = 1 << 30;
+        let mut remaining = MAX_REASSEMBLED_BLOB_BYTES;
+        self.get_blob_depth(id, private, 0, &mut remaining)
     }
 
-    fn get_blob_depth(&self, id: &ObjectId, private: bool, depth: u8) -> Result<Vec<u8>> {
+    fn get_blob_depth(&self, id: &ObjectId, private: bool, depth: u8, remaining: &mut u64) -> Result<Vec<u8>> {
         if depth > 8 {
             bail!("chunk manifest nesting depth exceeded at {id}");
         }
@@ -1048,13 +1053,22 @@ impl ObjectPool {
         // (pre-v2.2 compatibility); every child chunk frame is strictly bounded.
         let lim = (!(private && depth == 0)).then_some(MAX_BLOB_FRAME_RAW_LEN);
         match decode_and_verify_blob_frame_inner(id, &frame, lim)? {
-            Raw(payload) => Ok(payload),
+            Raw(payload) => {
+                if payload.len() as u64 > *remaining {
+                    bail!("reassembled blob {id} exceeds size limit");
+                }
+                *remaining -= payload.len() as u64;
+                Ok(payload)
+            }
             Chunked(manifest) => {
+                if manifest.total_len > *remaining {
+                    bail!("chunked blob {id} total_len {} exceeds size limit", manifest.total_len);
+                }
                 let _ = self.ensure_blobs_private(&manifest.chunks, private);
                 let mut out = Vec::with_capacity((manifest.total_len as usize).min(4 << 20));
                 let mut acc = 0u64;
                 for (idx, cid) in manifest.chunks.iter().enumerate() {
-                    let part = self.get_blob_depth(cid, private, depth + 1)?;
+                    let part = self.get_blob_depth(cid, private, depth + 1, remaining)?;
                     acc = verify_chunk_part(&manifest, idx, cid, &part, acc)?;
                     out.extend_from_slice(&part);
                 }
@@ -1088,8 +1102,11 @@ impl ObjectPool {
         // Hash first: an object already stored needs no compression.
         let oid = git_hash_with(algo, kind, body);
         let path = self.git_path(&oid);
-        if deduped(self.freshen_packed_git(&oid)? || touch_existing_file(&path, MIN_GIT_OBJECT_LEN)) {
-            return Ok(oid);
+        {
+            let _gc_pin = self.lock_gc_shared()?;
+            if deduped(self.freshen_packed_git(&oid)? || touch_existing_file(&path, MIN_GIT_OBJECT_LEN)) {
+                return Ok(oid);
+            }
         }
         let (_, compressed) = encode_loose_git_with(algo, kind, body)?;
         self.atomic_write(&path, &compressed, false, MIN_GIT_OBJECT_LEN)?;
@@ -2392,17 +2409,31 @@ pub fn materialize_cache_tree(
         Ok(())
     };
 
+    const MAX_TREE_DEPTH: usize = 128;
+    const MAX_TREE_ENTRIES: usize = 2_000_000;
+    const MAX_TREE_BLOB_BYTES: u64 = 128 << 20;
     let (mut dirs, mut symlinks, mut by_id, mut wave) =
         (vec![], vec![], HashMap::<ObjectId, Vec<Dest>>::new(), vec![(*tree_id, dst.to_path_buf())]);
+    let (mut depth, mut total_entries) = (0usize, 0usize);
     while !wave.is_empty() {
+        depth += 1;
+        if depth > MAX_TREE_DEPTH {
+            bail!("cache tree exceeds maximum directory depth ({MAX_TREE_DEPTH})");
+        }
         let frames = load_frames(&wave.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
         for (tid, dir) in std::mem::take(&mut wave) {
             create_dir_all(&dir)?;
             let raw = match decode_and_verify_blob_frame(&tid, frames.get(&tid).ok_or_else(|| anyhow!("missing {tid}"))?)? {
                 Raw(b) => b,
                 Chunked(m) => {
+                    if m.total_len > MAX_TREE_BLOB_BYTES {
+                        bail!("cache tree {tid} exceeds maximum encoded tree size");
+                    }
                     let mut buf = Vec::with_capacity((m.total_len as usize).min(4 << 20));
                     stream_manifest(&m, "tree", tid, &mut load_frames, &mut |part| {
+                        if buf.len().saturating_add(part.len()) as u64 > MAX_TREE_BLOB_BYTES {
+                            bail!("cache tree {tid} exceeds maximum encoded tree size");
+                        }
                         buf.extend_from_slice(part);
                         Ok(())
                     })?;
@@ -2410,6 +2441,10 @@ pub fn materialize_cache_tree(
                 }
             };
             for e in Tree::decode(&raw)?.entries.into_values() {
+                total_entries += 1;
+                if total_entries > MAX_TREE_ENTRIES {
+                    bail!("cache tree exceeds maximum entry count ({MAX_TREE_ENTRIES})");
+                }
                 validate_single_segment_name(&e.name)?;
                 let p = dir.join(&e.name);
                 match e.kind {

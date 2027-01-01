@@ -981,9 +981,10 @@ impl CompilePrep {
         }
         let Some(v) = ver() else { return Ok(Err("compiler --version failed")) };
         let version = format!("{compiler}\0{v}");
+        let is_msvc_driver = parsed.is_clang_cl || parsed.msvc_target;
         let direct = !disable_direct
             && parsed.allows_direct_mode()
-            && (!parsed.is_clang_cl || clang_cl::direct_pinned(parsed.msvc_pins, &ctx.env));
+            && (!is_msvc_driver || clang_cl::direct_pinned(parsed.msvc_pins, &ctx.env));
         let clang_pp = parsed.is_clang || version_is_clang(&version);
         let direct_key = compute_direct_key(&version, parsed, &source_hash, ctx);
         Ok(Ok(Self { version, direct_key, direct, clang_pp, source_hash, source_stat, source_flags }))
@@ -1189,22 +1190,25 @@ fn is_abs_compilation_dir(dir: &str) -> bool {
             && matches!(dir.as_bytes()[2], b'/' | b'\\'))
 }
 
-// Deterministic integrated-assembler flags that only alter relocation encoding or debug compilation dir.
-fn assembler_flag(arg: &str) -> Option<(bool, bool)> {
-    let mut it = arg.strip_prefix("-Wa,").filter(|r| !r.is_empty())?.split(',');
-    let (mut cd, mut abs) = (false, false);
+// Deterministic integrated-assembler flags. `-Wa,-fdebug-compilation-dir,<dir>` is accepted as
+// canonical, but does NOT suppress `cwd` for C/C++ or ThinLTO IR because Clang appends the real
+// `-fdebug-compilation-dir=<cwd>` after it in `-cc1`.
+fn assembler_flag(arg: &str) -> bool {
+    let Some(mut it) = arg.strip_prefix("-Wa,").filter(|r| !r.is_empty()).map(|r| r.split(',')) else {
+        return false;
+    };
     while let Some(o) = it.next() {
         match o {
             "--crel" | "--no-crel" | "--allow-experimental-crel" => {}
             "-fdebug-compilation-dir" => {
-                let val = it.next().filter(|s| !s.is_empty())?;
-                cd = true;
-                abs = is_abs_compilation_dir(val);
+                if it.next().filter(|s| !s.is_empty()).is_none() {
+                    return false;
+                }
             }
-            _ => return None,
+            _ => return false,
         }
     }
-    Some((cd, abs))
+    true
 }
 
 fn xclang_target_feature(value: &str) -> bool {
@@ -1628,10 +1632,7 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
         } else if tok.strip_prefix("--gcc-toolchain=").is_some_and(|v| !v.is_empty()) {
             direct_allowed = false;
             (1, true)
-        } else if let Some((cdir, cdir_abs)) = assembler_flag(tok) {
-            if !is_clang_cl && cdir {
-                cd_native = Some(if cdir_abs { CompDir::DebugAbs } else { CompDir::DebugRel });
-            }
+        } else if assembler_flag(tok) {
             canonical_args.push(a.clone());
             (1, false)
         } else if flags::driver(tok, is_clang) || (is_clang_cl && flags::driver_clang_cl(tok)) {
@@ -1644,25 +1645,31 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
                 "-gno-record-command-line" | "-gno-record-gcc-switches" => g_record = false,
                 "-frecord-command-line" | "-frecord-gcc-switches" => f_record = true,
                 "-fno-record-command-line" | "-fno-record-gcc-switches" => f_record = false,
-                "-gno-codeview-command-line" if is_clang_cl => {
+                "-gno-codeview-command-line" if is_clang => {
                     if is_pt {
                         no_cv_pt = Some(true);
                     } else {
                         no_cv_native = true;
                     }
                 }
-                "-gcodeview-command-line" if is_clang_cl => {
+                "-gcodeview-command-line" if is_clang => {
                     if is_pt {
                         no_cv_pt = Some(false);
                     } else {
                         no_cv_native = false;
                     }
                 }
-                "-g0" if is_clang_cl && is_pt => debug_pt = Some(false),
-                "-nostdinc" if is_clang_cl => msvc_pins |= PIN_NOSTD,
+                "-g0" if is_clang => {
+                    if is_pt {
+                        debug_pt = Some(false);
+                    } else if !is_clang_cl {
+                        debug_native = false;
+                    }
+                }
+                "-nostdinc" if is_clang => msvc_pins |= PIN_NOSTD,
                 _ => {}
             }
-            if is_clang_cl {
+            if is_clang {
                 has_gcodeview |= tok == "-gcodeview";
                 if matches!(
                     tok,
@@ -1784,10 +1791,11 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
     let explicit_compilation_dir = !matches!(effective_cd, None | Some(CompDir::Empty));
     let abs_cd = matches!(effective_cd, Some(CompDir::DebugAbs | CompDir::FileAbs));
     let effective_relative_file_cd = effective_cd == Some(CompDir::FileRel);
-    let key_output_spelling = is_clang_cl && (debug_info || has_gcodeview);
+    let codeview_default = is_clang_cl || (is_clang && msvc_target);
+    let key_output_spelling = (codeview_default && debug_info) || has_gcodeview;
     let key_abs_output_path = key_output_spelling && abs_cd;
     let thinlto_raw_args = thinlto_index.is_some().then(|| args.to_vec());
-    let recorded_args = (g_record || f_record || (is_clang_cl && debug_info && !no_cv_cmd)).then(|| args.into_owned());
+    let recorded_args = (g_record || f_record || (codeview_default && debug_info && !no_cv_cmd)).then(|| args.into_owned());
     Ok(ParsedCompile {
         recorded_args,
         response_files,
@@ -1844,7 +1852,8 @@ fn run_preprocessor(
         return Some(PreprocessResult { stdout: out.stdout, stderr: out.stderr, depfile, dependencies });
     }
     let filtered = parsed.dep_flags.iter().any(|f| f == "-MMD");
-    let deferred_mmd = filtered && !(parsed.is_clang && parsed.has_sys_header_deps);
+    let has_sys = parsed.has_sys_header_deps || parsed.show_includes == Some(ShowIncludes::All);
+    let deferred_mmd = filtered && !(parsed.is_clang && has_sys);
     let mode = if filtered && !deferred_mmd { "-MMD" } else { "-MD" };
     let (out, raw_dep) = preprocess(compiler, parsed, ctx, mode, trace, true, clang_pp)?;
     let dependencies = parse_makefile_deps(&raw_dep);
@@ -1892,6 +1901,9 @@ fn preprocess(
             .iter()
             .for_each(|f| arg(&mut cmd, f));
     } else {
+        if parsed.show_includes == Some(ShowIncludes::All) && mode == "-MMD" {
+            cmd.arg(ShowIncludes::All.cli_flag());
+        }
         cmd.args(pre);
     }
     let parent = resolve_under(&ctx.cwd, parsed.dep_file.as_ref().unwrap_or(&parsed.output_file)).parent()?.to_path_buf();
@@ -1953,8 +1965,9 @@ fn compile_key(
     // Clang `-c` runs its own `-cc1` and integrated assembler and never searches `PATH`
     // (`-fno-integrated-as` is rejected); compiler binary BLAKE3 + `--version` + SDK/include
     // env vars remain in the key. Non-Clang drivers (e.g. gcc) keep `PATH` in the key.
+    let is_msvc_driver = parsed.is_clang_cl || (parsed.is_clang && parsed.msvc_target);
     for &var in CODEGEN_ENV_VARS {
-        if (parsed.is_clang && var == "PATH") || (!parsed.is_clang_cl && CLANG_CL_ONLY_ENV_VARS.contains(&var)) {
+        if (parsed.is_clang && var == "PATH") || (!is_msvc_driver && CLANG_CL_ONLY_ENV_VARS.contains(&var)) {
             continue;
         }
         if let Some(val) = ctx.env.get(var) {
@@ -1962,7 +1975,7 @@ fn compile_key(
             hash_terminated(&mut hasher, val.as_bytes());
         }
     }
-    if parsed.is_clang_cl && (parsed.msvc_pins & PIN_MSVER) == 0 {
+    if is_msvc_driver && (parsed.msvc_pins & PIN_MSVER) == 0 {
         hasher.update(b"\0msvc-cl\0");
         match ctx.env.get("PATH").and_then(|p| crate::adapters::executable_path("cl.exe", p, &ctx.cwd)) {
             Some(cl) => {
@@ -2039,8 +2052,9 @@ fn compute_action_key(
     ctx: &ActionExecCtx,
 ) -> ActionKeyOutcome {
     use ActionKeyOutcome::{TimeMacro, Unreadable};
+    let is_msvc_driver = parsed.is_clang_cl || (parsed.is_clang && parsed.msvc_target);
     let include_cwd = !parsed.explicit_compilation_dir
-        || (parsed.is_clang_cl && parsed.recorded_args.is_some() && !parsed.effective_relative_file_cd);
+        || (is_msvc_driver && parsed.recorded_args.is_some() && !parsed.effective_relative_file_cd);
     let mut hasher = compile_key(b"layr-cc-v4\0", version, parsed, ctx, include_cwd, None);
     if parsed.is_clang_cl {
         for line in String::from_utf8_lossy(&pp.stderr).lines().filter(|l| l.contains("-cc1")) {

@@ -195,6 +195,9 @@ impl ProjectVfs {
     ) -> VfsResult<Arc<LineVfs>> {
         let dst_name = dst_name.into();
         validate_name("mount", &dst_name)?;
+        if self.line(&dst_name).is_some() {
+            return Err(AlreadyExists);
+        }
         let src_vfs = self.line(src_name).ok_or(NotFound)?;
         let forked = Arc::new(src_vfs.fork_state(dst_state_dir, &dst_name)?);
         self.add_line(dst_name, forked.clone())?;
@@ -411,6 +414,17 @@ impl ProjectVfs {
     }
 
     pub fn rename(&self, old_parent: u64, old_name: &str, new_parent: u64, new_name: &str) -> VfsResult<()> {
+        self.rename_with_flags(old_parent, old_name, new_parent, new_name, false)
+    }
+
+    pub fn rename_with_flags(
+        &self,
+        old_parent: u64,
+        old_name: &str,
+        new_parent: u64,
+        new_name: &str,
+        noreplace: bool,
+    ) -> VfsResult<()> {
         let (old_mid, old_local) = decode_global_ino(old_parent);
         let (new_mid, new_local) = decode_global_ino(new_parent);
         if old_mid == 0 || new_mid == 0 {
@@ -419,7 +433,7 @@ impl ProjectVfs {
         if old_mid != new_mid {
             return Err(CrossDevice);
         }
-        self.get_mount(old_mid)?.rename(old_local, old_name, new_local, new_name)
+        self.get_mount(old_mid)?.rename_with_flags(old_local, old_name, new_local, new_name, noreplace)
     }
 
     pub fn symlink(&self, parent: u64, name: &str, target: &str) -> VfsResult<FileAttr> {
@@ -503,5 +517,43 @@ impl ProjectVfs {
 impl Drop for ProjectVfs {
     fn drop(&mut self) {
         self.unmount_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{LayerSource, LayerSpec};
+    use crate::vfs::LineConfig;
+    use layr_objects::{ObjectPool, Tree};
+
+    #[test]
+    fn fork_line_rejects_duplicate_dst_name_without_overwriting_dst_state_dir() {
+        let base = std::env::temp_dir().join(format!("layr-pvfs-fork-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pool = ObjectPool::open(base.join("objects")).unwrap();
+        let root_oid = pool.put_blob(&Tree::default().encode().unwrap()).unwrap();
+        let tc = Arc::new(TreeCache::new());
+        let pvfs = ProjectVfs::new("demo", tc.clone());
+        let mk_vfs = |name: &str, state: &str| {
+            let cfg = LineConfig::new(
+                name,
+                base.join(state),
+                pool.clone(),
+                tc.clone(),
+                vec![LayerSpec { name: "main".into(), source: LayerSource::LayrTree { root_tree: root_oid } }],
+                1_700_000_000,
+            );
+            Arc::new(LineVfs::open(cfg).unwrap())
+        };
+        pvfs.add_line("main", mk_vfs("main", "state-main")).unwrap();
+        pvfs.add_line("feat", mk_vfs("feat", "state-feat")).unwrap();
+        let sentinel = base.join("state-feat/keep.txt");
+        std::fs::write(&sentinel, b"important").unwrap();
+
+        let err = pvfs.fork_line("main", "feat", base.join("state-feat")).unwrap_err();
+        assert!(matches!(err, VfsError::AlreadyExists), "expected AlreadyExists, got {err:?}");
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"important", "existing dst_state_dir must not be clobbered");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

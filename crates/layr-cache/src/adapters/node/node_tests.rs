@@ -1479,3 +1479,41 @@ fn empty_install_dir_is_refused_by_admission_and_dir_helper() {
     fs::write(cargo_dir.join("debug/.fingerprint/marker"), b"ok").unwrap();
     assert!(!crate::dir_is_empty("cargo", &cargo_dir), "cargo dir with non-excluded file is non-empty");
 }
+
+#[test]
+fn node_relocate_rejects_symlinks_escaping_into_parent_or_caches_root() {
+    let base = std::env::temp_dir().join(format!("layr-node-scope-{}", rand::random::<u64>()));
+    let _ = fs::remove_dir_all(&base);
+    let proj = base.join("proj");
+    let ws = proj.join("lines/main");
+    let cache = proj.join("caches/main/node_modules");
+    let sibling_cache = proj.join("caches/other/secret.txt");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("package.json"), r#"{"name":"app","version":"1.0.0"}"#).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(sibling_cache.parent().unwrap()).unwrap();
+    fs::write(&sibling_cache, b"other-line-secret").unwrap();
+    // Workspace contains a symlink `sibling -> ../../caches/other/secret.txt` (outside main's cache scope).
+    std::os::unix::fs::symlink(&sibling_cache, ws.join("sibling")).unwrap();
+    std::os::unix::fs::symlink(ws.join("sibling"), cache.join("bad_link")).unwrap();
+
+    let id = install_identity("npm", &ws, Some(Path::new("node_modules"))).unwrap();
+    let origin = CacheOriginMeta {
+        version: crate::adapters::ORIGIN_VERSION,
+        adapter: "npm".into(),
+        install_identity: Some(id.clone()),
+        lockfile_hash: Some(id),
+        ..Default::default()
+    };
+    let ctx = RelocateContext {
+        old_root: None,
+        new_root: ws.clone(),
+        cache_dir: cache.clone(),
+        cache_rel_path: "node_modules".into(),
+        baseline_mtime: layr_core::now_unix(),
+        origin: Some(origin),
+    };
+    let err = NodeAdapter("npm").relocate(&ctx).unwrap_err();
+    let _ = fs::remove_dir_all(&base);
+    assert!(err.to_string().contains("escapes workspace"), "expected escape error, got: {err:#}");
+}

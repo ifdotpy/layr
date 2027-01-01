@@ -327,7 +327,7 @@ impl NodeImageEngine {
             BlockImageKind::Ext4 => IMAGE_ENTRY_EXT4,
         };
         let chunks = self.pool.get_chunk_manifest(&fetch_entry(image_entry)?)?.chunks;
-        crate::erofs::validate_block_image_manifest(&manifest, chunks.len(), None)?;
+        crate::block_store::validate_block_image_manifest(&manifest, chunks.len(), None)?;
         Ok((manifest, chunks))
     }
 
@@ -393,22 +393,15 @@ impl NodeImageEngine {
         Ok(AttachedBlockDevice::Nbd(NbdServer::start(backend)?))
     }
 
-    fn touch_ro_mount(&self, key: &str) -> Option<Arc<SharedRoMount>> {
+    fn try_hit_ro_mount(&self, key: &str, holder_id: Option<&str>) -> Option<(Arc<SharedRoMount>, bool, usize)> {
+        // Always lock `ro_mounts` before `ro_leases` so `evict_idle_ro_mounts` can never evict
+        // a mount between cache lookup and lease recording.
         let mounts = self.mounts_l();
         let existing = mounts.get(key)?.clone();
         existing.last_used_seq.store(self.ro_use_seq.fetch_add(1, Relaxed), Relaxed);
-        Some(existing)
-    }
-
-    fn record_ro_lease(&self, key: &str, holder_id: Option<&str>) {
         if let Some(h) = holder_id {
             self.leases_l().entry(key.to_owned()).or_default().insert(h.to_owned());
         }
-    }
-
-    fn try_hit_ro_mount(&self, key: &str, holder_id: Option<&str>) -> Option<(Arc<SharedRoMount>, bool, usize)> {
-        let existing = self.touch_ro_mount(key)?;
-        self.record_ro_lease(key, holder_id);
         Some((existing, true, 0))
     }
 
@@ -451,8 +444,14 @@ impl NodeImageEngine {
             last_used_seq: AtomicU64::new(self.ro_use_seq.fetch_add(1, Relaxed)),
             _block_dev: block_dev,
         });
-        let entry = self.mounts_l().entry(key.clone()).or_insert_with(|| shared.clone()).clone();
-        self.record_ro_lease(&key, holder_id);
+        let entry = {
+            let mut mounts = self.mounts_l();
+            let entry = mounts.entry(key.clone()).or_insert_with(|| shared.clone()).clone();
+            if let Some(h) = holder_id {
+                self.leases_l().entry(key.clone()).or_default().insert(h.to_owned());
+            }
+            entry
+        };
         self.pin_tree_on_peer(peer_url, tree_id);
         Ok((entry, false, prefetched))
     }
@@ -509,12 +508,12 @@ impl NodeImageEngine {
 
     /// Evict least-recently-used RO EROFS mounts not referenced by any active lease holder.
     pub fn evict_idle_ro_mounts(&self, keep_idle: usize) {
-        let active_keys: HashSet<_> = self.leases_l().keys().cloned().collect();
         let evicted: Vec<Arc<SharedRoMount>> = {
             let mut ro_map = self.mounts_l();
+            let leases = self.leases_l();
             let mut idle: Vec<_> = ro_map
                 .iter()
-                .filter(|(k, _)| !active_keys.contains(*k))
+                .filter(|(k, _)| !leases.contains_key(*k))
                 .map(|(k, v)| (v.last_used_seq.load(Relaxed), k.clone()))
                 .collect();
             if idle.len() <= keep_idle {
@@ -535,8 +534,11 @@ impl NodeImageEngine {
 
     /// Tear down all RO mounts on daemon shutdown.
     pub fn shutdown_ro_mounts(&self) {
-        self.leases_l().clear();
-        let ro_list: Vec<Arc<SharedRoMount>> = self.mounts_l().drain().map(|(_, v)| v).collect();
+        let ro_list: Vec<Arc<SharedRoMount>> = {
+            let mut mounts = self.mounts_l();
+            self.leases_l().clear();
+            mounts.drain().map(|(_, v)| v).collect()
+        };
         for ro in ro_list {
             let _ = ro.device.flush_hotset();
             let _ = umount_lazy(&ro.mount_point);
