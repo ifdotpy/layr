@@ -38,7 +38,7 @@ use layr_objects::{ObjectId, ObjectPool};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
-use std::fs::{self, File, Metadata, canonicalize, create_dir_all, metadata, read};
+use std::fs::{self, File, canonicalize, create_dir_all, metadata, read};
 use std::io::{ErrorKind, Read};
 use std::mem::{replace, take};
 use std::path::{Path, PathBuf};
@@ -258,7 +258,7 @@ pub struct PreparedCompileMiss {
     #[serde(default)]
     direct_prep: DirectPrep,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    watched_dirs: Vec<(PathBuf, Option<FileStatKey>)>,
+    absent_witnesses: Vec<PathBuf>,
     #[serde(default)]
     depfile: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -609,59 +609,30 @@ pub(crate) fn stat_tainted_during_prep(stat: &FileStatKey, started: SystemTime, 
     (m > lo && m <= hi) || (c > lo && c <= hi)
 }
 
-fn build_watched_dirs(
+fn build_absent_witnesses(
     parsed: &ParsedCompile,
     ctx: &ActionExecCtx,
     stderr: &[u8],
-    search: Option<&Search>,
     headers: &[(String, String)],
-) -> Vec<(PathBuf, Option<FileStatKey>)> {
-    let skip = [&parsed.output_file, parsed.dep_file.as_ref().unwrap_or(&parsed.output_file)]
-        .map(|p| resolve_under(&ctx.cwd, p).parent().and_then(|d| canonicalize(d).ok()));
-    let mut out = BTreeMap::new();
-    let rec = |out: &mut BTreeMap<_, _>, d: PathBuf, m: &Metadata| {
-        if canonicalize(&d).ok().is_none_or(|c| !skip.contains(&Some(c))) {
-            out.insert(d, Some(FileStatKey::of(m)));
-        }
-    };
-    let par = |p: &Path| p.parent().map(Path::to_path_buf);
-    let roots: Vec<_> = stderr_search_dirs(&ctx.cwd, stderr).into_iter().map(|d| normalize_lexical(&d)).collect();
-    let subs: BTreeSet<_> = if search.is_none() {
-        headers
-            .iter()
-            .filter_map(|(h, _)| {
-                roots.iter().find_map(|r| Path::new(h).strip_prefix(r).ok()?.parent().filter(|p| !p.as_os_str().is_empty()))
-            })
-            .collect()
-    } else {
-        Default::default()
-    };
-    let inc_cwd = parsed.canonical_args.iter().any(|a| ["-include", "-imacros"].contains(&a.as_str())).then(|| ctx.cwd.clone());
-    for d in roots
-        .iter()
-        .cloned()
-        .chain(roots.iter().flat_map(|r| subs.iter().map(|s| r.join(s))))
-        .chain(search.into_iter().flat_map(Search::dir_paths))
-        .chain(headers.iter().filter_map(|(p, _)| par(Path::new(p))))
-        .chain(par(&resolve_under(&ctx.cwd, &parsed.input_file)))
-        .chain(ctx.env.get("SDKROOT").map(PathBuf::from).filter(|p| p.is_absolute()))
-        .chain(inc_cwd)
-        .map(|d| normalize_lexical(&d))
-    {
-        if out.contains_key(&d) {
-            continue;
-        }
-        match metadata(&d) {
-            Ok(m) if m.is_dir() => rec(&mut out, d, &m),
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                out.insert(d.clone(), None);
-                if let Some((a, m)) = d.ancestors().skip(1).find_map(|a| metadata(a).ok().filter(|m| m.is_dir()).map(|m| (a, m)))
-                    && !out.contains_key(a)
-                {
-                    rec(&mut out, a.into(), &m);
-                }
+) -> Vec<PathBuf> {
+    let mut roots: Vec<_> = stderr_search_dirs(&ctx.cwd, stderr).into_iter().map(|d| normalize_lexical(&d)).collect();
+    if let Some(p) = resolve_under(&ctx.cwd, &parsed.input_file).parent() {
+        roots.push(normalize_lexical(p));
+    }
+    let canon_roots: Vec<_> = roots.iter().map(|r| canonicalize(r).ok()).collect();
+    let mut out = BTreeSet::new();
+    for (h, _) in headers {
+        let hp = normalize_lexical(Path::new(h));
+        let rel = roots.iter().find_map(|r| hp.strip_prefix(r).ok().map(Path::to_path_buf)).or_else(|| {
+            let hc = canonicalize(&hp).ok()?;
+            canon_roots.iter().find_map(|cr| hc.strip_prefix(cr.as_ref()?).ok().map(Path::to_path_buf))
+        });
+        let Some(rel) = rel else { continue };
+        for r in &roots {
+            let cand = r.join(&rel);
+            if matches!(cand.try_exists(), Ok(false)) {
+                out.insert(cand);
             }
-            _ => {}
         }
     }
     out.into_iter().collect()
@@ -815,7 +786,7 @@ impl PreparedCompileMiss {
             AK::TimeMacro => return Passthrough(TIME_REASON),
             AK::Unreadable => return Passthrough("dependency list unreadable"),
         };
-        let mut dp = if scan.prep_tainted {
+        let dp = if scan.prep_tainted {
             Retryable
         } else if !eligible {
             Disabled
@@ -862,20 +833,11 @@ impl PreparedCompileMiss {
                 }
             }
         };
-        let mut watched_dirs = if matches!(dp, Retryable) {
-            Vec::new()
+        let absent_witnesses = if matches!(dp, Uncacheable(None) | Disabled) {
+            build_absent_witnesses(&parsed, ctx, &pp.stderr, &scan.headers)
         } else {
-            let ws = match &dp {
-                DirectPrep::Ready(s) | Uncacheable(Some(s)) => Some(&**s),
-                _ => None,
-            };
-            build_watched_dirs(&parsed, ctx, &pp.stderr, ws, &scan.headers)
+            Vec::new()
         };
-        let done = SystemTime::now();
-        if watched_dirs.iter().any(|(_, s)| s.as_ref().is_some_and(|k| stat_tainted_during_prep(k, prep_started, done))) {
-            dp = Retryable;
-            watched_dirs.clear();
-        }
         PrepOutcome::Ready(Box::new(Self {
             response_files: parsed.response_files,
             action_key: scan.action_key,
@@ -888,7 +850,7 @@ impl PreparedCompileMiss {
             headers: scan.headers,
             header_stats: scan.header_stats,
             direct_prep: dp,
-            watched_dirs,
+            absent_witnesses,
             depfile: parsed.dep_file.is_some().then_some(pp.depfile),
             plugin_inputs: parsed
                 .plugin_args
@@ -1498,8 +1460,8 @@ fn compute_action_key(
 }
 
 fn compute_direct_key(version: &str, parsed: &ParsedCompile, source_hash: &Hash, ctx: &ActionExecCtx) -> String {
-    // Clang-native direct manifest format (invalidates pre-refactor manifests).
-    let mut hasher = compile_key(b"layr-cc-direct-v9\0", version, parsed, ctx, true);
+    // Clang-native direct manifest format (invalidates pre-Round-5 manifests).
+    let mut hasher = compile_key(b"layr-cc-direct-v10\0", version, parsed, ctx, true);
     // Direct hits replay the exact depfile. Object reuse across other target names
     // remains possible through the preprocessed key.
     hasher.update(b"\0deps\0");
@@ -1591,10 +1553,7 @@ fn inputs_unchanged(p: &PreparedCompileMiss) -> bool {
     (p.source_hash.is_empty() || ok(&resolve_under(&p.cwd, &p.input_file), &p.source_hash, p.source_stat.as_ref()))
         && p.headers.iter().enumerate().all(|(i, (path, wh))| ok(Path::new(path), wh, p.header_stats.get(i)))
         && search_ok
-        && p.watched_dirs.iter().all(|(d, want)| match want {
-            Some(w) => metadata(d).is_ok_and(|m| m.is_dir() && FileStatKey::of(&m) == *w),
-            None => matches!(d.try_exists(), Ok(false)),
-        })
+        && p.absent_witnesses.iter().all(|w| matches!(w.try_exists(), Ok(false)))
 }
 
 fn store_direct_manifest(

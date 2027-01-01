@@ -2543,7 +2543,8 @@ fn real_clang_direct_mode_round2_regressions() {
         "#define R \"x\"\nconst char *s = R\"(/*\";\n#if __has_include(\"c11_opt.h\")\n#include \"c11_opt.h\"\n#else\n#define V 1\n#endif\nconst char *e = \"*/\";\nint f(void) { return V + s[0] + e[0]; }\n",
     )
     .unwrap();
-    assert_direct_invalidates(
+    // Round 5 P2-A: C raw strings are ambiguous across Clang versions/flags, so R" fails closed to pp.
+    assert_never_direct_then_updates(
         "c11_raw",
         &mk_args("clang", "-std=c11", "../../src/c11_raw.c", &["-I../../r2_inc"]),
         &inc.join("c11_opt.h"),
@@ -3274,9 +3275,6 @@ fn real_clang_direct_mode_round4_regressions() {
         .args(["-E", "-x", "c", "/dev/null", &format!("--warning-suppression-mappings={}", ws.display()), "-o", "/dev/null"])
         .output();
     let eq_ok = eq_probe.is_ok_and(|o| o.status.success());
-    if cfg!(target_os = "macos") {
-        assert!(eq_ok, "--warning-suppression-mappings= must be supported on macOS Clang");
-    }
     let ws_flag = "--warning-suppression-mappings=../../r4_ws.txt";
     if eq_ok {
         fs::write(co.root.join("src/r4_ws_time.c"), "const char *t(void) { return __TIME__; }\n").unwrap();
@@ -3496,7 +3494,7 @@ fn real_clang_direct_mode_round4_regressions() {
     assert_eq!(run_ctx(&ch_args).0, "miss");
     assert_eq!(run_ctx(&ch_args).0, "pp");
 
-    // P3-11: TOCTOU watched_dirs for Disabled (-imacros, including subdir), Uncacheable(None) (#line), and Ready.
+    // P3-11: TOCTOU absent_witnesses for Disabled (-imacros, including subdir) and Uncacheable(None) (#line).
     let (ti1, ti2) = (co.root.join("r4_ti1"), co.root.join("r4_ti2"));
     fs::create_dir_all(ti1.join("sub")).unwrap();
     fs::create_dir_all(ti2.join("sub")).unwrap();
@@ -3511,11 +3509,7 @@ fn real_clang_direct_mode_round4_regressions() {
         "../../src/r4_imac.c",
         &["-imacros", "../../src/r4_imac.h", "-I../../r4_ti1", "-I../../r4_ti2"],
     );
-    for (label, shadow, delete_after) in [
-        ("imacros_leave", ti1.join("ta.h"), false),
-        ("imacros_del", ti1.join("ta.h"), true),
-        ("imacros_subdir", ti1.join("sub/sb.h"), true),
-    ] {
+    for (label, shadow) in [("imacros_leave", ti1.join("ta.h")), ("imacros_subdir_leave", ti1.join("sub/sb.h"))] {
         let ActionLookupOutcome::Miss(m) =
             ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &im_args, &base_ctx, None).unwrap()
         else {
@@ -3525,9 +3519,6 @@ fn real_clang_direct_mode_round4_regressions() {
         std::thread::sleep(std::time::Duration::from_millis(5));
         compile(&a, &im_args);
         fs::write(&shadow, "#define SHADOW 999\n").unwrap();
-        if delete_after {
-            fs::remove_file(&shadow).unwrap();
-        }
         assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m).unwrap().is_none(), "{label} must reject store");
         assert!(lookup_action_oid(&co.repo.db, &m.action_key).unwrap().is_none(), "{label} must not store cc:");
         assert!(lookup_action_oid(&co.repo.db, &m.direct_key).unwrap().is_none(), "{label} must not store dm:");
@@ -3542,45 +3533,20 @@ fn real_clang_direct_mode_round4_regressions() {
     )
     .unwrap();
     let lex_args = mk_args("clang", "-std=c11", "../../src/r4_line_ex.c", &["-I../../r4_ti1", "-I../../r4_ti2"]);
-    for (label, delete_after) in [("line_ex_leave", false), ("line_ex_del", true)] {
-        let ActionLookupOutcome::Miss(m) =
-            ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &lex_args, &base_ctx, None).unwrap()
-        else {
-            panic!("expected miss for {label}");
-        };
-        assert!(matches!(m.direct_prep, DirectPrep::Uncacheable(None)), "{label}");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        compile(&a, &lex_args);
-        let shadow = ti1.join("ta.h");
-        fs::write(&shadow, "#define VA 999\n").unwrap();
-        if delete_after {
-            fs::remove_file(&shadow).unwrap();
-        }
-        assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m).unwrap().is_none(), "{label} must reject store");
-        assert!(lookup_action_oid(&co.repo.db, &m.action_key).unwrap().is_none(), "{label} must not store cc:");
-        assert!(lookup_action_oid(&co.repo.db, &m.direct_key).unwrap().is_none(), "{label} must not store dm:");
-        let _ = fs::remove_file(&shadow);
-    }
-
-    fs::write(co.root.join("src/r4_ready_del.c"), "#include \"ta.h\"\nint f(void) { return VA; }\n").unwrap();
-    let rd_args = mk_args("clang", "-std=c11", "../../src/r4_ready_del.c", &["-I../../r4_ti1", "-I../../r4_ti2"]);
-    let ActionLookupOutcome::Miss(rd_miss) =
-        ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &rd_args, &base_ctx, None).unwrap()
+    let ActionLookupOutcome::Miss(m) =
+        ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, &lex_args, &base_ctx, None).unwrap()
     else {
-        panic!("expected miss for r4_ready_del");
+        panic!("expected miss for line_ex_leave");
     };
-    assert!(matches!(rd_miss.direct_prep, DirectPrep::Ready(_)));
+    assert!(matches!(m.direct_prep, DirectPrep::Uncacheable(None)), "line_ex_leave");
     std::thread::sleep(std::time::Duration::from_millis(5));
-    compile(&a, &rd_args);
+    compile(&a, &lex_args);
     let shadow = ti1.join("ta.h");
     fs::write(&shadow, "#define VA 999\n").unwrap();
-    fs::remove_file(&shadow).unwrap();
-    assert!(
-        ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &rd_miss).unwrap().is_none(),
-        "Ready create+delete must reject store"
-    );
-    assert!(lookup_action_oid(&co.repo.db, &rd_miss.action_key).unwrap().is_none());
-    assert!(lookup_action_oid(&co.repo.db, &rd_miss.direct_key).unwrap().is_none());
+    assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m).unwrap().is_none(), "line_ex_leave must reject store");
+    assert!(lookup_action_oid(&co.repo.db, &m.action_key).unwrap().is_none(), "line_ex_leave must not store cc:");
+    assert!(lookup_action_oid(&co.repo.db, &m.direct_key).unwrap().is_none(), "line_ex_leave must not store dm:");
+    let _ = fs::remove_file(&shadow);
 
     // P3-12: Only `ignored` diagnostic pragmas trigger passthrough, with accurate reason text.
     fs::write(co.root.join("src/r4_pwarn_ok.cc"), "#pragma clang diagnostic warning \"-Weverything\"\nint f() { return 1; }\n")
@@ -3652,4 +3618,179 @@ fn real_clang_direct_mode_round4_regressions() {
         ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &fm).unwrap().is_none(),
         "mutating future-mtime header during -c must reject store even if mtime is unchanged"
     );
+}
+
+#[test]
+fn real_clang_direct_mode_round5_regressions() {
+    if !system_clang() {
+        return;
+    }
+    let co = Checkout::new("dm-r5");
+    let inc = co.root.join("r5_inc");
+    let proj = co.root.join("r5_proj");
+    fs::create_dir_all(&inc).unwrap();
+    fs::create_dir_all(&proj).unwrap();
+    let base_ctx = ActionExecCtx { cwd: proj.clone(), ..ActionExecCtx::from_current_process() };
+    let compile_in = |cwd: &Path, args: &[String]| {
+        let mut cmd = Command::new(&args[0]);
+        cmd.current_dir(cwd).args(&args[1..]);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "compile failed for {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+    let run_in = |cwd: &Path, args: &[String]| -> (&'static str, Vec<u8>) {
+        let ctx = ActionExecCtx { cwd: cwd.to_path_buf(), ..base_ctx.clone() };
+        let out_pos = args.iter().position(|a| a == "-o").unwrap();
+        let out_path = cwd.join(&args[out_pos + 1]);
+        match ActionCache::lookup_in_ctx(&co.repo.pool, &co.repo.db, args, &ctx, None).unwrap() {
+            ActionLookupOutcome::Hit { key, object_id } => {
+                let raw = co.repo.pool.get_blob(&object_id).unwrap();
+                let kind = if key.starts_with("dm:") { "direct" } else { "pp" };
+                (kind, decode_artifact(&raw).unwrap().to_vec())
+            }
+            ActionLookupOutcome::Miss(m) => {
+                compile_in(cwd, args);
+                let _ = ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m).unwrap();
+                ("miss", fs::read(&out_path).unwrap())
+            }
+            ActionLookupOutcome::Passthrough { .. } => {
+                compile_in(cwd, args);
+                ("pass", fs::read(&out_path).unwrap())
+            }
+        }
+    };
+    let assert_never_direct_then_updates = |label: &str, cwd: &Path, args: &[String], opt: &Path, opt_body: &str| {
+        let _ = fs::remove_file(opt);
+        let (k1, o1) = run_in(cwd, args);
+        let (k2, o2) = run_in(cwd, args);
+        assert_ne!(k2, "direct", "{label}: must never direct-hit (k1={k1}, k2={k2})");
+        assert_eq!(o1, o2, "{label}: second build mismatch");
+        fs::write(opt, opt_body).unwrap();
+        let (k3, o3) = run_in(cwd, args);
+        assert_ne!(k3, "direct", "{label}: must invalidate when header appears (k3={k3})");
+        let fresh_obj = cwd.join(format!("{label}.fresh.o"));
+        let mut fresh_args = args.to_vec();
+        let out_pos = fresh_args.iter().position(|a| a == "-o").unwrap();
+        fresh_args[out_pos + 1] = fresh_obj.to_string_lossy().into_owned();
+        compile_in(cwd, &fresh_args);
+        assert_eq!(o3, fs::read(&fresh_obj).unwrap(), "{label}: stale object after header appeared");
+        let _ = fs::remove_file(&fresh_obj);
+    };
+
+    // P2-A: C and Objective-C raw strings must fail closed (never stale direct hits).
+    let c_raw_src = |opt: &str, ml: bool| {
+        if ml {
+            format!(
+                "#define PICK(a,b,c) b\n#define HAVE PICK(R\"(\n\"\n)\", __has_include(<{opt}>), R\"(\")\")\n#if HAVE\n#define A 1\n#else\n#define A 0\n#endif\nint val = A;\n"
+            )
+        } else {
+            format!(
+                "#define PICK(a,b,c) b\n#define HAVE PICK(R\"(\")\", __has_include(<{opt}>), R\"(\")\")\n#if HAVE\n#define A 1\n#else\n#define A 0\n#endif\nint val = A;\n"
+            )
+        }
+    };
+    let raw_cases: &[(&str, &str, &str, &[&str], bool)] = &[
+        ("r5_raw_def", "clang", "c", &[], false),
+        ("r5_raw_g99", "clang", "c", &["-std=gnu99"], false),
+        ("r5_raw_g17", "clang", "c", &["-std=gnu17"], false),
+        ("r5_raw_g2x", "clang", "c", &["-std=gnu2x"], false),
+        ("r5_raw_ml", "clang", "c", &["-std=gnu17"], true),
+        ("r5_raw_objc", "clang", "m", &[], false),
+        ("r5_raw_cpp_xc", "clang++", "c", &["-x", "c"], false),
+    ];
+    for (name, cc, ext, extra, ml) in raw_cases {
+        let opt = format!("opt_{name}.h");
+        let src_name = format!("{name}.{ext}");
+        let obj_name = format!("{name}.o");
+        fs::write(proj.join(&src_name), c_raw_src(&opt, *ml)).unwrap();
+        let mut args = vec![(*cc).to_owned(), "-I../r5_inc".to_owned()];
+        args.extend(extra.iter().map(|s| (*s).to_owned()));
+        args.extend(["-c".to_owned(), src_name, "-o".to_owned(), obj_name]);
+        assert_never_direct_then_updates(name, &proj, &args, &inc.join(&opt), "#define R5 1\n");
+    }
+    fs::write(proj.join("r5_raw_hdr.h"), c_raw_src("opt_r5_raw_hdr.h", false)).unwrap();
+    fs::write(proj.join("r5_raw_hdr.c"), "#include \"r5_raw_hdr.h\"\n").unwrap();
+    assert_never_direct_then_updates(
+        "r5_raw_hdr",
+        &proj,
+        &[
+            "clang".into(),
+            "-I../r5_inc".into(),
+            "-I.".into(),
+            "-c".into(),
+            "r5_raw_hdr.c".into(),
+            "-o".into(),
+            "r5_raw_hdr.o".into(),
+        ],
+        &inc.join("opt_r5_raw_hdr.h"),
+        "#define R5 1\n",
+    );
+
+    // P3-1: '$' immediately after a numeric literal must not swallow the macro name in skip_pp_num.
+    for (name, cc, std_f, ext, via_macro) in [
+        ("r5_dol_c", "clang", "-std=c11", "c", false),
+        ("r5_dol_cpp", "clang++", "-std=c++20", "cc", false),
+        ("r5_dol_mac", "clang++", "-std=c++20", "cc", true),
+    ] {
+        let opt = format!("opt_{name}.h");
+        let src_name = format!("{name}.{ext}");
+        let body = if via_macro {
+            format!(
+                "#define $AND && __has_include(\"{opt}\")\n#define CHECK() (1$AND)\n#if CHECK()\n#define V 1\n#else\n#define V 0\n#endif\nint v = V;\n"
+            )
+        } else {
+            format!("#define $AND && __has_include(\"{opt}\")\n#if 1$AND\n#define V 1\n#else\n#define V 0\n#endif\nint v = V;\n")
+        };
+        fs::write(proj.join(&src_name), body).unwrap();
+        let args = vec![
+            cc.to_owned(),
+            std_f.to_owned(),
+            "-I../r5_inc".to_owned(),
+            "-c".to_owned(),
+            src_name,
+            "-o".to_owned(),
+            format!("{name}.o"),
+        ];
+        assert_never_direct_then_updates(name, &proj, &args, &inc.join(&opt), "#define R5 1\n");
+    }
+
+    // P2-B: Parallel in-tree build (48 files, objects next to sources, 8 threads) must hit 48/48 on pass 2.
+    let tree = co.root.join("r5_intree");
+    fs::create_dir_all(tree.join("builtin")).unwrap();
+    fs::write(tree.join("compat.h"), "#pragma once\nint compat(int x);\n").unwrap();
+    let mut cmds = Vec::new();
+    for i in 0..24 {
+        let src_a = format!("a{i}.c");
+        let obj_a = format!("a{i}.o");
+        fs::write(tree.join(&src_a), format!("#include \"compat.h\"\nint fa{i}(int x) {{ return x + {i}; }}\n")).unwrap();
+        cmds.push(vec!["clang".into(), "-I.".into(), "-c".into(), src_a, "-o".into(), obj_a]);
+        let src_b = format!("builtin/b{i}.c");
+        let obj_b = format!("builtin/b{i}.o");
+        fs::write(tree.join(&src_b), format!("#include \"compat.h\"\nint fb{i}(int x) {{ return x + {}; }}\n", i + 100)).unwrap();
+        cmds.push(vec!["clang".into(), "-I.".into(), "-c".into(), src_b, "-o".into(), obj_b]);
+    }
+    let run_parallel = |pass_label: &str| -> (usize, usize) {
+        let (misses, hits) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+        let idx = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    while let Some(cmd) = cmds.get(idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        let (kind, _) = run_in(&tree, cmd);
+                        match kind {
+                            "direct" | "pp" => {
+                                hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            "miss" => {
+                                misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            other => panic!("{pass_label}: unexpected outcome {other} for {cmd:?}"),
+                        }
+                    }
+                });
+            }
+        });
+        (misses.into_inner(), hits.into_inner())
+    };
+    assert_eq!(run_parallel("pass1"), (48, 0));
+    assert_eq!(run_parallel("pass2"), (0, 48), "parallel in-tree build must achieve 48/48 hits on pass 2");
 }

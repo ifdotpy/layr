@@ -94,15 +94,6 @@ impl Search {
         &self.absent
     }
 
-    pub(crate) fn dir_paths(&self) -> Vec<PathBuf> {
-        self.identities
-            .iter()
-            .filter(|(_, x)| x.2)
-            .map(|(p, _)| p.clone())
-            .chain(self.absent.iter().filter_map(|p| p.parent().map(Path::to_path_buf)))
-            .collect()
-    }
-
     pub(crate) fn unchanged(&self) -> bool {
         self.absent.iter().all(|p| matches!(p.try_exists(), Ok(false)))
             && self.identities.iter().all(|(p, &(d, i, dir))| {

@@ -24,7 +24,7 @@ const PROBE_TARGETS: [&str; 3] = ["__has_include", "__has_include_next", "__has_
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug))]
 pub(crate) struct LangMode {
-    pub(crate) raw: bool,
+    pub(crate) raw: Option<bool>,
     pub(crate) seps: Option<bool>,
     pub(crate) slash: bool,
 }
@@ -40,7 +40,7 @@ impl LangMode {
             _ => None,
         };
         Self {
-            raw: cpp && !matches!(v, Some("++98" | "++03")),
+            raw: if cpp { Some(!matches!(v, Some("++98" | "++03"))) } else { None },
             seps,
             slash: cpp || !matches!(s, Some("c89" | "c90" | "iso9899:1990" | "iso9899:199409")),
         }
@@ -165,7 +165,13 @@ fn scan_quoted(b: &[u8], open: usize) -> Option<usize> {
 fn skip_pp_num(b: &[u8], mut i: usize, seps: Option<bool>) -> Option<usize> {
     while let Some(&c) = b.get(i) {
         if c == b'\'' {
-            let nx = if b.get(i + 1).is_some_and(u8::is_ascii_digit) { i + 2 } else { take_ident(b, i + 1) };
+            let nx = if b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                i + 2
+            } else if b.get(i + 1) == Some(&b'$') {
+                i + 1
+            } else {
+                take_ident(b, i + 1)
+            };
             if nx > i + 1 {
                 match seps {
                     Some(true) => {
@@ -177,7 +183,7 @@ fn skip_pp_num(b: &[u8], mut i: usize, seps: Option<bool>) -> Option<usize> {
                 }
             }
             break;
-        } else if is_id(c) || c == b'.' {
+        } else if (is_id(c) && c != b'$') || c == b'.' {
             i += 1 + usize::from(b"eEpP".contains(&c) && b.get(i + 1).is_some_and(|n| b"+-".contains(n)));
         } else {
             break;
@@ -187,10 +193,12 @@ fn skip_pp_num(b: &[u8], mut i: usize, seps: Option<bool>) -> Option<usize> {
 }
 
 fn skip_lit_num(b: &[u8], i: usize, m: LangMode) -> Result<Option<usize>, ()> {
-    if m.raw
-        && let Some((s, d)) = raw_open(b, i)
-    {
-        return find_raw_close(b, s, d).map(Some).ok_or(());
+    if let Some((s, d)) = raw_open(b, i) {
+        return match m.raw {
+            Some(true) => find_raw_close(b, s, d).map(Some).ok_or(()),
+            Some(false) => Ok(None),
+            None => Err(()),
+        };
     }
     if b"\"'".contains(&b[i]) {
         return scan_quoted(b, i).map(Some).ok_or(());
@@ -300,6 +308,7 @@ pub(crate) struct DefineAnalysis {
     all_defined: HashSet<String>,
     hazardous: HashSet<String>,
     warning_wrappers: HashSet<String>,
+    ambiguous_raw: bool,
 }
 
 fn any_target(haz: &HashSet<String>, f: impl FnMut(&str) -> bool) -> bool {
@@ -397,13 +406,19 @@ fn toks_haz(t: &[Tok<'_>], name: &str, ps: &[&str], all: &HashSet<String>, pc: &
 pub(crate) fn analyze_defines(dd: &str, mode: LangMode) -> DefineAnalysis {
     use Tok::*;
     let b = dd.as_bytes();
-    let (mut all_defined, mut multi, mut defs, mut start) = (HashSet::new(), HashSet::new(), Vec::new(), 0);
+    let (mut all_defined, mut multi, mut defs, mut start, mut ambiguous_raw) =
+        (HashSet::new(), HashSet::new(), Vec::new(), 0, false);
     while start < b.len() {
         let mut i = start;
-        if mode.raw {
+        if mode.raw != Some(false) {
             while i < b.len() && b[i] != b'\n' {
                 i = if let Some((s, d)) = raw_open(b, i) {
-                    find_raw_close(b, s, d).unwrap_or(b.len())
+                    if mode.raw == Some(true) {
+                        find_raw_close(b, s, d).unwrap_or(b.len())
+                    } else {
+                        ambiguous_raw = true;
+                        b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |r| i + r)
+                    }
                 } else {
                     skip_lit_num(b, i, mode).ok().flatten().unwrap_or_else(|| take_ident(b, i).max(i + 1))
                 };
@@ -479,7 +494,7 @@ pub(crate) fn analyze_defines(dd: &str, mode: LangMode) -> DefineAnalysis {
             && toks.as_deref().is_none_or(|t| toks_haz(t, name, ps.as_deref().unwrap_or(&[]), &all_defined, &pc, &hazardous))
             && hazardous.insert((*name).to_owned())
     }) {}
-    DefineAnalysis { all_defined, hazardous, warning_wrappers }
+    DefineAnalysis { all_defined, hazardous, warning_wrappers, ambiguous_raw }
 }
 
 pub(crate) fn parse_line_marker(m: &str) -> Option<(&str, Option<&str>)> {
@@ -578,7 +593,7 @@ fn scan_disabled_block(
         while k < b.len() {
             k = skip_ws_cmts(b, k, mode.slash)?;
             let Some(&c) = b.get(k) else { break };
-            if c == b'"' || (mode.raw && raw_open(b, k).is_some()) {
+            if c == b'"' || (mode.raw != Some(false) && raw_open(b, k).is_some()) {
                 return None;
             }
             if let Some(ne) = skip_lit_num(b, k, mode).ok()? {
@@ -645,19 +660,19 @@ impl Lex {
     fn open(&self) -> bool {
         self.cmt || self.lcmt || self.raw.is_some()
     }
-    fn step(&mut self, line: &[u8], mode: LangMode) {
+    fn step(&mut self, line: &[u8], mode: LangMode) -> bool {
         if self.lcmt {
             self.lcmt = line_splice(line).is_some();
-            return;
+            return true;
         }
         let mut i = 0;
         while i < line.len() {
             if let Some(d) = self.raw.as_deref() {
-                let Some(end) = find_raw_close(line, i, d) else { return };
+                let Some(end) = find_raw_close(line, i, d) else { return true };
                 self.raw = None;
                 i = end;
             } else if self.cmt {
-                let Some(r) = find_bytes(&line[i..], b"*/") else { return };
+                let Some(r) = find_bytes(&line[i..], b"*/") else { return true };
                 self.cmt = false;
                 i += r + 2;
             } else if line[i..].starts_with(b"/*") {
@@ -665,12 +680,16 @@ impl Lex {
                 i += 2;
             } else if mode.slash && line[i..].starts_with(b"//") {
                 self.lcmt = line_splice(line).is_some();
-                return;
-            } else if mode.raw
+                return true;
+            } else if mode.raw != Some(false)
                 && let Some((body, d)) = raw_open(line, i)
             {
-                self.raw = Some(d.to_vec());
-                i = body;
+                if mode.raw == Some(true) {
+                    self.raw = Some(d.to_vec());
+                    i = body;
+                } else {
+                    return false;
+                }
             } else if b"\"'".contains(&line[i]) {
                 i = scan_quoted(line, i).unwrap_or(line.len());
             } else if is_num(line, i) {
@@ -679,6 +698,7 @@ impl Lex {
                 i = take_ident(line, i).max(i + 1);
             }
         }
+        true
     }
 }
 
@@ -718,7 +738,7 @@ pub(crate) fn scan_clang_rewrite(cwd: &Path, dd_stdout: &str, rw_stdout: &[u8], 
             lx.cmt = false;
             line = &line[r + 2..];
         } else if lx.open() || cont {
-            lx.step(line, mode);
+            ok &= lx.step(line, mode);
             cont = !lx.open() && line_splice(line).is_some();
             continue;
         }
@@ -773,11 +793,11 @@ pub(crate) fn scan_clang_rewrite(cwd: &Path, dd_stdout: &str, rw_stdout: &[u8], 
             }
         }
         if lex {
-            lx.step(line, mode);
+            ok &= lx.step(line, mode);
             cont = !lx.open() && sp.is_some_and(|cut| ws(0) != Some(cut));
         }
     }
-    (probes, ok && dis.is_none() && !lx.cmt && lx.raw.is_none() && stack.len() == 1)
+    (probes, ok && !defs.ambiguous_raw && dis.is_none() && !lx.cmt && lx.raw.is_none() && stack.len() == 1)
 }
 
 #[cfg(test)]
