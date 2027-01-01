@@ -21,6 +21,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 #[cfg(unix)]
 use hyper::{server::conn::http2, service::service_fn};
+#[cfg(unix)]
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde::{Deserialize, Serialize};
 use std::{

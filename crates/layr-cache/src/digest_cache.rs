@@ -19,9 +19,10 @@ use layr_objects::fsutil::FileStatKey;
 use std::{
     borrow::Cow,
     collections::HashMap,
+    ffi::OsString,
     fs::File,
     io::Read,
-    path::{Path, PathBuf},
+    path::Path,
     str::from_utf8,
     sync::{OnceLock, RwLock},
 };
@@ -33,6 +34,7 @@ const MAX_DIGEST_CACHE_ENTRIES: usize = 65_536;
 pub(crate) struct HeaderFlags {
     pub(crate) has_wdate_time: bool,
     pub(crate) has_rewrite_sentinel: bool,
+    pub(crate) no_probes: bool,
     pub(crate) gcc_raw_safe: bool,
 }
 
@@ -56,10 +58,10 @@ pub(crate) fn strip_line_splices(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-type MemoMap<V> = RwLock<HashMap<PathBuf, (FileStatKey, V)>>;
+type MemoMap<V> = RwLock<HashMap<OsString, (FileStatKey, V)>>;
 
 fn memo_get<V: Clone>(c: &MemoMap<V>, p: &Path, k: &FileStatKey) -> Option<V> {
-    c.read().ok()?.get(p).filter(|(ck, _)| ck == k).map(|(_, v)| v.clone())
+    c.read().ok()?.get(p.as_os_str()).filter(|(ck, _)| ck == k).map(|(_, v)| v.clone())
 }
 
 fn memo_put<V>(c: &MemoMap<V>, p: &Path, k: &FileStatKey, v: V) {
@@ -67,7 +69,7 @@ fn memo_put<V>(c: &MemoMap<V>, p: &Path, k: &FileStatKey, v: V) {
         if g.len() >= MAX_DIGEST_CACHE_ENTRIES {
             g.clear();
         }
-        g.insert(p.into(), (k.clone(), v));
+        g.insert(p.as_os_str().to_owned(), (k.clone(), v));
     }
 }
 
@@ -86,21 +88,18 @@ impl HeaderFlags {
     pub(crate) fn scan(bytes: &[u8]) -> Self {
         let any_b = |xs: &[&str]| xs.iter().any(|p| contains_bytes(bytes, p.as_bytes()));
         let has_wdate_time = contains_bytes(bytes, b"Wdate-time");
-        let has_rewrite_sentinel = any_b(&[
-            "disabled by -frewrite-includes",
-            "evaluated by -frewrite-includes",
-            "expanded by -frewrite-includes",
-            "clang -E -dI",
-        ]);
-        let gcc_raw_safe = !bytes.contains(&0)
-            && from_utf8(bytes).is_ok_and(|s| {
+        let has_rewrite_sentinel = (contains_bytes(bytes, b" by -frewrite-includes")
+            && any_b(&["disabled by -frewrite-includes", "evaluated by -frewrite-includes", "expanded by -frewrite-includes"]))
+            || contains_bytes(bytes, b"clang -E -dI");
+        let (no_probes, gcc_raw_safe) = match from_utf8(bytes) {
+            Ok(s) if !bytes.contains(&0) && !["??", "##", "%:"].iter().any(|p| s.contains(p)) => {
                 let n = strip_line_splices(s);
-                !["??", "##", "%:"].iter().any(|p| s.contains(p))
-                    && !["__has_include", "__has_embed", "__DATE__", "__TIME__", "__TIMESTAMP__", "??", "##", "%:"]
-                        .iter()
-                        .any(|p| n.contains(p))
-            });
-        Self { has_wdate_time, has_rewrite_sentinel, gcc_raw_safe }
+                let ok = !["__has_include", "__has_embed", "??", "##", "%:"].iter().any(|p| n.contains(p));
+                (ok, ok && !["__DATE__", "__TIME__", "__TIMESTAMP__"].iter().any(|p| n.contains(p)))
+            }
+            _ => (false, false),
+        };
+        Self { has_wdate_time, has_rewrite_sentinel, no_probes, gcc_raw_safe }
     }
 }
 
@@ -109,6 +108,16 @@ impl HeaderFlags {
 pub(crate) fn hash_and_scan_file_cached(path: &Path) -> Result<(String, FileStatKey, HeaderFlags)> {
     static CACHE: OnceLock<MemoMap<(String, HeaderFlags)>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
+    if let Ok(m) = std::fs::metadata(path)
+        && m.is_file()
+    {
+        let k = FileStatKey::of(&m);
+        if k.settled(now_unix())
+            && let Some((hex, flags)) = memo_get(cache, path, &k)
+        {
+            return Ok((hex, k, flags));
+        }
+    }
     let (mut file, key_before, safe_before) = open_regular_stat(path)?;
     if safe_before && let Some((hex, flags)) = memo_get(cache, path, &key_before) {
         return Ok((hex, key_before, flags));
@@ -136,29 +145,32 @@ pub(crate) fn hash_file_blake3_with_memo(
     path: &Path,
     on_miss: impl FnOnce(&FileStatKey) -> Option<String>,
     on_store: impl FnOnce(&FileStatKey, &str),
-) -> Result<String> {
+) -> Result<(String, FileStatKey)> {
     static CACHE: OnceLock<MemoMap<String>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     let (mut file, key_before, safe_before) = open_regular_stat(path)?;
     if safe_before && let Some(hex) = memo_get(cache, path, &key_before) {
-        return Ok(hex);
+        return Ok((hex, key_before));
     }
     if safe_before && let Some(hex) = on_miss(&key_before) {
         memo_put(cache, path, &key_before, hex.clone());
-        return Ok(hex);
+        return Ok((hex, key_before));
     }
     let hex = hash_open_file_blake3(&mut file)?;
-    if safe_before && file.metadata().is_ok_and(|m| FileStatKey::of(&m) == key_before) {
+    if !file.metadata().is_ok_and(|m| FileStatKey::of(&m) == key_before) {
+        bail!("file changed during read: {}", path.display());
+    }
+    if safe_before {
         memo_put(cache, path, &key_before, hex.clone());
         on_store(&key_before, &hex);
     }
-    Ok(hex)
+    Ok((hex, key_before))
 }
 
 /// Hash a file's contents using BLAKE3 with a process-local, racy-safe stat memo on trusted
 /// local filesystems. Always hashes directly on FUSE/FSKit, non-Unix, or within the 1s racy window.
 pub(crate) fn hash_file_blake3_cached(path: &Path) -> Result<String> {
-    hash_file_blake3_with_memo(path, |_| None, |_, _| {})
+    hash_file_blake3_with_memo(path, |_| None, |_, _| {}).map(|(h, _)| h)
 }
 
 pub(crate) fn hash_file_blake3(path: &Path) -> Result<String> {

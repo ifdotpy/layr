@@ -6,6 +6,7 @@
 use super::clang::normalize_lexical;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::mem::take;
 use std::path::{Path, PathBuf};
@@ -120,6 +121,9 @@ fn trim_u(b: &[u8]) -> &[u8] {
 }
 
 fn raw_open(b: &[u8], i: usize) -> Option<(usize, &[u8])> {
+    if !matches!(b.get(i), Some(b'R' | b'L' | b'u' | b'U')) {
+        return None;
+    }
     let q = i + [b"u8R\"".as_slice(), b"LR\"", b"uR\"", b"UR\"", b"R\""].into_iter().find(|p| b[i..].starts_with(p))?.len();
     let d = &b[q..q + b.get(q..)?.iter().position(|&c| c == b'(')?];
     (d.len() <= 16 && !d.iter().any(|&c| c.is_ascii_whitespace() || b")\\\x0b".contains(&c))).then_some((q + d.len() + 1, d))
@@ -455,31 +459,28 @@ pub(crate) fn analyze_defines(dd: &str, mode: LangMode) -> DefineAnalysis {
     let (mut all_defined, mut multi, mut defs, mut start, mut ambiguous_raw) =
         (HashSet::new(), HashSet::new(), Vec::new(), 0, false);
     while start < b.len() {
-        let mut i = start;
-        if mode.raw != Some(false) {
-            while i < b.len() && b[i] != b'\n' {
-                i = if matches!(b[i], b'R' | b'L' | b'u' | b'U')
-                    && let Some((s, d)) = raw_open(b, i)
-                {
-                    if mode.raw == Some(true) {
-                        find_raw_close(b, s, d).unwrap_or(b.len())
-                    } else {
+        let nl = b[start..].iter().position(|&c| c == b'\n').map_or(b.len(), |r| start + r);
+        let mut i = if mode.raw != Some(false) && contains_bytes(&b[start..nl], b"R\"") { start } else { nl };
+        while i < b.len() && b[i] != b'\n' {
+            i = if matches!(b[i], b'R' | b'L' | b'u' | b'U')
+                && let Some((s, d)) = raw_open(b, i)
+            {
+                if mode.raw == Some(true) {
+                    find_raw_close(b, s, d).unwrap_or(b.len())
+                } else {
+                    ambiguous_raw = true;
+                    b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |r| i + r)
+                }
+            } else {
+                match skip_lit_num(b, i, mode) {
+                    Ok(Some(ne)) => ne,
+                    Ok(None) => take_ident(b, i).max(i + 1),
+                    Err(()) => {
                         ambiguous_raw = true;
                         b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |r| i + r)
                     }
-                } else {
-                    match skip_lit_num(b, i, mode) {
-                        Ok(Some(ne)) => ne,
-                        Ok(None) => take_ident(b, i).max(i + 1),
-                        Err(()) => {
-                            ambiguous_raw = true;
-                            b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |r| i + r)
-                        }
-                    }
-                };
-            }
-        } else {
-            i = b[start..].iter().position(|&c| c == b'\n').map_or(b.len(), |r| start + r);
+                }
+            };
         }
         let line = &dd[start..i];
         start = i.saturating_add(1);
@@ -584,11 +585,18 @@ pub(crate) fn is_virt(p: &str) -> bool {
 pub(crate) fn is_virt_path(p: &Path) -> bool {
     p.to_str().is_some_and(is_virt)
 }
-fn same_path(a: &Path, b: &Path) -> bool {
-    a == b
-        || (!is_virt_path(a)
-            && !is_virt_path(b)
-            && matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(ca), Ok(cb)) if ca == cb))
+fn same_path(a: &Path, b: &Path, memo: &mut HashMap<OsString, Option<PathBuf>>) -> bool {
+    a.as_os_str() == b.as_os_str()
+        || (!is_virt_path(a) && !is_virt_path(b) && {
+            let mut c = |p: &Path| {
+                memo.get(p.as_os_str()).cloned().unwrap_or_else(|| {
+                    let v = fs::canonicalize(p).ok();
+                    memo.insert(p.as_os_str().to_owned(), v.clone());
+                    v
+                })
+            };
+            matches!((c(a), c(b)), (Some(ca), Some(cb)) if ca == cb)
+        })
 }
 fn unclosed_cmt(b: &[u8]) -> bool {
     b.windows(2).rposition(|w| w == b"/*").is_some_and(|o| !contains_bytes(&b[o + 2..], b"*/"))
@@ -786,7 +794,7 @@ pub(crate) fn scan_clang_rewrite(cwd: &Path, dd_stdout: &str, rw_stdout: &[u8], 
     let defs = analyze_defines(dd_stdout, mode);
     let norm = normalize_newlines(rw_stdout);
     let (mut probes, mut stack, mut ok) = (Vec::new(), Vec::<PathBuf>::new(), true);
-    let (mut dis, mut lx, mut cont) = (None::<Vec<&[u8]>>, Lex::default(), false);
+    let (mut dis, mut lx, mut cont, mut memo) = (None::<Vec<&[u8]>>, Lex::default(), false, HashMap::new());
     for mut line in norm.split(|&b| b == b'\n') {
         if let Some(blk) = &mut dis {
             if line == DIS_ON {
@@ -823,13 +831,16 @@ pub(crate) fn scan_clang_rewrite(cwd: &Path, dd_stdout: &str, rw_stdout: &[u8], 
                 let fp = if is_virt(f) { PathBuf::from(f) } else { normalize_lexical(&cwd.join(f)) };
                 match kind {
                     Some("1") => stack.push(fp),
-                    Some("2") => ok &= stack.pop().is_some() && stack.last().is_some_and(|t| same_path(t, &fp)),
+                    Some("2") => ok &= stack.pop().is_some() && stack.last().is_some_and(|t| same_path(t, &fp, &mut memo)),
                     _ if stack.is_empty() || (stack.len() == 1 && is_virt_path(&stack[0])) => stack = vec![fp],
-                    _ => ok &= same_path(stack.last().unwrap(), &fp),
+                    _ => ok &= same_path(stack.last().unwrap(), &fp, &mut memo),
                 }
             } else {
                 ok = false;
             }
+            continue;
+        }
+        if line.iter().all(|&c| c < 0x80 && !matches!(c, b'#' | b'%' | b'?' | b'/' | b'"' | b'\'' | b'\\' | b'+' | b'-')) {
             continue;
         }
         let t = line.trim_ascii();

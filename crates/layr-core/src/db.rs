@@ -637,6 +637,7 @@ impl ProjectDb {
         let mut src = Connection::open_with_flags(ro_uri(path, "immutable=1").ok()?, RO_URI_FLAGS).ok()?;
         configure_conn(&mut src, Duration::from_millis(50), false).ok()?;
         let tmp = temp_dir().join(format!("layr-wal-probe-{}-{}", id(), SEQ.fetch_add(1, Relaxed)));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut db_dir = DirBuilder::new();
         #[cfg(unix)]
         db_dir.mode(0o700);

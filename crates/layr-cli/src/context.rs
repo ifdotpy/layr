@@ -2,9 +2,11 @@ use anyhow::{Context, Result, bail};
 use layr_core::{GlobalConfig, LineRecord, MAIN_LAYER, ProjectDb, Repo, layr_home, layr_home_env};
 use layr_objects::fsutil::LstatExt;
 use serde::Serialize;
+#[cfg(unix)]
+use std::fs::metadata;
 use std::{
     env,
-    fs::{self, canonicalize, metadata, read_dir},
+    fs::{self, canonicalize, read_dir},
     path::{Component, Path, PathBuf},
 };
 

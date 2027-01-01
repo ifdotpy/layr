@@ -43,15 +43,17 @@ use std::{
 };
 use tokio::{
     net::TcpListener,
-    pin,
     runtime::Handle,
-    signal::ctrl_c,
     spawn,
     task::{JoinHandle, spawn_blocking},
-    time::{MissedTickBehavior, interval, sleep},
 };
 #[cfg(unix)]
-use tokio::{net::UnixListener, select};
+use tokio::{
+    net::UnixListener,
+    pin, select,
+    signal::ctrl_c,
+    time::{MissedTickBehavior, interval, sleep},
+};
 
 pub use layr_net::PROMETHEUS_CONTENT_TYPE;
 #[cfg(target_os = "linux")]

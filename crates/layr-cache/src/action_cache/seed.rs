@@ -8,7 +8,10 @@ use EntryOutcome::*;
 use WorkItem::*;
 use anyhow::{Context, Result, bail};
 use layr_core::ProjectDb;
-use layr_objects::{ObjectPool, fsutil::user_exec_cmd};
+use layr_objects::{
+    ObjectPool,
+    fsutil::{FileStatKey, user_exec_cmd},
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -470,9 +473,24 @@ fn all_deps_not_newer(cwd: &Path, deps: &[String], obj_mtime: SystemTime) -> boo
 }
 
 fn check_object_fresh(cwd: &Path, parsed: &ParsedCompile, ninja_deps: &HashMap<PathBuf, NinjaDepsMap>) -> Option<SystemTime> {
-    let obj_mtime = file_mtime(cwd, &parsed.output_file)?;
+    let obj_meta = metadata(resolve_under(cwd, &parsed.output_file)).ok().filter(|m| m.is_file())?;
+    let obj_mtime = obj_meta.modified().ok()?;
     if file_mtime(cwd, &parsed.input_file)? > obj_mtime {
         return None;
+    }
+    let obj_stat = FileStatKey::of(&obj_meta);
+    let obj_m = (obj_stat.mtime_secs, obj_stat.mtime_nanos as i64);
+    let obj_c = (obj_stat.ctime_secs, obj_stat.ctime_nanos);
+    let stat_newer = |s: &FileStatKey| {
+        let mt = (s.mtime_secs, s.mtime_nanos as i64);
+        let ct = (s.ctime_secs, s.ctime_nanos);
+        mt > obj_m || (s.ctime_secs > 0 && (ct > obj_m || ct > obj_c))
+    };
+    for (prof_path, _) in &parsed.profile_inputs {
+        let pm = metadata(prof_path).ok().filter(|m| m.is_file())?;
+        if stat_newer(&FileStatKey::of(&pm)) || profile_symlink_stats(prof_path)?.iter().any(stat_newer) {
+            return None;
+        }
     }
     if let Some(dep_rel) = &parsed.dep_file {
         let abs_dep = resolve_under(cwd, dep_rel);
@@ -550,6 +568,9 @@ fn seed_one(
         Ok(p) => p,
         Err(reasons) => return SkippedPassthrough(reasons.join("; ")),
     };
+    if parsed.thinlto_index.is_some() {
+        return pass("ThinLTO backend command");
+    }
     let Some(obj_mtime) = check_object_fresh(cwd, &parsed, ninja_deps) else { return SkippedStale };
     let ctx = ActionExecCtx {
         cwd: cwd.to_path_buf(),
@@ -568,8 +589,9 @@ fn seed_one(
         return AlreadyCached;
     }
 
+    let clang_pp = prep.clang_pp;
     let prepared =
-        match PreparedCompileMiss::prepare(compiler, parsed, &ctx, prep, |deps| all_deps_not_newer(cwd, deps, obj_mtime)) {
+        match PreparedCompileMiss::prepare(compiler, &parsed, &ctx, prep, |deps| all_deps_not_newer(cwd, deps, obj_mtime)) {
             PO::Ready(p) => p,
             PO::Stale => return SkippedStale,
             PO::Passthrough(r) => return pass(r),
@@ -584,9 +606,17 @@ fn seed_one(
     if cc_already && !dm_needed {
         return AlreadyCached;
     }
-    if !inputs_unchanged(&prepared) {
+    if !inputs_unchanged(&prepared) || !profile_inputs_unchanged(db, &prepared) {
         return SkippedStale;
     }
+    let owned_dep = if dm_needed && prepared.dep_file.is_some() && prepared.depfile.is_none() {
+        let Some(txt) = resolve_mmd_dep(compiler, &parsed, &ctx, &prepared.headers, clang_pp) else {
+            return SkippedStale;
+        };
+        Some(txt)
+    } else {
+        None
+    };
 
     let cap = effective_action_cache_budget(db, cwd, ctx.action_cache_max_bytes);
     let obj_len = if !cc_already {
@@ -604,7 +634,8 @@ fn seed_one(
     } else {
         action_row_bytes(db, &prepared.action_key)
     };
-    let dm_stored = if dm_needed { store_direct_bytes(pool, db, &prepared, cap) } else { 0 };
+    let manifest_dep = prepared.depfile.as_deref().or(owned_dep.as_deref());
+    let dm_stored = if dm_needed { store_direct_bytes(pool, db, &prepared, manifest_dep, cap, true) } else { 0 };
     if cc_already && dm_stored == 0 {
         return AlreadyCached;
     }
@@ -827,7 +858,6 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
-
     #[test]
     fn seed_cc_unix_clang_cl_uses_posix_shell_splitting() {
         let Some(cc) = [
@@ -868,6 +898,148 @@ mod tests {
             crate::ActionLookupOutcome::Hit { .. }
         ));
         assert_eq!(fs::read(build.join("a.obj")).unwrap(), orig_obj);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seed_cc_always_regenerates_mmd_depfile_instead_of_trusting_on_disk_dep() {
+        if !has_clang() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("layr-seed-mmd-{}", rand::random::<u64>()));
+        let repo = Repo::init(root.join("home"), "seedmmd").unwrap();
+        let build = root.join("out");
+        fs::create_dir_all(build.join("inc")).unwrap();
+        fs::create_dir_all(build.join("obj")).unwrap();
+        fs::write(build.join("inc/u.h"), "#define U 7\n").unwrap();
+        fs::write(build.join("p.c"), "#include \"u.h\"\nint p(void) { return U; }\n").unwrap();
+        assert!(
+            Command::new("clang")
+                .current_dir(&build)
+                .args(["-MMD", "-MF", "obj/p.o.d", "-Iinc", "-c", "p.c", "-o", "obj/p.o"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let expected_dep = fs::read_to_string(build.join("obj/p.o.d")).unwrap();
+        assert!(expected_dep.contains("obj/p.o:") && expected_dep.contains("inc/u.h"), "{expected_dep:?}");
+
+        // Overwrite on-disk .d with a valid subset that has the wrong target and omits inc/u.h.
+        fs::write(build.join("obj/p.o.d"), "WRONG.o: p.c\n").unwrap();
+        let past = SystemTime::now() - Duration::from_secs(60);
+        for rel in ["p.c", "inc/u.h"] {
+            let f = fs::File::open(build.join(rel)).unwrap();
+            layr_objects::fsutil::set_mtime(&f, past).unwrap();
+        }
+        let entry = CompDbEntry {
+            directory: build.to_string_lossy().to_string(),
+            command: Some("clang -MMD -MF obj/p.o.d -Iinc -c p.c -o obj/p.o".into()),
+            arguments: None,
+            file: Some("p.c".into()),
+            output: Some("obj/p.o".into()),
+        };
+        let opts = SeedOptions { jobs: Some(1), ..SeedOptions::default() };
+        let rep = seed_compdb(&repo.pool, &repo.db, &[entry], &opts).unwrap();
+        assert_eq!((rep.seeded, rep.skipped_stale, rep.skipped_passthrough), (1, 0, 0));
+
+        fs::remove_file(build.join("obj/p.o")).unwrap();
+        fs::remove_file(build.join("obj/p.o.d")).unwrap();
+        let ctx = ActionExecCtx { cwd: fs::canonicalize(&build).unwrap(), ..ActionExecCtx::from_current_process() };
+        let argv: Vec<String> =
+            ["clang", "-MMD", "-MF", "obj/p.o.d", "-Iinc", "-c", "p.c", "-o", "obj/p.o"].into_iter().map(String::from).collect();
+        ActionCache::zero_stats(&repo.db).unwrap();
+        match ActionCache::lookup_in_ctx(&repo.pool, &repo.db, &argv, &ctx, None).unwrap() {
+            crate::ActionLookupOutcome::Hit { .. } => {}
+            other => panic!("expected Direct Mode hit, got {other:?}"),
+        }
+        assert_eq!(ActionCache::stats(&repo.db).unwrap().direct_hits, 1);
+        let restored_dep = fs::read_to_string(build.join("obj/p.o.d")).unwrap();
+        assert_eq!(restored_dep, expected_dep);
+        assert!(!restored_dep.contains("WRONG.o"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn find_llvm_profdata() -> Option<PathBuf> {
+        if Command::new("llvm-profdata").arg("--help").output().is_ok_and(|o| o.status.success()) {
+            return Some(PathBuf::from("llvm-profdata"));
+        }
+        let out = Command::new("xcrun").args(["--find", "llvm-profdata"]).output().ok().filter(|o| o.status.success())?;
+        let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        p.is_file().then_some(p)
+    }
+
+    #[test]
+    fn seed_cc_skips_stale_object_when_profile_is_newer() {
+        if !has_clang() {
+            return;
+        }
+        let Some(profdata) = find_llvm_profdata() else {
+            eprintln!("skipping seed_cc_skips_stale_object_when_profile_is_newer: missing llvm-profdata");
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("layr-seed-prof-{}", rand::random::<u64>()));
+        let repo = Repo::init(root.join("home"), "seedprof").unwrap();
+        let build = root.join("out");
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join("a.cc"), "int a(int x) { return x + 1; }\n").unwrap();
+        let make_prof = |name: &str, count: u64| {
+            let txt = build.join(format!("{name}.proftext"));
+            let out = build.join(format!("{name}.profdata"));
+            fs::write(&txt, format!("a\n# Func Hash:\n0\n# Num Counters:\n1\n# Counter Values:\n{count}\n")).unwrap();
+            assert!(
+                Command::new(&profdata)
+                    .current_dir(&build)
+                    .args(["merge", "-output", out.to_str().unwrap(), txt.to_str().unwrap()])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            out
+        };
+        let p1 = make_prof("p1", 10);
+        let p2 = make_prof("p2", 9999);
+        let cur = build.join("cur");
+        fs::copy(&p1, &cur).unwrap();
+
+        let compile = || {
+            assert!(
+                Command::new("clang++")
+                    .current_dir(&build)
+                    .args(["-MMD", "-MF", "a.o.d", "-O2", "-fprofile-use=cur", "-c", "a.cc", "-o", "a.o"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        compile();
+        let entry = CompDbEntry {
+            directory: build.to_string_lossy().to_string(),
+            command: Some("clang++ -MMD -MF a.o.d -O2 -fprofile-use=cur -c a.cc -o a.o".into()),
+            arguments: None,
+            file: Some("a.cc".into()),
+            output: Some("a.o".into()),
+        };
+        let opts = SeedOptions { jobs: Some(1), ..SeedOptions::default() };
+
+        // Replace cur with newer profile (newer mtime and ctime) -> must skip seeding.
+        let _ = layr_objects::fsutil::advance_clock_marker(&build.join("a.o"));
+        fs::copy(&p2, &cur).unwrap();
+        let rep1 = seed_compdb(&repo.pool, &repo.db, std::slice::from_ref(&entry), &opts).unwrap();
+        assert_eq!((rep1.seeded, rep1.skipped_stale), (0, 1));
+
+        // Backdate cur mtime while ctime remains newer than a.o -> must still skip seeding.
+        let f = fs::File::open(&cur).unwrap();
+        layr_objects::fsutil::set_mtime(&f, SystemTime::now() - Duration::from_secs(60)).unwrap();
+        drop(f);
+        let rep2 = seed_compdb(&repo.pool, &repo.db, std::slice::from_ref(&entry), &opts).unwrap();
+        assert_eq!((rep2.seeded, rep2.skipped_stale), (0, 1));
+
+        // Recompile against current profile -> seeds cleanly.
+        compile();
+        let rep3 = seed_compdb(&repo.pool, &repo.db, std::slice::from_ref(&entry), &opts).unwrap();
+        assert_eq!((rep3.seeded, rep3.skipped_stale), (1, 0));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

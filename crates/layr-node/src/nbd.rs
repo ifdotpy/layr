@@ -11,13 +11,16 @@ use anyhow::Context;
 use anyhow::{Result, bail};
 #[cfg(target_os = "linux")]
 use std::thread::{self, JoinHandle};
+#[cfg(unix)]
 use std::{
     io::{Read, Write},
+    os::unix::net::UnixStream,
+    sync::Mutex,
+};
+use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-#[cfg(unix)]
-use std::{os::unix::net::UnixStream, sync::Mutex};
 
 pub const NBD_REQUEST_MAGIC: u32 = 0x2560_9513;
 pub const NBD_REPLY_MAGIC: u32 = 0x6744_6698;

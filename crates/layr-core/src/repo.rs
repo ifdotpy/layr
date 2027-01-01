@@ -46,8 +46,8 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     env, fmt,
     fs::{
-        self, File, Metadata, Permissions, canonicalize, create_dir, create_dir_all, read_dir, read_link, read_to_string,
-        remove_dir, remove_dir_all, remove_file, rename, write,
+        self, File, Metadata, canonicalize, create_dir, create_dir_all, read_dir, read_link, read_to_string, remove_dir,
+        remove_dir_all, remove_file, rename, write,
     },
     io::{self, ErrorKind::*},
     mem,
@@ -60,6 +60,8 @@ use std::{
     },
 };
 
+#[cfg(unix)]
+use std::fs::Permissions;
 #[cfg(unix)]
 use std::os::unix::{
     ffi::OsStrExt,

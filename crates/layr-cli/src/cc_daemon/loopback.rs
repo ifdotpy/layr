@@ -1,6 +1,6 @@
 //! Mutually authenticated loopback TCP transport for `layr-cc` on Windows (and unit tests on Unix).
 
-use super::{CLIENT_IO_TIMEOUT, CcDaemonState, read_line_max, run_accept, run_cc_client, serve_cc_io};
+use super::{CLIENT_IO_TIMEOUT, CcDaemonState, IDLE_READ_TIMEOUT, read_line_max, run_accept, run_cc_client, serve_cc_io};
 use anyhow::{Context, Result};
 use layr_net::{LocalLoopbackClient, pairing::constant_time_eq};
 use layr_objects::fsutil::{open_nofollow, sha256_hex};
@@ -279,7 +279,7 @@ async fn auth_server_conn(stream: tokio::net::TcpStream, expected: Arc<String>, 
     })
     .await;
     if matches!(ok, Ok(Some(()))) {
-        serve_cc_io(reader, w, state).await;
+        serve_cc_io(reader, w, state, IDLE_READ_TIMEOUT).await;
     }
 }
 

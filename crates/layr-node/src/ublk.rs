@@ -82,10 +82,12 @@ pub(crate) fn resolve_block_backend_with(requested: BlockBackendMode, has_ublk: 
 /// (`ENOSYS`, `EPERM`, `EACCES`, `ENOENT`, `ENODEV`) and the daemon should fall back to NBD.
 pub fn is_ublk_fallback_error(err: &anyhow::Error) -> bool {
     use io::ErrorKind::*;
-    use libc::*;
     err.chain().filter_map(|cause| cause.downcast_ref::<io::Error>()).any(|e| {
         #[cfg(unix)]
-        let by_errno = matches!(e.raw_os_error(), Some(ENOSYS | EPERM | EACCES | ENOENT | ENODEV));
+        let by_errno = {
+            use libc::*;
+            matches!(e.raw_os_error(), Some(ENOSYS | EPERM | EACCES | ENOENT | ENODEV))
+        };
         #[cfg(not(unix))]
         let by_errno = false;
         by_errno || matches!(e.kind(), NotFound | PermissionDenied | Unsupported)
