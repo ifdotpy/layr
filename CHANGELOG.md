@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.24.5](https://github.com/ifdotpy/layr/compare/v2.24.4...v2.24.5) (2027-01-01)
+
+
+### Performance
+
+* **deps:** update Cargo deps, upgrade fuser 0.23, and optimize zstd/zlib/Rust 1.101 ([#620](https://github.com/ifdotpy/layr/issues/620)) ([466e934](https://github.com/ifdotpy/layr/commit/466e9343826090dc36e19a7791e63defa40d4b9e))
+
 ## [2.24.4](https://github.com/ifdotpy/layr/compare/v2.24.3...v2.24.4) (2027-01-01)
 
 
