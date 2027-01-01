@@ -4693,11 +4693,13 @@ mod tests {
         //    (b) multi-step `c -> a -> alt` between snaps + live `fork_state` preserving `retired_symlinks`,
         //    (c) absolute in-line symlink via `with_mount_path`,
         //    (d) unchanged `trav.rs -> ../selected/../main.rs` across atomic `one/lib -> two/lib -> three/lib` + reopen,
-        //    (e) order-preserving tracked `ord/in > ord/out` + untouched ignored `ord/out.o` + direct tracked output `cur -> ord/out`
-        //        without restamping an already-snapped unrelated file (`snapped.rs`),
-        //    (f) brand-new unrelated symlink `docs/n -> ../pkg/keep` stamps nothing (0 rebuilds on dirty/snapped files),
+        //    (e) order-preserving tracked `ord/in > ord/out` across same-snap, prior-snap (`snapped_mtime`), and explicit-mtime inputs
+        //        with untouched ignored `ord/out.o`,
+        //    (f) brand-new unrelated symlink `brand_new -> pkg/keep` stamps nothing (0 rebuilds on dirty/snapped files),
         //    (g) delete tracked link -> snap -> unrelated snap -> reopen -> re-add to new target -> snap stamps both targets,
-        //    (h) explicit `Some(new_base)` updates untouched loaded `pkg/keep` (`base -> nb`) to match cold/reopened with invalidation.
+        //    (h) explicit `Some(new_base)` updates untouched loaded `pkg/keep` (`base -> nb`) to match cold/reopened with invalidation,
+        //    (i) broken self-loop & mutual-loop retargets terminate immediately within bounded memory,
+        //    (j) symlink replaced by real dir (and dir holding new link) stamps resolved targets while ignored/brand-new traversing links do not.
         let (bc, b_one, b_two, b_three, b_in, b_out, b_empty, b_snapped) = (
             gblob(&pool, b"C\n"),
             gblob(&pool, b"ONE\n"),
@@ -4945,15 +4947,64 @@ mod tests {
         let ord_out_post = ve.lookup(ord_e, "out").unwrap();
         assert!(
             (ord_in_post.mtime, ord_in_post.mtime_nsec) > (ord_out_post.mtime, ord_out_post.mtime_nsec),
-            "m-1: ord/in > ord/out"
+            "m-1: dirty ord/in > stamped ord/out"
         );
         assert!((ord_in_post.mtime, ord_in_post.mtime_nsec) > (out_o_post.mtime, out_o_post.mtime_nsec));
-        assert_eq!(
-            (ve.getattr(sn_ino).unwrap().mtime, ve.getattr(sn_ino).unwrap().mtime_nsec),
-            (sn_ts.mtime, sn_ts.mtime_nsec),
-            "already-snapped unrelated snapped.rs must NOT be restamped"
+        // Prior-snapped input (`snapped.rs`) and explicitly touched input also preserve ordering > stamped `ord/out`!
+        let sn_post = ve.getattr(sn_ino).unwrap();
+        assert!(
+            (sn_post.mtime, sn_post.mtime_nsec) > (ord_out_post.mtime, ord_out_post.mtime_nsec),
+            "prior-snapped input must stay newer than newly stamped tracked output"
         );
-        // (f) Brand-new symlink `brand_new -> pkg/keep` stamps NOTHING (neither pkg/keep nor dirty ord/in!).
+        assert!(
+            (sn_post.mtime, sn_post.mtime_nsec) > (sn_ts.mtime, sn_ts.mtime_nsec),
+            "pull-in must lift prior-snapped input past stamped target"
+        );
+        // Same-snap input edit + link retarget in ONE snap also preserves input > stamped output (catches missing pull-in!).
+        let t_e2_same = put_tree(&mut [
+            GitTreeEntry {
+                mode: 0o040000,
+                name: "ord".into(),
+                oid: put_tree(&mut [
+                    GitTreeEntry { mode: 0o100644, name: "in".into(), oid: blob_b },
+                    GitTreeEntry { mode: 0o100644, name: "out".into(), oid: b_out },
+                ]),
+            },
+            GitTreeEntry { mode: 0o040000, name: "pkg".into(), oid: t_pkg_i },
+            GitTreeEntry { mode: 0o100644, name: "snapped.rs".into(), oid: b_snapped },
+            GitTreeEntry { mode: 0o120000, name: "cur".into(), oid: sl_cur_out },
+        ]);
+        let ve_same =
+            open_vfs("r5-same", dir.join("state-same"), pool.clone(), tc.clone(), vec![LayerSpec::git("main", t_e0, base)], base);
+        let ord_s = ve_same.lookup(ROOT_INO, "ord").unwrap().ino;
+        let in_s = ve_same.lookup(ord_s, "in").unwrap().ino;
+        ve_same.write(in_s, 0, b"B\n").unwrap();
+        ve_same.unlink(ROOT_INO, "cur").unwrap();
+        ve_same.symlink(ROOT_INO, "cur", "ord/out").unwrap();
+        ve_same
+            .switch_base_clearing_paths(
+                vec![LayerSpec::git("main", t_e2_same, base)],
+                None,
+                false,
+                &["ord/in".into(), "cur".into()],
+            )
+            .unwrap();
+        let (in_sm, out_sm) = (ve_same.getattr(in_s).unwrap(), ve_same.lookup(ord_s, "out").unwrap());
+        assert!((in_sm.mtime, in_sm.mtime_nsec) > (out_sm.mtime, out_sm.mtime_nsec), "same-snap ord/in > ord/out");
+        ve_same.unmount();
+        // Explicit `touch` (`explicit_mtime`) on `ord/in` + retarget `cur -> ord/out` also preserves ord/in > ord/out!
+        let ve_tch =
+            open_vfs("r5-tch", dir.join("state-tch"), pool.clone(), tc.clone(), vec![LayerSpec::git("main", t_e0, base)], base);
+        let ord_t = ve_tch.lookup(ROOT_INO, "ord").unwrap().ino;
+        let in_t = ve_tch.lookup(ord_t, "in").unwrap().ino;
+        ve_tch.setattr(in_t, SetAttr { mtime: Some(base + 10), mtime_nsec: Some(500), ..Default::default() }).unwrap();
+        ve_tch.unlink(ROOT_INO, "cur").unwrap();
+        ve_tch.symlink(ROOT_INO, "cur", "ord/out").unwrap();
+        ve_tch.switch_base_clearing_paths(vec![LayerSpec::git("main", t_e2, base)], None, false, &["cur".into()]).unwrap();
+        let (in_tm, out_tm) = (ve_tch.getattr(in_t).unwrap(), ve_tch.lookup(ord_t, "out").unwrap());
+        assert!((in_tm.mtime, in_tm.mtime_nsec) > (out_tm.mtime, out_tm.mtime_nsec), "explicit-mtime ord/in > ord/out");
+        ve_tch.unmount();
+        // (f) Brand-new symlink `brand_new -> pkg/keep` stamps NOTHING (neither pkg/keep nor dirty ord/in nor snapped.rs!).
         let pk_e = ve.lookup(ROOT_INO, "pkg").unwrap().ino;
         let keep_ino = ve.lookup(pk_e, "keep").unwrap().ino;
         assert_eq!(ve.getattr(keep_ino).unwrap().mtime, base);
@@ -4964,6 +5015,11 @@ mod tests {
             (ve.getattr(ord_in).unwrap().mtime, ve.getattr(ord_in).unwrap().mtime_nsec),
             (ord_in_post.mtime, ord_in_post.mtime_nsec),
             "brand-new symlink must not restamp dirty ord/in"
+        );
+        assert_eq!(
+            (ve.getattr(sn_ino).unwrap().mtime, ve.getattr(sn_ino).unwrap().mtime_nsec),
+            (sn_post.mtime, sn_post.mtime_nsec),
+            "brand-new symlink must not restamp already-snapped snapped.rs"
         );
         // (g) Delete `cur`, snap, snap unrelated `snapped.rs`, reopen (restart), re-add `cur -> pkg/c`, snap -> stamps `pkg/c`!
         ve.unlink(ROOT_INO, "cur").unwrap();
@@ -4987,9 +5043,100 @@ mod tests {
         assert_eq!(ve2.getattr(loaded_keep.ino).unwrap().mtime, nb);
         ve2.unmount();
         drop(ve2);
-        let ve3 = open_vfs("r5-e", &state_e, pool, tc, vec![LayerSpec::git("main", t_e6, nb)], nb);
+        let ve3 = open_vfs("r5-e", &state_e, pool.clone(), tc.clone(), vec![LayerSpec::git("main", t_e6, nb)], nb);
         let pk_e3 = ve3.lookup(ROOT_INO, "pkg").unwrap().ino;
         assert_eq!(ve3.lookup(pk_e3, "keep").unwrap().mtime, nb);
         ve3.unmount();
+
+        // (i) Broken self-loop (`loop -> loop/x` -> `loop -> loop/y`) and mutual loop (`la -> lb/x`, `lb -> la/y`) terminate cleanly.
+        let (sl_lx, sl_ly, sl_ax, sl_by, sl_ay, sl_bx) = (
+            gblob(&pool, b"loop/x"),
+            gblob(&pool, b"loop/y"),
+            gblob(&pool, b"lb/x"),
+            gblob(&pool, b"la/y"),
+            gblob(&pool, b"lb/y"),
+            gblob(&pool, b"la/x"),
+        );
+        let t_loop0 = put_tree(&mut [
+            GitTreeEntry { mode: 0o120000, name: "loop".into(), oid: sl_lx },
+            GitTreeEntry { mode: 0o120000, name: "la".into(), oid: sl_ax },
+            GitTreeEntry { mode: 0o120000, name: "lb".into(), oid: sl_by },
+            GitTreeEntry { mode: 0o040000, name: "pkg".into(), oid: t_pkg_i },
+        ]);
+        let t_loop1 = put_tree(&mut [
+            GitTreeEntry { mode: 0o120000, name: "loop".into(), oid: sl_ly },
+            GitTreeEntry { mode: 0o120000, name: "la".into(), oid: sl_ay },
+            GitTreeEntry { mode: 0o120000, name: "lb".into(), oid: sl_bx },
+            GitTreeEntry { mode: 0o040000, name: "pkg".into(), oid: t_pkg_i },
+        ]);
+        let vl = open_vfs(
+            "r6-loop",
+            dir.join("state-loop"),
+            pool.clone(),
+            tc.clone(),
+            vec![LayerSpec::git("main", t_loop0, base)],
+            base,
+        );
+        vl.unlink(ROOT_INO, "loop").unwrap();
+        vl.symlink(ROOT_INO, "loop", "loop/y").unwrap();
+        vl.unlink(ROOT_INO, "la").unwrap();
+        vl.symlink(ROOT_INO, "la", "lb/y").unwrap();
+        vl.unlink(ROOT_INO, "lb").unwrap();
+        vl.symlink(ROOT_INO, "lb", "la/x").unwrap();
+        vl.switch_base_clearing_paths(
+            vec![LayerSpec::git("main", t_loop1, base)],
+            None,
+            false,
+            &["loop".into(), "la".into(), "lb".into()],
+        )
+        .unwrap();
+        assert_eq!(vl.lookup(vl.lookup(ROOT_INO, "pkg").unwrap().ino, "keep").unwrap().mtime, base);
+        vl.unmount();
+
+        // (j) Replacing symlink `selected -> one/lib` with a real directory `selected/` containing a new link `selected/x.h -> ../pkg/c`
+        //     stamps both root `main.rs` (reached by `src/trav.rs -> ../selected/../main.rs`) and `pkg/c`, while an ignored/brand-new
+        //     traversing link to `../selected/../pkg/keep` does NOT stamp `pkg/keep`!
+        let sl_new_trav = gblob(&pool, b"../selected/../pkg/keep");
+        let t_sel_dir = put_tree(&mut [GitTreeEntry { mode: 0o120000, name: "x.h".into(), oid: sl_c }]);
+        let t_j0 = put_tree(&mut [
+            GitTreeEntry { mode: 0o100644, name: "main.rs".into(), oid: blob_b },
+            GitTreeEntry { mode: 0o040000, name: "one".into(), oid: t_one },
+            GitTreeEntry { mode: 0o040000, name: "pkg".into(), oid: t_pkg_i },
+            GitTreeEntry { mode: 0o040000, name: "src".into(), oid: t_src_d },
+            GitTreeEntry { mode: 0o120000, name: "selected".into(), oid: sl_sel1 },
+        ]);
+        let t_j1 = put_tree(&mut [
+            GitTreeEntry { mode: 0o100644, name: "main.rs".into(), oid: blob_b },
+            GitTreeEntry { mode: 0o040000, name: "one".into(), oid: t_one },
+            GitTreeEntry { mode: 0o040000, name: "pkg".into(), oid: t_pkg_i },
+            GitTreeEntry {
+                mode: 0o040000,
+                name: "src".into(),
+                oid: put_tree(&mut [
+                    GitTreeEntry { mode: 0o120000, name: "trav.rs".into(), oid: sl_trav },
+                    GitTreeEntry { mode: 0o120000, name: "brand_new_trav".into(), oid: sl_new_trav },
+                ]),
+            },
+            GitTreeEntry { mode: 0o040000, name: "selected".into(), oid: t_sel_dir },
+        ]);
+        let vj = open_vfs("r6-dir", dir.join("state-dir"), pool, tc, vec![LayerSpec::git("main", t_j0, base)], base);
+        let sj = vj.lookup(ROOT_INO, "src").unwrap().ino;
+        vj.symlink(sj, "ign_trav", "../selected/../pkg/keep").unwrap();
+        vj.symlink(sj, "brand_new_trav", "../selected/../pkg/keep").unwrap();
+        vj.unlink(ROOT_INO, "selected").unwrap();
+        let sel_d = vj.mkdir(ROOT_INO, "selected", 0o755).unwrap().ino;
+        vj.symlink(sel_d, "x.h", "../pkg/c").unwrap();
+        vj.switch_base_clearing_paths(
+            vec![LayerSpec::git("main", t_j1, base)],
+            None,
+            false,
+            &["selected".into(), "selected/x.h".into(), "src/brand_new_trav".into()],
+        )
+        .unwrap();
+        assert!(vj.lookup(ROOT_INO, "main.rs").unwrap().mtime > base, "dir replacing symlink must stamp traversed main.rs");
+        let pk_j = vj.lookup(ROOT_INO, "pkg").unwrap().ino;
+        assert!(vj.lookup(pk_j, "c").unwrap().mtime > base, "new link inside dir replacing symlink must stamp pkg/c");
+        assert_eq!(vj.lookup(pk_j, "keep").unwrap().mtime, base, "ignored/brand-new traversing links must not stamp pkg/keep");
+        vj.unmount();
     }
 }

@@ -291,7 +291,6 @@ pub(crate) fn merge_meta_snapshots_checked(
     synced_refs: &std::collections::BTreeMap<String, String>,
 ) -> (ProjectMetaSnapshot, Vec<String>) {
     use crate::negotiate;
-    use max_signed_epoch;
     use std::collections::HashSet;
     for inc in &incoming.layers {
         if let Some(ex) = base.layers.iter_mut().find(|l| l.name == inc.name) {

@@ -8,14 +8,14 @@ use layr_objects::{
     fsutil::unpoison,
 };
 use rusqlite::{
-    Connection, DEFAULT_NAME, ErrorCode,
-    FileControl::HasMoved,
-    MAIN_DB, OpenFlags, Params, Result as SqlResult, Row, Transaction, TransactionBehavior,
+    Connection, ErrorCode, MAIN_DB, OpenFlags, Params, Result as SqlResult, Row, Transaction, TransactionBehavior,
     backup::Backup,
     config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
     ffi, params,
     trace::{TraceEvent, TraceEventCodes},
 };
+#[cfg(unix)]
+use rusqlite::{DEFAULT_NAME, FileControl::HasMoved};
 use std::{
     env::temp_dir,
     fmt,

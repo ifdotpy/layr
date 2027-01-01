@@ -1827,10 +1827,7 @@ impl LineVfs {
         // Paths not looked up yet now show the new base: advance `base_ctime_ns` whenever any
         // unlooked-up lower path changed or the baseline moved (not on a pure `snap`, where every
         // changed path was already in `clear_set` and untouched files keep their warm-cache times).
-        let is_cleared = |p: &str| {
-            clear_set.contains(p)
-                || clear_paths.iter().any(|c| c.len() > p.len() && c.starts_with(p) && c.as_bytes()[p.len()] == b'/')
-        };
+        let is_cleared = |p: &str| clear_paths.iter().any(|c| path_under(p, c));
         let base_moved = new_baseline_mtime.is_some() || moved.iter().any(|p| !is_cleared(p));
         if base_moved {
             self.slab.restart_ctime();
@@ -1876,23 +1873,23 @@ impl LineVfs {
         }
         let mut affected: HashSet<_> = old_dirty.union(&dirty).cloned().collect();
         drop(dirty);
-        let held = |root: &[LowerDirBinding], rel: &str| matches!(self.resolve_lower_path(root, rel), Ok(Some(_)));
         let mut keep = HashSet::new();
         for (l, t, p) in take(&mut *self.retired_l()) {
-            if held(&old_root_bindings, &l) || held(&root_bindings, &l) {
+            if self.has_lower(&old_root_bindings, &l) || self.has_lower(&root_bindings, &l) {
                 old_syms.push((l, t));
             } else if p {
                 keep.insert((l, t, true));
             }
         }
-        keep.extend(old_syms.iter().filter(|(l, _)| !held(&root_bindings, l)).map(|(l, t)| (l.clone(), t.clone(), true)));
+        keep.extend(
+            old_syms.iter().filter(|(l, _)| !self.has_lower(&root_bindings, l)).map(|(l, t)| (l.clone(), t.clone(), true)),
+        );
         *self.retired_l() = keep;
-        new_syms.retain(|(l, _)| held(&old_root_bindings, l) || old_syms.iter().any(|(o, _)| o == l));
+        new_syms.retain(|(l, _)| self.has_lower(&old_root_bindings, l) || old_syms.iter().any(|(o, _)| path_under(o, l)));
         if !old_syms.is_empty() || !new_syms.is_empty() {
             self.stamp_changed_symlink_targets(
                 &old_root_bindings,
                 &root_bindings,
-                &clear_set,
                 &old_syms,
                 &new_syms,
                 &mut targets,
@@ -2157,11 +2154,10 @@ impl LineVfs {
             ops.push(Demote { path: String::new() });
         }
         Self::append_snapshot_ops(&snap, &mut ops);
-        let cur_root = layers_to_root_bindings(&self.layers_r());
         let mut persisted: Vec<_> = self
             .retired_l()
             .iter()
-            .filter(|(l, _, p)| *p || matches!(self.resolve_lower_path(&cur_root, l), Ok(Some(_))))
+            .filter(|(l, _, p)| *p || self.has_lower(&cur_root, l))
             .map(|(path, target, _)| (path.clone(), target.clone()))
             .collect();
         persisted.sort();
@@ -3074,18 +3070,19 @@ impl LineVfs {
         require_hit: Option<&HashSet<String>>,
         out: &mut BTreeSet<String>,
     ) {
-        let (mut queue, mut seen_states, mut seen_dirs) = (VecDeque::new(), HashSet::new(), HashSet::new());
+        let (mut queue, mut seen_dirs) = (VecDeque::new(), HashSet::new());
         let parent_of =
             |rel: &str| rel.rsplit_once('/').map_or(vec![], |(p, _)| path_parts(p).into_iter().map(String::from).collect());
         let push = |q: &mut VecDeque<_>,
                     seen: &mut HashSet<_>,
+                    states: &mut usize,
                     mut base: Vec<String>,
                     tail: &VecDeque<String>,
                     tgt: &str,
                     hit: bool,
                     hops: usize,
                     skip: &str| {
-            if tgt.is_empty() || hops > 512 {
+            if tgt.is_empty() || hops > 40 || *states >= 512 {
                 return;
             }
             let Some(ns) = (if tgt.starts_with('/') {
@@ -3101,72 +3098,101 @@ impl LineVfs {
                 pend.push_front(part.to_string());
             }
             if seen.insert((base.join("/"), pend.clone(), hit)) {
+                *states += 1;
                 q.push_back((base, pend, hit, hops, skip.to_string()));
             }
         };
         let empty = VecDeque::new();
         for (l, t) in seeds {
-            push(&mut queue, &mut seen_states, parent_of(l), &empty, t, require_hit.is_none(), 0, l);
-        }
-        while let Some((mut resolved, mut pending, mut hit, hops, skip_live)) = queue.pop_front() {
-            loop {
-                let Some(seg) = pending.pop_front() else {
-                    let cur = resolved.join("/");
-                    if hit && matches!(self.inspect_sym_view(old_root, &cur, &skip_live), Some(Folder)) {
-                        let mut dstack = vec![cur];
-                        while let Some(drel) = dstack.pop() {
-                            if !seen_dirs.insert(drel.clone()) {
-                                continue;
-                            }
-                            for child in self.list_sym_dir(old_root, &drel) {
-                                let crel = join_rel(&drel, &child);
-                                match self.inspect_sym_view(old_root, &crel, &skip_live) {
-                                    Some(Leaf) => {
-                                        out.insert(crel);
+            let (mut seen_states, mut states) = (HashSet::new(), 0usize);
+            push(&mut queue, &mut seen_states, &mut states, parent_of(l), &empty, t, require_hit.is_none(), 0, l);
+            while let Some((mut resolved, mut pending, mut hit, hops, skip_live)) = queue.pop_front() {
+                loop {
+                    let Some(seg) = pending.pop_front() else {
+                        let cur = resolved.join("/");
+                        if hit && matches!(self.inspect_sym_view(old_root, &cur, &skip_live), Some(Folder)) {
+                            let mut dstack = vec![cur];
+                            while let Some(drel) = dstack.pop() {
+                                if !seen_dirs.insert(drel.clone()) {
+                                    continue;
+                                }
+                                for child in self.list_sym_dir(old_root, &drel) {
+                                    let crel = join_rel(&drel, &child);
+                                    match self.inspect_sym_view(old_root, &crel, &skip_live) {
+                                        Some(Leaf) => {
+                                            out.insert(crel);
+                                        }
+                                        Some(Folder) => dstack.push(crel),
+                                        Some(Link(t)) => push(
+                                            &mut queue,
+                                            &mut seen_states,
+                                            &mut states,
+                                            parent_of(&crel),
+                                            &empty,
+                                            &t,
+                                            true,
+                                            hops + 1,
+                                            &crel,
+                                        ),
+                                        None => {}
                                     }
-                                    Some(Folder) => dstack.push(crel),
-                                    Some(Link(t)) => {
-                                        push(&mut queue, &mut seen_states, parent_of(&crel), &empty, &t, true, hops + 1, &crel);
-                                    }
-                                    None => {}
                                 }
                             }
                         }
-                    }
-                    break;
-                };
-                if seg.is_empty() || seg == "." {
-                    continue;
-                }
-                if seg == ".." {
-                    if resolved.pop().is_none() {
                         break;
+                    };
+                    if seg.is_empty() || seg == "." {
+                        continue;
                     }
-                    continue;
-                }
-                resolved.push(seg);
-                let cur = resolved.join("/");
-                let parent = &resolved[..resolved.len() - 1];
-                if let Some(alts) = extra_links.get(cur.as_str()) {
-                    let nh = hit || require_hit.is_some_and(|ch| ch.contains(&cur));
-                    for &alt in alts {
-                        push(&mut queue, &mut seen_states, parent.to_vec(), &pending, alt, nh, hops + 1, &skip_live);
-                    }
-                }
-                match self.inspect_sym_view(old_root, &cur, &skip_live) {
-                    Some(Link(next)) => {
-                        hit |= require_hit.is_some_and(|ch| ch.contains(&cur));
-                        push(&mut queue, &mut seen_states, parent.to_vec(), &pending, &next, hit, hops + 1, &skip_live);
-                        break;
-                    }
-                    Some(Folder) => {}
-                    Some(Leaf) if pending.is_empty() => {
-                        if hit {
-                            out.insert(cur);
+                    if seg == ".." {
+                        if resolved.pop().is_none() {
+                            break;
                         }
-                        break;
+                        continue;
                     }
-                    _ => break,
+                    resolved.push(seg);
+                    let cur = resolved.join("/");
+                    let parent = &resolved[..resolved.len() - 1];
+                    hit |= require_hit.is_some_and(|ch| ch.contains(&cur));
+                    if let Some(alts) = extra_links.get(cur.as_str()) {
+                        for &alt in alts {
+                            push(
+                                &mut queue,
+                                &mut seen_states,
+                                &mut states,
+                                parent.to_vec(),
+                                &pending,
+                                alt,
+                                hit,
+                                hops + 1,
+                                &skip_live,
+                            );
+                        }
+                    }
+                    match self.inspect_sym_view(old_root, &cur, &skip_live) {
+                        Some(Link(next)) => {
+                            push(
+                                &mut queue,
+                                &mut seen_states,
+                                &mut states,
+                                parent.to_vec(),
+                                &pending,
+                                &next,
+                                hit,
+                                hops + 1,
+                                &skip_live,
+                            );
+                            break;
+                        }
+                        Some(Folder) => {}
+                        Some(Leaf) if pending.is_empty() => {
+                            if hit {
+                                out.insert(cur);
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
                 }
             }
         }
@@ -3180,12 +3206,14 @@ impl LineVfs {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn has_lower(&self, root: &[LowerDirBinding], rel: &str) -> bool {
+        matches!(self.resolve_lower_path(root, rel), Ok(Some(_)))
+    }
+
     fn stamp_changed_symlink_targets(
         &self,
         old_root: &[LowerDirBinding],
         new_root: &[LowerDirBinding],
-        clear_set: &HashSet<&str>,
         old_syms: &[(String, String)],
         new_syms: &[(String, String)],
         targets: &mut Vec<InvalidationTarget>,
@@ -3201,14 +3229,15 @@ impl LineVfs {
             self.collect_symlink_targets(view, old_syms, &extra_links, None, &mut paths);
         }
         self.collect_symlink_targets(None, new_syms, &extra_links, None, &mut paths);
-        // Also resolve unchanged symlinks whose resolution traverses a changed symlink (e.g. `../selected/../main.rs`).
+        // Also resolve unchanged tracked symlinks whose resolution traverses a changed symlink.
         let changed: HashSet<_> = old_syms.iter().chain(new_syms).map(|(l, _)| l.clone()).collect();
         let mut all_syms = vec![];
-        self.collect_lower_symlinks(new_root, "", &mut all_syms);
+        self.collect_lower_symlinks(old_root, "", &mut all_syms);
         for n in self.slab.all_non_root_inodes() {
             if n.kind == Symlink
                 && !n.lock_state().is_managed_link
                 && let Some(p) = self.slab.path_of(n.ino)
+                && self.has_lower(old_root, &p)
                 && let Ok(t) = self.readlink_node(&n)
             {
                 all_syms.push((p, t));
@@ -3230,15 +3259,15 @@ impl LineVfs {
             let Some(node) = self.resolve_path(&rel).filter(|n| n.kind == Regular && tracked(&rel)) else { continue };
             set.insert(node.ino, (time_ns(self.reported_mtime(&node)), node, rel));
         }
-        // Preserve relative ordering against tracked files modified in this snap (or still dirty in upper)
-        // newer than the oldest stamped target, without restamping already-built files from earlier snaps.
+        // Preserve relative ordering against tracked files modified/touched/snapped since baseline
+        // that are newer than the oldest stamped target so stale outputs never overtake newer inputs.
         let Some(floor) = set.values().map(|v| v.0).min() else { return };
         for node in self.slab.all_non_root_inodes() {
             let at = time_ns(self.reported_mtime(&node));
             if node.kind == Regular
                 && at > floor
+                && (node.is_upper() || node.explicit_mtime() || node.is_snapped())
                 && let Some(rel) = self.slab.path_of(node.ino)
-                && (node.is_upper() || clear_set.contains(rel.as_str()))
                 && tracked(&rel)
             {
                 set.entry(node.ino).or_insert((at, node, rel));
@@ -4470,6 +4499,10 @@ fn lower_dirs_same(a: &[LowerDirBinding], b: &[LowerDirBinding]) -> bool {
 
 fn join_rel(parent: &str, name: &str) -> String {
     if parent.is_empty() { name.to_string() } else { format!("{parent}/{name}") }
+}
+
+fn path_under(anc: &str, path: &str) -> bool {
+    path == anc || (path.starts_with(anc) && path.as_bytes().get(anc.len()) == Some(&b'/'))
 }
 
 fn mode_or(raw: u32, default: u32) -> u32 {

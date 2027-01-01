@@ -358,7 +358,7 @@ fn decode_frames(buf: &[u8]) -> (Vec<JournalOp>, usize, FrameStop) {
             return (ops, valid, Corrupt("invalid frame length"));
         };
         if frame_len > rest.len() {
-            if rest.len() > 8 && !(TAG_WRITE..=TAG_DEMOTE).contains(&rest[8]) {
+            if rest.len() > 8 && !(TAG_WRITE..=TAG_RETIRED_SYMLINK).contains(&rest[8]) {
                 return (ops, valid, Corrupt("invalid frame tag"));
             }
             return (ops, valid, TruncatedTail);
@@ -505,6 +505,7 @@ mod tests {
                 mtime: 1_750_000_003,
                 mtime_nsec: 999_999_999,
             },
+            JournalOp::RetiredSymlink { path: "cur".into(), target: "pkg/a".into() },
         ];
 
         {
@@ -518,10 +519,12 @@ mod tests {
             assert!(j.offset > 8);
         }
 
-        // Simulate a torn crash write at the tail
+        // Simulate a torn crash write of a trailing RetiredSymlink (tag 16) frame at EOF.
         {
+            let mut partial = vec![];
+            encode_frame(&JournalOp::RetiredSymlink { path: "torn".into(), target: "dst".into() }, &mut partial);
             let mut f = OpenOptions::new().append(true).open(&path).unwrap();
-            f.write_all(&[0xFF, 0x00, 0x11, 0x22, 0x33]).unwrap();
+            f.write_all(&partial[..11]).unwrap();
         }
 
         assert!(MetadataJournal::has_records(&path).unwrap());
@@ -552,8 +555,8 @@ mod tests {
         assert!(j.is_torn());
         assert!(j.append(&ops[0]).is_err());
 
-        // Compact down to just ManagedLink + Truncate and clear torn flag.
-        let compacted = vec![ops[0].clone(), ops[4].clone()];
+        // Compact down to ManagedLink + Truncate + RetiredSymlink and clear torn flag.
+        let compacted = vec![ops[0].clone(), ops[4].clone(), ops[5].clone()];
         j.compact(&compacted).unwrap();
         assert!(!j.is_torn());
         drop(j);

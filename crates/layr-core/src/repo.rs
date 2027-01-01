@@ -150,7 +150,7 @@ impl FlatFile {
             #[cfg(unix)]
             return symlink(std::ffi::OsStr::from_bytes(&self.bytes), path).map(|()| None);
             #[cfg(not(unix))]
-            return Err(io::Unsupported.into());
+            return Err(Unsupported.into());
         }
         let mode = if self.mode == 0 { 0o644 } else { self.mode & 0o777 };
         let mut opts = File::options();

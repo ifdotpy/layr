@@ -18,11 +18,13 @@ use crate::{
 use ErrorKind::*;
 use anyhow::{Context, Result, anyhow, bail};
 use layr_objects::fsutil::LstatExt;
+#[cfg(unix)]
+use layr_objects::fsutil::open_nofollow;
 #[cfg(test)]
 use layr_objects::sha1_digest;
 use layr_objects::{
     GitObjKind, GitOid, ObjectPool,
-    fsutil::{FileStatKey, lossy, open_nofollow},
+    fsutil::{FileStatKey, lossy},
     git_hash_with, mountinfo,
     reflink::populate_workspace,
 };
