@@ -2,10 +2,10 @@
 //! `.o` objects in a Ninja/GN out-dir or `compile_commands.json` without recompiling.
 
 use super::*;
+use crate::cache_common::{lookup_action_oid, resolve_under};
 use DirectPrep::*;
 use EntryOutcome::*;
 use WorkItem::*;
-use crate::cache_common::{lookup_action_oid, resolve_under};
 use anyhow::{Context, Result, bail};
 use layr_core::ProjectDb;
 use layr_objects::{ObjectPool, fsutil::{FileStatKey, user_exec_cmd}};
