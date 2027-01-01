@@ -356,6 +356,7 @@ pub(crate) struct TraceState {
     header_roots: BTreeMap<PathBuf, i32>,
     msvc_include: bool,
     prep_started: Option<SystemTime>,
+    tainted_probes: Vec<(PathBuf, FileStatKey, FileStatKey)>,
 }
 
 impl TraceState {
@@ -389,12 +390,39 @@ impl TraceState {
             self.msvc_include,
             name,
         )? {
-            let cp = canon(&path)?;
-            if !self.deps_canon.contains(&cp) && self.prep_started.is_some_and(|t| path_tainted_during_prep(&path, t)) {
-                return Err(Retryable);
+            let norm = normalize_lexical(&path);
+            if !self.dependencies.contains(&norm) && self.prep_started.is_some_and(|t| path_tainted_during_prep(&path, t)) {
+                let (Ok(m), Ok(lm)) = (metadata(&path), symlink_metadata(&path)) else {
+                    return Err(Retryable);
+                };
+                self.tainted_probes.push((path.clone(), FileStatKey::of(&m), FileStatKey::of(&lm)));
             }
             self.search.pin(&path, false)?;
-            self.probed.insert(normalize_lexical(&path));
+            self.probed.insert(norm);
+        }
+        Ok(())
+    }
+
+    /// Re-verify probes that hit an existing non-dependency file under a tainted path/ancestor.
+    /// If a fresh dependency pass matches `self.dependencies` and every probed file/link stat is
+    /// unchanged across the pass, the probe was genuinely inactive (e.g. parallel in-tree `-o s.o`).
+    pub(crate) fn verify_tainted_probes(&self, recheck: impl FnOnce() -> Option<BTreeSet<PathBuf>>) -> Result<(), TraceErr> {
+        if self.tainted_probes.is_empty() {
+            return Ok(());
+        }
+        let Some(fresh_deps) = recheck() else {
+            return Err(Retryable);
+        };
+        if fresh_deps != self.dependencies {
+            return Err(Retryable);
+        }
+        for (path, before_meta, before_link) in &self.tainted_probes {
+            let (Ok(m), Ok(lm)) = (metadata(path), symlink_metadata(path)) else {
+                return Err(Retryable);
+            };
+            if FileStatKey::of(&m) != *before_meta || FileStatKey::of(&lm) != *before_link {
+                return Err(Retryable);
+            }
         }
         Ok(())
     }
@@ -594,6 +622,7 @@ pub(crate) fn trace(
         header_roots,
         msvc_include,
         prep_started,
+        tainted_probes: Vec::new(),
     })
 }
 

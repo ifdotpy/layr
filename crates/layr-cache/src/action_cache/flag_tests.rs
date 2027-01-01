@@ -4556,6 +4556,178 @@ fn real_clang_direct_mode_round6_regressions() {
     compile_in(&c7h, &c7h_args);
     assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m7h).unwrap().is_none(), "c7h: must reject store");
 
+    // 7i (P2-R8-1): serial in-tree -o s.o (-MD, -MMD), header beside s.c in src/sub, nested #if 0.
+    let c7i = co.root.join("r8_c7i");
+    fs::create_dir_all(c7i.join("inc")).unwrap();
+    fs::create_dir_all(c7i.join("src/sub")).unwrap();
+    let ex_i = c7i.join("inc/existing.h");
+    fs::write(&ex_i, "#define EX 1\n").unwrap();
+    set_old_mtime(&ex_i);
+    set_old_mtime(&c7i.join("inc"));
+    let ex_sub = c7i.join("src/sub/existing.h");
+    fs::write(&ex_sub, "#define EX 1\n").unwrap();
+    set_old_mtime(&ex_sub);
+    fs::write(
+        c7i.join("s.c"),
+        "#if 1\nint f(void) { return 1; }\n#elif __has_include(\"existing.h\")\nint f(void) { return 2; }\n#endif\n",
+    )
+    .unwrap();
+    fs::write(
+        c7i.join("s_mmd.c"),
+        "#if 1\nint f(void) { return 11; }\n#elif __has_include(\"existing.h\")\nint f(void) { return 22; }\n#endif\n",
+    )
+    .unwrap();
+    fs::write(
+        c7i.join("s_nested.c"),
+        "#if 0\n#if __has_include(\"existing.h\")\nint g(void) { return 2; }\n#endif\n#endif\nint f(void) { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        c7i.join("src/sub/s.c"),
+        "#if 1\nint f(void) { return 1; }\n#elif __has_include(\"existing.h\")\nint f(void) { return 2; }\n#endif\n",
+    )
+    .unwrap();
+    set_old_mtime(&c7i.join("src/sub"));
+    set_old_mtime(&c7i);
+    for (label, dir, args) in [
+        ("c7i_md", c7i.clone(), vec!["clang", "-MD", "-Iinc", "-c", "s.c", "-o", "s.o"]),
+        ("c7i_mmd", c7i.clone(), vec!["clang", "-MMD", "-Iinc", "-c", "s_mmd.c", "-o", "s_mmd.o"]),
+        ("c7i_nested", c7i.clone(), vec!["clang", "-MD", "-Iinc", "-c", "s_nested.c", "-o", "s_nested.o"]),
+        ("c7i_sub", c7i.join("src/sub"), vec!["clang", "-MD", "-c", "s.c", "-o", "s.o"]),
+    ] {
+        let argv: Vec<String> = args.into_iter().map(String::from).collect();
+        let before = ActionCache::stats(&co.repo.db).unwrap().direct_hits;
+        assert_eq!(run_in(&dir, &argv).0, "miss", "{label} pass 1");
+        assert_eq!(run_in(&dir, &argv).0, "direct", "{label} pass 2");
+        assert_eq!(run_in(&dir, &argv).0, "direct", "{label} pass 3");
+        let after = ActionCache::stats(&co.repo.db).unwrap().direct_hits;
+        assert_eq!(after - before, 2, "{label}: expected 2 direct hits");
+    }
+
+    // 7j (P2-R8-1): parallel 8 threads x 16 files in-tree -o s_i.o with inactive __has_include.
+    let c7j = co.root.join("r8_c7j");
+    fs::create_dir_all(c7j.join("inc")).unwrap();
+    let ex_j = c7j.join("inc/existing.h");
+    fs::write(&ex_j, "#define EX 1\n").unwrap();
+    set_old_mtime(&ex_j);
+    set_old_mtime(&c7j.join("inc"));
+    let c7j_cmds: Vec<Vec<String>> = (0..16)
+        .map(|i| {
+            let src = format!("s_{i}.c");
+            let obj = format!("s_{i}.o");
+            fs::write(
+                c7j.join(&src),
+                format!(
+                    "#if 1\nint f_{i}(void) {{ return {i}; }}\n#elif __has_include(\"existing.h\")\nint f_{i}(void) {{ return -1; }}\n#endif\n"
+                ),
+            )
+            .unwrap();
+            vec!["clang".into(), "-MD".into(), "-Iinc".into(), "-c".into(), src, "-o".into(), obj]
+        })
+        .collect();
+    set_old_mtime(&c7j);
+    let run_c7j_pass = |label: &str| -> (usize, usize, u64) {
+        let before = ActionCache::stats(&co.repo.db).unwrap().direct_hits;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (misses, directs) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+        std::thread::scope(|sc| {
+            for _ in 0..8 {
+                sc.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(argv) = c7j_cmds.get(i) else { break };
+                        let (kind, _) = run_in(&c7j, argv);
+                        match kind {
+                            "miss" => {
+                                misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            "direct" => {
+                                directs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            other => panic!("{label}: unexpected outcome {other} for item {i}"),
+                        }
+                    }
+                });
+            }
+        });
+        let delta = ActionCache::stats(&co.repo.db).unwrap().direct_hits - before;
+        (misses.load(std::sync::atomic::Ordering::Relaxed), directs.load(std::sync::atomic::Ordering::Relaxed), delta)
+    };
+    let (m1, d1, dh1) = run_c7j_pass("c7j_p1");
+    assert_eq!((m1, d1, dh1), (16, 0, 0), "c7j pass 1");
+    let (m2, d2, dh2) = run_c7j_pass("c7j_p2");
+    assert_eq!((m2, d2, dh2), (0, 16, 16), "c7j pass 2");
+    let (m3, d3, dh3) = run_c7j_pass("c7j_p3");
+    assert_eq!((m3, d3, dh3), (0, 16, 16), "c7j pass 3");
+
+    // 7k (P2-R8-1): seed_compdb in-tree -o s.o with inactive __has_include must seed.
+    let c7k = co.root.join("r8_c7k");
+    fs::create_dir_all(c7k.join("inc")).unwrap();
+    let ex_k = c7k.join("inc/existing.h");
+    fs::write(&ex_k, "#define EX 1\n").unwrap();
+    set_old_mtime(&ex_k);
+    set_old_mtime(&c7k.join("inc"));
+    fs::write(
+        c7k.join("s.c"),
+        "#if 1\nint f(void) { return 1; }\n#elif __has_include(\"existing.h\")\nint f(void) { return 2; }\n#endif\n",
+    )
+    .unwrap();
+    let c7k_args: Vec<String> = ["clang", "-MD", "-Iinc", "-c", "s.c", "-o", "s.o"].into_iter().map(String::from).collect();
+    compile_in(&c7k, &c7k_args);
+    set_old_mtime(&c7k);
+    let seed_entries = vec![crate::CompDbEntry {
+        directory: c7k.to_string_lossy().into_owned(),
+        command: None,
+        arguments: Some(c7k_args),
+        file: Some("s.c".into()),
+        output: Some("s.o".into()),
+    }];
+    let seed_opts = crate::SeedOptions { jobs: Some(1), ..crate::SeedOptions::default() };
+    let seed_rep = crate::seed_compdb(&co.repo.pool, &co.repo.db, &seed_entries, &seed_opts).unwrap();
+    assert_eq!((seed_rep.seeded, seed_rep.skipped_stale), (1, 0), "c7k: seed_compdb must seed, got {seed_rep:?}");
+
+    // 7l (P3-R8-2): without -MD, symlink inc/opt.h -> ../inc_t/t.h during prep must be rejected.
+    let c7l = co.root.join("r8_c7l");
+    fs::create_dir_all(c7l.join("inc")).unwrap();
+    fs::create_dir_all(c7l.join("inc_t")).unwrap();
+    fs::create_dir_all(c7l.join("out")).unwrap();
+    let t7l = c7l.join("inc_t/t.h");
+    fs::write(&t7l, "#define T 1\n").unwrap();
+    set_old_mtime(&t7l);
+    set_old_mtime(&c7l.join("inc_t"));
+    fs::write(
+        c7l.join("s.c"),
+        "#include <t.h>\n#if __has_include(\"opt.h\")\nint f(void) { return 99; }\n#else\nint f(void) { return T; }\n#endif\n",
+    )
+    .unwrap();
+    let w7l = make_wrapper_cmd(
+        "c7l",
+        "-frewrite-includes",
+        &format!("ln -s '{}' '{}'", t7l.display(), c7l.join("inc/opt.h").display()),
+    );
+    let c7l_args = vec![
+        w7l.to_string_lossy().into_owned(),
+        "-Iinc".into(),
+        "-Iinc_t".into(),
+        "-c".into(),
+        "s.c".into(),
+        "-o".into(),
+        "out/s.o".into(),
+    ];
+    let ActionLookupOutcome::Miss(m7l) = ActionCache::lookup_in_ctx(
+        &co.repo.pool,
+        &co.repo.db,
+        &c7l_args,
+        &ActionExecCtx { cwd: c7l.clone(), ..base_ctx.clone() },
+        None,
+    )
+    .unwrap() else {
+        panic!("c7l: expected miss");
+    };
+    assert!(matches!(m7l.direct_prep, DirectPrep::Retryable), "c7l: symlink to dep during prep must be Retryable");
+    compile_in(&c7l, &c7l_args);
+    assert!(ActionCache::store_prepared(&co.repo.pool, &co.repo.db, &m7l).unwrap().is_none(), "c7l: must reject store");
+
     // P3-1: Real Clang tests for skip_pp_num divergences.
     let p3 = co.root.join("r6_p3");
     let p3_inc = co.root.join("r6_p3_inc");

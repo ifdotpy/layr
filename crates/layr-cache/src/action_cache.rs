@@ -796,6 +796,18 @@ impl PreparedCompileMiss {
                                             Err(TE::Uncacheable) => ok = false,
                                         }
                                     }
+                                    if let Err(TE::Retryable) = t.verify_tainted_probes(|| {
+                                        let filtered = parsed.dep_flags.iter().any(|f| f == "-MMD");
+                                        let dep = if filtered && !(parsed.is_clang && parsed.has_sys_header_deps) {
+                                            preprocess(compiler, &parsed, ctx, "-M", false, false, clang_pp)?.1
+                                        } else {
+                                            let mode = if filtered { "-MMD" } else { "-MD" };
+                                            preprocess(compiler, &parsed, ctx, mode, false, true, clang_pp)?.1
+                                        };
+                                        Some(dep_path_set(&ctx.cwd, &dep))
+                                    }) {
+                                        break 'dp Retryable;
+                                    }
                                     ok
                                 }
                                 Err(TE::Retryable) => break 'dp Retryable,
