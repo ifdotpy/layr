@@ -11,7 +11,10 @@ pub use crate::wire::{
 use crate::{
     gc_coord::GcCoordinator,
     http_client::{MeteredHttpClient, MeteredResponse},
-    negotiate::{self, csv_param, if_none_match},
+    negotiate::{
+        MAX_HAVE_OIDS, canonical_meta_etag, check_push_parents_reachable, csv_param, filter_snapshot_for_have, if_none_match,
+        ref_key,
+    },
     pairing::{PairRequest, PeerPairState, handle_pair_request},
     peer::*,
     policy::StorePolicyState,
@@ -44,7 +47,7 @@ use layr_core::{
 };
 use layr_objects::{
     GitHashAlgo, GitObjKind, GitOid, ObjectId, ObjectPool, WrappedLayerKey,
-    cost::{self, Cost, NetOp, net_op::peer},
+    cost::{Cost, NetOp, inc, net_op::peer},
     decode_git_commit,
     fsutil::unpoison,
     git_hash_with, unwrap_layer_key,
@@ -66,6 +69,11 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{net::TcpListener, spawn, sync::oneshot, task::spawn_blocking};
+use tokio::{
+    runtime::{Builder as RtBuilder, Handle, Runtime, RuntimeFlavor},
+    select,
+    task::{JoinHandle, block_in_place},
+};
 fn parse_oid(h: &str) -> Result<GitOid> {
     GitOid::from_hex(h)
 }
@@ -79,10 +87,10 @@ const ACTION_LAST_USED_MIN_UPDATE_SECS: i64 = 3600;
 
 /// Shared multi-threaded Tokio runtime used by synchronous/blocking client wrappers so they
 /// work safely both outside and inside async contexts without panicking on nested runtimes.
-pub(crate) fn net_runtime() -> &'static tokio::runtime::Runtime {
-    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+pub(crate) fn net_runtime() -> &'static Runtime {
+    static RT: OnceLock<Runtime> = OnceLock::new();
     RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
+        RtBuilder::new_multi_thread()
             .worker_threads(2)
             .thread_name("layr-net-rt")
             .enable_all()
@@ -97,7 +105,7 @@ where
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    if let Ok(h) = tokio::runtime::Handle::try_current() {
+    if let Ok(h) = Handle::try_current() {
         // Spawn on the dedicated layr-net runtime and wait on a channel so we never nest
         // `block_on` on the caller's Tokio runtime thread.
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -106,11 +114,7 @@ where
             let _ = tx.send(res);
         });
         let recv = || rx.recv().expect("layr-net runtime task dropped");
-        if matches!(h.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread) {
-            tokio::task::block_in_place(recv)
-        } else {
-            recv()
-        }
+        if matches!(h.runtime_flavor(), RuntimeFlavor::MultiThread) { block_in_place(recv) } else { recv() }
     } else {
         net_runtime().block_on(fut)
     }
@@ -760,7 +764,7 @@ pub(crate) fn apply_project_meta_reconcile(
 
     let existing_layers = repo.list_layers().map_err(internal_err)?;
     let mut layer_vis: BTreeMap<_, _> = existing_layers.iter().map(|l| (l.name.clone(), l.visibility.clone())).collect();
-    let trusted_peers = crate::peer::load_merged_peers(repo);
+    let trusted_peers = load_merged_peers(repo);
     let existing_by_name: BTreeMap<_, _> = existing_layers.iter().map(|l| (l.name.clone(), l.clone())).collect();
     let local_peer_id = repo.global_cfg.peer.id.clone();
     let local_box_sec = repo.global_cfg.peer.box_secret_bytes().ok();
@@ -1233,7 +1237,7 @@ pub(crate) fn apply_project_meta_reconcile(
                         {
                             if old.is_none() && !is_native {
                                 created_mirrors.push((r.layer.clone(), r.name.clone(), r.target_oid.clone()));
-                            } else if old.is_some() && rec.still_owned.contains(&negotiate::ref_key(&r.layer, &r.name)) {
+                            } else if old.is_some() && rec.still_owned.contains(&ref_key(&r.layer, &r.name)) {
                                 updated_mirrors.push((r.layer.clone(), r.name.clone(), r.target_oid.clone()));
                             }
                         }
@@ -1434,7 +1438,7 @@ pub struct PeerServer {
     gc: Arc<GcCoordinator>,
     policy: Arc<StorePolicyState>,
     shutdown_tx: Option<oneshot::Sender<()>>,
-    task: Option<tokio::task::JoinHandle<()>>,
+    task: Option<JoinHandle<()>>,
 }
 
 impl PeerServer {
@@ -1475,7 +1479,7 @@ impl PeerServer {
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let task = spawn(async move {
             loop {
-                tokio::select! {
+                select! {
                     _ = &mut shutdown_rx => break,
                     accepted = listener.accept() => {
                         let Ok((stream, _)) = accepted else { continue; };
@@ -1951,7 +1955,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
                         })
                         .collect();
                     let mut snap = read_project_meta_snapshot(&repo, Some(&effective), include_caches).map_err(internal_err)?;
-                    let have: Vec<_> = csv_param(&query, "have").take(negotiate::MAX_HAVE_OIDS).map(str::to_owned).collect();
+                    let have: Vec<_> = csv_param(&query, "have").take(MAX_HAVE_OIDS).map(str::to_owned).collect();
                     let since_ts = if have.is_empty() { query.get("since_ts").and_then(|v| v.parse::<i64>().ok()) } else { None };
                     if let Some(ts) = since_ts {
                         snap.commits.retain(|c| c.timestamp >= ts);
@@ -1959,7 +1963,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
                         snap.changes.retain(|c| c.updated_at >= ts);
                         snap.attachments.retain(|a| a.created_at >= ts);
                     }
-                    let etag = negotiate::canonical_meta_etag(&snap).map_err(internal_err)?;
+                    let etag = canonical_meta_etag(&snap).map_err(internal_err)?;
                     if if_none_match(&headers, &etag) {
                         state.metrics.meta_not_modified_total.fetch_add(1, Relaxed);
                         return Ok(Response::builder()
@@ -1969,7 +1973,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
                             .expect("304"));
                     }
                     if !have.is_empty() {
-                        negotiate::filter_snapshot_for_have(&repo, &mut snap, &have);
+                        filter_snapshot_for_have(&repo, &mut snap, &have);
                     }
                     let mut resp = ok_json_zstd(&snap, &headers)?;
                     resp.headers_mut().insert(header::ETAG, HeaderValue::from_str(&etag).expect("etag"));
@@ -1985,7 +1989,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
                     }
                     let repo = open_or_init_repo(project, &peer)?;
                     if push_req.delta
-                        && let Err(msg) = negotiate::check_push_parents_reachable(&repo, &push_req)
+                        && let Err(msg) = check_push_parents_reachable(&repo, &push_req)
                     {
                         return Err(http_err(StatusCode::CONFLICT, msg));
                     }
@@ -2411,7 +2415,7 @@ impl PeerClient {
         let oid = parse_obj(resp.header(HEADER_OBJECT_ID).context("missing action object id")?)?;
         let bundle = resp.header("content-type").is_some_and(|v| v.contains(BATCH_MEDIA_TYPE));
         let raw = resp.bytes_decoded(MAX_REQUEST_BODY_BYTES).await?;
-        cost::inc(Cost::NetObjectsReceived);
+        inc(Cost::NetObjectsReceived);
         Ok(Some((oid, if bundle { decode_action_bundle(&oid, &raw)? } else { raw })))
     }
     pub async fn put_action(&self, project: &str, key: &str, object_id: &ObjectId, payload: &[u8]) -> Result<()> {
@@ -2430,13 +2434,13 @@ impl PeerClient {
             if !self.rejected_v22(resp.status()) {
                 let resp = resp.ensure_ok(&format!("PUT {path}")).await?;
                 resp.drain_body().await;
-                cost::inc(Cost::NetObjectsSent);
+                inc(Cost::NetObjectsSent);
                 return Ok(());
             }
             resp.drain_body().await;
         }
         self.put_signed_bytes(peer::ACTION_PUT, &path, payload, &[(HEADER_OBJECT_ID, &hex)]).await?;
-        cost::inc(Cost::NetObjectsSent);
+        inc(Cost::NetObjectsSent);
         Ok(())
     }
 

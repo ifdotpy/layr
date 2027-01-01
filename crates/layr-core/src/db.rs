@@ -4,12 +4,17 @@
 
 use anyhow::{Context, Error, Result, bail};
 use layr_objects::{
-    cost::{self, Cost},
+    cost::{self, Cost, inc},
     fsutil::unpoison,
 };
 use rusqlite::{
-    Connection, ErrorCode, OpenFlags, Params, Result as SqlResult, Row, Transaction, TransactionBehavior, backup::Backup,
-    config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, params,
+    Connection, DEFAULT_NAME, ErrorCode,
+    FileControl::HasMoved,
+    MAIN_DB, OpenFlags, Params, Result as SqlResult, Row, Transaction, TransactionBehavior,
+    backup::Backup,
+    config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+    ffi, params,
+    trace::{TraceEvent, TraceEventCodes},
 };
 use std::{
     env::temp_dir,
@@ -31,12 +36,12 @@ const RO_URI_FLAGS: OpenFlags =
 const RW_EXISTING_FLAGS: OpenFlags = OpenFlags::SQLITE_OPEN_READ_WRITE.union(OpenFlags::SQLITE_OPEN_NO_MUTEX);
 
 fn attach_cost_trace(conn: &mut Connection) {
-    cost::inc(Cost::DbOpens);
+    inc(Cost::DbOpens);
     if cost::is_enabled() {
         let _ = conn.trace_v2(
-            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(|_: rusqlite::trace::TraceEvent<'_>| {
-                cost::inc(Cost::SqlStatements);
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(|_: TraceEvent<'_>| {
+                inc(Cost::SqlStatements);
             }),
         );
     }
@@ -473,8 +478,7 @@ fn conn_has_moved(conn: &Connection) -> Result<bool> {
     #[cfg(unix)]
     {
         let mut moved = 0;
-        conn.file_control(rusqlite::DEFAULT_NAME, rusqlite::FileControl::HasMoved(&mut moved))
-            .context("check sqlite database movement")?;
+        conn.file_control(DEFAULT_NAME, HasMoved(&mut moved)).context("check sqlite database movement")?;
         Ok(moved != 0)
     }
     #[cfg(not(unix))]
@@ -618,6 +622,7 @@ impl ProjectDb {
             drop(new_0600(&dst).ok()?);
             {
                 let mut dc = Connection::open_with_flags(&dst, RW_EXISTING_FLAGS).ok()?;
+                attach_cost_trace(&mut dc);
                 Backup::new(&src, &mut dc).ok()?.run_to_completion(256, Duration::ZERO, None).ok()?;
             }
             drop(src);
@@ -803,7 +808,13 @@ impl ProjectDb {
                     if sweep_what.is_none() && has_nonempty_sidecar(path, "-wal") && missing_sidecar(path, "-shm") {
                         return match Self::probe_uncheckpointed_wal_layr(path) {
                             Some((12, v)) if v < CURRENT_SCHEMA_VERSION => Err(Self::legacy_schema_err(path, v)),
-                            Some((12, _)) => Self::open_existing_inner(path, None, Some(&probe_err), None, left),
+                            Some((12, _)) => {
+                                let rem_rw = deadline.saturating_duration_since(Instant::now());
+                                if rem_rw.is_zero() {
+                                    return Err(probe_err(None));
+                                }
+                                Self::open_existing_inner(path, None, Some(&probe_err), None, rem_rw)
+                            }
                             _ => Err(probe_err(None)),
                         };
                     }
@@ -896,6 +907,7 @@ impl ProjectDb {
             if sweep_what.is_none() {
                 let _ = conn.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false);
             }
+            conn.busy_timeout(BUSY_TIMEOUT)?;
             if let Some(file) = file {
                 *db.lock_shared() = Some(SharedConn { conn, file });
             }
@@ -1164,7 +1176,7 @@ impl ProjectDb {
         let _ = check_stable(&conn)?;
         // Run schema creation directly on `conn` (never `self.write()`, which could open a
         // replacement database in DELETE mode if `self.path` moved mid-init).
-        cost::inc(Cost::SqlWriteTxns);
+        inc(Cost::SqlWriteTxns);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ver = schema_version(&tx)?;
         if ver < CURRENT_SCHEMA_VERSION {
@@ -1222,9 +1234,9 @@ impl ProjectDb {
     /// Fails immediately with `SQLITE_READONLY` if the database file, WAL, or directory is read-only.
     pub fn ensure_writable(&self) -> Result<()> {
         self.with_conn(|conn| {
-            if conn.is_readonly(rusqlite::MAIN_DB)? {
+            if conn.is_readonly(MAIN_DB)? {
                 return Err(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
+                    ffi::Error::new(ffi::SQLITE_READONLY),
                     Some("attempt to write a readonly database".into()),
                 )
                 .into());
@@ -1248,7 +1260,7 @@ impl ProjectDb {
     }
 
     fn write_inner<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>, checkpoint: bool) -> Result<T> {
-        cost::inc(Cost::SqlWriteTxns);
+        inc(Cost::SqlWriteTxns);
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if self.sweep_pin.is_some() {
@@ -1716,7 +1728,7 @@ mod tests {
         let before = cost::snapshot().get(Cost::DbOpens);
         let db = ProjectDb::open_existing_project(&ok_path, None, probe_err).unwrap();
         assert!(db.lock_shared().is_some(), "open_existing_project must retain its validated connection");
-        assert_eq!(cost::snapshot().get(Cost::DbOpens) - before, 2, "probe + retained RW open = exact 2 DbOpens");
+        assert_eq!(cost::snapshot().get(Cost::DbOpens) - before, 2, "probe + retained RW open = exact 2 Cost::DbOpens");
         let (cnt, sync_mode, fk): (i64, i64, i64) = db
             .read(|c| {
                 Ok((
@@ -2120,7 +2132,7 @@ mod tests {
             cost::enable();
             let before = cost::snapshot().get(Cost::DbOpens);
             assert!(ProjectDb::open_existing_project(&dp, None, probe_err).is_err());
-            assert!(cost::snapshot().get(Cost::DbOpens) > before, "isolated WAL probe must meter DbOpens");
+            assert!(cost::snapshot().get(Cost::DbOpens) > before, "isolated WAL probe must meter Cost::DbOpens");
             assert!(missing_sidecar(&dp, "-shm"), "WAL-dropped foreign DB must not create original -shm");
         }
 
@@ -2149,18 +2161,30 @@ mod tests {
             assert_eq!(cnt, 18);
         }
 
-        // 14. Exclusive lock with nonempty WAL + missing -shm stays within the 5s deadline (never 10s).
+        // 14. Exclusive lock with committed nonempty WAL + missing -shm stays within the 5s deadline,
+        //     and a handle opened after a short wait restores the full 5s busy_timeout on SharedConn.
         {
             let lp = dir.join("locked-wal.sqlite");
             drop(ProjectDb::open(&lp).unwrap());
             let locker = Connection::open(&lp).unwrap();
-            locker.execute_batch("PRAGMA wal_autocheckpoint=0; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; INSERT INTO layer_pins(layer, path_glob, pinned_at) VALUES('main', 'lk', 1);").unwrap();
+            let _ = locker.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
+            locker
+                .execute_batch(
+                    "PRAGMA wal_autocheckpoint=0; INSERT INTO layer_pins(layer, path_glob, pinned_at) VALUES('main', 'lk', 1);",
+                )
+                .unwrap();
+            assert!(has_nonempty_sidecar(&lp, "-wal"), "test #14 requires a committed nonempty WAL");
+            locker.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;").unwrap();
             let _ = std::fs::remove_file(sidecar_path_for(&lp, "-shm"));
             let t0 = Instant::now();
             assert!(ProjectDb::open_existing_project(&lp, None, probe_err).is_err());
             let elapsed = t0.elapsed();
             assert!(elapsed < Duration::from_secs(7), "locked missing-SHM open exceeded 5s deadline: {elapsed:?}");
             locker.execute_batch("ROLLBACK; PRAGMA locking_mode=NORMAL;").unwrap();
+            drop(locker);
+            let reopened = ProjectDb::open_existing_inner(&lp, None, Some(&probe_err), None, Duration::from_millis(250)).unwrap();
+            let bt: i64 = reopened.read(|c| Ok(c.pragma_query_value(None, "busy_timeout", |r| r.get(0))?)).unwrap();
+            assert_eq!(bt, BUSY_TIMEOUT.as_millis() as i64, "cached SharedConn must restore BUSY_TIMEOUT");
         }
 
         let _ = std::fs::remove_dir_all(&dir);

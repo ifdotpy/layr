@@ -15,6 +15,7 @@ use crate::{
     types::{FileAttr, FileType, ROOT_INO, SetAttr, StatFs, VfsError, VfsResult, XattrPolicy, current_uid_gid},
     vfs::{LineVfs, validate_name},
 };
+use FileType::*;
 use VfsError::*;
 use std::{
     collections::btree_map::Entry,
@@ -296,7 +297,7 @@ impl ProjectVfs {
         map.iter()
             .map(|(name, m)| DirEntry {
                 ino: encode_global_ino(m.mount_id, ROOT_INO),
-                kind: FileType::Directory,
+                kind: Directory,
                 name: name.clone(),
                 cookie: 0,
             })
@@ -340,8 +341,8 @@ impl ProjectVfs {
             return self.readdir_cache.page((local_dir, 0, version), cookie, max_entries, || {
                 Ok(match local_dir {
                     PROJECT_ROOT_INO => vec![
-                        DirEntry { ino: LINES_DIR_INO, kind: FileType::Directory, name: "lines".into(), cookie: 0 },
-                        DirEntry { ino: RUNS_DIR_INO, kind: FileType::Directory, name: "runs".into(), cookie: 0 },
+                        DirEntry { ino: LINES_DIR_INO, kind: Directory, name: "lines".into(), cookie: 0 },
+                        DirEntry { ino: RUNS_DIR_INO, kind: Directory, name: "runs".into(), cookie: 0 },
                     ],
                     LINES_DIR_INO => Self::readdir_mounted_children(&self.mounts_r().lines),
                     RUNS_DIR_INO => Self::readdir_mounted_children(&self.mounts_r().runs),
@@ -486,7 +487,7 @@ impl ProjectVfs {
         FileAttr {
             ino,
             generation: 1,
-            kind: FileType::Directory,
+            kind: Directory,
             mode: 0o755,
             nlink: 1,
             uid: self.uid,

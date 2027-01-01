@@ -1,7 +1,7 @@
 //! Linux FUSE adapter over `layr-vfs-core` (ADR-0005).
 //!
 //! Architecture & invariants:
-//! - Thin `fuser::Filesystem` shim (`LayrFuseFs`) directly over `Arc<LineVfs>` with
+//! - Thin `Filesystem` shim (`LayrFuseFs`) directly over `Arc<LineVfs>` with
 //!   ZERO duplicate inode/tree/overlay state.
 //! - Negotiates `FUSE_DIRECT_IO_ALLOW_MMAP`, `FUSE_NO_OPENDIR_SUPPORT`,
 //!   `FUSE_DO_READDIRPLUS`, `FUSE_READDIRPLUS_AUTO`, `FUSE_PARALLEL_DIROPS`,
@@ -38,7 +38,7 @@ use fuser::{
     BackgroundSession, BsdFileFlags, Config as FuserConfig, Errno, FileAttr as FuseFileAttr, FileHandle,
     FileType as FuseFileType, Filesystem, FopenFlags, Generation, INodeNo, InitFlags, KernelConfig, LockOwner, MountOption,
     Notifier, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty,
-    ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, Session, SessionACL, TimeOrNow, WriteFlags,
+    ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, Session, SessionACL, TimeOrNow, WriteFlags, set_uring,
 };
 use layr_objects::{
     fsutil::{LocalTool, linux_kernel_at_least, local_tool_cmd, time_parts},
@@ -261,7 +261,7 @@ impl DirCursorCache {
     }
 }
 
-/// Thin Linux FUSE filesystem adapter implementing `fuser::Filesystem` directly over
+/// Thin Linux FUSE filesystem adapter implementing `Filesystem` directly over
 /// [`Arc<LineVfs>`].
 pub struct LayrFuseFs {
     vfs: Arc<LineVfs>,
@@ -438,7 +438,7 @@ impl Filesystem for LayrFuseFs {
             let _ = config.add_capabilities(InitFlags::FUSE_OVER_IO_URING);
         } else if self.use_uring_requested {
             // Kernel did not advertise FUSE_OVER_IO_URING -> fall back cleanly to `/dev/fuse`.
-            fuser::set_uring(0);
+            set_uring(0);
         }
 
         Ok(())
@@ -773,7 +773,7 @@ struct MountedLine {
 pub struct FuseHub {
     tree_cache: Arc<TreeCache>,
     overlap_registry: Arc<OverlapRegistry>,
-    /// Serializes `fuser::set_uring` + `Session::new` + `Session::spawn` readiness probe.
+    /// Serializes `set_uring` + `Session::new` + `Session::spawn` readiness probe.
     mount_lock: Mutex<()>,
     /// Serializes detaches so `unmount_all` / concurrent unmounts never race past `FREEZING`.
     detach_lock: Mutex<()>,
@@ -829,7 +829,7 @@ impl FuseHub {
                 }
             };
 
-        // Serialize duplicate check + global `fuser::set_uring` + session handshake + mount
+        // Serialize duplicate check + global `set_uring` + session handshake + mount
         // identity verification + hub registration so two mounts of the same name never race.
         let _ml = self.mount_lock.lock().unwrap();
         if self.mounted.read().unwrap().contains_key(&name) {
@@ -839,7 +839,7 @@ impl FuseHub {
             .with_context(|| format!("failed to create mount point directory {}", cfg.mount_point.display()))?;
         let want_uring = cfg.use_uring && fuse_uring_available();
         let make_session = |allow_other: bool| {
-            fuser::set_uring(if want_uring { URING_PAYLOAD_SIZE } else { 0 });
+            set_uring(if want_uring { URING_PAYLOAD_SIZE } else { 0 });
             Session::new(
                 LayrFuseFs::new(vfs.clone(), &cfg, want_uring),
                 &cfg.mount_point,
@@ -1008,7 +1008,7 @@ impl FuseHub {
     }
 
     /// Switch the underlying read-only lower `LayerSpec` stack of mounted line `name` and
-    /// immediately purge Linux kernel `dcache` and `pagecache` via `fuser::Notifier`.
+    /// immediately purge Linux kernel `dcache` and `pagecache` via `Notifier`.
     ///
     /// Returns the number of invalidated targets.
     pub fn switch_base_line(

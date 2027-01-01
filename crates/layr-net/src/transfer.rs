@@ -12,7 +12,7 @@ use WireObject::*;
 use anyhow::{Result, anyhow, bail};
 use layr_objects::{
     EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree,
-    cost::{self, Cost},
+    cost::{Cost, add, inc},
     decode_git_tree_with,
 };
 use rayon::prelude::*;
@@ -286,7 +286,7 @@ where
                             }
                         }
                         let Some((frames, absent)) = c.batch_get(&bs, &gs).await? else { return Ok((None, ch, false)) };
-                        cost::add(Cost::NetObjectsReceived, frames.len() as u64);
+                        add(Cost::NetObjectsReceived, frames.len() as u64);
                         let (r, got) = h(frames).await?;
                         Ok((
                             Some(r),
@@ -324,7 +324,7 @@ where
                 let (b, h) = (b.clone(), h.clone());
                 async move {
                     let Some(d) = b.get(w).await? else { return Ok(None) };
-                    cost::inc(Cost::NetObjectsReceived);
+                    inc(Cost::NetObjectsReceived);
                     let kind = if w.is_blob() { BATCH_KIND_BLOB } else { BATCH_KIND_GIT };
                     Ok(Some(h(vec![(kind, w.hex(), d)]).await?.0))
                 }
@@ -622,7 +622,7 @@ pub(crate) async fn push_objects_s3(
             }
             let Some((_, f)) = load_single(obj, p).await? else { return Ok(None) };
             s.put_bytes_async(&key, f).await?;
-            cost::inc(Cost::NetObjectsSent);
+            inc(Cost::NetObjectsSent);
             Ok(Some((obj, true)))
         }
     })
@@ -689,7 +689,7 @@ async fn flush_put_batch(
     let ok = *sup != Some(false) && c.batch_put(&batch_frames).await?;
     *sup = Some(ok);
     if ok {
-        cost::add(Cost::NetObjectsSent, batch_frames.len() as u64);
+        add(Cost::NetObjectsSent, batch_frames.len() as u64);
         pushed.extend(batch_objs);
     } else {
         singles.extend(batch_objs);
@@ -803,7 +803,7 @@ pub(crate) async fn push_objects_peer(
                     Blob(id, pr) => c.put_blob(&id, &f, pr).await?,
                     Git(o) => c.put_git(&o, &f).await?,
                 }
-                cost::inc(Cost::NetObjectsSent);
+                inc(Cost::NetObjectsSent);
                 Ok(Some(obj))
             }
         })

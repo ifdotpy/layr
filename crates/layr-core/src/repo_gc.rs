@@ -1,5 +1,7 @@
 //! Cross-project fail-closed garbage collection and ephemeral run-directory sweeping (ADR-0002).
 
+#[cfg(test)]
+use crate::git::{import_git_dir_objects, import_git_objects_batch, resolve_git_head_checked};
 use crate::{
     db::{CURRENT_SCHEMA_VERSION, ProjectDb},
     git::{clean_git_cmd, parse_obj, parse_oid},
@@ -35,21 +37,13 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-fn is_plain_dir(p: &Path) -> bool {
-    p.is_plain_dir()
-}
-
-fn is_plain_file(p: &Path) -> bool {
-    p.is_plain_file()
-}
-
 fn is_stopped(stop: Option<&AtomicBool>) -> bool {
     stop.is_some_and(|s| s.load(Relaxed))
 }
 
 fn is_layr_project_dir(dir: &Path) -> bool {
     let db = dir.join("meta.sqlite");
-    is_plain_file(&db) && ProjectDb::probe_layr_project_db(&db) == Some(true)
+    db.is_plain_file() && ProjectDb::probe_layr_project_db(&db) == Some(true)
 }
 
 fn sweep_repos(repos: Vec<Repo>, grace: Duration) {
@@ -80,7 +74,7 @@ pub const TRASH_DIR: &str = ".layr-trash";
 pub(crate) fn validated_subdir_under(project_dir: &Path, sub: &str) -> Option<(PathBuf, PathBuf)> {
     let canon_proj = canonicalize(project_dir).ok().filter(|p| p.is_dir())?;
     let dir = canon_proj.join(sub);
-    let canon_dir = is_plain_dir(&dir).then(|| canonicalize(&dir).ok()).flatten()?;
+    let canon_dir = dir.is_plain_dir().then(|| canonicalize(&dir).ok()).flatten()?;
     (canon_dir.parent() == Some(canon_proj.as_path())).then_some((canon_proj, canon_dir))
 }
 
@@ -626,7 +620,7 @@ impl Repo {
                 let Some((tree_id, parents_s, _)) = entry else {
                     if !is_git {
                         complete_blob_mark = false;
-                        if oid.len() == 64 && self.git_hash_algo() == layr_objects::GitHashAlgo::Sha256 {
+                        if oid.len() == 64 && self.git_hash_algo() == GitHashAlgo::Sha256 {
                             complete_git_mark = false;
                         }
                         continue;
@@ -805,7 +799,7 @@ fn dir_apparent_bytes(dir: &Path) -> u64 {
 }
 
 fn read_active_mount_points() -> Option<HashSet<PathBuf>> {
-    layr_objects::mountinfo::read().ok().map(|rows| rows.into_iter().map(|r| r.mount_point).collect())
+    mountinfo::read().ok().map(|rows| rows.into_iter().map(|r| r.mount_point).collect())
 }
 
 #[cfg(unix)]
@@ -919,7 +913,7 @@ fn sweep_trash_dir(
 
 pub(crate) fn dir_has_direct_project_db(dir: &Path) -> bool {
     let db = dir.join("meta.sqlite");
-    is_plain_file(&db) && !matches!(ProjectDb::probe_layr_project_db(&db), Some(false))
+    db.is_plain_file() && !matches!(ProjectDb::probe_layr_project_db(&db), Some(false))
 }
 
 /// Single-pass bottom-up safe remover. Returns `true` if removed, `false` if preserved, cancelled,
@@ -956,7 +950,7 @@ fn remove_dir_safe_inner(path: &Path, expected_dev: Option<u64>, mounts: &HashSe
     {
         let mode = meta.permissions().mode();
         if mode & 0o700 != 0o700
-            && let Ok(dir_f) = layr_objects::fsutil::open_nofollow(path, false, true)
+            && let Ok(dir_f) = fsutil::open_nofollow(path, false, true)
             && dir_f.set_permissions(fs::Permissions::from_mode(mode | 0o700)).is_ok()
             && dir_has_direct_project_db(path)
         {
@@ -1134,7 +1128,7 @@ fn collect_checkpoint_roots(ckpt_dir: &Path, roots: &mut Vec<(String, String)>) 
     };
     let mut complete = true;
     let mut ingest = |p: &Path| -> bool {
-        if !is_plain_file(p) {
+        if !p.is_plain_file() {
             return false;
         }
         let Some(map) = read_to_string(p).ok().and_then(|r| from_str::<Map<String, Value>>(&r).ok()) else {
@@ -1181,7 +1175,7 @@ fn collect_checkpoint_roots(ckpt_dir: &Path, roots: &mut Vec<(String, String)>) 
             let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if (fname.starts_with("e_") || fname.starts_with("v_")) && fname.ends_with(".meta.json") {
                 complete &= ingest(&p);
-            } else if fname.starts_with("e_") && is_plain_dir(&p) {
+            } else if fname.starts_with("e_") && p.is_plain_dir() {
                 let leg = p.join(".checkpoint.json");
                 complete &= matches!(lstat_opt(&leg), Ok(None)) || matches!(lstat_opt(&leg), Ok(Some(_)) if ingest(&leg));
             }
@@ -1354,7 +1348,7 @@ fn mark_native_git_roots(
     let common = project_dir.join("common.git");
     let registrations = common.join("worktrees").canonicalize().ok();
     if !matches!(lstat_opt(&common), Ok(None)) {
-        if !is_plain_dir(&common) || !is_plain_dir(&common.join("worktrees")) {
+        if !common.is_plain_dir() || !common.join("worktrees").is_plain_dir() {
             return false;
         }
         let Some(worktrees) = registered_worktrees(&common) else {
@@ -1709,7 +1703,7 @@ fn check_small_git_import(symlink_pack: bool, import: impl FnOnce(&Path, &Object
     let base = env::temp_dir().join(format!("gc-small-import-{}", uuid::Uuid::now_v7()));
     let src = import_pack_source(&base.join("src"), "small", 1);
     let pool = ObjectPool::open(base.join("objects")).unwrap();
-    let tip = parse_oid(&crate::git::resolve_git_head_checked(&src, None, None).unwrap().unwrap()).unwrap();
+    let tip = parse_oid(&resolve_git_head_checked(&src, None, None).unwrap().unwrap()).unwrap();
     pool.import_git_objects_packed(&src.join("objects"), &[tip], &|_, _| false).unwrap();
     let name = import_pack_names(&base).pop_first().unwrap();
     let pack = pool.git_objects_dir().join("pack").join(name).with_extension("pack");
@@ -1736,24 +1730,24 @@ fn check_small_git_import(symlink_pack: bool, import: impl FnOnce(&Path, &Object
 
 #[test]
 fn small_git_import_freshens_old_pack() {
-    check_small_git_import(false, |src, pool, tip| crate::git::import_git_dir_objects(src, pool, &tip).unwrap().imported);
+    check_small_git_import(false, |src, pool, tip| import_git_dir_objects(src, pool, &tip).unwrap().imported);
 }
 
 #[test]
 fn batch_git_import_freshens_old_pack() {
-    check_small_git_import(false, |src, pool, tip| crate::git::import_git_objects_batch(src, pool, &[tip, tip]).unwrap());
+    check_small_git_import(false, |src, pool, tip| import_git_objects_batch(src, pool, &[tip, tip]).unwrap());
 }
 
 #[cfg(unix)]
 #[test]
 fn small_git_import_copies_from_source_when_pack_is_symlinked() {
-    check_small_git_import(true, |src, pool, tip| crate::git::import_git_dir_objects(src, pool, &tip).unwrap().imported);
+    check_small_git_import(true, |src, pool, tip| import_git_dir_objects(src, pool, &tip).unwrap().imported);
 }
 
 #[cfg(unix)]
 #[test]
 fn batch_git_import_copies_from_source_when_pack_is_symlinked() {
-    check_small_git_import(true, |src, pool, tip| crate::git::import_git_objects_batch(src, pool, &[tip, tip]).unwrap());
+    check_small_git_import(true, |src, pool, tip| import_git_objects_batch(src, pool, &[tip, tip]).unwrap());
 }
 
 /// Both a new pack and a fully deduplicated import must stay pinned until ref publication.
@@ -1767,7 +1761,7 @@ fn gc_cannot_mark_while_an_import_result_is_held() {
     assert!(head.status.success());
     let tip = parse_oid(String::from_utf8(head.stdout).unwrap().trim()).unwrap();
     for reused in [false, true] {
-        let import = crate::git::import_git_dir_objects(&src, &pool, &tip).unwrap();
+        let import = import_git_dir_objects(&src, &pool, &tip).unwrap();
         assert_eq!(import.imported.is_empty(), reused);
         assert_eq!(import_pack_names(&home).len(), 1);
         let barrier = pool.snapshot_barrier().unwrap();
@@ -1897,7 +1891,7 @@ fn gc_keeps_import_pack_whose_index_entry_for_a_live_object_is_damaged() {
     let line = pc.get_line("main").unwrap().unwrap();
     fs::write(line.root().join("x.txt"), "a 7\n").unwrap();
     pc.commit("main", crate::CommitOptions { message: "reuse one packed blob".into(), ..Default::default() }).unwrap();
-    let blob = layr_objects::git_hash(Blob, b"a 7\n");
+    let blob = git_hash(Blob, b"a 7\n");
     assert!(!pc.pool.git_path(&blob).try_exists().unwrap(), "commit should reuse the pack without a loose copy");
     assert!(pc.pool.has_git(&blob), "the blob must still be in the import pack");
     fs::remove_dir_all(home.join("projects/pa")).unwrap();
@@ -2209,7 +2203,7 @@ fn gc_root_matrix_and_fail_closed_invariants() {
     let mut sub_entries = BTreeMap::new();
     sub_entries.insert(
         "f".into(),
-        layr_objects::TreeEntry {
+        TreeEntry {
             name: "f".into(),
             kind: EntryKind::File,
             object_id: Some(leaf_blob),
@@ -2226,7 +2220,7 @@ fn gc_root_matrix_and_fail_closed_invariants() {
     let mut root_entries = BTreeMap::new();
     root_entries.insert(
         "sub".into(),
-        layr_objects::TreeEntry {
+        TreeEntry {
             name: "sub".into(),
             kind: EntryKind::Dir,
             object_id: Some(sub_cache_tree),
@@ -2520,14 +2514,7 @@ fn gc_marks_annotated_tags_and_fails_closed_on_unindexed_commits() {
     let unindexed_blob = repo.pool.put_git_object(Blob, b"unindexed-only\n").unwrap();
     let unindexed_tree = repo
         .pool
-        .put_git_object(
-            Tree,
-            &layr_objects::encode_git_tree(&[layr_objects::GitTreeEntry {
-                mode: 0o100644,
-                name: "u.txt".into(),
-                oid: unindexed_blob,
-            }]),
-        )
+        .put_git_object(Tree, &encode_git_tree(&[GitTreeEntry { mode: 0o100644, name: "u.txt".into(), oid: unindexed_blob }]))
         .unwrap();
     let unindexed_commit = repo
         .pool
@@ -2549,12 +2536,12 @@ fn gc_sweeps_dead_sha256_objects_and_packs_and_keeps_deleted_git_layer_history()
     let home = env::temp_dir().join(format!("layr-gc-sha256-{}", uuid::Uuid::now_v7()));
     let _ = fs::remove_dir_all(&home);
     let repo = Repo::init(&home, "demo256").unwrap();
-    repo.configure_git_hash_algo(layr_objects::GitHashAlgo::Sha256).unwrap();
+    repo.configure_git_hash_algo(GitHashAlgo::Sha256).unwrap();
     let main = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
     fs::write(main.join("live.txt"), "live-sha256\n").unwrap();
     let live_commits = repo.commit("main", crate::CommitOptions { message: "live".into(), ..Default::default() }).unwrap();
     let live_oid = parse_oid(&live_commits[0].oid).unwrap();
-    assert_eq!(live_oid.algo(), layr_objects::GitHashAlgo::Sha256);
+    assert_eq!(live_oid.algo(), GitHashAlgo::Sha256);
 
     // Add a git-backed layer, commit on it, then delete the layer while its commit remains in op_log.
     repo.create_git_layer("ext", vec!["ext/**".into()], None).unwrap();
@@ -2565,8 +2552,8 @@ fn gc_sweeps_dead_sha256_objects_and_packs_and_keeps_deleted_git_layer_history()
         .unwrap();
     let ext_commit = layer_cs.iter().find(|c| c.layer == "ext").expect("ext layer commit");
     let ext_oid = parse_oid(&ext_commit.oid).unwrap();
-    let ext_blob = layr_objects::git_hash_with(layr_objects::GitHashAlgo::Sha256, Blob, b"from-git-layer\n");
-    assert_eq!(ext_oid.algo(), layr_objects::GitHashAlgo::Sha256);
+    let ext_blob = git_hash_with(GitHashAlgo::Sha256, Blob, b"from-git-layer\n");
+    assert_eq!(ext_oid.algo(), GitHashAlgo::Sha256);
     repo.db
         .write(|tx| {
             tx.execute("DELETE FROM layers WHERE name = 'ext' AND visibility = 'git'", [])?;
@@ -2575,17 +2562,17 @@ fn gc_sweeps_dead_sha256_objects_and_packs_and_keeps_deleted_git_layer_history()
         .unwrap();
 
     // Plant a dead loose SHA-256 blob and a dead SHA-256 pack (via 100-object batch).
-    let dead_loose = repo.pool.put_git_object_with(layr_objects::GitHashAlgo::Sha256, Blob, b"dead-loose-256").unwrap();
+    let dead_loose = repo.pool.put_git_object_with(GitHashAlgo::Sha256, Blob, b"dead-loose-256").unwrap();
     let dead_bodies: Vec<(GitOid, GitObjKind, Vec<u8>)> = (0..105)
         .map(|i| {
             let b = format!("dead-packed-256-payload-{i}").into_bytes();
-            let o = layr_objects::git_hash_with(layr_objects::GitHashAlgo::Sha256, Blob, &b);
+            let o = git_hash_with(GitHashAlgo::Sha256, Blob, &b);
             (o, Blob, b)
         })
         .collect();
     let batch_refs: Vec<_> = dead_bodies.iter().map(|(o, k, b)| (*o, *k, b.as_slice())).collect();
     repo.pool.put_git_objects_batch(&batch_refs).unwrap();
-    let pack_dir = repo.pool.git_objects_dir_for(layr_objects::GitHashAlgo::Sha256).join("pack");
+    let pack_dir = repo.pool.git_objects_dir_for(GitHashAlgo::Sha256).join("pack");
     let packs_before: Vec<_> =
         read_dir(&pack_dir).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "pack")).collect();
     assert!(!packs_before.is_empty(), "batch must produce a SHA-256 pack");

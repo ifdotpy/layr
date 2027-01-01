@@ -11,6 +11,7 @@
 use crate::{
     http_client::{MeteredHttpClient, MeteredResponse},
     protocol::{ProjectMetaSnapshot, merge_change_record, sanitize_wire_change},
+    remote::{AwsLocalConfig, max_signed_epoch, run_aws_local},
 };
 use anyhow::{Result, bail};
 use http::{Method, StatusCode};
@@ -225,7 +226,7 @@ fn resolve_aws_credentials(custom_endpoint: Option<&str>) -> Option<AwsCredentia
     if custom_endpoint.is_some() && env("AWS_PROFILE").is_none() {
         return None;
     }
-    let out = crate::remote::run_aws_local(crate::remote::AwsLocalConfig::ExportCredentials).ok()?;
+    let out = run_aws_local(AwsLocalConfig::ExportCredentials).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -250,7 +251,7 @@ fn resolve_aws_region() -> String {
         .into_iter()
         .find_map(|k| env::var(k).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
         .or_else(|| {
-            let o = crate::remote::run_aws_local(crate::remote::AwsLocalConfig::GetRegion).ok().filter(|o| o.status.success())?;
+            let o = run_aws_local(AwsLocalConfig::GetRegion).ok().filter(|o| o.status.success())?;
             let r = lossy(&o.stdout).trim().to_string();
             (!r.is_empty()).then_some(r)
         })
@@ -290,7 +291,7 @@ pub(crate) fn merge_meta_snapshots_checked(
     synced_refs: &std::collections::BTreeMap<String, String>,
 ) -> (ProjectMetaSnapshot, Vec<String>) {
     use crate::negotiate;
-    use crate::remote::max_signed_epoch;
+    use max_signed_epoch;
     use std::collections::HashSet;
     for inc in &incoming.layers {
         if let Some(ex) = base.layers.iter_mut().find(|l| l.name == inc.name) {

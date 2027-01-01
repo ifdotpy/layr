@@ -48,7 +48,8 @@ use std::{
 
 use FileType::*;
 use JournalOp::{
-    Chmod, Create, ManagedLink, Mkdir, RemoveManagedLink, Rename, Rmdir, SetMtime, Truncate, Unlink, Write as JWrite,
+    Chmod, Create, Demote, EpochPush, EpochRollback, ManagedLink, Mkdir, RemoveManagedLink, Rename, RetiredSymlink, Rmdir,
+    SetMtime, Symlink as JSym, Truncate, Unlink, Write as JWrite,
 };
 use LayerSource::*;
 use LowerRef::*;
@@ -57,6 +58,7 @@ use ResolvedLower::*;
 use SnapshotEntryKind::{Dir as SnapDir, LowerFileMeta, Symlink as SnapSym, UpperFile};
 use SymView::*;
 use VfsError::*;
+use XattrPolicy::*;
 
 const LIFECYCLE_OPEN: u8 = 0;
 const LIFECYCLE_FREEZING: u8 = 1;
@@ -165,7 +167,7 @@ pub struct LineVfs {
     write_policy: RwLock<CompiledWritePolicy>,
     lifecycle: AtomicU8,
     mount_prefixes: RwLock<Vec<String>>,
-    retired_symlinks: Mutex<Vec<(String, String)>>,
+    retired_symlinks: Mutex<HashSet<(String, String, bool)>>,
 }
 
 impl fmt::Debug for LineVfs {
@@ -214,7 +216,7 @@ impl LineVfs {
             write_policy: RwLock::new(write_policy),
             lifecycle: AtomicU8::new(LIFECYCLE_OPEN),
             mount_prefixes: RwLock::new(mount_prefixes),
-            retired_symlinks: Mutex::new(vec![]),
+            retired_symlinks: Mutex::new(HashSet::new()),
         }
     }
 
@@ -260,7 +262,7 @@ impl LineVfs {
     }
     /// Return the active VFS-level [`WritePolicy`] for this line.
     pub fn write_policy(&self) -> WritePolicy {
-        self.write_policy.read().unwrap().policy().clone()
+        self.wp_r().policy().clone()
     }
 
     #[inline]
@@ -354,6 +356,24 @@ impl LineVfs {
     }
     fn writers_l(&self) -> MutexGuard<'_, BTreeMap<u64, u32>> {
         self.open_writers.lock().unwrap()
+    }
+    fn retired_l(&self) -> MutexGuard<'_, HashSet<(String, String, bool)>> {
+        self.retired_symlinks.lock().unwrap()
+    }
+    fn ns_r(&self) -> RwLockReadGuard<'_, ()> {
+        self.namespace_lock.read().unwrap()
+    }
+    fn ns_w(&self) -> RwLockWriteGuard<'_, ()> {
+        self.namespace_lock.write().unwrap()
+    }
+    fn wp_r(&self) -> RwLockReadGuard<'_, CompiledWritePolicy> {
+        self.write_policy.read().unwrap()
+    }
+    fn link_ids_w(&self) -> RwLockWriteGuard<'_, BTreeMap<String, u64>> {
+        self.managed_link_ids.write().unwrap()
+    }
+    fn lower_sym(&self, entry: &TreeEntry, binding: &LowerDirBinding) -> VfsResult<String> {
+        self.lower_symlink_target(lower_leaf(entry, &binding.tree_ref))
     }
 
     /// Acquire the `epoch_lock` barrier, verify `expected_token`, and atomically freeze new writes.
@@ -557,7 +577,7 @@ impl LineVfs {
     ///   objects or host upper files (avoiding both lower corruption and `0444`/`0555` `EACCES`).
     pub fn setattr(&self, ino: u64, attr: SetAttr) -> VfsResult<FileAttr> {
         let _eg = self.read_epoch();
-        let _ns = self.namespace_lock.read().unwrap();
+        let _ns = self.ns_r();
         let node = self.node(ino)?;
         let _wg = node.write_lock.lock().unwrap();
         let path_opt = self.slab.path_of(ino);
@@ -656,7 +676,7 @@ impl LineVfs {
         max_entries: usize,
     ) -> VfsResult<(ReaddirPage, Vec<Option<FileAttr>>)> {
         let _eg = self.read_epoch();
-        let _ns = self.namespace_lock.read().unwrap();
+        let _ns = self.ns_r();
         let page = self.readdir_page(dir_ino, cookie, max_entries)?;
         let attrs = page
             .entries
@@ -793,10 +813,10 @@ impl LineVfs {
         let exists = all.get(&key).is_some_and(|m| m.contains_key(name));
         match (policy, exists) {
             (XattrPolicy::Create, true) => return Err(AlreadyExists),
-            (XattrPolicy::Replace | XattrPolicy::Delete, false) => return Err(NoXattr),
+            (Replace | Delete, false) => return Err(NoXattr),
             _ => {}
         }
-        if policy == XattrPolicy::Delete {
+        if policy == Delete {
             if let Some(m) = all.get_mut(&key) {
                 m.remove(name);
                 if m.is_empty() {
@@ -926,7 +946,7 @@ impl LineVfs {
     /// 6b. `write_with_attr`: like `write`, returning the updated `FileAttr` in the same call.
     pub fn write_with_attr(&self, ino: u64, offset: u64, data: &[u8]) -> VfsResult<(usize, FileAttr)> {
         let _eg = self.read_epoch();
-        let _ns = self.namespace_lock.read().unwrap();
+        let _ns = self.ns_r();
         let node = self.node(ino)?;
         require_regular(&node, "write to")?;
         let rel_path = self.slab.path_of(ino);
@@ -996,7 +1016,7 @@ impl LineVfs {
     ) -> VfsResult<(FileAttr, FileAttr)> {
         validate_name("entry", name)?;
         let _eg = self.read_epoch();
-        let _ns = self.namespace_lock.write().unwrap();
+        let _ns = self.ns_w();
         let parent_node = self.get_dir(parent)?;
         self.check_child_write_allowed(parent, name, is_dir)?;
         if self.find_child(parent, name)?.is_some() {
@@ -1135,7 +1155,7 @@ impl LineVfs {
     fn detach_child(&self, parent: u64, name: &str, expect_dir: bool) -> VfsResult<(FileAttr, FileAttr)> {
         validate_name("entry", name)?;
         let _eg = self.read_epoch();
-        let _ns = self.namespace_lock.write().unwrap();
+        let _ns = self.ns_w();
         let parent_node = self.get_dir(parent)?;
         self.check_child_write_allowed(parent, name, false)?;
         let child = self.resolve_child(parent, name, false)?;
@@ -1221,7 +1241,7 @@ impl LineVfs {
         validate_name("entry", new_name)?;
 
         let _eg = self.read_epoch();
-        let _ns = self.namespace_lock.write().unwrap();
+        let _ns = self.ns_w();
         let old_pnode = self.node(old_parent)?;
         let new_pnode = self.node(new_parent)?;
         if old_pnode.kind != Directory || new_pnode.kind != Directory {
@@ -1349,7 +1369,7 @@ impl LineVfs {
                 symlink_target: Some(target.clone()),
                 ..inode_init(Symlink, parent, name.to_string(), 0o777, 0)
             };
-            Ok((init, None, Box::new(move |path, (mtime, mtime_nsec)| JournalOp::Symlink { path, target, mtime, mtime_nsec })))
+            Ok((init, None, Box::new(move |path, (mtime, mtime_nsec)| JSym { path, target, mtime, mtime_nsec })))
         })
     }
 
@@ -1476,7 +1496,7 @@ impl LineVfs {
         let id = self.next_link_id.fetch_add(1, Relaxed);
         let prefix = format!("{rel_path}/");
         let mut ml = self.managed_w();
-        let mut ids = self.managed_link_ids.write().unwrap();
+        let mut ids = self.link_ids_w();
         for k in keys_under(&ml, &prefix) {
             ml.remove(&k);
             ids.remove(&k);
@@ -1487,7 +1507,7 @@ impl LineVfs {
 
     fn forget_managed_link(&self, rel_path: &str) {
         self.managed_w().remove(rel_path);
-        self.managed_link_ids.write().unwrap().remove(rel_path);
+        self.link_ids_w().remove(rel_path);
     }
 
     /// Remove a managed link. A lower entry it shadowed shows again, unlike after a POSIX unlink.
@@ -1612,7 +1632,7 @@ impl LineVfs {
             frozen
         };
         // Journal before mutating live epoch state so a failed append never leaves an unreplayable epoch.
-        self.append_journal(&JournalOp::EpochPush { epoch_id: frozen_epoch, label: label.to_string(), timestamp: ts })?;
+        self.append_journal(&EpochPush { epoch_id: frozen_epoch, label: label.to_string(), timestamp: ts })?;
         let pushed = self.epochs_w().push_checkpoint(snapshot)?;
         debug_assert_eq!(pushed, frozen_epoch);
         Ok(frozen_epoch)
@@ -1644,7 +1664,7 @@ impl LineVfs {
         let targets = self.collect_invalidation_targets(&extra_paths);
 
         // Journal and sync BEFORE discarding active backing files or mutating live state.
-        self.append_journal(&JournalOp::EpochRollback { target_epoch: epoch, new_active_epoch: new_active })?;
+        self.append_journal(&EpochRollback { target_epoch: epoch, new_active_epoch: new_active })?;
         self.journal_l().sync()?;
         self.restore_overlay_snapshot(&snap, true)?;
         let live_epochs: HashSet<_> =
@@ -1692,9 +1712,10 @@ impl LineVfs {
             layers,
             self.baseline_mtime(),
         );
-        let forked = Self::new_instance(cfg, forked_epochs, journal, self.write_policy.read().unwrap().clone());
+        let forked = Self::new_instance(cfg, forked_epochs, journal, self.wp_r().clone());
 
         forked.next_link_id.store(self.next_link_id.load(Acquire), Release);
+        *forked.retired_l() = self.retired_l().clone();
         forked.restore_overlay_snapshot(&snap, false)?;
         // Managed targets belong to the parent. Durably clear inherited keys in the
         // copied journal without reinstalling them over the restored snapshot.
@@ -1738,7 +1759,7 @@ impl LineVfs {
             let root_bindings = layers_to_root_bindings(&new_layers);
             let targets = self.collect_invalidation_targets(&old_dirty);
             *self.layers.write().unwrap() = new_layers;
-            self.retired_symlinks.lock().unwrap().clear();
+            self.retired_l().clear();
             self.detach_all_non_root_inodes(true);
             {
                 let root = self.slab.root();
@@ -1855,11 +1876,23 @@ impl LineVfs {
         }
         let mut affected: HashSet<_> = old_dirty.union(&dirty).cloned().collect();
         drop(dirty);
-        old_syms.extend(take(&mut *self.retired_symlinks.lock().unwrap()));
+        let held = |root: &[LowerDirBinding], rel: &str| matches!(self.resolve_lower_path(root, rel), Ok(Some(_)));
+        let mut keep = HashSet::new();
+        for (l, t, p) in take(&mut *self.retired_l()) {
+            if held(&old_root_bindings, &l) || held(&root_bindings, &l) {
+                old_syms.push((l, t));
+            } else if p {
+                keep.insert((l, t, true));
+            }
+        }
+        keep.extend(old_syms.iter().filter(|(l, _)| !held(&root_bindings, l)).map(|(l, t)| (l.clone(), t.clone(), true)));
+        *self.retired_l() = keep;
+        new_syms.retain(|(l, _)| held(&old_root_bindings, l) || old_syms.iter().any(|(o, _)| o == l));
         if !old_syms.is_empty() || !new_syms.is_empty() {
             self.stamp_changed_symlink_targets(
                 &old_root_bindings,
                 &root_bindings,
+                &clear_set,
                 &old_syms,
                 &new_syms,
                 &mut targets,
@@ -1959,7 +1992,7 @@ impl LineVfs {
                     ops.extend(whiteouts.iter().map(|wo| Unlink { path: format!("{}/{wo}", entry.rel_path), mtime_ns: 0 }));
                 }
                 SnapSym { target, mtime, mtime_nsec, .. } => {
-                    ops.push(JournalOp::Symlink {
+                    ops.push(JSym {
                         path: entry.rel_path.clone(),
                         target: target.clone(),
                         mtime: *mtime,
@@ -2112,18 +2145,27 @@ impl LineVfs {
             self.materialize_relocated_snapshot(fsnap, *epoch_id, &cur_root)?;
             self.epochs_w().replace_frozen_snapshot(*epoch_id, fsnap.clone());
             if idx > 0 {
-                ops.push(JournalOp::Demote { path: String::new() });
+                ops.push(Demote { path: String::new() });
             }
             Self::append_snapshot_ops(fsnap, &mut ops);
-            ops.push(JournalOp::EpochPush { epoch_id: *epoch_id, label: fsnap.label.clone(), timestamp: fsnap.created_at });
+            ops.push(EpochPush { epoch_id: *epoch_id, label: fsnap.label.clone(), timestamp: fsnap.created_at });
             for path in fsnap.managed_links.keys() {
                 ops.push(RemoveManagedLink { path: path.clone(), mtime_ns: 0, whiteout: false });
             }
         }
         if !frozen.is_empty() {
-            ops.push(JournalOp::Demote { path: String::new() });
+            ops.push(Demote { path: String::new() });
         }
         Self::append_snapshot_ops(&snap, &mut ops);
+        let cur_root = layers_to_root_bindings(&self.layers_r());
+        let mut persisted: Vec<_> = self
+            .retired_l()
+            .iter()
+            .filter(|(l, _, p)| *p || matches!(self.resolve_lower_path(&cur_root, l), Ok(Some(_))))
+            .map(|(path, target, _)| (path.clone(), target.clone()))
+            .collect();
+        persisted.sort();
+        ops.extend(persisted.into_iter().map(|(path, target)| RetiredSymlink { path, target }));
         self.journal_l().compact(&ops)?;
         self.journal_torn.store(false, Release);
         Ok(())
@@ -2373,7 +2415,7 @@ impl LineVfs {
         if !self.has_write_policy.load(Acquire) {
             return Ok(());
         }
-        let policy = self.write_policy.read().unwrap();
+        let policy = self.wp_r();
         if policy.is_read_only() || rel_path.is_some_and(|rel| !policy.is_write_allowed(rel)) {
             return Err(ReadOnly);
         }
@@ -2385,7 +2427,7 @@ impl LineVfs {
         if !self.has_write_policy.load(Acquire) {
             return Ok(());
         }
-        let policy = self.write_policy.read().unwrap();
+        let policy = self.wp_r();
         if policy.is_read_only() {
             return Err(ReadOnly);
         }
@@ -2924,7 +2966,7 @@ impl LineVfs {
                     for (side, is_new) in [(a, false), (b, true)] {
                         match side {
                             Some(NonDir { entry, binding }) if entry.kind == EntrySym => {
-                                let tgt = self.lower_symlink_target(lower_leaf(&entry, &binding.tree_ref))?;
+                                let tgt = self.lower_sym(&entry, &binding)?;
                                 (if is_new { &mut *new_syms } else { &mut *old_syms }).push((rel.clone(), tgt));
                             }
                             Some(Dir { sub_bindings, .. }) => {
@@ -2948,7 +2990,7 @@ impl LineVfs {
             match self.resolve_lower_path(root, rel).ok()? {
                 Some(Dir { .. }) => return Some(Folder),
                 Some(NonDir { entry, binding }) if entry.kind == EntrySym => {
-                    return self.lower_symlink_target(lower_leaf(&entry, &binding.tree_ref)).ok().map(Link);
+                    return self.lower_sym(&entry, &binding).ok().map(Link);
                 }
                 Some(NonDir { .. }) => return Some(Leaf),
                 None if rel == skip_live => return None,
@@ -2997,7 +3039,7 @@ impl LineVfs {
         if node.kind == Symlink
             && let Ok(tgt) = self.readlink_node(node)
         {
-            self.retired_symlinks.lock().unwrap().push((rel.into(), tgt));
+            self.retired_l().insert((rel.into(), tgt, false));
         }
     }
 
@@ -3015,7 +3057,7 @@ impl LineVfs {
             match self.resolve_from_lower_layers(bindings, &name) {
                 Ok(Some(Dir { sub_bindings, .. })) => self.collect_lower_symlinks(&sub_bindings, &rel, out),
                 Ok(Some(NonDir { entry, binding })) if entry.kind == EntrySym => {
-                    if let Ok(t) = self.lower_symlink_target(lower_leaf(&entry, &binding.tree_ref)) {
+                    if let Ok(t) = self.lower_sym(&entry, &binding) {
                         out.push((rel, t));
                     }
                 }
@@ -3028,39 +3070,64 @@ impl LineVfs {
         &self,
         old_root: Option<&[LowerDirBinding]>,
         seeds: &[(String, String)],
+        extra_links: &HashMap<&str, Vec<&str>>,
         require_hit: Option<&HashSet<String>>,
         out: &mut BTreeSet<String>,
     ) {
-        let mut queue: VecDeque<_> = seeds.iter().map(|(l, t)| (l.clone(), t.clone(), require_hit.is_none())).collect();
-        let (mut seen_links, mut seen_dirs) = (HashSet::new(), HashSet::new());
-        while let Some((link_rel, target, mut hit)) = queue.pop_front() {
-            if target.is_empty() || !seen_links.insert((link_rel.clone(), target.clone(), hit)) {
-                continue;
+        let (mut queue, mut seen_states, mut seen_dirs) = (VecDeque::new(), HashSet::new(), HashSet::new());
+        let parent_of =
+            |rel: &str| rel.rsplit_once('/').map_or(vec![], |(p, _)| path_parts(p).into_iter().map(String::from).collect());
+        let push = |q: &mut VecDeque<_>,
+                    seen: &mut HashSet<_>,
+                    mut base: Vec<String>,
+                    tail: &VecDeque<String>,
+                    tgt: &str,
+                    hit: bool,
+                    hops: usize,
+                    skip: &str| {
+            if tgt.is_empty() || hops > 512 {
+                return;
             }
-            let (mut resolved, start): (Vec<String>, &str) = if target.starts_with('/') {
-                let Some(s) = self.strip_mount_prefix(&target) else { continue };
-                (vec![], s)
+            let Some(ns) = (if tgt.starts_with('/') {
+                base.clear();
+                self.strip_mount_prefix(tgt)
             } else {
-                (link_rel.rsplit_once('/').map_or(vec![], |(p, _)| path_parts(p).into_iter().map(Into::into).collect()), &target)
+                Some(tgt)
+            }) else {
+                return;
             };
-            let mut pending: VecDeque<String> = start.split('/').map(Into::into).collect();
-            let (mut seen_states, mut hops) = (HashSet::new(), 0usize);
+            let mut pend = tail.clone();
+            for part in ns.split('/').rev() {
+                pend.push_front(part.to_string());
+            }
+            if seen.insert((base.join("/"), pend.clone(), hit)) {
+                q.push_back((base, pend, hit, hops, skip.to_string()));
+            }
+        };
+        let empty = VecDeque::new();
+        for (l, t) in seeds {
+            push(&mut queue, &mut seen_states, parent_of(l), &empty, t, require_hit.is_none(), 0, l);
+        }
+        while let Some((mut resolved, mut pending, mut hit, hops, skip_live)) = queue.pop_front() {
             loop {
                 let Some(seg) = pending.pop_front() else {
-                    if hit && matches!(self.inspect_sym_view(old_root, &resolved.join("/"), &link_rel), Some(Folder)) {
-                        let mut dstack = vec![resolved.join("/")];
+                    let cur = resolved.join("/");
+                    if hit && matches!(self.inspect_sym_view(old_root, &cur, &skip_live), Some(Folder)) {
+                        let mut dstack = vec![cur];
                         while let Some(drel) = dstack.pop() {
                             if !seen_dirs.insert(drel.clone()) {
                                 continue;
                             }
                             for child in self.list_sym_dir(old_root, &drel) {
                                 let crel = join_rel(&drel, &child);
-                                match self.inspect_sym_view(old_root, &crel, &link_rel) {
+                                match self.inspect_sym_view(old_root, &crel, &skip_live) {
                                     Some(Leaf) => {
                                         out.insert(crel);
                                     }
                                     Some(Folder) => dstack.push(crel),
-                                    Some(Link(t)) => queue.push_back((crel, t, true)),
+                                    Some(Link(t)) => {
+                                        push(&mut queue, &mut seen_states, parent_of(&crel), &empty, &t, true, hops + 1, &crel);
+                                    }
                                     None => {}
                                 }
                             }
@@ -3079,22 +3146,18 @@ impl LineVfs {
                 }
                 resolved.push(seg);
                 let cur = resolved.join("/");
-                match self.inspect_sym_view(old_root, &cur, &link_rel) {
-                    Some(Link(next)) if !next.is_empty() && hops < 512 && seen_states.insert((cur.clone(), pending.clone())) => {
+                let parent = &resolved[..resolved.len() - 1];
+                if let Some(alts) = extra_links.get(cur.as_str()) {
+                    let nh = hit || require_hit.is_some_and(|ch| ch.contains(&cur));
+                    for &alt in alts {
+                        push(&mut queue, &mut seen_states, parent.to_vec(), &pending, alt, nh, hops + 1, &skip_live);
+                    }
+                }
+                match self.inspect_sym_view(old_root, &cur, &skip_live) {
+                    Some(Link(next)) => {
                         hit |= require_hit.is_some_and(|ch| ch.contains(&cur));
-                        hops += 1;
-                        let Some(ns) = (if next.starts_with('/') {
-                            resolved.clear();
-                            self.strip_mount_prefix(&next)
-                        } else {
-                            resolved.pop();
-                            Some(next.as_str())
-                        }) else {
-                            break;
-                        };
-                        for part in ns.split('/').rev() {
-                            pending.push_front(part.into());
-                        }
+                        push(&mut queue, &mut seen_states, parent.to_vec(), &pending, &next, hit, hops + 1, &skip_live);
+                        break;
                     }
                     Some(Folder) => {}
                     Some(Leaf) if pending.is_empty() => {
@@ -3117,21 +3180,27 @@ impl LineVfs {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stamp_changed_symlink_targets(
         &self,
         old_root: &[LowerDirBinding],
         new_root: &[LowerDirBinding],
+        clear_set: &HashSet<&str>,
         old_syms: &[(String, String)],
         new_syms: &[(String, String)],
         targets: &mut Vec<InvalidationTarget>,
         affected: &mut HashSet<String>,
     ) {
+        let mut extra_links: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (l, t) in old_syms.iter().chain(new_syms) {
+            extra_links.entry(l.as_str()).or_default().push(t.as_str());
+        }
         let mut paths = BTreeSet::new();
         // Resolve old symlinks against both old base and live upper overrides, plus new symlinks.
         for view in [Some(old_root), None] {
-            self.collect_symlink_targets(view, old_syms, None, &mut paths);
+            self.collect_symlink_targets(view, old_syms, &extra_links, None, &mut paths);
         }
-        self.collect_symlink_targets(None, new_syms, None, &mut paths);
+        self.collect_symlink_targets(None, new_syms, &extra_links, None, &mut paths);
         // Also resolve unchanged symlinks whose resolution traverses a changed symlink (e.g. `../selected/../main.rs`).
         let changed: HashSet<_> = old_syms.iter().chain(new_syms).map(|(l, _)| l.clone()).collect();
         let mut all_syms = vec![];
@@ -3148,7 +3217,7 @@ impl LineVfs {
         all_syms.retain(|(l, _)| !changed.contains(l));
         if !all_syms.is_empty() {
             for view in [Some(old_root), None] {
-                self.collect_symlink_targets(view, &all_syms, Some(&changed), &mut paths);
+                self.collect_symlink_targets(view, &all_syms, &extra_links, Some(&changed), &mut paths);
             }
         }
         if paths.is_empty() {
@@ -3156,19 +3225,20 @@ impl LineVfs {
         }
         // Files the new base does not hold (ignored build outputs, untracked files) keep their times.
         let tracked = |rel: &str| matches!(self.resolve_lower_path(new_root, rel), Ok(Some(NonDir { .. })));
-        let mut set: BTreeMap<u64, (u64, Arc<Inode>, String)> = BTreeMap::new();
+        let mut set = BTreeMap::new();
         for rel in paths {
             let Some(node) = self.resolve_path(&rel).filter(|n| n.kind == Regular && tracked(&rel)) else { continue };
             set.insert(node.ino, (time_ns(self.reported_mtime(&node)), node, rel));
         }
-        // Preserve relative ordering against every tracked edit/touch newer than the oldest stamped target.
+        // Preserve relative ordering against tracked files modified in this snap (or still dirty in upper)
+        // newer than the oldest stamped target, without restamping already-built files from earlier snaps.
         let Some(floor) = set.values().map(|v| v.0).min() else { return };
         for node in self.slab.all_non_root_inodes() {
             let at = time_ns(self.reported_mtime(&node));
             if node.kind == Regular
                 && at > floor
-                && (node.is_upper() || node.explicit_mtime() || node.is_snapped())
                 && let Some(rel) = self.slab.path_of(node.ino)
+                && (node.is_upper() || clear_set.contains(rel.as_str()))
                 && tracked(&rel)
             {
                 set.entry(node.ino).or_insert((at, node, rel));
@@ -3179,9 +3249,9 @@ impl LineVfs {
         let (mut next, mut prev) = (time_ns(self.mtime_policy.upper_mtime()), None);
         for (at, node, rel) in order {
             if prev.is_some_and(|p| p != at) {
-                next += 1;
+                next = next.saturating_add(1);
             }
-            (prev, next) = (Some(at), next.max(at + 1));
+            (prev, next) = (Some(at), next.max(at.saturating_add(1)));
             if !node.is_upper() {
                 node.set_explicit_mtime(false);
                 node.set_snapped(true);
@@ -3190,11 +3260,7 @@ impl LineVfs {
             node.touch();
             node.ctime_ns.fetch_max(next, AcqRel);
             let parent_ino = self.slab.parent_of(node.ino).unwrap_or(ROOT_INO);
-            targets.push(InvalidationTarget {
-                parent_ino,
-                name: rel.rsplit('/').next().unwrap_or(&rel).into(),
-                ino: Some(node.ino),
-            });
+            targets.push(inval(parent_ino, rel.rsplit('/').next().unwrap_or(&rel), Some(node.ino)));
             affected.insert(rel);
         }
     }
@@ -3986,7 +4052,7 @@ impl LineVfs {
                         self.mark_dirty_path(path);
                     }
                 }
-                JournalOp::Symlink { path, target, mtime, mtime_nsec } => {
+                JSym { path, target, mtime, mtime_nsec } => {
                     let norm = normalize_rel_path(path)?;
                     let (parent, base) = self.resolve_parent_dir(&norm, Some((*mtime, *mtime_nsec)))?;
                     self.detach_child_by_name(&parent, &base)?;
@@ -4025,21 +4091,24 @@ impl LineVfs {
                         }
                     }
                 }
-                JournalOp::EpochPush { epoch_id, label, timestamp } => {
+                EpochPush { epoch_id, label, timestamp } => {
                     let snap = self.capture_overlay_snapshot(label, *timestamp);
                     self.epochs_w().replay_push_checkpoint(*epoch_id, snap)?;
                 }
-                JournalOp::EpochRollback { target_epoch, new_active_epoch } => {
+                EpochRollback { target_epoch, new_active_epoch } => {
                     let snap = self.epochs_w().replay_rollback(*target_epoch, *new_active_epoch)?;
                     self.restore_overlay_snapshot(&snap, true)?;
                 }
-                JournalOp::Demote { .. } => {
+                Demote { .. } => {
                     self.detach_all_non_root_inodes(false);
                     if let Some(d) = self.slab.root().lock_state().dir.as_mut() {
                         *d = DirState::default();
                     }
                     self.dirty_w().clear();
                     self.reapply_managed_links()?;
+                }
+                RetiredSymlink { path, target } => {
+                    self.retired_l().insert((path.clone(), target.clone(), true));
                 }
             }
         }
@@ -4182,13 +4251,13 @@ impl LineVfs {
             }
         }
         *self.managed_w() = next;
-        *self.managed_link_ids.write().unwrap() = next_ids;
+        *self.link_ids_w() = next_ids;
         Ok(())
     }
 
     fn move_managed_links(&self, from: &str, to: &str, src_is_dir: bool, src_is_managed: bool, dst_is_managed: bool) {
         let mut ml = self.managed_w();
-        let mut ids = self.managed_link_ids.write().unwrap();
+        let mut ids = self.link_ids_w();
         if !src_is_dir {
             if src_is_managed || dst_is_managed {
                 ml.remove(to);
@@ -4220,9 +4289,9 @@ impl LineVfs {
         if !src_is_managed && let Some(p) = self.slab.path_of(src.ino) {
             self.record_retired_symlink(&p, &src);
         }
+        let dst_had_lower = self.has_lower_entry(new_parent, new_name)?;
         let dst_is_managed = self.find_child(new_parent.ino, new_name)?.is_some_and(|d| d.lock_state().is_managed_link);
         let src_shadows = self.has_lower_entry(old_parent, old_name)?;
-        let dst_had_lower = self.has_lower_entry(new_parent, new_name)?;
         let promoted_link = self.promoted_link_target(&src)?;
         let _ = self.detach_child_by_name(new_parent, new_name);
 
@@ -4248,6 +4317,9 @@ impl LineVfs {
         match self.resolve_parent_dir(&norm, None) {
             Ok((parent, base)) => {
                 let shadows = whiteout && (explicit_whiteout || self.has_lower_entry(&parent, &base)?);
+                if shadows {
+                    let _ = self.find_child(parent.ino, &base);
+                }
                 let _ = self.detach_child_by_name(&parent, &base);
                 if shadows && let Some(d) = parent.lock_state().dir.as_mut() {
                     d.whiteouts.insert(base);

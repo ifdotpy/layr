@@ -13,11 +13,9 @@ use crate::{
     config::{GlobalConfig, LayerDecl, RepoConfig, verify_peer_signature},
     conflict::{Diff, contains_conflict_markers, extract_conflict_hunks},
     db::{ProjectDb, WarmCacheAttach},
-    git::{
-        self, git_fetch_public_with_have, git_push_public_with_lease, import_git_dir_objects, new_v7, parse_oid,
-        validate_git_remote_url,
-    },
-    git_index, git_remotes,
+    git::*,
+    git_index::*,
+    git_remotes::*,
     git_store::WorktreeUndo,
     layer::{LayerRouter, LayerSyncOp, MAIN_LAYER, unlock_peer_layers, validate_non_main_layer_name},
     model::*,
@@ -29,6 +27,7 @@ use crate::{
 use Component::*;
 use GitHashAlgo::*;
 use GitObjKind::*;
+use LayerVisibility::*;
 use anyhow::{Context, Result, anyhow, bail};
 use layr_objects::fsutil::LstatExt;
 use layr_objects::{
@@ -50,7 +49,7 @@ use std::{
         self, File, Metadata, Permissions, canonicalize, create_dir, create_dir_all, read_dir, read_link, read_to_string,
         remove_dir, remove_dir_all, remove_file, rename, write,
     },
-    io::{self, ErrorKind},
+    io::{self, ErrorKind::*},
     mem,
     path::{Component, Path, PathBuf},
     process,
@@ -151,7 +150,7 @@ impl FlatFile {
             #[cfg(unix)]
             return symlink(std::ffi::OsStr::from_bytes(&self.bytes), path).map(|()| None);
             #[cfg(not(unix))]
-            return Err(io::ErrorKind::Unsupported.into());
+            return Err(io::Unsupported.into());
         }
         let mode = if self.mode == 0 { 0o644 } else { self.mode & 0o777 };
         let mut opts = File::options();
@@ -275,7 +274,7 @@ impl CloneProjectGuard {
         let project_dir = projects_root.join(project);
         match create_dir(&project_dir) {
             Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            Err(e) if e.kind() == AlreadyExists => {
                 bail!("project '{project}' already exists at {}", project_dir.display());
             }
             Err(e) => return Err(e).with_context(|| format!("reserve project dir {}", project_dir.display())),
@@ -431,7 +430,7 @@ impl Repo {
                     let _ = remove_dir_all(&project_dir);
                 }
             }),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            Err(e) if e.kind() == AlreadyExists => {
                 if !project_dir.join("meta.sqlite").is_file() || project_dir.join(CloneProjectGuard::LOCK_FILE).lstat_exists() {
                     bail!("project '{project}' is currently being cloned or initialized");
                 }
@@ -569,7 +568,7 @@ impl Repo {
         let global_cfg = GlobalConfig::load_or_init(home)?;
         let pool = ObjectPool::open(home.join("objects"))?;
         Self::require_common_git_dir(&project_dir, &project)?;
-        let algo = git::detect_git_hash_algo_from_config(&project_dir.join("common.git"))?;
+        let algo = detect_git_hash_algo_from_config(&project_dir.join("common.git"))?;
         let repo = Self {
             home: home.to_path_buf(),
             project,
@@ -964,13 +963,13 @@ impl Repo {
     }
 
     pub fn create_private_layer(&self, name: &str, patterns: Vec<String>) -> Result<LayerRecord> {
-        self.create_layer_inner(name, LayerVisibility::Private, patterns, None, None)
+        self.create_layer_inner(name, Private, patterns, None, None)
     }
     pub fn create_asset_layer(&self, name: &str, patterns: Vec<String>, max_cache_gb: Option<u64>) -> Result<LayerRecord> {
-        self.create_layer_inner(name, LayerVisibility::Asset, patterns, None, max_cache_gb)
+        self.create_layer_inner(name, Asset, patterns, None, max_cache_gb)
     }
     pub fn create_git_layer(&self, name: &str, patterns: Vec<String>, remote_url: Option<String>) -> Result<LayerRecord> {
-        self.create_layer_inner(name, LayerVisibility::Git, patterns, remote_url, None)
+        self.create_layer_inner(name, Git, patterns, remote_url, None)
     }
 
     pub fn layer_keys(&self) -> Result<BTreeMap<String, LayerKey>> {
@@ -1349,7 +1348,7 @@ impl Repo {
     }
 
     pub fn upsert_ref_tx(tx: &Connection, layer: &str, name: &str, oid: &str, immutable: bool, now: i64) -> Result<()> {
-        git::validate_git_ref_name(name)?;
+        validate_git_ref_name(name)?;
         if let Some((cur_oid, true)) = Self::ref_state_conn(tx, layer, name)?
             && cur_oid != oid
         {
@@ -2001,7 +2000,7 @@ impl Repo {
             && same_fs_dev(parent, &git)
         {
             match publish(&git) {
-                Err(e) if e.kind() == ErrorKind::CrossesDevices => {}
+                Err(e) if e.kind() == CrossesDevices => {}
                 result => return Ok(result?),
             }
         }
@@ -2670,7 +2669,7 @@ impl Repo {
             head_oid.map(|s| parse_oid(s).with_context(|| format!("invalid main head OID '{s}' for '{branch}'"))).transpose()?;
         let extra_alts: Vec<_> = [self.git_packs_dir()].into_iter().filter(|p| p.is_dir()).collect();
         let new_tree = head_oid.and_then(|h| self.get_commit(h).ok().flatten()).and_then(|c| parse_oid(&c.tree_id).ok());
-        git::sync_line_dot_git_cas(worktree, git_dir, &self.pool, branch, head.as_ref(), &map, &extra_alts, new_tree)?;
+        sync_line_dot_git_cas(worktree, git_dir, &self.pool, branch, head.as_ref(), &map, &extra_alts, new_tree)?;
         let own_ref = format!("refs/heads/{branch}");
         let refs: Vec<_> = all_refs
             .into_iter()
@@ -2689,17 +2688,17 @@ impl Repo {
         let mut remotes: LayerHeads = cfg
             .remotes
             .into_iter()
-            .filter(|(_, r)| git_remotes::is_git_remote_url(&r.url))
+            .filter(|(_, r)| is_git_remote_url(&r.url))
             .map(|(name, r)| (name, r.url.trim().to_string()))
             .collect();
-        if let Some(url) = cfg.git.origin.filter(|u| git_remotes::origin_setting_ok(u)) {
+        if let Some(url) = cfg.git.origin.filter(|u| origin_setting_ok(u)) {
             remotes.insert("origin".into(), url);
         }
         Ok(remotes)
     }
 
     pub(crate) fn sync_git_dir_remotes(&self, git_dir: &Path) {
-        if let Err(e) = self.line_git_remotes().and_then(|r| git_remotes::sync_git_config_remotes(git_dir, &r)) {
+        if let Err(e) = self.line_git_remotes().and_then(|r| sync_git_config_remotes(git_dir, &r)) {
             eprintln!("warning: git remotes in {} not updated: {e:#}", git_dir.join("config").display());
         }
     }
@@ -2725,7 +2724,7 @@ impl Repo {
                 })
                 .map(|d| d.path.clone())
                 .collect();
-            git_remotes::sync_git_info_exclude(&real_git, &linked)
+            sync_git_info_exclude(&real_git, &linked)
         });
         if let Err(e) = r {
             eprintln!("warning: git exclude in {} not updated: {e:#}", real_git.join("info/exclude").display());
@@ -2744,7 +2743,7 @@ impl Repo {
     /// touching refs or the index. Returns the names of the lines whose config changed.
     pub fn sync_all_line_git_remotes(&self) -> Result<Vec<String>> {
         let remotes = self.line_git_remotes()?;
-        if !git_remotes::sync_git_config_remotes(&self.common_git(), &remotes)? {
+        if !sync_git_config_remotes(&self.common_git(), &remotes)? {
             return Ok(vec![]);
         }
         Ok(self.list_lines()?.into_iter().map(|l| l.name).collect())
@@ -2949,7 +2948,7 @@ impl Repo {
         let tree_oid = self.splice_git_tree(base_tree, delta.iter().copied())?;
         if let Some(bt) = base_tree {
             let diff = delta.into_iter().map(|(p, l)| (p.as_bytes().to_vec(), l.cloned())).collect();
-            git_index::note_tree_diff(bt, tree_oid, diff);
+            note_tree_diff(bt, tree_oid, diff);
         }
         Ok(tree_oid)
     }
@@ -3086,7 +3085,7 @@ impl Repo {
         let links: BTreeSet<_> =
             old.iter().chain(new).filter(|(p, leaf)| leaf.is_gitlink() && old.get(*p) != new.get(*p)).map(|(p, _)| p).collect();
         if !links.is_empty() && Path::new(&run.path).join(".git").try_exists()? {
-            let out = git::clean_git_cmd()
+            let out = clean_git_cmd()
                 .current_dir(&run.path)
                 .args(["--literal-pathspecs", "reset", "-q", &tree.tree_id, "--"])
                 .args(links)
@@ -3237,7 +3236,7 @@ impl Repo {
             && !dg.join("HEAD").is_plain_file()
             && ((snapping_main && !self.vfs_offline(&line) && line.root().is_dir())
                 || dg.join("index").lstat_exists()
-                || git::read_synced_index_head_checked(&dg).map_or(true, |o| o.is_some()))
+                || read_synced_index_head_checked(&dg).map_or(true, |o| o.is_some()))
         {
             bail!("refusing to snap while .git/HEAD is missing in '{}'", line.path);
         }
@@ -3405,7 +3404,7 @@ impl Repo {
         let now = now_unix();
         let summary_msg = created.first().map_or(opts.message.as_str(), |c| c.message.lines().next().unwrap_or(""));
         if snapping_main
-            && git::validate_strict_git_ref_name(&format!("refs/heads/{line_name}")).is_ok()
+            && validate_strict_git_ref_name(&format!("refs/heads/{line_name}")).is_ok()
             && self.common_git().join(format!("refs/heads/{line_name}.lock")).try_exists()?
         {
             bail!("Git branch refs/heads/{line_name} is locked");
@@ -3482,14 +3481,10 @@ impl Repo {
             return Ok(());
         }
         self.sync_git_alternates_if_stale();
-        let synced = git::read_synced_index_head_checked(&dg).ok().flatten();
+        let synced = read_synced_index_head_checked(&dg).ok().flatten();
         let eff_head = if let Some(h) = head_oid {
-            if synced.as_deref() == Some(h) {
-                Some(h.to_string())
-            } else {
-                synced.or_else(|| git::resolve_git_ref_oid(&dg, "HEAD"))
-            }
-        } else if !dg.join(git::INDEX_SYNCED_MARKER).exists() && git::resolve_git_ref_oid(&dg, "HEAD").is_none() {
+            if synced.as_deref() == Some(h) { Some(h.to_string()) } else { synced.or_else(|| resolve_git_ref_oid(&dg, "HEAD")) }
+        } else if !dg.join(INDEX_SYNCED_MARKER).exists() && resolve_git_ref_oid(&dg, "HEAD").is_none() {
             None
         } else {
             return Ok(());
@@ -3497,7 +3492,7 @@ impl Repo {
         if head_oid.is_some() && eff_head.is_none() {
             bail!(
                 "cannot verify staged .git/index while .git/HEAD and {} are missing; restore .git/HEAD or remove .git/index before snapping",
-                git::INDEX_SYNCED_MARKER
+                INDEX_SYNCED_MARKER
             );
         }
         if !dg.join("HEAD").is_file() {
@@ -3505,7 +3500,7 @@ impl Repo {
         }
         // Fast pure-Rust check: if the binary index has no unmerged/intent-to-add entries and
         // matches `eff_head`'s tree entry-for-entry, there is zero index-only content (0 git spawns).
-        if let Some(decoded) = git_index::read_git_index(&dg) {
+        if let Some(decoded) = read_git_index(&dg) {
             if let Some(h) = eff_head.as_deref()
                 && decoded.is_clean_verified(&dg, h)
             {
@@ -3522,17 +3517,17 @@ impl Repo {
                 }
             };
             if let Some(tree) = expected
-                && git_index::index_matches_tree(&decoded, tree)
+                && index_matches_tree(&decoded, tree)
             {
                 if let Some(h) = eff_head.as_deref() {
-                    git_index::note_verified_index(&dg, decoded.index_sha1, h);
+                    note_verified_index(&dg, decoded.index_sha1, h);
                 }
                 return Ok(());
             }
         }
 
         let run_git = |wt: bool, pre: &[&str], args: &[&str], err: &str| -> Result<Vec<u8>> {
-            let mut cmd = git::clean_git_cmd();
+            let mut cmd = clean_git_cmd();
             cmd.args(pre).arg("--git-dir").arg(&dg);
             if wt {
                 cmd.arg("--work-tree").arg(root);
@@ -3623,7 +3618,7 @@ impl Repo {
         }
         // Slow path accepted intentional staged gitlinks/working-tree edits; drop any cached
         // clean-index digest so the upcoming commit refresh rewrites the index cleanly.
-        git_index::evict_verified_index(&dg);
+        evict_verified_index(&dg);
         Ok(())
     }
 
@@ -5496,7 +5491,7 @@ impl Repo {
                     if self.common_git().join("objects/info/alternates").is_symlink() {
                         bail!("refusing undo: '{}' has symlinked Git alternates", lp.display());
                     }
-                    match git::resolve_git_ref_oid(&dg, "HEAD") {
+                    match resolve_git_ref_oid(&dg, "HEAD") {
                         Some(h) if self.get_commit(&h)?.is_none() => {
                             bail!("refusing undo: '{}' has native or unrelated Git commit {}", lp.display(), short_oid(&h))
                         }
@@ -5504,7 +5499,7 @@ impl Repo {
                         head => {
                             let base = match head {
                                 Some(h) => Some(h),
-                                None => match git::read_synced_index_head_checked(&dg).ok().flatten() {
+                                None => match read_synced_index_head_checked(&dg).ok().flatten() {
                                     Some(h) if self.get_commit(&h)?.is_some() => Some(h),
                                     _ => None,
                                 },
@@ -5732,7 +5727,7 @@ impl Repo {
     // -------------------------------------------------------------------------
 
     pub(crate) fn run_git_stdout(flag: &str, dir: &Path, args: &[&str]) -> Result<String> {
-        let mut cmd = git::clean_git_cmd();
+        let mut cmd = clean_git_cmd();
         if dir.is_dir() {
             cmd.current_dir(dir).arg(flag).arg(".");
         } else {
@@ -5831,7 +5826,7 @@ impl Repo {
         exchange: impl FnOnce(&File) -> Result<(GitOid, T, Option<File>)>,
     ) -> Result<T> {
         let name = format!("refs/remotes/{remote}/{branch}");
-        let mirror = git::validate_strict_git_ref_name(&name).is_ok();
+        let mirror = validate_strict_git_ref_name(&name).is_ok();
         if !mirror {
             eprintln!("warning: {name} cannot be mirrored as a Git ref");
         }
@@ -5839,7 +5834,7 @@ impl Repo {
         let lock = Self::lock_file_path(&self.project_dir.join(format!("locks/tracking-{id}")), &name)?;
         let (oid, result, pin) = exchange(&lock)?;
         let hex = oid.to_hex();
-        if git::validate_git_ref_name(&name).is_ok() {
+        if validate_git_ref_name(&name).is_ok() {
             self.record_git_ref("main", &name, &hex, false)
                 .with_context(|| format!("Git confirmed {name} at {oid}, but local tracking failed"))?;
         }
@@ -5904,7 +5899,7 @@ impl Repo {
         drop(import);
         self.mirror_moved_main_refs(&[MAIN_REF]);
         let local_origin = |extra: &[&str]| {
-            let out = git::clean_git_cmd()
+            let out = clean_git_cmd()
                 .arg("--git-dir")
                 .arg(git_dir)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -5925,11 +5920,7 @@ impl Repo {
                     })
                     .flatten();
                 let resolved = single.and_then(|url| {
-                    if !url.starts_with('/')
-                        && !url.contains("://")
-                        && !git_remotes::is_git_remote_helper(url)
-                        && !git_remotes::is_scp_ssh_url(url, true)
-                    {
+                    if !url.starts_with('/') && !url.contains("://") && !is_git_remote_helper(url) && !is_scp_ssh_url(url, true) {
                         let base = if git_dir.file_name().is_some_and(|n| n == ".git") {
                             git_dir.parent().unwrap_or(git_dir)
                         } else {
@@ -5949,8 +5940,8 @@ impl Repo {
                 if let Some(u) = resolved
                     && !u.starts_with('-')
                     && !http_userinfo(&u)
-                    && git_remotes::origin_url_ok(&u)
-                    && git_remotes::is_git_remote_url(&u)
+                    && origin_url_ok(&u)
+                    && is_git_remote_url(&u)
                 {
                     rcfg.remotes.insert(
                         "origin".into(),
@@ -6044,7 +6035,7 @@ impl Repo {
             _ => Self::run_git_stdout("-C", git_dir, &["remote", "get-url", "origin"])
                 .ok()
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty() && validate_git_remote_url(s).is_ok() && crate::git_remotes::origin_url_ok(s)),
+                .filter(|s| !s.is_empty() && validate_git_remote_url(s).is_ok() && origin_url_ok(s)),
         };
         let layer = self.create_git_layer(name, patterns, resolved_remote)?;
         let import = import_git_dir_objects(&resolved_git_dir, &self.pool, &tip)?;
@@ -6493,7 +6484,7 @@ fn packed_git_import_flags_committed_conflict_markers() -> Result<()> {
     let src = home.join("src");
     create_dir_all(&src)?;
     let git = |args: &[&str]| -> Result<String> {
-        let out = crate::git::clean_git_cmd()
+        let out = clean_git_cmd()
             .current_dir(&src)
             .args(args)
             .env("GIT_AUTHOR_NAME", "t")
@@ -6531,7 +6522,7 @@ fn packed_git_import_flags_committed_conflict_markers() -> Result<()> {
 fn git_test_repo(dir: &Path, files: usize) -> Result<impl Fn(&[&str]) -> Result<String> + '_> {
     create_dir_all(dir)?;
     let git = move |args: &[&str]| -> Result<String> {
-        let out = crate::git::clean_git_cmd()
+        let out = clean_git_cmd()
             .current_dir(dir)
             .args(args)
             .env("GIT_AUTHOR_NAME", "t")
@@ -6585,8 +6576,7 @@ fn failed_new_project_import_leaves_no_project() -> Result<()> {
         let guard = CloneProjectGuard::reserve(&layr_home, "imp")?;
         let repo = Repo::init_reserved(&layr_home, "imp", &guard)?;
         let err = repo.import_new_project_from_git(&src.join(".git"), "HEAD", &guard).unwrap_err();
-        let from_write =
-            err.chain().filter_map(|e| e.downcast_ref::<io::Error>()).any(|e| e.kind() == io::ErrorKind::InvalidFilename);
+        let from_write = err.chain().filter_map(|e| e.downcast_ref::<io::Error>()).any(|e| e.kind() == InvalidFilename);
         assert!(from_write, "the failure must come from writing files: {err:#}");
     }
     assert!(!layr_home.join("projects/imp").exists(), "a failed import must remove the project");

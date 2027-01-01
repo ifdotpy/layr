@@ -16,8 +16,9 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail};
 use layr_objects::fsutil::LstatExt;
 use layr_objects::{
-    GitObjKind, GitOid, GitTreeEntry, ObjectPool, encode_git_tree,
+    GitHashAlgo, GitObjKind, GitOid, GitTreeEntry, ObjectPool, cost, encode_git_tree,
     fsutil::{lstat_opt, opt_io},
+    git_hash_with, git_tree_entries_with, hash_git_blob_file_with,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::io::{Error as IoError, ErrorKind::*};
@@ -71,7 +72,7 @@ impl GitTreeLeaf {
         } else {
             fs::read(root.join(path))?
         };
-        if layr_objects::git_hash_with(self.oid.algo(), Blob, &disk) != self.oid {
+        if git_hash_with(self.oid.algo(), Blob, &disk) != self.oid {
             bail!("input_changed: {path}");
         }
         Ok(disk.into())
@@ -313,7 +314,7 @@ impl Repo {
                 bail!("expected git tree at {oid}, got {kind:?}");
             }
             let base_len = prefix.len();
-            for entry in layr_objects::git_tree_entries_with(oid.algo(), &raw) {
+            for entry in git_tree_entries_with(oid.algo(), &raw) {
                 let (name, oid, mode) = entry?;
                 let name = str::from_utf8(name).context("non-UTF-8 Git tree entry name")?;
                 if base_len != 0 {
@@ -353,7 +354,7 @@ impl Repo {
         }
         fn apply(
             pool: &ObjectPool,
-            algo: layr_objects::GitHashAlgo,
+            algo: GitHashAlgo,
             base: Option<GitOid>,
             patch: &Patch<'_>,
             prefix: &str,
@@ -365,7 +366,7 @@ impl Repo {
                 if kind != Tree {
                     bail!("expected git tree at {oid}, got {kind:?}");
                 }
-                for e in layr_objects::git_tree_entries_with(oid.algo(), &raw) {
+                for e in git_tree_entries_with(oid.algo(), &raw) {
                     let (name, id, mode) = e?;
                     let norm = if (mode & 0o170000) == 0o040000 { 0o040000 } else { GitTreeLeaf::from_git_mode(mode, id).mode };
                     entries.insert(str::from_utf8(name)?.to_owned(), (norm, id));
@@ -779,8 +780,7 @@ impl Repo {
     fn entry_matches_leaf(dst: &Path, meta: &fs::Metadata, expected: &GitTreeLeaf) -> Result<bool> {
         if expected.is_symlink() {
             return Ok(meta.is_symlink()
-                && layr_objects::git_hash_with(expected.oid.algo(), Blob, fs::read_link(dst)?.as_os_str().as_encoded_bytes())
-                    == expected.oid);
+                && git_hash_with(expected.oid.algo(), Blob, fs::read_link(dst)?.as_os_str().as_encoded_bytes()) == expected.oid);
         }
         if expected.is_gitlink() || !meta.is_file() {
             return Ok(false);
@@ -789,7 +789,7 @@ impl Repo {
         if ((meta.permissions().mode() & 0o111) != 0) != ((expected.mode & 0o111) != 0) {
             return Ok(false);
         }
-        Ok(layr_objects::hash_git_blob_file_with(expected.oid.algo(), dst, meta.len())?.0 == expected.oid)
+        Ok(hash_git_blob_file_with(expected.oid.algo(), dst, meta.len())?.0 == expected.oid)
     }
 
     /// True if `dst` on a case-insensitive filesystem aliases a path scheduled for deletion
@@ -1227,7 +1227,7 @@ impl Repo {
         let only = live_dirty
             .filter(|d| layers.iter().all(|l| l.name == MAIN_LAYER) && !d.contains(".gitignore") && !d.contains("layr.toml"));
         let (links, sparse) = self.walk_workspace(line, layers, &[], only, Some(&heads), |rel, owner, path, meta| {
-            layr_objects::cost::inc(layr_objects::cost::Cost::FilesStat);
+            cost::inc(cost::Cost::FilesStat);
             let Some(files) = scan.git.get_mut(&owner) else {
                 scan.private.entry(owner).or_default().insert(rel, FlatFile::read(path, meta)?);
                 return Ok(());

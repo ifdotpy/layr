@@ -8,7 +8,7 @@
 
 use Ordering::*;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fmt,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     sync::{Arc, Mutex, RwLock},
@@ -208,8 +208,8 @@ pub fn fsmonitor_position(token: &str) -> Option<(u64, u64)> {
 pub fn collect_line_overlaps(
     cur: Option<&crate::LineVfs>,
     mut siblings: Vec<(String, Arc<crate::LineVfs>)>,
-) -> std::collections::BTreeMap<String, Vec<String>> {
-    let mut overlaps = std::collections::BTreeMap::new();
+) -> BTreeMap<String, Vec<String>> {
+    let mut overlaps = BTreeMap::new();
     let Some(dirty) = cur.and_then(|c| c.open_dirty_paths()) else {
         return overlaps;
     };
@@ -231,8 +231,8 @@ pub fn collect_line_overlaps(
 pub fn collect_line_who_else(
     lines: impl IntoIterator<Item = (String, Arc<crate::LineVfs>)>,
     rel_path: &str,
-) -> (Vec<String>, Vec<String>, std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>) {
-    let (mut covered, mut dirty, mut lower_by_line) = (vec![], vec![], std::collections::BTreeMap::new());
+) -> (Vec<String>, Vec<String>, BTreeMap<String, BTreeMap<String, String>>) {
+    let (mut covered, mut dirty, mut lower_by_line) = (vec![], vec![], BTreeMap::new());
     for (name, vfs) in lines {
         if let Some((lower, is_dirty)) = vfs.who_else_snapshot(rel_path) {
             covered.push(name.clone());

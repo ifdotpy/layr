@@ -27,6 +27,8 @@ use serde_json::from_str;
 #[cfg(test)]
 use serde_json::to_string;
 use similar::{DiffTag, TextDiff};
+#[cfg(test)]
+use std::fs;
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry},
@@ -1639,9 +1641,9 @@ fn bulk_status_reuses_one_index_per_git_directory() -> Result<()> {
     let home = std::env::temp_dir().join(format!("layr-paths-{}", uuid::Uuid::now_v7()));
     let repo = Repo::init(&home, "bulk")?;
     let root = Path::new(&repo.get_line("main")?.unwrap().path).join("src");
-    std::fs::create_dir(&root)?;
+    fs::create_dir(&root)?;
     for i in 0..1024 {
-        std::fs::write(root.join(i.to_string()), "x")?;
+        fs::write(root.join(i.to_string()), "x")?;
     }
     let head = &repo.commit("main", crate::CommitOptions { message: "bulk".into(), ..Default::default() })?[0].oid;
     repo.db.read(|conn| {
@@ -1652,7 +1654,7 @@ fn bulk_status_reuses_one_index_per_git_directory() -> Result<()> {
         assert_eq!(query.dirs.len(), 2);
         Ok(())
     })?;
-    std::fs::remove_dir_all(home)?;
+    fs::remove_dir_all(home)?;
     Ok(())
 }
 
@@ -1686,16 +1688,16 @@ fn unlanded_returns_sorted_paths_and_rejects_non_utf8_tree_entries() -> Result<(
     let home = std::env::temp_dir().join(format!("layr-unlanded-{}", uuid::Uuid::now_v7()));
     let repo = Repo::init(&home, "demo")?;
     let main_dir = std::path::PathBuf::from(repo.get_line("main")?.unwrap().path);
-    std::fs::write(main_dir.join("base.txt"), "base\n")?;
+    fs::write(main_dir.join("base.txt"), "base\n")?;
     let base = repo.commit("main", crate::CommitOptions { message: "base".into(), ..Default::default() })?[0].oid.clone();
 
     let feat = repo.line_new("feat", Some(&base), None)?;
     let feat_dir = std::path::PathBuf::from(&feat.path);
-    std::fs::write(feat_dir.join("z.txt"), "z\n")?;
-    std::fs::write(feat_dir.join("a.txt"), "a\n")?;
-    std::fs::write(feat_dir.join("m.txt"), "m\n")?;
+    fs::write(feat_dir.join("z.txt"), "z\n")?;
+    fs::write(feat_dir.join("a.txt"), "a\n")?;
+    fs::write(feat_dir.join("m.txt"), "m\n")?;
     let feat_head = repo.commit("feat", crate::CommitOptions { message: "feat".into(), ..Default::default() })?[0].oid.clone();
-    std::fs::write(main_dir.join("a.txt"), "main-a\n")?;
+    fs::write(main_dir.join("a.txt"), "main-a\n")?;
     repo.commit("main", crate::CommitOptions { message: "main-div".into(), ..Default::default() })?;
 
     let unlanded = repo.db.read(|conn| LineQuery::new(&repo, conn, "refs/heads/main")?.unlanded(&feat_head))?;
@@ -1718,6 +1720,6 @@ fn unlanded_returns_sorted_paths_and_rejects_non_utf8_tree_entries() -> Result<(
     let err = repo.db.read(|conn| LineQuery::new(&repo, conn, "refs/heads/main")?.unlanded(bad_oid)).unwrap_err();
     assert!(err.to_string().contains("utf-8") || err.to_string().contains("UTF-8"), "expected UTF-8 error: {err:#}");
 
-    let _ = std::fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&home);
     Ok(())
 }

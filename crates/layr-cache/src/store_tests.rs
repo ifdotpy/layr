@@ -732,7 +732,7 @@ fn phase2_b011_b016_b061_live_dirty_scoped_floor_and_empty_cache_reject() {
     //   - a global floor MUST fail closed and bump `crate_b/src/lib.rs`.
     set_t(&main_dir.join("crate_a/src/lib.rs"), t_old);
     set_t(&main_dir.join("crate_b/src/lib.rs"), t_new);
-    fsutil::set_link_mtime(&main_dir.join("crate_b/src/sym.rs"), t_old).unwrap();
+    set_link_mtime(&main_dir.join("crate_b/src/sym.rs"), t_old).unwrap();
     let scoped_floor = InputFloor {
         files: BTreeMap::from([("crate_a/src/lib.rs".into(), (now - 30, 0))]),
         subtrees: BTreeMap::new(),
@@ -775,7 +775,7 @@ fn phase2_b011_b016_b061_live_dirty_scoped_floor_and_empty_cache_reject() {
     set_t(&main_dir.join("crate_a/src/lib.rs"), t_edit);
     set_t(&main_dir.join("crate_b/src/lib.rs"), t_edit);
     set_t(&added_path, t_edit);
-    fsutil::set_link_mtime(&sym_dirty_path, t_edit).unwrap();
+    set_link_mtime(&sym_dirty_path, t_edit).unwrap();
     let owed = BTreeMap::from([("crate_b/src/lib.rs".into(), (now - 10, 0))]);
     let mut batch_live = RestoreBatch {
         head: Some(c2.clone()),

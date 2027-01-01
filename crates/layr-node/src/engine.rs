@@ -24,7 +24,7 @@ use std::{
     fs::{self, create_dir_all, read_dir},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 pub const MAX_IDLE_RO_MOUNTS: usize = 8;
@@ -113,6 +113,12 @@ pub struct NodeImageEngine {
 }
 
 impl NodeImageEngine {
+    fn mounts_l(&self) -> MutexGuard<'_, HashMap<String, Arc<SharedRoMount>>> {
+        self.ro_mounts.lock().unwrap()
+    }
+    fn leases_l(&self) -> MutexGuard<'_, HashMap<String, HashSet<String>>> {
+        self.ro_leases.lock().unwrap()
+    }
     pub fn new(
         data_root: PathBuf,
         mount_root: PathBuf,
@@ -164,10 +170,10 @@ impl NodeImageEngine {
         &self.stats
     }
     pub fn active_ro_trees(&self) -> usize {
-        self.ro_mounts.lock().unwrap().len()
+        self.mounts_l().len()
     }
     pub fn active_ro_lease_count(&self) -> usize {
-        self.ro_leases.lock().unwrap().values().map(HashSet::len).sum()
+        self.leases_l().values().map(HashSet::len).sum()
     }
     pub fn nvme_pool_bytes(&self) -> u64 {
         self.nvme_pool_bytes.load(Relaxed)
@@ -387,7 +393,7 @@ impl NodeImageEngine {
     }
 
     fn touch_ro_mount(&self, key: &str) -> Option<Arc<SharedRoMount>> {
-        let mounts = self.ro_mounts.lock().unwrap();
+        let mounts = self.mounts_l();
         let existing = mounts.get(key)?.clone();
         existing.last_used_seq.store(self.ro_use_seq.fetch_add(1, Relaxed), Relaxed);
         Some(existing)
@@ -395,7 +401,7 @@ impl NodeImageEngine {
 
     fn record_ro_lease(&self, key: &str, holder_id: Option<&str>) {
         if let Some(h) = holder_id {
-            self.ro_leases.lock().unwrap().entry(key.to_owned()).or_default().insert(h.to_owned());
+            self.leases_l().entry(key.to_owned()).or_default().insert(h.to_owned());
         }
     }
 
@@ -444,7 +450,7 @@ impl NodeImageEngine {
             last_used_seq: AtomicU64::new(self.ro_use_seq.fetch_add(1, Relaxed)),
             _block_dev: block_dev,
         });
-        let entry = self.ro_mounts.lock().unwrap().entry(key.clone()).or_insert_with(|| shared.clone()).clone();
+        let entry = self.mounts_l().entry(key.clone()).or_insert_with(|| shared.clone()).clone();
         self.record_ro_lease(&key, holder_id);
         self.pin_tree_on_peer(peer_url, tree_id);
         Ok((entry, false, prefetched))
@@ -479,7 +485,7 @@ impl NodeImageEngine {
     /// RO mounts above `MAX_IDLE_RO_MOUNTS`.
     pub fn release_ro_lease(&self, holder_id: &str, tree_id: Option<&str>) -> bool {
         let mut removed = false;
-        let mut leases = self.ro_leases.lock().unwrap();
+        let mut leases = self.leases_l();
         if let Some(wanted) = tree_id {
             if let Some(holders) = leases.get_mut(wanted) {
                 removed = holders.remove(holder_id);
@@ -502,9 +508,9 @@ impl NodeImageEngine {
 
     /// Evict least-recently-used RO EROFS mounts not referenced by any active lease holder.
     pub fn evict_idle_ro_mounts(&self, keep_idle: usize) {
-        let active_keys: HashSet<_> = self.ro_leases.lock().unwrap().keys().cloned().collect();
+        let active_keys: HashSet<_> = self.leases_l().keys().cloned().collect();
         let evicted: Vec<Arc<SharedRoMount>> = {
-            let mut ro_map = self.ro_mounts.lock().unwrap();
+            let mut ro_map = self.mounts_l();
             let mut idle: Vec<_> = ro_map
                 .iter()
                 .filter(|(k, _)| !active_keys.contains(*k))
@@ -528,8 +534,8 @@ impl NodeImageEngine {
 
     /// Tear down all RO mounts on daemon shutdown.
     pub fn shutdown_ro_mounts(&self) {
-        self.ro_leases.lock().unwrap().clear();
-        let ro_list: Vec<Arc<SharedRoMount>> = self.ro_mounts.lock().unwrap().drain().map(|(_, v)| v).collect();
+        self.leases_l().clear();
+        let ro_list: Vec<Arc<SharedRoMount>> = self.mounts_l().drain().map(|(_, v)| v).collect();
         for ro in ro_list {
             let _ = ro.device.flush_hotset();
             let _ = umount_lazy(&ro.mount_point);

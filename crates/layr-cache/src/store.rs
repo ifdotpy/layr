@@ -10,19 +10,22 @@ use crate::{
 use Admission::*;
 use Component::{CurDir, Normal, ParentDir};
 use DiffState::*;
+use Evidence::Install;
 use History::*;
 use SetMtime::Updated;
 use SkipReason::*;
 use anyhow::{Context, Result, anyhow, bail};
 use layr_core::{
-    CacheDecl, LineRecord, Repo, RepoConfig, WORK_SLOTS_DIR, db::WarmCacheAttach, git::LocalGitSubcmd, normalize_repo_path,
-    now_unix,
+    CacheDecl, LineRecord, ProjectDb, Repo, RepoConfig, WORK_SLOTS_DIR,
+    db::{CACHE_FORMAT_TREE, WarmCacheAttach, default_cache_format},
+    git::{LocalGitSubcmd, local_git_cmd},
+    normalize_repo_path, now_unix,
 };
 use layr_objects::fsutil::LstatExt;
 use layr_objects::{
     GitHashAlgo, GitObjKind, GitOid, ObjectId, Tree, TreeEntry,
-    cost::{self, Cost},
-    fsutil::{self, FileStatKey},
+    cost::{Cost, inc},
+    fsutil::{FileStatKey, advance_clock_marker, open_nofollow, set_link_mtime, set_mtime},
     git_hash_with,
     reflink::{make_tree_removable, reflink_file_exact, reflink_workspace},
     reflink_dir,
@@ -334,7 +337,7 @@ struct DeferredSource {
 pub fn restore_order(caches: BTreeMap<String, CacheDecl>) -> Vec<(String, CacheDecl)> {
     let mut caches: Vec<_> = caches.into_iter().collect();
     caches.sort_by_key(|(_, decl)| {
-        (adapter_evidence(&decl.adapter) == Evidence::Install).then(|| Path::new(&decl.path).components().count())
+        (adapter_evidence(&decl.adapter) == Install).then(|| Path::new(&decl.path).components().count())
     });
     caches
 }
@@ -538,7 +541,7 @@ pub struct CacheEntryRecord {
     pub os: String,
     pub arch: String,
     pub toolchain: String,
-    #[serde(default = "layr_core::db::default_cache_format")]
+    #[serde(default = "default_cache_format")]
     pub format: String,
     pub tree_id: ObjectId,
     pub baseline_mtime: i64,
@@ -1142,7 +1145,7 @@ impl CacheManager {
                 os: platform.os.clone(),
                 arch: platform.arch.clone(),
                 toolchain: row_toolchain,
-                format: layr_core::db::CACHE_FORMAT_TREE.to_string(),
+                format: CACHE_FORMAT_TREE.to_string(),
                 tree_id,
                 baseline_mtime,
                 bytes: total_bytes,
@@ -1239,7 +1242,7 @@ impl CacheManager {
         cache_decl: &CacheDecl,
         commit_oid: &str,
     ) -> Result<MaterializeReport> {
-        let line = repo.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+        let line = repo.require_line(line_name)?;
         let platform = PlatformKey::for_workspace(&cache_decl.adapter, line.root());
         let cache_name = resolve_cache_name(repo, line_name, cache_decl)?;
         Self::restore_line(repo, &line, &cache_name, cache_decl, commit_oid, &platform, direct_unpack_enabled())
@@ -1275,7 +1278,7 @@ impl CacheManager {
         platform: &PlatformKey,
         direct_unpack: bool,
     ) -> Result<MaterializeReport> {
-        let line = repo.get_line(line_name)?.ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
+        let line = repo.require_line(line_name)?;
         Self::restore_line(repo, &line, cache_name, cache_decl, commit_oid, platform, direct_unpack)
     }
 
@@ -1297,7 +1300,7 @@ impl CacheManager {
         {
             return Ok(false);
         }
-        cost::inc(Cost::CacheMiss);
+        inc(Cost::CacheMiss);
         create_dir_all(&native_dir)?;
         if !physical {
             install_managed_symlink(&native_dir, &work_path)?;
@@ -1582,7 +1585,7 @@ impl CacheManager {
             let loaded = load_origin(dir)?;
             let unmarked = loaded.is_none();
             let mut meta = loaded.unwrap_or_default();
-            if handler.evidence() == Evidence::Install {
+            if handler.evidence() == Install {
                 let (alias, rel) = (decl.adapter.to_ascii_lowercase(), Path::new(&decl.path));
                 // Check the donor's own directory: a copied managed tree already had workspace
                 // symlinks rewritten from `from` to `to`.
@@ -1779,7 +1782,7 @@ impl CacheManager {
                     if uses_mtime { rep.replayed_obligations = batch.restored_graph(eff_baseline, newest); }
                     rep.warm_hit = true;
                     rep.exact_hit = entry.commit_oid == commit_oid;
-                    cost::inc(if rep.exact_hit {
+                    inc(if rep.exact_hit {
                         Cost::CacheHitExact
                     } else {
                         Cost::CacheHitAncestor
@@ -1815,7 +1818,7 @@ impl CacheManager {
         }
         // Any fallthrough past the warm-hit return above is a cache miss (empty,
         // incompatible toolchain, or failed relocation).
-        cost::inc(Cost::CacheMiss);
+        inc(Cost::CacheMiss);
 
         // Never report an incompatible old build as usable on an explicit
         // warm. A newly forked line has already isolated rejected live copies.
@@ -1831,7 +1834,7 @@ impl CacheManager {
             && !rep.preserved
             && rep.native_dir.is_dir()
             && (saved_meta.as_ref().is_some_and(|m| m.check_path(rel).is_err())
-                || (adapter_evidence(&decl.adapter) == Evidence::Install
+                || (adapter_evidence(&decl.adapter) == Install
                     && read_link(&rep.symlink_path).ok().as_ref() != Some(&rep.native_dir)));
         if stale_managed {
             remove_path_any(&rep.native_dir)?;
@@ -1977,7 +1980,7 @@ impl CacheManager {
     pub fn stats(repo: &Repo) -> Result<CacheStats> {
         Self::stats_at(&repo.project_dir, &repo.db)
     }
-    pub fn stats_at(project_dir: &Path, db: &layr_core::ProjectDb) -> Result<CacheStats> {
+    pub fn stats_at(project_dir: &Path, db: &ProjectDb) -> Result<CacheStats> {
         db.read(|c| Self::stats_with_conn(project_dir, c))
     }
 
@@ -2093,7 +2096,7 @@ fn copy_slot_dir_contained(src: &Path, dst: &Path, skip: &[&str]) -> Result<Opti
                 }
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(&target, &dp)?;
-                fsutil::set_link_mtime(&dp, meta.modified()?)?;
+                set_link_mtime(&dp, meta.modified()?)?;
             }
         }
         Ok(())
@@ -2106,7 +2109,7 @@ fn copy_slot_dir_contained(src: &Path, dst: &Path, skip: &[&str]) -> Result<Opti
     copies.0.par_iter().try_for_each(|(sp, dp)| reflink_file_exact(sp, dp))?;
     // Children first, after their contents exist.
     for (dir, time) in copies.1 {
-        fsutil::set_mtime(&File::open(&dir)?, time)?;
+        set_mtime(&File::open(&dir)?, time)?;
     }
     Ok(oldest)
 }
@@ -2226,7 +2229,7 @@ fn check_row(
     if let Some(meta) = &meta {
         meta.check_path(rel)?;
     }
-    let upgrade_v223_node = evidence == Evidence::Install
+    let upgrade_v223_node = evidence == Install
         && legacy_rows_enabled()
         && rel == Path::new("node_modules")
         && meta.as_ref().is_some_and(|m| m.version == ORIGIN_VERSION && m.graph_path.is_none());
@@ -2253,7 +2256,7 @@ fn check_row(
         {
             bail!("row_mismatch: incompatible legacy cache platform");
         }
-        if evidence == Evidence::Install {
+        if evidence == Install {
             let saved = meta.as_ref().and_then(|m| m.lockfile_hash.clone()).or_else(|| legacy_lockfile_sidecar(dir));
             let algo = GitOid::from_hex(commit).map(|o| o.algo()).unwrap_or(GitHashAlgo::Sha1);
             let StagedInstall { inputs: staged, self_verified } =
@@ -2353,7 +2356,7 @@ pub fn install_git_cache(
         if let Err(err) = batch.lower(root) {
             return Ok(Some(format!("cache installed, but source lowering failed: {err:#}")));
         }
-        if let Some(settled) = fsutil::advance_clock_marker(root) {
+        if let Some(settled) = advance_clock_marker(root) {
             meta.settled_at = Some(settled);
             let _ = meta.save(&dst);
         }
@@ -2764,7 +2767,7 @@ fn settle_restored_outputs(
     for (d, time) in times {
         // Relocation removes the directories of units it invalidates.
         match File::open(&d) {
-            Ok(dir) => fsutil::set_mtime(&dir, time)?,
+            Ok(dir) => set_mtime(&dir, time)?,
             Err(e) if e.kind() == NotFound => {}
             Err(e) => return Err(e),
         }
@@ -2876,7 +2879,7 @@ pub(crate) fn verify_donor_copy_mtimes(copy_dir: &Path, donor_dir: &Path) -> Res
 }
 
 fn git_stdout(root: &Path, sub: LocalGitSubcmd, args: &[&str]) -> Option<String> {
-    let out = layr_core::git::local_git_cmd(Some(root), sub).args(args).output().ok()?;
+    let out = local_git_cmd(Some(root), sub).args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8(out.stdout).ok()).flatten()
 }
 
@@ -3323,7 +3326,7 @@ impl RestoreBatch {
             self.preserve(Some(&decl.adapter), &report.native_dir, report.baseline_mtime);
         }
         if (report.preserved && (report.relocate_report.is_none() || evidence != Evidence::History))
-            || (evidence == Evidence::Install && report.warm_hit)
+            || (evidence == Install && report.warm_hit)
         {
             // An install only names its revision in a skip: it publishes by its manager's record.
             report.origin = load_origin(&report.native_dir)?;
@@ -3431,7 +3434,7 @@ impl RestoreBatch {
     /// post-lowering filesystem clock reading) and attach it to `reports`.
     pub fn finish(&mut self, root: &Path, reports: &mut [MaterializeReport]) -> Result<()> {
         self.lower(root)?;
-        let settled = fsutil::advance_clock_marker(root);
+        let settled = advance_clock_marker(root);
         for (dir, mut meta) in mem::take(&mut self.stamps) {
             if meta.version == ORIGIN_VERSION && settled.is_some() {
                 meta.settled_at = settled;
@@ -3820,7 +3823,7 @@ fn classify_sources(
             return Some(None);
         }
         let path = root.join(rel);
-        cost::inc(Cost::FilesStat);
+        inc(Cost::FilesStat);
         validate_rel(root, rel).ok()?;
         let meta = path.symlink_metadata().ok()?;
         if is_link {
@@ -3833,7 +3836,7 @@ fn classify_sources(
             return Some(Some((rel.to_owned(), meta.modified().ok()?, None)));
         }
         // Pin stat key from the same O_NOFOLLOW fd whose bytes match `oid` to close TOCTOU.
-        let mut f = fsutil::open_nofollow(&path, false, false).ok()?;
+        let mut f = open_nofollow(&path, false, false).ok()?;
         let before = f.metadata().ok().filter(Metadata::is_file)?;
         let mut bytes = vec![];
         io::Read::read_to_end(&mut f, &mut bytes).ok()?;
@@ -4285,7 +4288,7 @@ impl CacheManager {
         adapter: &str,
         platform: &PlatformKey,
     ) -> Result<CacheEntryRecord> {
-        let install_ids = if adapter_evidence(adapter) == Evidence::Install {
+        let install_ids = if adapter_evidence(adapter) == Install {
             let real = canonicalize(src_dir)?;
             let rel = infer_origin_root(repo, src_dir, &real)?
                 .and_then(|root| Some(real.strip_prefix(canonicalize(root).ok()?).ok()?.to_owned()))

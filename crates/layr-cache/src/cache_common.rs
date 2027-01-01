@@ -17,7 +17,11 @@ use std::{
     collections::VecDeque,
     ffi::OsString,
     fs::{self, File, canonicalize},
-    io::{self, ErrorKind, Read},
+    io::{
+        self,
+        ErrorKind::{self, *},
+        Read,
+    },
     ops::ControlFlow,
     path::{Component, Path, PathBuf},
 };
@@ -37,13 +41,13 @@ pub(crate) fn norm_os_path(p: &Path) -> String {
 }
 
 pub(crate) fn is_not_found_or_not_dir(e: &io::Error) -> bool {
-    matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+    matches!(e.kind(), NotFound | NotADirectory)
 }
 
 /// Open an existing lock file without creating it or following a link. `Ok(None)`: there is none.
 /// `InvalidInput`: something other than a regular file is there.
 pub(crate) fn open_lock_file(path: &Path, write: bool) -> io::Result<Option<File>> {
-    let regular = |m: fs::Metadata| m.is_file().then_some(()).ok_or(io::Error::from(ErrorKind::InvalidInput));
+    let regular = |m: fs::Metadata| m.is_file().then_some(()).ok_or(io::Error::from(InvalidInput));
     let Some(meta) = lstat_opt(path)? else { return Ok(None) };
     regular(meta)?;
     let file = opt_io(open_nofollow(path, write, false))?;
@@ -374,7 +378,7 @@ pub(crate) fn trace_symlink_queue(
             Continue(())
         },
         &|_, _, kind| {
-            if kind == ErrorKind::NotFound { Continue(()) } else { Break(unbumpable.first().cloned()) }
+            if kind == NotFound { Continue(()) } else { Break(unbumpable.first().cloned()) }
         },
         &|| unbumpable.first().cloned(),
     );

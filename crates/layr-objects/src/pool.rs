@@ -15,6 +15,7 @@ use crate::{
 };
 use DecodedBlobFrame::*;
 use GitHashAlgo::*;
+use GitObjKind::*;
 use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use zstd_safe::{DCtx, InBuffer, OutBuffer, compress, compress_bound, decompress, get_error_name};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -380,7 +382,7 @@ impl ObjectPool {
             }
             let res = if pinned { self.get_git_object_pinned(&cur) } else { self.get_git_object(&cur) };
             match res {
-                Ok((GitObjKind::Tag, raw)) => {
+                Ok((Tag, raw)) => {
                     tags.push(cur);
                     let (next, _) = decode_git_tag(&raw).with_context(|| format!("decode Git tag {cur}"))?;
                     cur = next;
@@ -1160,7 +1162,7 @@ impl ObjectPool {
 
     pub fn get_git_commit(&self, oid: &GitOid) -> Result<GitCommitData> {
         let (kind, raw) = self.get_git_object(oid)?;
-        if kind != GitObjKind::Commit {
+        if kind != Commit {
             bail!("expected Git commit {oid}, got {kind:?}");
         }
         decode_git_commit(&raw).with_context(|| format!("decode Git commit {oid}"))
@@ -1232,7 +1234,7 @@ impl ObjectPool {
             let _ = catch_unwind(AssertUnwindSafe(move || {
                 oids.into_par_iter().for_each(|oid| {
                     let _ = catch_unwind(AssertUnwindSafe(|| {
-                        if let Ok((GitObjKind::Blob, body)) = pool.get_git_object(&oid) {
+                        if let Ok((Blob, body)) = pool.get_git_object(&oid) {
                             on_loaded(oid, body);
                         }
                     }));
@@ -2523,18 +2525,17 @@ pub fn encode_blob_frame(magic: &[u8; 4], payload: &[u8]) -> Result<Vec<u8>> {
 
 pub fn zstd_compress(input: &[u8]) -> Result<Vec<u8>> {
     add(Cost::ObjectBytesTranscoded, input.len() as u64);
-    let bound = zstd_safe::compress_bound(input.len());
+    let bound = compress_bound(input.len());
     let mut dst = vec![0u8; bound];
-    let n = zstd_safe::compress(&mut dst[..], input, ZSTD_LEVEL)
-        .map_err(|code| anyhow!("zstd compress failed: {}", zstd_safe::get_error_name(code)))?;
+    let n =
+        compress(&mut dst[..], input, ZSTD_LEVEL).map_err(|code| anyhow!("zstd compress failed: {}", get_error_name(code)))?;
     dst.truncate(n);
     Ok(dst)
 }
 
 fn zstd_decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     let mut dst = vec![0u8; expected_len];
-    let n = zstd_safe::decompress(&mut dst[..], input)
-        .map_err(|code| anyhow!("zstd decompress failed: {}", zstd_safe::get_error_name(code)))?;
+    let n = decompress(&mut dst[..], input).map_err(|code| anyhow!("zstd decompress failed: {}", get_error_name(code)))?;
     dst.truncate(n);
     add(Cost::ObjectBytesTranscoded, n as u64);
     Ok(dst)
@@ -2543,11 +2544,10 @@ fn zstd_decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
 /// Decompress a zstd stream enforcing a hard upper bound on output bytes without trusting
 /// frame content-size headers (protects HTTP endpoints against decompression bombs).
 pub fn zstd_decompress_bounded(input: &[u8], max_len: usize) -> Result<Vec<u8>> {
-    let (mut dctx, mut ib, mut out, mut buf) =
-        (zstd_safe::DCtx::create(), zstd_safe::InBuffer::around(input), vec![], vec![0u8; 64 * 1024]);
+    let (mut dctx, mut ib, mut out, mut buf) = (DCtx::create(), InBuffer::around(input), vec![], vec![0u8; 64 * 1024]);
     loop {
-        let mut ob = zstd_safe::OutBuffer::around(buf.as_mut_slice());
-        let hint = dctx.decompress_stream(&mut ob, &mut ib).map_err(|c| anyhow!("zstd: {}", zstd_safe::get_error_name(c)))?;
+        let mut ob = OutBuffer::around(buf.as_mut_slice());
+        let hint = dctx.decompress_stream(&mut ob, &mut ib).map_err(|c| anyhow!("zstd: {}", get_error_name(c)))?;
         let p = ob.as_slice();
         if out.len().saturating_add(p.len()) > max_len {
             bail!("zstd body exceeds {max_len} bytes");

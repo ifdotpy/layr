@@ -23,6 +23,7 @@
 //! manifest or symlink) or a workspace hidden inside an unreferenced `node_modules`/`.git` tree
 //! sharing the same `CARGO_TARGET_DIR` is out of scope.
 
+use BinDepKind::{Absolute, Package, Target};
 use anyhow::Result;
 use serde_json::Value;
 use std::{
@@ -531,7 +532,7 @@ impl RepoInventory {
                     let mut counts = HashMap::new();
                     for pkg in v.get("package").and_then(TomlValue::as_array).into_iter().flatten() {
                         if let Some(name) = pkg.get("name").and_then(TomlValue::as_str) {
-                            let e = counts.entry(name.to_owned()).or_insert((0, false));
+                            let e = counts.entry(name.to_owned()).or_insert((0usize, false));
                             e.0 += 1;
                             if pkg.get("source").is_none() {
                                 e.1 = true;
@@ -610,9 +611,9 @@ pub(super) fn collect_cargo_unit_roots(
                         let (mut rels, mut non_pkg) = (vec![], HashSet::new());
                         for (k, r) in entries {
                             let Ok(s) = std::str::from_utf8(&raw[r]) else { continue };
-                            if k == BinDepKind::Package {
+                            if k == Package {
                                 rels.push(s.to_owned());
-                            } else if matches!(k, BinDepKind::Absolute | BinDepKind::Workspace) {
+                            } else if matches!(k, Absolute | BinDepKind::Workspace) {
                                 let norm = norm_slashes(s).into_owned();
                                 let lex = lex_norm_str(&norm);
                                 if let Some(ws) = wctx.strip_ws_prefix(&norm) {
@@ -1369,9 +1370,9 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
                 break;
             };
             let in_ws = k == BinDepKind::Workspace;
-            if k == BinDepKind::Target {
+            if k == Target {
                 rec.target_rel(canon_cache.as_deref(), p, ts);
-            } else if Path::new(p).is_absolute() || k == BinDepKind::Absolute {
+            } else if Path::new(p).is_absolute() || k == Absolute {
                 rec.abs(p, ts, false);
             } else if let Some(base) = if in_ws { proven_ws_root.as_ref() } else { unit_root } {
                 rec.root_rel(base, p, ts, false, in_ws);

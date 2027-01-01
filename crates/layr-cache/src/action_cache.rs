@@ -19,6 +19,7 @@
 //!   or non-deterministic `__DATE__`/`__TIME__`/`__TIMESTAMP__` macro usage.
 
 mod clang;
+use clang::{Search, TRACE_FLAGS, frameworks, hidden_probe, supported, trace};
 mod flags;
 pub mod seed;
 use crate::cache_common::{
@@ -161,7 +162,7 @@ struct DirectManifest {
     headers: Vec<(String, String)>,
     /// Other possible header paths that must not exist (prevents `#461` Case 3a).
     shadow_probes: Vec<String>,
-    framework_search: Option<Box<clang::Search>>,
+    framework_search: Option<Box<Search>>,
     /// The caller's exact dependency output, including targets and -MP phony rules.
     depfile: Option<String>,
 }
@@ -260,7 +261,7 @@ pub struct PreparedCompileMiss {
     pub canonical_args: Vec<String>,
     pub dep_paths: Option<Vec<String>>,
     #[serde(default)]
-    framework_search: Option<Box<clang::Search>>,
+    framework_search: Option<Box<Search>>,
     #[serde(default)]
     depfile: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -352,7 +353,7 @@ impl ActionCache {
         // resolve to the same executable and report identical versions.
         let version = format!("{compiler}\0{version}");
 
-        let frameworks = clang::frameworks(&parsed.canonical_args);
+        let frameworks = frameworks(&parsed.canonical_args);
         let direct = !ctx.disable_direct && parsed.allows_direct_mode();
         let source_hash = blake3::hash(&raw_source);
         let direct_key = compute_direct_key(&version, &parsed, &source_hash, ctx);
@@ -585,7 +586,7 @@ impl ParsedCompile {
     fn allows_direct_mode(&self) -> bool {
         self.direct_allowed
             && self.response_files.is_empty()
-            && (!clang::frameworks(&self.canonical_args) || clang::supported(&self.canonical_args))
+            && (!frameworks(&self.canonical_args) || supported(&self.canonical_args))
     }
 }
 
@@ -607,10 +608,10 @@ impl PreparedCompileMiss {
         direct_key: String,
         eligible: bool,
     ) -> Self {
-        let frameworks = clang::frameworks(&parsed.canonical_args);
+        let frameworks = frameworks(&parsed.canonical_args);
         let framework_search = if eligible && frameworks {
             let sdk = ctx.env.get("SDKROOT").map(String::as_str);
-            clang::trace(&ctx.cwd, &parsed.input_file, &pp.dependencies, &pp.stdout, &pp.stderr, sdk).map(Box::new)
+            trace(&ctx.cwd, &parsed.input_file, &pp.dependencies, &pp.stdout, &pp.stderr, sdk).map(Box::new)
         } else {
             None
         };
@@ -1056,7 +1057,7 @@ fn contains_time_macro(bytes: &[u8]) -> bool {
 }
 
 fn has_include_probe(bytes: &[u8], frameworks: bool) -> bool {
-    str::from_utf8(bytes).map_or(true, |s| s.contains("__has_include") || (frameworks && clang::hidden_probe(s)))
+    str::from_utf8(bytes).map_or(true, |s| s.contains("__has_include") || (frameworks && hidden_probe(s)))
 }
 
 fn run_preprocessor(compiler: &str, parsed: &ParsedCompile, ctx: &ActionExecCtx, trace: bool) -> Option<PreprocessResult> {
@@ -1086,7 +1087,7 @@ fn preprocess(
     cmd.current_dir(&ctx.cwd).arg("-E");
     ActionExecCtx::apply_env(&mut cmd, &ctx.env);
     if trace {
-        cmd.args(clang::TRACE_FLAGS);
+        cmd.args(TRACE_FLAGS);
     }
     cmd.args(&parsed.preprocess_args);
 
@@ -1203,7 +1204,7 @@ fn compute_action_key(
 fn compute_direct_key(version: &str, parsed: &ParsedCompile, source_hash: &blake3::Hash, ctx: &ActionExecCtx) -> String {
     // A manifest names absolute headers, even with remapped debug paths.
     // Older framework manifests lack the negative lookups. Keep unrelated hits warm.
-    let domain = if clang::frameworks(&parsed.canonical_args) { b"layr-cc-direct-v7\0" } else { b"layr-cc-direct-v6\0" };
+    let domain = if frameworks(&parsed.canonical_args) { b"layr-cc-direct-v7\0" } else { b"layr-cc-direct-v6\0" };
     let mut hasher = compile_key(domain, version, parsed, ctx, true);
     // Direct hits replay the exact depfile. Object reuse across other target names
     // remains possible through the preprocessed key.
@@ -1335,7 +1336,7 @@ fn load_valid_manifest(
     let Ok(raw) = pool.get_blob(&oid) else { return Ok(None) };
     let Ok(manifest) = serde_json::from_slice::<DirectManifest>(&raw) else { return Ok(None) };
     // 1. A competing header may now take precedence (`#461` Case 3a).
-    let valid = (!clang::frameworks(canonical_args) || manifest.framework_search.as_deref().is_some_and(clang::Search::unchanged))
+    let valid = (!frameworks(canonical_args) || manifest.framework_search.as_deref().is_some_and(Search::unchanged))
         && manifest.shadow_probes.iter().all(|probe| matches!(Path::new(probe).try_exists(), Ok(false)))
         // 2. Verify content BLAKE3 of every included header (`#461` Case 5: mtime-restored edits!).
         && manifest.headers.iter().all(|(path, want)| hash_file_blake3_cached(Path::new(path)).is_ok_and(|got| got == *want));
@@ -1505,7 +1506,7 @@ fn profile_input_digest(db: &ProjectDb, path: &Path) -> Option<String> {
         remember(canon, &digest);
         let lock = PROFILE_DIGESTS_LOCK.get_or_init(|| Mutex::new(()));
         if let Ok(_guard) = lock.lock() {
-            let mut map: HashMap<_, _> = read_json_file(&cache_path);
+            let mut map: BTreeMap<_, _> = read_json_file(&cache_path);
             map.insert(path_key, CachedFileDigest { key: stat_key, blake3: digest.clone(), version_output: None });
             write_json_file(&cache_path, &map, "prof");
         }

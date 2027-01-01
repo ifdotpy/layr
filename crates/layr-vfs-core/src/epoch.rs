@@ -23,7 +23,10 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, Permissions, remove_dir_all, set_permissions},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{
+        AtomicU64,
+        Ordering::{AcqRel, Acquire},
+    },
 };
 
 #[cfg(unix)]
@@ -145,7 +148,7 @@ impl EpochManager {
         if let Some(seq_str) = rel_path.rsplit('/').next().and_then(|s| s.strip_prefix("u_"))
             && let Ok(seq) = seq_str.parse::<u64>()
         {
-            self.next_file_seq.fetch_max(seq.saturating_add(1), Ordering::AcqRel);
+            self.next_file_seq.fetch_max(seq.saturating_add(1), AcqRel);
         }
     }
 
@@ -157,7 +160,7 @@ impl EpochManager {
     /// Allocate a brand-new unique relative upper file path inside an explicit `epoch`.
     pub fn alloc_upper_in_epoch(&self, epoch: u64) -> VfsResult<(u64, String, PathBuf)> {
         self.ensure_epoch_dir(epoch)?;
-        let seq = self.next_file_seq.fetch_add(1, Ordering::AcqRel);
+        let seq = self.next_file_seq.fetch_add(1, AcqRel);
         let rel = format!("e_{epoch}/files/u_{seq}");
         let abs = self.epochs_dir.join(&rel);
         Ok((epoch, rel, abs))
@@ -336,7 +339,7 @@ impl EpochManager {
             epochs_dir: dst_epochs,
             active_epoch: self.active_epoch,
             next_epoch_id: self.next_epoch_id,
-            next_file_seq: AtomicU64::new(self.next_file_seq.load(Ordering::Acquire)),
+            next_file_seq: AtomicU64::new(self.next_file_seq.load(Acquire)),
             snapshots: self.snapshots.clone(),
             frozen_epochs: self.frozen_epochs.clone(),
         };

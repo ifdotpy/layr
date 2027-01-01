@@ -9,6 +9,9 @@
 //!   and read-only system runtime paths.
 
 use anyhow::{Result, bail};
+use layr_objects::fsutil::user_exec_cmd;
+#[cfg(target_os = "macos")]
+use layr_objects::fsutil::{LocalTool, local_tool_cmd};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -48,7 +51,7 @@ pub fn build_sandboxed_command(
     policy: &SandboxPolicy,
 ) -> Result<Command> {
     let mut cmd = if !policy.enabled {
-        let mut c = layr_objects::fsutil::user_exec_cmd(program);
+        let mut c = user_exec_cmd(program);
         c.args(args);
         c
     } else {
@@ -137,7 +140,7 @@ fn build_macos_seatbelt_command(
         sbpl.push_str("(deny network*)\n");
     }
 
-    let mut cmd = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::SandboxExec);
+    let mut cmd = local_tool_cmd(LocalTool::SandboxExec);
     cmd.arg("-p").arg(sbpl).arg("--").arg(program).args(args);
     Ok(cmd)
 }
@@ -235,7 +238,7 @@ fn build_linux_landlock_command(
     let dev_rw_files = canonical_cpaths(["/dev/null", "/dev/tty"].map(Path::new));
     let dev_file_access = (ACCESS_READ_FILE | ACCESS_WRITE_FILE | ACCESS_TRUNCATE) & handled_fs;
 
-    let mut cmd = layr_objects::fsutil::user_exec_cmd(program);
+    let mut cmd = user_exec_cmd(program);
     cmd.args(args);
 
     // SAFETY: only async-signal-safe syscalls (`open`, `close`, `prctl`, `syscall`) are called inside `pre_exec`.

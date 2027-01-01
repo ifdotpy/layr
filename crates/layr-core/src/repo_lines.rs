@@ -2,7 +2,7 @@
 
 use crate::{
     db::{CURRENT_SCHEMA_VERSION, ProjectDb},
-    git::{self, clean_git_in, parse_oid, read_synced_index_head_checked, resolve_git_head_checked},
+    git::*,
     git_index,
     history::split_parent_suffix,
     layer::{LayerRouter, MAIN_LAYER},
@@ -18,7 +18,14 @@ use crate::{
 use ErrorKind::*;
 use anyhow::{Context, Result, anyhow, bail};
 use layr_objects::fsutil::LstatExt;
-use layr_objects::{GitObjKind, GitOid, ObjectPool, fsutil::lossy};
+#[cfg(test)]
+use layr_objects::sha1_digest;
+use layr_objects::{
+    GitObjKind, GitOid, ObjectPool,
+    fsutil::{FileStatKey, lossy, open_nofollow},
+    git_hash_with, mountinfo,
+    reflink::populate_workspace,
+};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde_json::{from_str, to_string};
 use std::{
@@ -163,7 +170,7 @@ fn validate_or_repair_git_alternates(project_dir: &Path, pool_git_dir: &Path, al
         if packs.is_dir() {
             body.push_str(&format!("{}\n", packs.display()));
         }
-        return git::write_alternates_atomic(&alt, &body).is_ok();
+        return write_alternates_atomic(&alt, &body).is_ok();
     }
     true
 }
@@ -480,7 +487,7 @@ impl Repo {
         if let Err(e) = result {
             if published {
                 let branch = Self::line_attached_ref(rec);
-                git::update_refs(&self.common_git(), [(branch.as_str(), None, rec.layer_heads["main"].as_str())].into_iter())
+                update_refs(&self.common_git(), [(branch.as_str(), None, rec.layer_heads["main"].as_str())].into_iter())
                     .with_context(|| format!("{e:#}; also failed to roll back {branch}"))?;
             }
             return Err(e);
@@ -572,7 +579,7 @@ impl Repo {
     #[cfg(unix)]
     fn pin_directory(path: &Path) -> Result<Option<(u64, u64, fs::File)>> {
         use std::os::unix::fs::MetadataExt;
-        let dir = match layr_objects::fsutil::open_nofollow(path, false, true) {
+        let dir = match open_nofollow(path, false, true) {
             Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
                 bail!("refusing to overwrite occupied destination '{}'", path.display())
             }
@@ -653,10 +660,7 @@ impl Repo {
         attach: Option<&Path>,
         include_private: bool,
         source: Option<&LineRecord>,
-        prepare: impl FnOnce(
-            &LineRecord,
-            &mut HashMap<String, (layr_objects::fsutil::FileStatKey, layr_objects::fsutil::FileStatKey, u32)>,
-        ) -> Result<T>,
+        prepare: impl FnOnce(&LineRecord, &mut HashMap<String, (FileStatKey, FileStatKey, u32)>) -> Result<T>,
     ) -> Result<(LineRecord, T)> {
         Self::validate_line_name(name)?;
         let _attach_lock = attach.map(|_| self.lock_home_attach()).transpose()?;
@@ -729,13 +733,7 @@ impl Repo {
         }
         let result = (|| {
             let (kind, summary, original, raw_seeds, main_tree) = if let Some((src, files)) = original {
-                let links = layr_objects::reflink::populate_workspace(
-                    Path::new(&src.path),
-                    &path,
-                    &self.project_dir.join("caches"),
-                    None,
-                    true,
-                )?;
+                let links = populate_workspace(Path::new(&src.path), &path, &self.project_dir.join("caches"), None, true)?;
                 ("line_fork", format!("fork {} -> {name}", src.name), Some((src, files, links)), vec![], None)
             } else {
                 let (raw_seeds, main_tree) = self.populate_line(&rec, true)?;
@@ -763,11 +761,7 @@ impl Repo {
                         && link
                             != (
                                 0o120000,
-                                layr_objects::git_hash_with(
-                                    self.git_hash_algo(),
-                                    GitObjKind::Blob,
-                                    target.as_os_str().as_encoded_bytes(),
-                                ),
+                                git_hash_with(self.git_hash_algo(), GitObjKind::Blob, target.as_os_str().as_encoded_bytes()),
                             )
                     {
                         bail!("input_changed: managed link changed while forking");
@@ -980,7 +974,7 @@ impl Repo {
             Some(links) => links,
             // A format the direct reader does not handle: Git reads it.
             None => {
-                let out = git::clean_git_cmd().arg("--git-dir").arg(&dg).args(["ls-files", "-s", "-z"]).output()?;
+                let out = clean_git_cmd().arg("--git-dir").arg(&dg).args(["ls-files", "-s", "-z"]).output()?;
                 if !out.status.success() {
                     bail!("cannot read Git index: {}", lossy(&out.stderr).trim());
                 }
@@ -1135,7 +1129,7 @@ impl Repo {
         let branch_ref = format!("refs/heads/{}", line.name);
         let raw_head = read_to_string(dg.join("HEAD")).with_context(|| format!("read {}", dg.join("HEAD").display()))?;
         let trimmed = raw_head.trim();
-        let expect_detached = layr_head.is_some() && git::is_expected_detached_branch(dg, &branch_ref);
+        let expect_detached = layr_head.is_some() && is_expected_detached_branch(dg, &branch_ref);
         let valid_head = if expect_detached { parse_oid(trimmed).is_ok() } else { trimmed == format!("ref: {branch_ref}") };
         if !valid_head {
             let (expected, fix) = if expect_detached {
@@ -1159,7 +1153,7 @@ impl Repo {
                     "line '{}' ({}) has inconsistent {} ({}) for HEAD {}; inspect `git status` and run `layr snap -m ...` or realign the index",
                     line.name,
                     line.path,
-                    git::INDEX_SYNCED_MARKER,
+                    INDEX_SYNCED_MARKER,
                     short_oid(sh),
                     layr_head.map(short_oid).unwrap_or_else(|| "<unborn>".into()),
                 );
@@ -1391,7 +1385,7 @@ impl Repo {
         let mut clean_blobs = HashSet::new();
         let mut imported_git_objects = 0usize;
         for (dg, tips) in &by_dir {
-            let imp = git::import_git_dir_objects_multi(dg, &self.pool, tips)?;
+            let imp = import_git_dir_objects_multi(dg, &self.pool, tips)?;
             imported_git_objects += imp.imported.len();
             clean_blobs.extend(imp.clean_blobs.iter().copied());
             imports.push(imp);
@@ -1493,7 +1487,7 @@ impl Repo {
         };
         for item in &chosen {
             let rname = &item.info.name;
-            git::validate_strict_git_ref_name(rname)?;
+            validate_strict_git_ref_name(rname)?;
             if let Some(ref sym) = item.symref {
                 bail!("cannot import symbolic Git ref '{rname}' (points to '{sym}') in line '{line_name}'");
             }
@@ -1554,7 +1548,7 @@ impl Repo {
     }
 
     fn read_raw_git_refs(dg: &Path, line_name: &str) -> Result<Vec<RawGitRef>> {
-        let out_cmd = git::clean_git_cmd()
+        let out_cmd = clean_git_cmd()
             .current_dir(dg)
             .arg("--git-dir")
             .arg(dg)
@@ -1614,7 +1608,7 @@ impl Repo {
     ) -> Result<Vec<ScannedNativeRef>> {
         let name = &line.name;
         let mut out = vec![];
-        let git_obj_dir = pool.git_objects_dir_for(git::detect_git_hash_algo_from_config(&project_dir.join("common.git"))?);
+        let git_obj_dir = pool.git_objects_dir_for(detect_git_hash_algo_from_config(&project_dir.join("common.git"))?);
         let dg = Self::validated_line_git_dir_for_scan(project_dir, &git_obj_dir, line, archived, allow_repair_alternates)?;
         let own_ref = Self::line_attached_ref(line);
         let mut commit_stmt = conn.prepare_cached("SELECT 1 FROM commits WHERE oid = ?1")?;
@@ -1790,7 +1784,7 @@ impl Repo {
                 ),
                 Ok(_) => {
                     let still_mounted = !same_fs_dev(lines_dir, managed)
-                        || match layr_objects::mountinfo::read() {
+                        || match mountinfo::read() {
                             Ok(rows) => rows.iter().any(|r| r.mount_point == *managed),
                             Err(e) => bail!("cannot read mount table before deleting line '{name}': {e}"),
                         };
@@ -1951,7 +1945,7 @@ mod index_fast_path_tests {
             buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
             buf.extend_from_slice(payload);
         }
-        let sum = layr_objects::sha1_digest(&buf);
+        let sum = sha1_digest(&buf);
         buf.extend_from_slice(&sum);
         buf
     }

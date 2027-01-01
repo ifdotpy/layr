@@ -5,7 +5,7 @@ use layr_objects::{
     ObjectId,
     fsutil::{open_nofollow, opt_io},
 };
-use serde_json::{Value, json};
+use serde_json::{Value, from_str, json};
 use std::{
     collections::{BTreeSet, HashMap},
     fs::{self, File, remove_file},
@@ -365,7 +365,7 @@ impl Job {
         // report is terminal even while the lock is still held.
         let mut timed_out = false;
         let mut value = if let Some((report, _)) = &saved {
-            serde_json::from_str(report)?
+            from_str(report)?
         } else if let Ok(f) = open_nofollow(&path.with_extension("result"), false, false) {
             serde_json::from_reader(f)?
         } else if log.is_some() {

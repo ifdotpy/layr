@@ -37,6 +37,7 @@ const TAG_SET_MTIME: u8 = 12;
 const TAG_EPOCH_PUSH: u8 = 13;
 const TAG_EPOCH_ROLLBACK: u8 = 14;
 const TAG_DEMOTE: u8 = 15;
+const TAG_RETIRED_SYMLINK: u8 = 16;
 
 /// Durable metadata mutation record appended to `journal.bin`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,6 +133,11 @@ pub enum JournalOp {
     /// journals that retain earlier frozen checkpoints).
     Demote {
         path: String,
+    },
+    /// Remembered target of a deleted tracked symlink so re-adding the path stamps both targets.
+    RetiredSymlink {
+        path: String,
+        target: String,
     },
 }
 
@@ -459,6 +465,7 @@ journal_op_codec! {
     TAG_EPOCH_PUSH => EpochPush { epoch_id, label, timestamp },
     TAG_EPOCH_ROLLBACK => EpochRollback { target_epoch, new_active_epoch },
     TAG_DEMOTE => Demote { path },
+    TAG_RETIRED_SYMLINK => RetiredSymlink { path, target },
 }
 
 #[cfg(test)]

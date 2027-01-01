@@ -2069,7 +2069,7 @@ mod tests {
         let objects = src.join(".git/objects");
         let calls = AtomicUsize::new(0);
         let count = |_: GitObjKind, _: &[u8]| {
-            calls.fetch_add(1, Ordering::Relaxed);
+            calls.fetch_add(1, Relaxed);
             false
         };
         let threads = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
@@ -2080,7 +2080,7 @@ mod tests {
             .install(|| pool.import_git_objects_packed_limited(&objects, &oids, &count, MAX_PACKED_OBJECT, budget))
             .unwrap();
         assert_eq!(report.packed, oids.len());
-        assert_eq!(calls.load(Ordering::Relaxed), oids.len());
+        assert_eq!(calls.load(Relaxed), oids.len());
         // Only the object the writer needs next may go past a tiny test budget.
         let one_object = 2 * SIZE + SIZE / 1024 + 64;
         assert!(report.peak_bytes > 0 && report.peak_bytes <= budget + one_object, "peak {} bytes", report.peak_bytes);
@@ -2094,7 +2094,7 @@ mod tests {
         let parallel = tmp_dir("budget-parallel");
         let parallel_pool = ObjectPool::open(&parallel).unwrap();
         let normal = threads.install(|| parallel_pool.import_git_objects_packed(&objects, &oids, &count)).unwrap();
-        assert_eq!(calls.load(Ordering::Relaxed), 2 * oids.len());
+        assert_eq!(calls.load(Relaxed), 2 * oids.len());
         assert!(normal.peak_bytes <= crate::pool::PACK_IMPORT_BUFFER);
         assert_eq!(
             only_file(&home.join("git/pack"), "pack").file_name(),

@@ -16,16 +16,18 @@ use FileChangeKind::*;
 use LandOutcome::{Preview, Queued};
 use anyhow::{Context, Error, Result, anyhow, bail};
 use clap::Args;
+use jiff::Timestamp;
 use layr_api::{BlameAtRev, CheckBrief, CheckpointBrief, StatusReport, WhoElseReport, WhyReport};
 use layr_cache::{CacheManager, store::prepare_fuse_caches};
 use layr_collab::{
-    AttachmentKind, AttachmentRecord, ChangeRecord, add_note, check_non_check_gate, explain_why, list_attachments, notes_for_path,
+    AttachmentKind, AttachmentRecord, ChangeRecord, add_note, check_non_check_gate, explain_why, get_change, list_attachments,
+    notes_for_path, open_change_with_expect, queue_change, queue_change_with_expect,
 };
 use layr_core::{
     conflict::Diff,
-    git::{FSMONITOR_OFFLINE_NOTICE, live_fsmonitor_hook, mark_index_fsmonitor_valid},
+    git::{FSMONITOR_OFFLINE_NOTICE, LocalGitSubcmd, live_fsmonitor_hook, local_git_cmd, mark_index_fsmonitor_valid},
     git_remotes::{GIT_ORIGIN_KEY, origin_setting_ok, sync_git_info_exclude},
-    repo::MergeTargetChanged,
+    repo::{LineWorkspaceGuard, MergeTargetChanged},
     *,
 };
 use layr_net::{decode_box_public, find_peer_in_home, get_peer, grant_caps, open_home_peers_db};
@@ -250,7 +252,7 @@ pub(crate) fn resolve_cli_repo_path(ctx: &CliCtx, repo: &Repo, line_name: &str, 
     if raw.is_empty() {
         return Ok(None);
     }
-    let slash_norm = |p: &Path| normalize_repo_path(&layr_core::path_to_repo_rel(p));
+    let slash_norm = |p: &Path| normalize_repo_path(&path_to_repo_rel(p));
     if let Ok(Some(line)) = repo.get_line(line_name) {
         let line_root = line.root();
         let (canon_root, canon_cwd) = (canon_or(line_root), canon_or(&ctx.cwd));
@@ -717,7 +719,7 @@ fn parse_time_filter(raw: &str, end_of_day: bool) -> Result<i64> {
             return Ok(now_unix().saturating_sub(n.saturating_mul(mult)));
         }
     }
-    if let Ok(ts) = s.parse::<jiff::Timestamp>() {
+    if let Ok(ts) = s.parse::<Timestamp>() {
         return Ok(ts.as_second());
     }
     if let Ok(date) = jiff::civil::Date::strptime("%Y-%m-%d", s) {
@@ -807,7 +809,7 @@ pub fn cmd_log(ctx: &CliCtx, revset: Option<String>, layer: String, limit: usize
         }
         for c in &commits {
             let conf = if c.has_conflicts { " [CONFLICT]" } else { "" };
-            let date = jiff::Timestamp::from_second(c.timestamp).map_or_default(|t| t.strftime("%Y-%m-%d").to_string());
+            let date = Timestamp::from_second(c.timestamp).map_or_default(|t| t.strftime("%Y-%m-%d").to_string());
             println!(
                 "{}  {} [{}] ({}) {}{}",
                 short_oid(&c.oid),
@@ -1193,10 +1195,10 @@ pub(crate) fn execute_land(
         };
         if let Some(ref r) = rev
             && r.starts_with("ch-")
-            && let Some(existing) = layr_collab::get_change(&repo, r)?
+            && let Some(existing) = get_change(&repo, r)?
         {
             check_queue_range(&existing.target_ref, &existing.head_oid)?;
-            return Ok(Queued(layr_collab::queue_change_with_expect(&repo, r, expect.as_deref())?));
+            return Ok(Queued(queue_change_with_expect(&repo, r, expect.as_deref())?));
         }
         repo.check_rev_git_head_synced(Some(&line), rev_expr)?;
         let raw_target = target_ref.unwrap_or_else(|| "refs/heads/main".into());
@@ -1212,8 +1214,8 @@ pub(crate) fn execute_land(
         check_source_clean(rev_expr, &oid, false)?;
         check_queue_range(&q_target, &oid)?;
         let ttl = title.unwrap_or_else(|| format!("Merge {} into {q_target}", short_oid(&oid)));
-        let ch = layr_collab::open_change_with_expect(&repo, &oid, &q_target, expect.as_deref(), &ttl, "")?;
-        return Ok(Queued(layr_collab::queue_change(&repo, &ch.id)?));
+        let ch = open_change_with_expect(&repo, &oid, &q_target, expect.as_deref(), &ttl, "")?;
+        return Ok(Queued(queue_change(&repo, &ch.id)?));
     }
 
     let source = rev.as_deref().unwrap_or(&line);
@@ -1941,7 +1943,7 @@ fn close_line_checked_at_tip(
             }
         })
     };
-    let acquire_locks = || -> Result<Vec<layr_core::repo::LineWorkspaceGuard>> {
+    let acquire_locks = || -> Result<Vec<LineWorkspaceGuard>> {
         let mut names = vec![name];
         if matches!(expected, Merged(_)) {
             names.push(MAIN_LAYER);
@@ -3183,9 +3185,8 @@ fn set_git_origin(ctx: &CliCtx, repo: &Repo, key: &str, value: &str) -> Result<(
 /// Inspect a local Git working tree before/after `--from-git` import to surface uncommitted
 /// changes and gitignored paths that are NOT copied by Git history import.
 fn scan_git_working_tree_unimported(git_src: &Path) -> (Vec<String>, Vec<String>) {
-    let Ok(out) = layr_core::git::local_git_cmd(Some(git_src), layr_core::git::LocalGitSubcmd::Status)
-        .args(["--porcelain", "--ignored=matching", "-uall"])
-        .output()
+    let Ok(out) =
+        local_git_cmd(Some(git_src), LocalGitSubcmd::Status).args(["--porcelain", "--ignored=matching", "-uall"]).output()
     else {
         return Default::default();
     };

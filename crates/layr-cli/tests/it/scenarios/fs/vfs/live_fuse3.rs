@@ -219,3 +219,61 @@ fn cli_live_host_fuse3_mount_checkpoint_fork_overlap_fsmonitor_and_run() {
     drop(host);
     let _ = fs::remove_dir_all(&home);
 }
+
+#[test]
+fn fuse_undo_keeps_untouched_baseline_across_restart() {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::Duration;
+
+    if !layr_testkit::Backend::Fuse.require_or_skip() {
+        return;
+    }
+    let home = tmp_dir("fuse-undo-warm");
+    let start_host = || {
+        let mut cmd = Command::new(layr_bin());
+        cmd.arg("--home").arg(&home);
+        let h = crate::support::Host::start(cmd, &home).expect("spawn layr host start");
+        for _ in 0..50 {
+            let st = run_layr(&home, None, &["host", "status"]);
+            if st.status.success() && String::from_utf8_lossy(&st.stdout).contains("RUNNING") {
+                return h;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("layr host did not become ready");
+    };
+    let host1 = start_host();
+    layr_ok(&home, None, &["init", "undo_warm"]);
+    let main_dir = home.join("projects/undo_warm/lines/main");
+    fs::write(main_dir.join("keep.txt"), "keep-v1\n").unwrap();
+    fs::write(main_dir.join("edit.txt"), "edit-v1\n").unwrap();
+    layr_ok(&home, Some(&main_dir), &["snap", "-m", "base"]);
+    layr_ok(&home, Some(&main_dir), &["fork", "work"]);
+    let work = home.join("projects/undo_warm/lines/work");
+    let mtime = |p: &str| {
+        let m = fs::metadata(work.join(p)).unwrap();
+        (m.mtime(), m.mtime_nsec())
+    };
+    let keep_base = mtime("keep.txt");
+    std::thread::sleep(Duration::from_millis(1200));
+    fs::write(work.join("edit.txt"), "edit-v2\n").unwrap();
+    layr_ok(&home, Some(&work), &["snap", "-m", "edit one file"]);
+    assert_eq!(mtime("keep.txt"), keep_base, "snap must keep untouched file at baseline");
+    let edit_snapped = mtime("edit.txt");
+    assert!(edit_snapped > keep_base);
+    layr_ok(&home, Some(&work), &["undo"]);
+    assert_eq!(fs::read_to_string(work.join("edit.txt")).unwrap(), "edit-v1\n");
+    assert_eq!(mtime("keep.txt"), keep_base, "live undo must not shift untouched baseline");
+    let edit_undone = mtime("edit.txt");
+    assert!(edit_undone > edit_snapped, "undone file must advance past snapped mtime");
+    // Restart the host daemon and verify persisted baseline stays warm while undone file stays stamped.
+    layr_ok(&home, None, &["host", "stop"]);
+    drop(host1);
+    let host2 = start_host();
+    assert_eq!(mtime("keep.txt"), keep_base, "reopened line after undo must keep untouched baseline");
+    assert!(mtime("edit.txt") >= edit_undone, "reopened line after undo must keep undone file newer than snapped");
+    layr_ok(&home, Some(&main_dir), &["line", "delete", "work", "--force"]);
+    layr_ok(&home, None, &["host", "stop"]);
+    drop(host2);
+    let _ = fs::remove_dir_all(&home);
+}

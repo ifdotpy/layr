@@ -1,13 +1,8 @@
 //! Each project uses one shared bare Git repository (`common.git`) with linked worktrees.
 //! The workspace is never authoritative for the location of writable Git metadata.
 use crate::{
-    LineRecord, MAIN_LAYER, RefRecord, Repo,
-    git::{self, is_expected_detached_branch, update_refs, validate_strict_git_ref_name},
-    git_index,
-    git_remotes::scan_simple_git_config,
-    repo::MAIN_REF,
-    repo_merge::GitTreeLeaf,
-    stat_cache::StatEntry,
+    LineRecord, MAIN_LAYER, RefRecord, Repo, git::*, git_index, git_remotes::scan_simple_git_config, repo::MAIN_REF,
+    repo_merge::GitTreeLeaf, stat_cache::StatEntry,
 };
 use anyhow::{Context, Result, bail};
 use layr_objects::fsutil::LstatExt;
@@ -56,14 +51,6 @@ pub fn resolve_line_git_dir(root: &Path) -> Result<PathBuf> {
         bail!("invalid .git target {}", dir.display());
     }
     Ok(dir.canonicalize()?)
-}
-
-fn is_plain_dir(p: &Path) -> bool {
-    p.is_plain_dir()
-}
-
-fn is_plain_file(p: &Path) -> bool {
-    p.is_plain_file()
 }
 
 fn plain_dir(path: &Path) -> Result<()> {
@@ -131,7 +118,7 @@ impl Repo {
 
     pub(crate) fn has_valid_common_git_dir(project_dir: &Path) -> bool {
         let common = project_dir.join("common.git");
-        is_plain_dir(&common) && is_plain_file(&common.join("HEAD")) && is_plain_dir(&common.join("worktrees"))
+        common.is_plain_dir() && common.join("HEAD").is_plain_file() && common.join("worktrees").is_plain_dir()
     }
 
     /// `layr sys doctor` label. Open refuses the retired layout, see [`Self::require_common_git`].
@@ -148,7 +135,7 @@ impl Repo {
         }
         for e in read_dir(pdir.join("common.git/worktrees")).ok().into_iter().flatten().flatten() {
             let reg = e.path();
-            if is_plain_dir(&reg) && (!is_plain_file(&reg.join("HEAD")) || !is_plain_file(&reg.join("gitdir"))) {
+            if reg.is_plain_dir() && (!reg.join("HEAD").is_plain_file() || !reg.join("gitdir").is_plain_file()) {
                 return "incomplete common.git worktree registration (missing registration dir or HEAD)";
             }
         }
@@ -170,7 +157,7 @@ impl Repo {
                 None
             };
             if let Some(tp) = raw.map(|tp| e.path().join(tp))
-                && !(is_plain_dir(&tp) && is_plain_file(&tp.join("HEAD")))
+                && !(tp.is_plain_dir() && tp.join("HEAD").is_plain_file())
             {
                 return "incomplete common.git worktree registration (missing registration dir or HEAD)";
             }
@@ -215,7 +202,7 @@ impl Repo {
         }
         let obj_dir = self.pool.git_objects_dir_for(algo);
         create_dir_all(&obj_dir)?;
-        git::write_alternates_atomic(&dir.join("objects/info/alternates"), &format!("{}\n", obj_dir.display()))
+        write_alternates_atomic(&dir.join("objects/info/alternates"), &format!("{}\n", obj_dir.display()))
     }
 
     pub(crate) fn is_git_layer_tx(tx: &Connection, layer: &str) -> Result<bool> {
@@ -233,7 +220,7 @@ impl Repo {
     /// switches `common.git` atomically under the write lock.
     pub fn ensure_git_hash_algo_tx(&self, tx: &Connection, algo: GitHashAlgo, allow_switch: bool) -> Result<()> {
         let common = self.common_git();
-        let current = git::detect_git_hash_algo_from_config(&common)?;
+        let current = detect_git_hash_algo_from_config(&common)?;
         self.set_cached_git_hash_algo(current);
         if current == algo {
             let obj_dir = self.pool.git_objects_dir_for(algo);
@@ -272,11 +259,11 @@ impl Repo {
         }
         let cfg_path = common.join("config");
         let raw = read_to_string(&cfg_path).with_context(|| format!("read {}", cfg_path.display()))?;
-        let updated = git::set_git_config_object_format(&raw, algo);
+        let updated = set_git_config_object_format(&raw, algo);
         fsutil::write_file_atomic(&cfg_path, updated.as_bytes(), "git-config", None, false)?;
         let obj_dir = self.pool.git_objects_dir_for(algo);
         create_dir_all(&obj_dir)?;
-        git::write_alternates_atomic(&common.join("objects/info/alternates"), &format!("{}\n", obj_dir.display()))?;
+        write_alternates_atomic(&common.join("objects/info/alternates"), &format!("{}\n", obj_dir.display()))?;
         if let Ok(entries) = read_dir(common.join("worktrees")) {
             for wt in entries.flatten() {
                 let wt_dir = wt.path();
@@ -353,7 +340,7 @@ impl Repo {
 
     pub(crate) fn relink_worktree(&self, line: &LineRecord, root: &Path) -> Result<()> {
         let dir = self.checked_git_dir(line, root)?;
-        if !is_plain_file(&dir.join("HEAD")) {
+        if !dir.join("HEAD").is_plain_file() {
             bail!("missing .git/HEAD in {}; restore .git/HEAD or inspect .git", dir.display());
         }
         let back = dir.join("gitdir");
@@ -389,7 +376,7 @@ impl Repo {
     }
 
     fn list_branch_refs(&self, common: &Path) -> Result<Vec<String>> {
-        if let Some(refs) = git::list_loose_and_packed_refs(common, "refs/heads") {
+        if let Some(refs) = list_loose_and_packed_refs(common, "refs/heads") {
             return Ok(refs);
         }
         let raw = Self::run_git_stdout("--git-dir", common, &["for-each-ref", "--format=%(refname)", "refs/heads"])?;
@@ -417,7 +404,7 @@ impl Repo {
         };
         // Publish a complete, already locked registration. Never expose a
         // commondir outside worktrees to a workspace or to a Git writer.
-        let tmp = common.join(format!("register-{}", git::new_v7()));
+        let tmp = common.join(format!("register-{}", new_v7()));
         fs::create_dir(&tmp)?;
         let result = (|| -> Result<()> {
             fs::write(tmp.join("locked"), "Managed by Layr\n")?;
@@ -428,9 +415,9 @@ impl Repo {
                 fs::write(tmp.join("layr-detached"), &branch)?;
             }
             let worktree_cfg = if line.mount_kind == "fuse" {
-                let hook = git::current_live_fsmonitor_hook(&self.home, &self.project, &line.name)
+                let hook = current_live_fsmonitor_hook(&self.home, &self.project, &line.name)
                     .unwrap_or_else(|| "layr git fsmonitor".into());
-                git::live_worktree_config(&hook)
+                live_worktree_config(&hook)
             } else {
                 "[core]\n\tfsmonitor = false\n".into()
             };
@@ -480,16 +467,15 @@ impl Repo {
         }
         let oid = line.layer_heads.get("main").map(|s| GitOid::from_hex(s)).transpose()?;
         let work = if fresh && line.mount_kind == "fuse" { &dir } else { root };
-        let synced = git::read_synced_index_head_checked(&dir)?;
+        let synced = read_synced_index_head_checked(&dir)?;
         let old = if fresh { Some(None) } else { Some(expected.unwrap_or(synced.as_deref())) };
-        let hook = (line.mount_kind == "fuse")
-            .then(|| git::current_live_fsmonitor_hook(&self.home, &self.project, &line.name))
-            .flatten();
+        let hook =
+            (line.mount_kind == "fuse").then(|| current_live_fsmonitor_hook(&self.home, &self.project, &line.name)).flatten();
         let tree_of = |h: &str| self.get_commit(h).ok().flatten().and_then(|c| GitOid::from_hex(&c.tree_id).ok());
         let verified_prev =
             old.flatten().and_then(|o| git_index::verified_index_for(&dir, o).map(|(s, strict)| (o, tree_of(o), s, strict)));
         let new_tree = line.layer_heads.get("main").and_then(|h| tree_of(h));
-        git::sync_index(
+        sync_index(
             work,
             &dir,
             &line.name,
@@ -539,9 +525,9 @@ impl Repo {
             return Ok(());
         }
         if let Some(tip) = line.layer_heads.get("main") {
-            git::detach_head(&dir, &branch, tip, None)
+            detach_head(&dir, &branch, tip, None)
         } else {
-            git::replace_symbolic_head(&dir, &branch, &format!("ref: refs/layr/unborn/{}", line.storage_key()))
+            replace_symbolic_head(&dir, &branch, &format!("ref: refs/layr/unborn/{}", line.storage_key()))
         }
     }
 
@@ -607,7 +593,7 @@ impl Repo {
             if actual != oid {
                 // Leave a native branch untouched, even on an originally unborn line.
                 if attached && let Some(tip) = actual.or(oid) {
-                    git::detach_head(&dir, &name, tip, actual)?;
+                    detach_head(&dir, &name, tip, actual)?;
                 }
                 if actual.is_some() {
                     eprintln!("warning: preserving independent Git ref {name} in {}", self.common_git().display());
@@ -617,14 +603,14 @@ impl Repo {
         }
         if let Some(old) = oid {
             if attached {
-                return git::detach_and_delete(&self.common_git(), line.storage_key(), &name, old);
+                return detach_and_delete(&self.common_git(), line.storage_key(), &name, old);
             }
             update_refs(&self.common_git(), [(name.as_str(), None, old)].into_iter())?;
         } else if attached {
-            if git::resolve_git_head_checked(&dir, Some(&self.pool), Some(&self.db))?.is_some() {
+            if resolve_git_head_checked(&dir, Some(&self.pool), Some(&self.db))?.is_some() {
                 bail!("Git branch {name} has a native commit");
             }
-            git::set_symbolic_head(&dir, &format!("refs/layr/unborn/{}", line.storage_key()))?;
+            set_symbolic_head(&dir, &format!("refs/layr/unborn/{}", line.storage_key()))?;
         }
         Ok(())
     }
@@ -655,7 +641,7 @@ impl Repo {
             return Ok(());
         }
         self.check_branch_owner(&name, Some(&dir))?;
-        git::reattach_head(&dir, line.storage_key(), &name, line.layer_heads.get("main").map(String::as_str))
+        reattach_head(&dir, line.storage_key(), &name, line.layer_heads.get("main").map(String::as_str))
     }
 
     pub fn common_git_refs(&self) -> Result<HashMap<String, String>> {
@@ -1081,7 +1067,7 @@ impl Repo {
             return Ok(out);
         }
         if !edits.is_empty()
-            && let Err(e) = git::update_refs_inner(dg, edits.into_iter(), false, None)
+            && let Err(e) = update_refs_inner(dg, edits.into_iter(), false, None)
         {
             eprintln!("warning: cannot update refs in {}: {e:#}", dg.display());
         }
