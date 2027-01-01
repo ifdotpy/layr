@@ -5,14 +5,8 @@
 
 use super::clang::normalize_lexical;
 use std::borrow::Cow;
-<<<<<<< ours
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-||||||| base
-use std::collections::HashSet;
-=======
-use std::collections::{HashMap, HashSet};
->>>>>>> theirs
 use std::fs;
 use std::mem::take;
 use std::path::{Path, PathBuf};
@@ -465,11 +459,12 @@ pub(crate) fn analyze_defines(dd: &str, mode: LangMode) -> DefineAnalysis {
     let (mut all_defined, mut multi, mut defs, mut start, mut ambiguous_raw) =
         (HashSet::new(), HashSet::new(), Vec::new(), 0, false);
     while start < b.len() {
-<<<<<<< ours
         let nl = b[start..].iter().position(|&c| c == b'\n').map_or(b.len(), |r| start + r);
         let mut i = if mode.raw != Some(false) && contains_bytes(&b[start..nl], b"R\"") { start } else { nl };
         while i < b.len() && b[i] != b'\n' {
-            i = if let Some((s, d)) = raw_open(b, i) {
+            i = if matches!(b[i], b'R' | b'L' | b'u' | b'U')
+                && let Some((s, d)) = raw_open(b, i)
+            {
                 if mode.raw == Some(true) {
                     find_raw_close(b, s, d).unwrap_or(b.len())
                 } else {
@@ -481,25 +476,6 @@ pub(crate) fn analyze_defines(dd: &str, mode: LangMode) -> DefineAnalysis {
                     Ok(Some(ne)) => ne,
                     Ok(None) => take_ident(b, i).max(i + 1),
                     Err(()) => {
-||||||| base
-        let mut i = start;
-        if mode.raw != Some(false) {
-            while i < b.len() && b[i] != b'\n' {
-                i = if let Some((s, d)) = raw_open(b, i) {
-                    if mode.raw == Some(true) {
-                        find_raw_close(b, s, d).unwrap_or(b.len())
-                    } else {
-=======
-        let mut i = start;
-        if mode.raw != Some(false) {
-            while i < b.len() && b[i] != b'\n' {
-                i = if matches!(b[i], b'R' | b'L' | b'u' | b'U')
-                    && let Some((s, d)) = raw_open(b, i)
-                {
-                    if mode.raw == Some(true) {
-                        find_raw_close(b, s, d).unwrap_or(b.len())
-                    } else {
->>>>>>> theirs
                         ambiguous_raw = true;
                         b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |r| i + r)
                     }
