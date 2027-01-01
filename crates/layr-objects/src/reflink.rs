@@ -430,8 +430,7 @@ impl CopyPlan {
 
 #[cfg(all(test, target_os = "macos"))]
 mod macos_reflink_tests {
-    use super::restore_cloned_dir_times;
-    use std::fs;
+    use super::*;
     use std::time::{Duration, UNIX_EPOCH};
 
     #[test]

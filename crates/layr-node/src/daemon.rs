@@ -40,6 +40,7 @@ use std::{fs, process};
 use tokio::net::{TcpListener, UnixListener};
 
 pub use layr_net::PROMETHEUS_CONTENT_TYPE;
+#[cfg(target_os = "linux")]
 use layr_objects::fsutil::{LocalTool, local_tool_cmd};
 use serde_json::json;
 use tokio::{select, spawn};
