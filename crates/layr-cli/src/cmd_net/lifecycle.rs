@@ -6,10 +6,10 @@ use crate::context::open_lock_file;
 use layr_objects::fsutil::user_exec_cmd;
 #[cfg(target_os = "macos")]
 use layr_objects::fsutil::{LocalTool, local_tool_cmd};
-#[cfg(any(unix, test))]
-use std::{ffi::OsString, mem};
 #[cfg(unix)]
 use std::io::Write;
+#[cfg(any(unix, test))]
+use std::{ffi::OsString, mem};
 use std::{
     fs::{File, TryLockError},
     io,

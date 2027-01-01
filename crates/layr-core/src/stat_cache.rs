@@ -17,16 +17,12 @@ use layr_objects::{
 };
 use rusqlite::{Connection, Result as SqlResult, Row, Transaction, params, params_from_iter, types::Value};
 use serde_json::to_string;
+use std::{collections::HashMap, fs::Metadata, path::Path};
 #[cfg(unix)]
 use std::{
     fs::File,
     io,
     os::unix::fs::{MetadataExt, PermissionsExt},
-};
-use std::{
-    collections::HashMap,
-    fs::Metadata,
-    path::Path,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -6,12 +6,6 @@ use layr_objects::{
     fsutil::{open_nofollow, opt_io},
 };
 use serde_json::{Value, from_str, json};
-#[cfg(unix)]
-use std::{
-    collections::HashMap,
-    os::unix::fs::MetadataExt,
-    sync::{Condvar, LazyLock},
-};
 use std::{
     collections::BTreeSet,
     fs::{self, File, remove_file},
@@ -21,6 +15,12 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     thread,
     time::Duration,
+};
+#[cfg(unix)]
+use std::{
+    collections::HashMap,
+    os::unix::fs::MetadataExt,
+    sync::{Condvar, LazyLock},
 };
 
 #[derive(Debug)]

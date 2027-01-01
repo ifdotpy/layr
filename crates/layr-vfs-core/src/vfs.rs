@@ -27,9 +27,9 @@ use layr_objects::{
     EntryKind::{self, Symlink as EntrySym},
     ObjectPool, TreeEntry,
 };
-use std::mem::take;
 #[cfg(unix)]
 use std::io;
+use std::mem::take;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fmt,

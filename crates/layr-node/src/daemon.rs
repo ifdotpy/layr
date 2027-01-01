@@ -41,8 +41,6 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-#[cfg(unix)]
-use tokio::{net::UnixListener, select};
 use tokio::{
     net::TcpListener,
     pin,
@@ -52,6 +50,8 @@ use tokio::{
     task::{JoinHandle, spawn_blocking},
     time::{MissedTickBehavior, interval, sleep},
 };
+#[cfg(unix)]
+use tokio::{net::UnixListener, select};
 
 pub use layr_net::PROMETHEUS_CONTENT_TYPE;
 #[cfg(target_os = "linux")]

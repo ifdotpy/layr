@@ -5,8 +5,6 @@
 //! `DebugSnapshotManifest`, returning a single 32-byte `state_id`. Any developer or agent can then
 //! run `layr debug restore <state_id> --out <dir>` to materialize the exact failed state in `<2s`.
 
-#[cfg(unix)]
-use crate::{client::node_mount, daemon::MountRequest};
 use crate::{
     block_store::{
         BlockBackend, ChunkStats, ChunkedBlockDevice, RemoteChunkFetcher, peer_client_from_cfg, push_tree_closure_to_peer,
@@ -18,6 +16,8 @@ use crate::{
         extract_erofs_bytes,
     },
 };
+#[cfg(unix)]
+use crate::{client::node_mount, daemon::MountRequest};
 use anyhow::{Context, Result, anyhow, bail};
 use layr_core::{
     GlobalConfig,

@@ -406,8 +406,8 @@ impl LocalLoopbackClient {
         Ok(Self { connect_timeout, timeout })
     }
     pub fn connect_stream(&self, addr: &str) -> LoopbackResult<TcpStream> {
-        let sa = parse_loopback(addr)
-            .ok_or_else(|| LoopbackError(Error::new(PermissionDenied, format!("non-loopback '{addr}'"))))?;
+        let sa =
+            parse_loopback(addr).ok_or_else(|| LoopbackError(Error::new(PermissionDenied, format!("non-loopback '{addr}'"))))?;
         #[expect(clippy::disallowed_methods)]
         let stream = TcpStream::connect_timeout(&sa, self.connect_timeout.min(self.timeout)).map_err(LoopbackError)?;
         let _ = stream.set_nodelay(true);

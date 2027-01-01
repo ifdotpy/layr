@@ -529,7 +529,6 @@ fn extract_output_arg(compiler: &str, args: &[String]) -> Option<PathBuf> {
     }
 }
 
-
 fn seed_one(
     pool: &ObjectPool,
     db: &ProjectDb,
