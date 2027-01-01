@@ -14,7 +14,10 @@ use std::{
     env::temp_dir,
     ffi::OsStr,
     fs::{Metadata, canonicalize, metadata, read_link, symlink_metadata},
-    io::{Error as IoError, ErrorKind::{InvalidInput, NotADirectory, NotFound}},
+    io::{
+        Error as IoError,
+        ErrorKind::{InvalidInput, NotADirectory, NotFound},
+    },
     iter::once,
     path::{Component, Path, PathBuf},
     str::from_utf8,
