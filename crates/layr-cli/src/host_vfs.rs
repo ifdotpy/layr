@@ -37,7 +37,6 @@ use std::process::id;
 use std::result::Result as StdResult;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    convert::Infallible,
     env, fmt, fs,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -394,13 +393,7 @@ pub async fn bind_host_control_server(state: Arc<VfsHostState>) -> Result<(Socke
     if thread::Builder::new()
         .name("trash-reaper".into())
         .spawn(move || {
-            struct ActiveGuard(Arc<TrashReaperSignal>);
-            impl Drop for ActiveGuard {
-                fn drop(&mut self) {
-                    self.0.active.store(false, Release);
-                }
-            }
-            let _guard = ActiveGuard(r_sig.clone());
+            let _guard = std::mem::DropGuard::new(r_sig.clone(), |s| s.active.store(false, Release));
             lower_reaper_thread_priority();
             let mut failed = HashSet::new();
             loop {
@@ -443,9 +436,7 @@ pub async fn bind_host_control_server(state: Arc<VfsHostState>) -> Result<(Socke
                         let io = TokioIo::new(stream);
                         let svc = service_fn(move |req: Request<Incoming>| {
                             let st = st.clone();
-                            async move {
-                                Ok::<_, Infallible>(handle_control_req(st, req).await)
-                            }
+                            async move { Ok::<_, !>(handle_control_req(st, req).await) }
                         });
                         let _ = hyper::server::conn::http1::Builder::new()
                             .serve_connection(io, svc)

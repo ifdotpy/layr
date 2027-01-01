@@ -52,7 +52,7 @@ use std::{
     fs::{File, canonicalize, create_dir_all, metadata, read, read_to_string, remove_file},
     io::{ErrorKind, Read, Write},
     iter::once,
-    mem::{replace, take},
+    mem::{DropGuard, replace, take},
     path::{Path, PathBuf},
     process::{Command, Output, id},
     str::from_utf8,
@@ -176,14 +176,6 @@ impl ActionExecOutcome {
             Self::Hit { .. } => 0,
             Self::Miss { exit_code, .. } | Self::Passthrough { exit_code } => *exit_code,
         }
-    }
-}
-
-struct TempFileGuard(PathBuf);
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = remove_file(&self.0);
     }
 }
 
@@ -1633,11 +1625,14 @@ fn preprocess(
     }
     let parent = resolve_under(&ctx.cwd, parsed.dep_file.as_ref().unwrap_or(&parsed.output_file)).parent()?.to_path_buf();
     create_dir_all(&parent).ok()?;
-    let tmp = TempFileGuard(parent.join(format!(".layr-cc-dep.{}.{}.tmp", id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed))));
-    File::create_new(&tmp.0).ok()?;
+    let path = parent.join(format!(".layr-cc-dep.{}.{}.tmp", id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+    File::create_new(&path).ok()?;
+    let tmp = DropGuard::new(path, |p| {
+        let _ = remove_file(p);
+    });
     arg(&mut cmd, mode);
     arg(&mut cmd, "-MF");
-    arg(&mut cmd, tmp.0.to_str()?);
+    arg(&mut cmd, tmp.to_str()?);
     if parsed.dep_flags.iter().any(|f| f == "-MP") {
         arg(&mut cmd, "-MP");
     }
@@ -1649,7 +1644,7 @@ fn preprocess(
     }
     cmd.args(post);
     let out = cmd.output().ok().filter(|o| o.status.success())?;
-    let dep = read_to_string(&tmp.0).ok().filter(|d| !d.is_empty())?;
+    let dep = read_to_string(&*tmp).ok().filter(|d| !d.is_empty())?;
     Some((out, dep))
 }
 
@@ -1916,10 +1911,6 @@ fn mark_direct_uncacheable(direct_key: &str, action_key: &str) -> DirectStoreOut
     DirectStoreOutcome::Uncacheable
 }
 
-fn headers_unchanged(headers: &[(String, String)]) -> bool {
-    headers.iter().all(|(path, want)| stat_and_hash_file(Path::new(path)).is_ok_and(|(got, _)| got == *want))
-}
-
 fn inputs_unchanged(p: &PreparedCompileMiss) -> bool {
     let ok = |path: &Path, wh: &str, ws: Option<&FileStatKey>| {
         stat_and_hash_file(path).is_ok_and(|(h, s)| h == wh && ws.is_none_or(|w| *w == s))
@@ -1972,7 +1963,8 @@ fn load_valid_manifest(pool: &ObjectPool, db: &ProjectDb, direct_key: &str) -> R
     let Some(oid) = lookup_action_oid(db, direct_key)? else { return Ok(None) };
     let Ok(raw) = pool.get_blob(&oid) else { return Ok(None) };
     let Ok(manifest) = from_slice::<DirectManifest>(&raw) else { return Ok(None) };
-    let valid = manifest.search.unchanged() && headers_unchanged(&manifest.headers);
+    let valid = manifest.search.unchanged()
+        && manifest.headers.iter().all(|(path, want)| stat_and_hash_file(Path::new(path)).is_ok_and(|(got, _)| got == *want));
     Ok(valid.then_some(manifest))
 }
 

@@ -9,6 +9,8 @@ pub mod sandbox;
 pub use lease::{LEASE_TICKET_ENV, LeaseMode, MachineLease, RUN_SLOTS_ENV, resolve_lease_mode};
 pub use sandbox::{SandboxPolicy, build_sandboxed_command};
 
+use std::mem::DropGuard;
+
 use LeaseMode::*;
 use anyhow::{Context, Result, anyhow, bail};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -336,28 +338,6 @@ pub trait RunHost {
     fn unmount(&self, repo: &Repo, id: &str) -> bool;
 }
 
-struct RunGuard<'a> {
-    repo: &'a Repo,
-    id: &'a str,
-    root: &'a Path,
-    lock_path: PathBuf,
-    mounted: Option<&'a dyn RunHost>,
-    keep: bool,
-}
-
-impl Drop for RunGuard<'_> {
-    fn drop(&mut self) {
-        if !self.keep && self.mounted.is_none_or(|host| host.unmount(self.repo, self.id)) {
-            let _ = fs::remove_dir_all(self.root);
-            for dir in ["caches", "vfs-state"] {
-                let _ = fs::remove_dir_all(self.repo.project_dir.join(dir).join(self.id));
-            }
-            let _ = fs::remove_dir_all(self.repo.project_dir.join("git").join(format!("{}.git", self.id)));
-        }
-        let _ = fs::remove_file(&self.lock_path);
-    }
-}
-
 pub type FailureHook<'a> = &'a dyn Fn(&Path, &RunSpec, i32, &BTreeMap<PathBuf, (PathBuf, i64)>);
 
 pub fn run_with_host(
@@ -657,7 +637,16 @@ fn run_local(
     run_lock.try_lock().with_context(|| format!("acquire per-run lock {}", run_lock_path.display()))?;
     let run_root = runs_dir.join(&run_id);
     fs::create_dir(&run_root)?;
-    let mut guard = RunGuard { repo, id: &run_id, root: &run_root, lock_path: run_lock_path, mounted: None, keep: false };
+    let mut guard = DropGuard::new((None::<&dyn RunHost>, false), |(mounted, keep)| {
+        if !keep && mounted.is_none_or(|host| host.unmount(repo, &run_id)) {
+            let _ = fs::remove_dir_all(&run_root);
+            for dir in ["caches", "vfs-state"] {
+                let _ = fs::remove_dir_all(repo.project_dir.join(dir).join(&run_id));
+            }
+            let _ = fs::remove_dir_all(repo.project_dir.join("git").join(format!("{run_id}.git")));
+        }
+        let _ = fs::remove_file(&run_lock_path);
+    });
 
     let ephemeral_line = LineRecord {
         name: run_id.clone(),
@@ -699,14 +688,14 @@ fn run_local(
         warm.managed_links.insert(".git".into(), git.to_string_lossy().into_owned());
         effective_sandbox.extra_rw_paths.push(git);
         effective_sandbox.extra_ro_paths.extend([repo.git_objects_dir(), repo.git_packs_dir()]);
-        guard.mounted = Some(host);
+        guard.0 = Some(host);
         let mounted = host.mount(repo, &ephemeral_line, &mut warm);
         #[cfg(unix)]
         if mounted.is_err()
             && host.changes(repo, &run_id, "0").is_none()
             && run_root.metadata()?.dev() == runs_dir.metadata()?.dev()
         {
-            guard.mounted = None;
+            guard.0 = None;
         }
         mounted?;
         #[cfg(unix)]
@@ -993,7 +982,7 @@ fn run_local(
     }
     let workspace_path = if spec.keep_workspace {
         fs::write(runs_dir.join(format!(".{run_id}.keep")), b"1")?;
-        guard.keep = true;
+        guard.1 = true;
         Some(run_root.to_string_lossy().into_owned())
     } else {
         None
@@ -1271,32 +1260,20 @@ pub fn bisect_with_host(
     Ok(BisectResult { first_bad_oid: chain[hi].clone(), steps: tested.len(), tested })
 }
 
-struct QueueTempLineGuard<'a> {
-    repo: &'a Repo,
-    name: String,
-    marker: PathBuf,
-}
-
-impl<'a> QueueTempLineGuard<'a> {
-    fn create(repo: &'a Repo, name: String, rev: &str) -> Result<Self> {
-        let locks_dir = repo.project_dir.join("locks");
-        fs::create_dir_all(&locks_dir)?;
-        let marker = locks_dir.join(format!(".owned-line-{name}"));
-        fs::write(&marker, b"")?;
-        if let Err(e) = repo.line_new(&name, Some(rev), None) {
-            let _ = fs::remove_file(&marker);
-            return Err(e);
-        }
-        Ok(Self { repo, name, marker })
+fn create_queue_temp_line<'a>(repo: &'a Repo, name: String, rev: &str) -> Result<DropGuard<String, impl FnOnce(String) + 'a>> {
+    let locks_dir = repo.project_dir.join("locks");
+    fs::create_dir_all(&locks_dir)?;
+    let marker = locks_dir.join(format!(".owned-line-{name}"));
+    fs::write(&marker, b"")?;
+    if let Err(e) = repo.line_new(&name, Some(rev), None) {
+        let _ = fs::remove_file(&marker);
+        return Err(e);
     }
-}
-
-impl Drop for QueueTempLineGuard<'_> {
-    fn drop(&mut self) {
-        let _ = self.repo.line_delete(&self.name, true);
-        let _ = self.repo.sweep_trash();
-        let _ = fs::remove_file(&self.marker);
-    }
+    Ok(DropGuard::new(name, move |name| {
+        let _ = repo.line_delete(&name, true);
+        let _ = repo.sweep_trash();
+        let _ = fs::remove_file(&marker);
+    }))
 }
 
 fn acquire_queue_drain_lock_and_sweep(repo: &Repo) -> Result<fs::File> {
@@ -1482,7 +1459,7 @@ fn drain_queue(repo: &Repo, options: Option<SpeculativeQueueOptions>) -> Result<
             } else {
                 let prefix = if speculative { "_spec" } else { "_queue" };
                 let name = format!("{prefix}-{}", uuid::Uuid::now_v7().simple());
-                let line = QueueTempLineGuard::create(repo, name, &ch.head_oid)?;
+                let line = create_queue_temp_line(repo, name, &ch.head_oid)?;
                 let action = if speculative { "speculative rebase" } else { "rebase" };
                 let conflict_free = |bases: &[&str], head: &str| match repo.first_conflicted_in_range(bases, head) {
                     Ok(None) => Ok(()),
@@ -1491,7 +1468,7 @@ fn drain_queue(repo: &Repo, options: Option<SpeculativeQueueOptions>) -> Result<
                 };
                 let result = match &base {
                     None => conflict_free(&[], &ch.head_oid).map(|()| (ch.head_oid.clone(), vec![])),
-                    Some(oid) => match repo.rebase(&line.name, oid) {
+                    Some(oid) => match repo.rebase(&line, oid) {
                         Ok(rb) if !rb.has_conflicts => {
                             conflict_free(&[oid.as_str()], &rb.commit_oid).map(|()| (rb.commit_oid, rb.union_merged))
                         }
@@ -1529,7 +1506,7 @@ fn drain_queue(repo: &Repo, options: Option<SpeculativeQueueOptions>) -> Result<
         let results = match &options {
             Some(opts) => check_wave(repo, &wave, &checks, opts),
             None => {
-                let spec = RunSpec { line_context: local_line.as_ref().map(|line| line.name.clone()), ..Default::default() };
+                let spec = RunSpec { line_context: local_line.as_deref().cloned(), ..Default::default() };
                 vec![wave[0].check(repo, &checks, spec, false)]
             }
         };

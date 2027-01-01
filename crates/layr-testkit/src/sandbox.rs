@@ -346,7 +346,7 @@ fn verify_real_layr_binary(prog: &Path, sandbox_root: &Path) -> Result<()> {
     let Some(env_bin) = std::env::var_os("CARGO_BIN_EXE_layr") else {
         bail!("Cmd::measure() requires CARGO_BIN_EXE_layr to verify the compiled `{expected_name}` binary");
     };
-    let expected = fs::canonicalize(&env_bin).with_context(|| format!("resolve CARGO_BIN_EXE_layr {:?}", env_bin))?;
+    let expected = fs::canonicalize(&env_bin).with_context(|| format!("resolve CARGO_BIN_EXE_layr {env_bin:?}"))?;
     if canon != expected {
         bail!("Cmd::measure() requires the compiled CARGO_BIN_EXE_layr ({}), got {}", expected.display(), canon.display());
     }

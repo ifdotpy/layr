@@ -449,7 +449,7 @@ mod tests {
 
         // Push Host B -> Host A and verify DELTA transfer (already-present objects skipped via v2.2 common + zip-diff!)
         let push_rep = sync_push(&repo_b, "studio-1", None).unwrap();
-        assert!(push_rep.skipped_existing_objects >= 5, "expected delta transfer to skip existing objects, got {:?}", push_rep);
+        assert!(push_rep.skipped_existing_objects >= 5, "expected delta transfer to skip existing objects, got {push_rep:?}");
         assert_eq!(push_rep.transferred_git, 3); // new commit, tree, from_b.txt (NOT hello.txt!)
         assert_eq!(push_rep.transferred_blobs, 3); // new private commit, tree, .env.prod
 
@@ -1266,7 +1266,7 @@ mod tests {
                 .env("GIT_COMMITTER_EMAIL", "test@layr.local")
                 .status()
                 .unwrap();
-            assert!(st.success(), "git {:?} failed", args);
+            assert!(st.success(), "git {args:?} failed");
         };
         run_git(&["init", "-q", "-b", "main"]);
         fs::create_dir_all(git_ws.join("src")).unwrap();
@@ -4906,7 +4906,7 @@ mod tests {
                             } else if m == http::Method::HEAD {
                                 *resp.status_mut() = http::StatusCode::NOT_FOUND;
                             }
-                            Ok::<_, std::convert::Infallible>(resp)
+                            Ok::<_, !>(resp)
                         }
                     });
                     let _ = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
@@ -7322,7 +7322,7 @@ mod tests {
                                         *resp.status_mut() = http::StatusCode::NOT_FOUND;
                                     }
                                 }
-                                Ok::<_, std::convert::Infallible>(resp)
+                                Ok::<_, !>(resp)
                             }
                         });
                         let _ = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())

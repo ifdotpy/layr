@@ -46,7 +46,7 @@ REPO_DIR="$D/../.."
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_DIR/target}"
 LAYR_VFS2_LIB_DIR="${LAYR_VFS2_LIB_DIR:-$TARGET_DIR/release}"
 if [ ! -f "$LAYR_VFS2_LIB_DIR/liblayr_vfs_fskit.a" ]; then
-    (cd "$REPO_DIR" && CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release --locked -p layr-vfs-fskit)
+    (cd "$REPO_DIR" && CARGO_TARGET_DIR="$TARGET_DIR" cargo rustc --release --locked -p layr-vfs-fskit --crate-type staticlib)
 fi
 
 # Content-addressed cache of signed Layr.app: keyed by TEAM_ID, rust-toolchain.toml, and all

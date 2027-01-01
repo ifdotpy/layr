@@ -71,11 +71,11 @@ mkdir -p "$BUILD_DIR" "$DERIVED_DATA"
 TOTAL_STEPS=$([ "$PACKAGE_APP" = "1" ] && echo 4 || echo 3)
 
 echo "[1/${TOTAL_STEPS}] Building Rust staticlib layr-vfs-fskit ($PROFILE, target_dir=$TARGET_DIR)..."
-CARGO_ARGS=(-p layr-vfs-fskit)
+CARGO_ARGS=(-p layr-vfs-fskit --crate-type staticlib)
 if [ "$PROFILE" = "release" ]; then
     CARGO_ARGS+=(--release)
 fi
-(cd "$WORKSPACE_DIR" && MACOSX_DEPLOYMENT_TARGET="$MACOS_TARGET" CARGO_TARGET_DIR="$TARGET_DIR" cargo build "${CARGO_ARGS[@]}")
+(cd "$WORKSPACE_DIR" && MACOSX_DEPLOYMENT_TARGET="$MACOS_TARGET" CARGO_TARGET_DIR="$TARGET_DIR" cargo rustc "${CARGO_ARGS[@]}")
 
 STATICLIB="$TARGET_DIR/$PROFILE/liblayr_vfs_fskit.a"
 if [ ! -f "$STATICLIB" ]; then

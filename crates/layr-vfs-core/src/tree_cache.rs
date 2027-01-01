@@ -289,25 +289,16 @@ impl TreeCache {
             self.prefetch_in_flight.fetch_sub(1, AcqRel);
             return;
         }
-        struct PrefetchGuard {
-            in_flight: Arc<AtomicUsize>,
-            pending: Arc<Mutex<HashSet<GitOid>>>,
-            oids: Vec<GitOid>,
-        }
-        impl Drop for PrefetchGuard {
-            fn drop(&mut self) {
-                let mut g = unpoison(self.pending.lock());
-                for oid in &self.oids {
+        let guard = std::mem::DropGuard::new(
+            (self.prefetch_in_flight.clone(), self.prefetch_pending.clone(), missing.clone()),
+            |(in_flight, pending, oids)| {
+                let mut g = unpoison(pending.lock());
+                for oid in &oids {
                     g.remove(oid);
                 }
-                self.in_flight.fetch_sub(1, AcqRel);
-            }
-        }
-        let guard = PrefetchGuard {
-            in_flight: self.prefetch_in_flight.clone(),
-            pending: self.prefetch_pending.clone(),
-            oids: missing.clone(),
-        };
+                in_flight.fetch_sub(1, AcqRel);
+            },
+        );
         let cache = self.chunk_cache.clone();
         pool.spawn_git_blob_prefetch(missing, move |oid, body| {
             let _keep = &guard;

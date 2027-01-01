@@ -772,14 +772,10 @@ mod linux_ublk {
                 unpoison(m.lock())
             }
             thread::scope(|sc| {
-                struct StopWorkers<'a>(&'a (Mutex<(VecDeque<(usize, UblksrvIoDesc, usize, usize)>, bool)>, Condvar));
-                impl Drop for StopWorkers<'_> {
-                    fn drop(&mut self) {
-                        lock(&(self.0).0).1 = true;
-                        (self.0).1.notify_all();
-                    }
-                }
-                let _stop_workers = StopWorkers(wref);
+                let _stop_workers = std::mem::DropGuard::new(wref, |w| {
+                    lock(&w.0).1 = true;
+                    w.1.notify_all();
+                });
                 if let Some(wfd) = efd_fd {
                     for _ in 0..READ_WORKERS {
                         sc.spawn(move || {

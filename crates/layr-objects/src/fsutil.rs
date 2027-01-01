@@ -882,13 +882,7 @@ mod tests {
             assert_eq!(err.kind(), kind);
         }
         let dir = std::env::temp_dir().join(format!("layr-fsutil-lstat-{}", rand::random::<u64>()));
-        struct Guard(std::path::PathBuf);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let _guard = Guard(dir.clone());
+        let _guard = std::mem::DropGuard::new(dir.clone(), |p| _ = std::fs::remove_dir_all(p));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("f");
         std::fs::write(&file, b"ok").unwrap();
