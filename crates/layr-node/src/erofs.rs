@@ -975,16 +975,10 @@ pub fn extract_erofs_bytes(img: &[u8], dst: &Path) -> Result<u64> {
                         fs::remove_file(&child_path)?;
                     }
                     fs::write(&child_path, data)?;
-<<<<<<< ours
                     #[cfg(unix)]
-                    let _ = fs::set_permissions(&child_path, fs::Permissions::from_mode((cmode & 0o7777) as u32));
+                    let _ = fs::set_permissions(&child_path, fs::Permissions::from_mode((cmode & 0o0777) as u32));
                     #[cfg(not(unix))]
                     let _ = cmode;
-||||||| base
-                    let _ = fs::set_permissions(&child_path, fs::Permissions::from_mode((cmode & 0o7777) as u32));
-=======
-                    let _ = fs::set_permissions(&child_path, fs::Permissions::from_mode((cmode & 0o0777) as u32));
->>>>>>> theirs
                     *extracted += 1;
                 }
             }

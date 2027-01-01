@@ -12,15 +12,9 @@ use crate::{
     engine::{NodeImageEngine, RoLeaseRequest, RoReleaseRequest},
     image::{ANNO_LAYR_PEER, ANNO_LAYR_PROJECT, ANNO_LAYR_S3, ANNO_LAYR_TREE_ID},
 };
-<<<<<<< ours
 #[cfg(unix)]
 use anyhow::Context;
-use anyhow::{Result, anyhow};
-||||||| base
-use anyhow::{Context, Result, anyhow};
-=======
-use anyhow::{Context, Result, anyhow, ensure};
->>>>>>> theirs
+use anyhow::{Result, anyhow, ensure};
 use bytes::{BufMut, Bytes, BytesMut};
 use http::{HeaderValue, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};

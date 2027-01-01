@@ -16,15 +16,9 @@ use crate::{
         extract_erofs_bytes,
     },
 };
-<<<<<<< ours
 #[cfg(unix)]
 use crate::{client::node_mount, daemon::MountRequest};
-use anyhow::{Context, Result, anyhow, bail};
-||||||| base
-use anyhow::{Context, Result, anyhow, bail};
-=======
 use anyhow::{Context, Result, anyhow, bail, ensure};
->>>>>>> theirs
 use layr_core::{
     GlobalConfig,
     git::{LocalGitSubcmd, local_git_cmd},

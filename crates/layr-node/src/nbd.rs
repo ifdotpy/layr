@@ -6,37 +6,21 @@
 //! request handle.
 
 use crate::block_store::BlockBackend;
-<<<<<<< ours
 #[cfg(unix)]
-use anyhow::Context;
+use anyhow::{Context, ensure};
 use anyhow::{Result, bail};
-||||||| base
-use anyhow::{Context, Result, bail};
-=======
-use anyhow::{Context, Result, bail, ensure};
->>>>>>> theirs
 #[cfg(target_os = "linux")]
 use std::thread::{self, JoinHandle};
 #[cfg(unix)]
 use std::{
     io::{ErrorKind, Read, Write},
     os::unix::net::UnixStream,
-<<<<<<< ours
-    sync::Mutex,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Condvar, Mutex},
 };
 use std::{
-||||||| base
-=======
-    panic::{AssertUnwindSafe, catch_unwind},
->>>>>>> theirs
     path::{Path, PathBuf},
-<<<<<<< ours
     sync::Arc,
-||||||| base
-    sync::{Arc, Mutex},
-=======
-    sync::{Arc, Condvar, Mutex},
->>>>>>> theirs
 };
 
 pub const NBD_REQUEST_MAGIC: u32 = 0x2560_9513;
@@ -54,13 +38,10 @@ pub const NBD_FLAG_SEND_FLUSH: u64 = 1 << 2;
 
 /// Serve the Linux kernel NBD wire protocol over `stream` against `backend` until `NBD_CMD_DISC`
 /// or EOF. Works on both Linux and macOS (unit tests).
-<<<<<<< ours
 #[cfg(unix)]
-||||||| base
-=======
 const MAX_NBD_IO_LEN: usize = 4 << 20;
 
->>>>>>> theirs
+#[cfg(unix)]
 pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> Result<()> {
     let mut reader = stream.try_clone()?;
     let writer = Arc::new(Mutex::new(stream));
@@ -138,15 +119,12 @@ pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> R
     Ok(())
 }
 
-<<<<<<< ours
 #[cfg(unix)]
-||||||| base
-=======
 fn run_nbd_op(f: impl FnOnce() -> Result<()>) -> u32 {
     catch_unwind(AssertUnwindSafe(f)).map_or(libc::EIO as u32, nbd_errno)
 }
 
->>>>>>> theirs
+#[cfg(unix)]
 fn nbd_errno(res: Result<()>) -> u32 {
     if res.is_ok() { 0 } else { libc::EIO as u32 }
 }
@@ -330,7 +308,7 @@ impl AttachedNbd {
     pub fn detach(&mut self) {}
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
