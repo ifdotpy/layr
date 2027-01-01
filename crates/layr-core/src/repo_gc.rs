@@ -95,6 +95,12 @@ fn open_run_pin(entry: &fs::DirEntry) -> io::Result<Option<fs::File>> {
     opt_io(entry.file_type().and_then(|kind| kind.is_file().then(|| File::open(entry.path())).transpose())).map(Option::flatten)
 }
 
+fn open_gc_pool(home: &Path) -> Result<ObjectPool> {
+    // Reject non-UTF-8 Layr homes on every OS before opening the shared object pool.
+    Repo::abs_home_path(home)?;
+    ObjectPool::open(home.join("objects"))
+}
+
 impl Repo {
     /// Fail-closed cross-project garbage collection across `<home>/projects/`.
     /// Sweeps unreferenced BLAKE3 blobs or Git objects ONLY when every reachable root set
@@ -112,7 +118,7 @@ impl Repo {
         pinned_git: &HashSet<GitOid>,
     ) -> Result<(HashSet<ObjectId>, HashSet<GitOid>, bool, bool, SystemTime)> {
         let home = home.as_ref();
-        let pool = ObjectPool::open(home.join("objects"))?;
+        let pool = open_gc_pool(home)?;
         let barrier = pool.snapshot_barrier()?;
         barrier.lock()?;
         let (live_blobs, live_git, complete_blob_mark, complete_git_mark, repos_to_sweep) =
@@ -144,7 +150,7 @@ impl Repo {
         }
         let (mut b_all, mut g_all, mut repos_to_sweep) = (discovered_ok, discovered_ok, vec![]);
         for pdir in project_dirs {
-            let pname = pdir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let pname = pdir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_owned();
             let r = match Self::open_dir_for_sweep(home, pdir, pname.clone(), "GC") {
                 Ok(Some(r)) => r,
                 res => {
@@ -175,7 +181,7 @@ impl Repo {
         pinned_git: &HashSet<GitOid>,
     ) -> Result<GcSweepPlan> {
         let home = home.as_ref();
-        let pool = ObjectPool::open(home.join("objects"))?;
+        let pool = open_gc_pool(home)?;
         let (b, g, b_ok, g_ok, cutoff) = Self::collect_all_projects_live_objects(home, Some(grace), pinned_blobs, pinned_git)?;
         pool.plan_sweep_unreferenced_at(&b, &g, cutoff, grace, b_ok, g_ok)
     }
@@ -187,7 +193,7 @@ impl Repo {
         pinned_git: &HashSet<GitOid>,
     ) -> Result<GcReport> {
         let home = home.as_ref();
-        let pool = ObjectPool::open(home.join("objects"))?;
+        let pool = open_gc_pool(home)?;
         let mut repos_to_sweep = vec![];
         let rep = pool.sweep_with_mark(grace, || {
             let (b, g, b_ok, g_ok, repos) = Self::mark_projects_locked(home, &pool, Some(grace), pinned_blobs, pinned_git)?;
@@ -204,14 +210,14 @@ impl Repo {
         pinned_blobs: &HashSet<ObjectId>,
     ) -> Result<usize> {
         let home = home.as_ref();
-        let pool = ObjectPool::open(home.join("objects"))?;
+        let pool = open_gc_pool(home)?;
         let cutoff = crate::now_unix().saturating_sub(grace.as_secs().min(i64::MAX as u64) as i64);
         let mut pruned = 0usize;
         for pdir in discover_project_dirs(&home.join("projects")).0 {
             let db_path = pdir.join("meta.sqlite");
-            let pname = pdir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let pname = pdir.file_name().and_then(|n| n.to_str()).unwrap_or("");
             let Ok(db) =
-                ProjectDb::open_existing_project(&db_path, Some("corrupt cache prune"), |v| Self::probe_error(&pdir, &pname, v))
+                ProjectDb::open_existing_project(&db_path, Some("corrupt cache prune"), |v| Self::probe_error(&pdir, pname, v))
             else {
                 continue;
             };
@@ -1019,6 +1025,13 @@ pub fn discover_project_dirs(root: &Path) -> (Vec<PathBuf>, bool) {
                 continue;
             };
             let p = e.path();
+            // Non-UTF-8 directories are forbidden on every OS (see `db::require_utf8_path`); fail
+            // closed if a stray non-UTF-8 entry sits outside a project (nested `meta.sqlite` under
+            // a non-UTF-8 dir is also caught fail-closed by `probe_layr_project_db` below).
+            if !inside_project && p.to_str().is_none() {
+                complete = false;
+                continue;
+            }
             if ft.is_symlink() {
                 if is_root
                     && let Ok(canon) = canonicalize(&p)

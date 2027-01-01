@@ -1,7 +1,7 @@
 //! Local line lifecycle (`line new/list/delete/attach/fork`) (ADR-0004).
 
 use crate::{
-    db::{CURRENT_SCHEMA_VERSION, ProjectDb},
+    db::{CURRENT_SCHEMA_VERSION, ProjectDb, require_utf8_path},
     git::*,
     git_index,
     history::split_parent_suffix,
@@ -420,6 +420,8 @@ impl Repo {
     }
 
     fn resolve_and_check_attach_path(&self, attach_path: &Path) -> Result<PathBuf> {
+        // Forbid non-UTF-8 attach paths uniformly across OSes (see `db::require_utf8_path`).
+        require_utf8_path(attach_path, "attached workspace")?;
         let abs_raw =
             if attach_path.is_absolute() { attach_path.to_path_buf() } else { std::env::current_dir()?.join(attach_path) };
         let abs_norm = resolve_path_with_symlinks(&abs_raw)?;
@@ -449,6 +451,7 @@ impl Repo {
             canon.push(seg);
         }
         let canon = resolve_path_with_symlinks(&canon)?;
+        require_utf8_path(&canon, "attached workspace")?;
         self.check_path_no_home_or_other_project_overlap(&canon)?;
         for ex in self.list_lines()? {
             let ex_c = canon_or_self(Path::new(&ex.path));

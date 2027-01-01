@@ -12,7 +12,7 @@ use crate::{
     ConflictStop,
     config::{GlobalConfig, LayerDecl, RepoConfig, verify_peer_signature},
     conflict::{Diff, contains_conflict_markers, extract_conflict_hunks},
-    db::{ProjectDb, WarmCacheAttach},
+    db::{ProjectDb, WarmCacheAttach, require_utf8_path},
     git::*,
     git_index::*,
     git_remotes::*,
@@ -414,8 +414,12 @@ impl Repo {
     }
 
     pub fn abs_home_path(home: &Path) -> Result<PathBuf> {
+        // Forbid non-UTF-8 Layr homes uniformly across OSes (see `db::require_utf8_path`).
+        require_utf8_path(home, "Layr home")?;
         let base = if home.is_absolute() { PathBuf::new() } else { env::current_dir()? };
-        Self::abs_path_at(&base, home)
+        let abs = Self::abs_path_at(&base, home)?;
+        require_utf8_path(&abs, "Layr home")?;
+        Ok(abs)
     }
 
     pub fn init(home: impl AsRef<Path>, project: &str) -> Result<Self> {
@@ -594,13 +598,15 @@ impl Repo {
     }
 
     pub fn list_projects(home: impl AsRef<Path>) -> Result<Vec<String>> {
-        let dir = home.as_ref().join("projects");
+        let dir = Self::abs_home_path(home.as_ref())?.join("projects");
         let mut out = vec![];
         if dir.is_dir() {
             for e in read_dir(dir)? {
                 let e = e?;
-                if ProjectDb::is_layr_project_db(&e.path().join("meta.sqlite")) {
-                    out.push(e.file_name().to_string_lossy().to_string());
+                if let Some(name) = e.file_name().to_str()
+                    && ProjectDb::is_layr_project_db(&e.path().join("meta.sqlite"))
+                {
+                    out.push(name.to_string());
                 }
             }
         }

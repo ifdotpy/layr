@@ -2,7 +2,7 @@
 //! Enforces the Millisecond-Transaction Invariant (ADR-0002): transactions hold locks
 //! ONLY for pure metadata reads/writes, never across filesystem scans, builds, or network I/O.
 
-use anyhow::{Context, Error, Result, bail};
+use anyhow::{Context, Error, Result, anyhow, bail};
 use layr_objects::{
     cost::{self, Cost, inc},
     fsutil::unpoison,
@@ -16,11 +16,13 @@ use rusqlite::{
 };
 #[cfg(unix)]
 use rusqlite::{DEFAULT_NAME, FileControl::HasMoved};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::{
     env::temp_dir,
     fmt,
     fs::{DirBuilder, File, OpenOptions, canonicalize, create_dir_all, metadata, remove_dir_all, symlink_metadata},
-    io::{ErrorKind::*, Seek, SeekFrom::Start, Write, copy},
+    io::{ErrorKind::*, Read, Seek, SeekFrom::Start, Write, copy},
     path::{Path, PathBuf},
     process::id,
     result::Result as StdResult,
@@ -28,6 +30,7 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
+    thread::sleep,
     time::{Duration, Instant},
 };
 
@@ -55,6 +58,20 @@ fn configure_conn(conn: &mut Connection, timeout: Duration, rw: bool) -> Result<
         conn.pragma_update(None, "foreign_keys", "ON")?;
     }
     Ok(())
+}
+
+/// Enforce a monotonic wall-clock busy deadline on all OSes: SQLite's default `busy_timeout`
+/// sums nominal `nanosleep` durations and can stretch to ~2x wall time under macOS/VM timer
+/// coalescing when a lock is held across the full timeout.
+fn set_busy_deadline(conn: &mut Connection, deadline: Instant) -> SqlResult<()> {
+    conn.busy_handler(Some(move |n: i32| {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return false;
+        }
+        sleep(Duration::from_millis(100u64.min(1 << n.clamp(0, 7))).min(rem));
+        true
+    }))
 }
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -87,26 +104,25 @@ impl fmt::Debug for ProjectDb {
 
 #[cfg(unix)]
 fn file_identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
     symlink_metadata(path).ok().filter(|m| m.is_file()).map(|m| (m.dev(), m.ino()))
 }
 
-#[cfg(unix)]
-fn parent_dir_identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    metadata(dir).ok().filter(|m| m.is_dir()).map(|m| (m.dev(), m.ino()))
-}
-
-// Without a stable file identity, with_conn opens a fresh connection rather
+// Without a stable file identity on non-Unix, with_conn opens a fresh connection rather
 // than risking reads against a replaced project database.
 #[cfg(not(unix))]
 fn file_identity(_: &Path) -> Option<(u64, u64)> {
     None
 }
+
+#[cfg(unix)]
+fn db_ids(path: &Path) -> SweepPin {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    (file_identity(path), metadata(dir).ok().filter(|m| m.is_dir()).map(|m| (m.dev(), m.ino())))
+}
+
 #[cfg(not(unix))]
-fn parent_dir_identity(_: &Path) -> Option<(u64, u64)> {
-    None
+fn db_ids(_: &Path) -> SweepPin {
+    (None, None)
 }
 
 pub const CACHE_FORMAT_TREE: &str = "tree";
@@ -474,18 +490,16 @@ fn reject_newer_schema(path: &Path, sweep_what: Option<&str>, ver: i32) -> Resul
     Ok(())
 }
 
+#[cfg(unix)]
 fn conn_has_moved(conn: &Connection) -> Result<bool> {
-    #[cfg(unix)]
-    {
-        let mut moved = 0;
-        conn.file_control(DEFAULT_NAME, HasMoved(&mut moved)).context("check sqlite database movement")?;
-        Ok(moved != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = conn;
-        Ok(false)
-    }
+    let mut moved = 0;
+    conn.file_control(DEFAULT_NAME, HasMoved(&mut moved)).context("check sqlite database movement")?;
+    Ok(moved != 0)
+}
+
+#[cfg(not(unix))]
+fn conn_has_moved(_: &Connection) -> Result<bool> {
+    Ok(false)
 }
 
 fn schema_version(conn: &Connection) -> SqlResult<i32> {
@@ -498,28 +512,45 @@ fn has_user_tables(conn: &Connection) -> SqlResult<bool> {
     })
 }
 
-fn ro_uri(path: &Path, mode: &str) -> String {
+/// Require a valid UTF-8 path on every OS (Linux, macOS, Windows).
+///
+/// Layr forbids non-UTF-8 home, project, database, and workspace paths uniformly across platforms
+/// instead of carrying OS-specific byte-path fallbacks:
+/// - macOS APFS rejects non-UTF-8 filenames at the VFS layer (`EILSEQ`), and Windows paths cannot
+///   hold arbitrary raw bytes (unpaired UTF-16 surrogates are invalid UTF-8).
+/// - Layr stores paths as UTF-8 strings in SQLite (`lines.path`), Git trees, VFS layers, JSON/HTTP
+///   APIs, and peer sync metadata; lossy conversion would corrupt paths or alias distinct raw-byte
+///   directories (e.g. `proj_\xff` vs `proj_\u{FFFD}`) onto the same SQLite `file:` URI.
+/// - One uniform UTF-8 rule keeps the path model simple so Linux, macOS, and Windows peers can
+///   collaborate on the same project over a network without OS-only edge cases.
+pub(crate) fn require_utf8_path<'a>(path: &'a Path, what: &str) -> Result<&'a str> {
+    path.to_str()
+        .ok_or_else(|| anyhow!("{what} path '{}' is not valid UTF-8; Layr requires UTF-8 paths on all OSes", path.display()))
+}
+
+/// Verify both `path` and its deepest existing canonical ancestor (or `.` for unresolved relative
+/// paths) are valid UTF-8 so a UTF-8 symlink or relative path cannot point into a non-UTF-8 dir.
+fn utf8_db(path: &Path) -> Result<&str> {
+    let s = require_utf8_path(path, "database")?;
+    if let Some(real) = path.ancestors().find_map(|a| canonicalize(a).ok()).or_else(|| canonicalize(".").ok()) {
+        require_utf8_path(&real, "database")?;
+    }
+    Ok(s)
+}
+
+/// Build a read-only SQLite `file:` URI for a UTF-8 database path (identical across all OSes).
+/// Rejects non-UTF-8 paths via [`require_utf8_path`] instead of OS-specific raw-byte escaping or
+/// lossy conversion, keeping the URI logic platform-independent and free of aliasing bugs.
+fn ro_uri(path: &Path, mode: &str) -> Result<String> {
     let mut out = String::from("file:");
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        const HEX: &[u8; 16] = b"0123456789ABCDEF";
-        for &b in path.as_os_str().as_bytes() {
-            if matches!(b, b'%' | b'?' | b'#' | 0..=0x1f | 0x7f..=0xff) {
-                out.extend(['%', HEX[(b >> 4) as usize] as char, HEX[(b & 0xf) as usize] as char]);
-            } else {
-                out.push(b as char);
-            }
+    for ch in utf8_db(path)?.chars() {
+        if matches!(ch, '%' | '?' | '#' | '\0'..='\x1f' | '\x7f') {
+            let _ = fmt::Write::write_fmt(&mut out, format_args!("%{:02X}", ch as u8));
+        } else {
+            out.push(ch);
         }
     }
-    #[cfg(not(unix))]
-    out.push_str(&path.to_string_lossy().replace('%', "%25").replace('?', "%3F").replace('#', "%23"));
-    out.push_str("?mode=ro");
-    if !mode.is_empty() {
-        out.push('&');
-        out.push_str(mode);
-    }
-    out
+    Ok(format!("{out}?mode=ro&{mode}"))
 }
 
 impl ProjectDb {
@@ -562,12 +593,13 @@ impl ProjectDb {
     }
 
     fn open_ro_wal_aware_inner(path: &Path, allow_recover: bool) -> Result<Connection> {
+        utf8_db(path)?;
         let real = canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if check_no_rollback_journal(&real).is_err() {
             bail!("cannot read {} while rollback journal is present", path.display());
         }
         if !has_nonempty_sidecar(&real, "-wal") {
-            let mut conn = Connection::open_with_flags(ro_uri(&real, "immutable=1"), RO_URI_FLAGS)
+            let mut conn = Connection::open_with_flags(ro_uri(&real, "immutable=1")?, RO_URI_FLAGS)
                 .with_context(|| format!("open sqlite read-only {}", path.display()))?;
             configure_conn(&mut conn, BUSY_TIMEOUT, false)?;
             return Ok(conn);
@@ -602,19 +634,18 @@ impl ProjectDb {
         {
             return None;
         }
-        let mut src = Connection::open_with_flags(ro_uri(path, "immutable=1"), RO_URI_FLAGS).ok()?;
-        attach_cost_trace(&mut src);
-        let _ = src.busy_timeout(Duration::from_millis(50));
+        let mut src = Connection::open_with_flags(ro_uri(path, "immutable=1").ok()?, RO_URI_FLAGS).ok()?;
+        configure_conn(&mut src, Duration::from_millis(50), false).ok()?;
         let tmp = temp_dir().join(format!("layr-wal-probe-{}-{}", id(), SEQ.fetch_add(1, Relaxed)));
         let mut db_dir = DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut db_dir, 0o700);
+        db_dir.mode(0o700);
         db_dir.create(&tmp).ok()?;
         let new_0600 = |p: &Path| {
             let mut o = OpenOptions::new();
             o.create_new(true).write(true);
             #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+            o.mode(0o600);
             o.open(p)
         };
         let res = (|| {
@@ -635,8 +666,7 @@ impl ProjectDb {
             }
             copy(&mut File::open(&wal).ok()?, &mut new_0600(&sidecar_path_for(&dst, "-wal")).ok()?).ok()?;
             let mut conn = Connection::open_with_flags(&dst, RW_EXISTING_FLAGS).ok()?;
-            attach_cost_trace(&mut conn);
-            let _ = conn.busy_timeout(Duration::from_millis(50));
+            configure_conn(&mut conn, Duration::from_millis(50), false).ok()?;
             Self::layr_schema_info(&conn).ok().map(|(c, v, _)| (c, v))
         })();
         let _ = remove_dir_all(&tmp);
@@ -645,6 +675,8 @@ impl ProjectDb {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
+        // Reject non-UTF-8 database paths before creating directories (see `require_utf8_path`).
+        utf8_db(&path)?;
         if path.is_file() {
             return Self::open_existing(&path);
         }
@@ -691,28 +723,32 @@ impl ProjectDb {
     }
 
     fn open_layr_probe_with(path: &Path, timeout: Duration) -> StdResult<(Connection, i32, i32), (Option<bool>, bool)> {
+        // Non-UTF-8 paths are forbidden on every OS (see `require_utf8_path`); fail closed (`None`)
+        // so GC pauses instead of treating an uninspectable project directory as non-Layr.
+        utf8_db(path).map_err(|_| (None, false))?;
         check_no_rollback_journal(path).map_err(|v| (v, false))?;
         Self::check_project_file(path).map_err(|v| (v, false))?;
-        let inspect = |conn: &Connection| -> SqlResult<(i64, i32, i32)> {
-            conn.busy_timeout(timeout)?;
+        let deadline = Instant::now() + timeout;
+        let inspect = |conn: &mut Connection| -> SqlResult<(i64, i32, i32)> {
+            set_busy_deadline(conn, deadline)?;
             Self::layr_schema_info(conn)
         };
+        let is_cantopen = |e: &rusqlite::Error| e.sqlite_error_code() == Some(ErrorCode::CannotOpen);
         // Open through SQLite directly without a raw `fs::File::open` on valid databases so we
         // never release process-wide POSIX `fcntl` locks held by another SQLite connection.
         // If `readonly_shm=1` hits `CannotOpen` on a 0-byte WAL, read `immutable=1` and then run a
         // post-check lock probe so any concurrent exclusive lock held across the read fails closed.
         let wal_empty = || sidecar_path_for(path, "-wal").symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 0);
         let mut conn = Self::probe_connection(path, false).ok_or((None, false))?;
-        let mut checked = inspect(&conn);
-        if checked.as_ref().is_err_and(|e| e.sqlite_error_code() == Some(ErrorCode::CannotOpen)) && wal_empty() {
-            let imm = Self::probe_connection(path, true).ok_or((None, false))?;
-            checked = inspect(&imm);
+        let mut checked = inspect(&mut conn);
+        if checked.as_ref().is_err_and(is_cantopen) && wal_empty() {
+            let mut imm = Self::probe_connection(path, true).ok_or((None, false))?;
+            checked = inspect(&mut imm);
             if checked.is_ok() {
                 // Reuse the already-open `readonly_shm=1` handle for the post-check lock probe
                 // instead of opening a third connection (keeps DbOpens within cost contracts).
-                let post = inspect(&conn);
-                let unlocked =
-                    wal_empty() && (post.is_ok() || post.is_err_and(|e| e.sqlite_error_code() == Some(ErrorCode::CannotOpen)));
+                let post = inspect(&mut conn);
+                let unlocked = wal_empty() && (post.is_ok() || post.as_ref().is_err_and(is_cantopen));
                 if !unlocked {
                     return Err((None, false));
                 }
@@ -720,11 +756,14 @@ impl ProjectDb {
             }
         }
         match checked {
-            Ok((12, ver, sver)) => Ok((conn, ver, sver)),
+            Ok((12, ver, sver)) => {
+                // Restore standard BUSY_TIMEOUT before handing the connection to callers.
+                let _ = conn.busy_timeout(BUSY_TIMEOUT);
+                Ok((conn, ver, sver))
+            }
             Ok((_, ver, _)) if ver > CURRENT_SCHEMA_VERSION => Err((None, false)),
             Ok(_) => Err((Some(false), false)),
             Err(e) if e.sqlite_error_code() == Some(ErrorCode::NotADatabase) => {
-                use std::io::Read;
                 drop(conn);
                 let mut hdr = [0u8; 16];
                 match File::open(path).and_then(|mut f| f.read_exact(&mut hdr)) {
@@ -734,7 +773,7 @@ impl ProjectDb {
                     Err(_) => Err((None, false)),
                 }
             }
-            Err(e) => Err((None, e.sqlite_error_code() == Some(ErrorCode::CannotOpen))),
+            Err(e) => Err((None, is_cantopen(&e))),
         }
     }
 
@@ -764,7 +803,7 @@ impl ProjectDb {
         };
         // Once the 16-byte SQLite header matched, ANY open/query error (including NotADatabase on
         // corrupted header bytes like byte 21, DatabaseCorrupt, Busy, or Locked) fails closed (`None`).
-        let mut conn = Connection::open_with_flags(ro_uri(path, mode), RO_URI_FLAGS).ok()?;
+        let mut conn = Connection::open_with_flags(ro_uri(path, mode).ok()?, RO_URI_FLAGS).ok()?;
         configure_conn(&mut conn, Duration::from_millis(50), false).ok()?;
         Some(conn)
     }
@@ -783,37 +822,34 @@ impl ProjectDb {
         sweep_what: Option<&str>,
         probe_err: impl Fn(Option<bool>) -> Error,
     ) -> Result<Self> {
+        utf8_db(path)?;
         let deadline = Instant::now() + BUSY_TIMEOUT;
+        let rem = || deadline.saturating_duration_since(Instant::now());
         for attempt in 0..5 {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            let (probe_id, probe_dir) = (file_identity(path), parent_dir_identity(path));
-            match Self::open_layr_probe_with(path, rem) {
+            let probe_ids = db_ids(path);
+            match Self::open_layr_probe_with(path, rem()) {
                 Ok((probe, ver, sver)) => {
                     drop(probe);
                     if ver < CURRENT_SCHEMA_VERSION {
                         return Err(Self::legacy_schema_err(path, ver));
                     }
                     reject_newer_schema(path, sweep_what, ver)?;
-                    let verified = probe_id
-                        .filter(|id| file_identity(path) == Some(*id) && parent_dir_identity(path) == probe_dir)
-                        .map(|id| (id, sver));
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    return Self::open_existing_inner(path, sweep_what, Some(&probe_err), verified, left);
+                    let verified = probe_ids.0.filter(|_| db_ids(path) == probe_ids).map(|id| (id, sver));
+                    return Self::open_existing_inner(path, sweep_what, Some(&probe_err), verified, rem());
                 }
                 Err((None, cantopen)) if cantopen && check_no_rollback_journal(path).is_ok() => {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
+                    if rem().is_zero() {
                         return Err(probe_err(None));
                     }
                     if sweep_what.is_none() && has_nonempty_sidecar(path, "-wal") && missing_sidecar(path, "-shm") {
                         return match Self::probe_uncheckpointed_wal_layr(path) {
                             Some((12, v)) if v < CURRENT_SCHEMA_VERSION => Err(Self::legacy_schema_err(path, v)),
                             Some((12, _)) => {
-                                let rem_rw = deadline.saturating_duration_since(Instant::now());
-                                if rem_rw.is_zero() {
+                                let left = rem();
+                                if left.is_zero() {
                                     return Err(probe_err(None));
                                 }
-                                Self::open_existing_inner(path, None, Some(&probe_err), None, rem_rw)
+                                Self::open_existing_inner(path, None, Some(&probe_err), None, left)
                             }
                             _ => Err(probe_err(None)),
                         };
@@ -844,6 +880,7 @@ impl ProjectDb {
         verified: Option<((u64, u64), i32)>,
         timeout: Duration,
     ) -> Result<Self> {
+        utf8_db(path)?;
         if let Some(err) = probe_err {
             check_no_rollback_journal(path).map_err(err)?;
             Self::check_project_file(path).map_err(err)?;
@@ -852,41 +889,36 @@ impl ProjectDb {
         }
         let real = canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let wal_existed = sidecar_path_for(&real, "-wal").symlink_metadata().is_ok();
-        let (before, dir_before) = (file_identity(path), parent_dir_identity(path));
+        let before_ids = db_ids(path);
         let mut conn = Connection::open_with_flags(path, RW_EXISTING_FLAGS)
             .with_context(|| format!("open existing sqlite {}", path.display()))?;
         let _ = conn.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
         let moved = conn_has_moved(&conn).unwrap_or(true);
-        let file = (!moved && parent_dir_identity(path) == dir_before)
-            .then_some(before)
-            .flatten()
-            .filter(|b| file_identity(path) == Some(*b));
-        if moved || (before.is_some() && file.is_none()) {
+        let file = (!moved && db_ids(path) == before_ids).then_some(before_ids.0).flatten();
+        if moved || (before_ids.0.is_some() && file.is_none()) {
             bail!("sqlite database {} moved while opening", path.display());
         }
         attach_cost_trace(&mut conn);
-        conn.busy_timeout(timeout)?;
+        set_busy_deadline(&mut conn, Instant::now() + timeout)?;
         let same_inode = file.zip(verified).filter(|(f, (vid, _))| f == vid).map(|(_, (_, sver))| sver);
+        let ctx = || format!("read schema version of {}", path.display());
         let ver = if let Some(err) = probe_err {
-            let schema_unchanged = same_inode
-                .is_some_and(|ps| conn.pragma_query_value(None, "schema_version", |r| r.get::<_, i32>(0)).is_ok_and(|s| s == ps));
-            if schema_unchanged {
-                schema_version(&conn).with_context(|| format!("read schema version of {}", path.display()))?
+            if same_inode.is_some_and(|ps| conn.pragma_query_value(None, "schema_version", |r| r.get::<_, i32>(0)) == Ok(ps)) {
+                schema_version(&conn).with_context(ctx)?
             } else {
-                let (cols, v, _) =
-                    Self::layr_schema_info(&conn).with_context(|| format!("read schema version of {}", path.display()))?;
+                let (cols, v, _) = Self::layr_schema_info(&conn).with_context(ctx)?;
                 if cols != 12 {
                     return Err(err(if v > CURRENT_SCHEMA_VERSION { None } else { Some(false) }));
                 }
                 v
             }
         } else {
-            schema_version(&conn).with_context(|| format!("read schema version of {}", path.display()))?
+            schema_version(&conn).with_context(ctx)?
         };
         reject_newer_schema(path, sweep_what, ver)?;
         let mut db = Self::with_path(path.to_path_buf());
         if sweep_what.is_some() {
-            db.sweep_pin = Some((file, dir_before));
+            db.sweep_pin = Some((file, before_ids.1));
         }
         if ver < CURRENT_SCHEMA_VERSION {
             if probe_err.is_some()
@@ -924,10 +956,8 @@ impl ProjectDb {
     }
 
     fn check_sweep_pin(&self, conn: Option<&Connection>) -> Result<()> {
-        if let Some((pin_file, pin_dir)) = self.sweep_pin
-            && (file_identity(&self.path) != pin_file
-                || parent_dir_identity(&self.path) != pin_dir
-                || conn.is_some_and(|c| conn_has_moved(c).unwrap_or(true)))
+        if let Some(pin) = self.sweep_pin
+            && (db_ids(&self.path) != pin || conn.is_some_and(|c| conn_has_moved(c).unwrap_or(true)))
         {
             bail!("sqlite database {} moved while sweeping", self.path.display());
         }
@@ -955,10 +985,8 @@ impl ProjectDb {
                 configure_conn(&mut conn, BUSY_TIMEOUT, true)?;
                 match before {
                     Some(file) if file_identity(&self.path) == Some(file) => SharedConn { conn, file },
-                    #[cfg(unix)]
+                    _ if !cfg!(unix) => return f(&mut conn),
                     _ => bail!("sqlite database {} moved while sweeping", self.path.display()),
-                    #[cfg(not(unix))]
-                    _ => return f(&mut conn),
                 }
             }
             // Keep a new connection only if no replace of the file raced its open.
@@ -987,22 +1015,6 @@ impl ProjectDb {
             bail!("{} was written by a newer Layr; upgrade Layr before running {what}", self.path.display());
         }
         Ok(())
-    }
-
-    /// For sweepers that walk every project: true means skip this one. An unreadable version
-    /// also skips (fail closed). Prints why.
-    pub fn skip_for_sweep(&self, what: &str) -> bool {
-        match self.schema_is_newer_than_binary() {
-            Ok(false) => false,
-            Ok(true) => {
-                eprintln!("warning: {what} skipped {}: written by a newer Layr", self.path.display());
-                true
-            }
-            Err(e) => {
-                eprintln!("warning: {what} skipped {}: schema version unreadable: {e:#}", self.path.display());
-                true
-            }
-        }
     }
 
     pub fn path(&self) -> &Path {
@@ -1145,26 +1157,18 @@ impl ProjectDb {
 
     fn init_schema(&self) -> Result<()> {
         *self.lock_shared() = None;
-        let (before, dir_before) = (file_identity(&self.path), parent_dir_identity(&self.path));
+        let (before, dir_before) = db_ids(&self.path);
         let mut conn = self.connect()?;
         let check_stable = |conn: &Connection| -> Result<Option<(u64, u64)>> {
-            if conn_has_moved(conn)? {
+            let (after, dir_after) = db_ids(&self.path);
+            let ok = !conn_has_moved(conn)?
+                && dir_after == dir_before
+                && before.is_none_or(|b| after == Some(b))
+                && (!cfg!(unix) || (after.is_some() && dir_before.is_some()));
+            if !ok {
                 bail!("sqlite database {} moved during initialization", self.path.display());
             }
-            #[cfg(unix)]
-            {
-                let (after, dir_after) = (file_identity(&self.path), parent_dir_identity(&self.path));
-                if after.is_none() || dir_before.is_none() || dir_after != dir_before || before.is_some_and(|b| Some(b) != after)
-                {
-                    bail!("sqlite database {} moved during initialization", self.path.display());
-                }
-                Ok(after)
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = (before, dir_before);
-                Ok(None)
-            }
+            Ok(after)
         };
         let _ = check_stable(&conn)?;
         let mode: String = conn
@@ -1913,23 +1917,47 @@ mod tests {
         }
         assert_eq!(ProjectDb::probe_layr_project_db(&v24_all), None, "v24 with 0 recognized columns must fail closed");
 
-        // 4f. Non-UTF-8 sibling Unix paths (\xff vs \u{FFFD}) must never alias in ro_uri
-        //     (APFS on macOS rejects invalid UTF-8 filenames with EILSEQ at the VFS layer).
-        #[cfg(all(unix, not(target_os = "macos")))]
+        // 4f. Non-UTF-8 paths (\xff) are forbidden uniformly on every OS (runs on both Linux and
+        //     macOS without creating raw-byte dirs), never alias valid UTF-8 siblings (\u{FFFD}),
+        //     and valid UTF-8 paths containing SQLite URI metacharacters (`%`, `?`, `#`) still work.
+        let special_dir = dir.join("proj_тест_%?#");
+        let special_db = special_dir.join("meta.sqlite");
+        drop(ProjectDb::open(&special_db).unwrap());
+        assert_eq!(ProjectDb::probe_layr_project_db(&special_db), Some(true));
+        assert!(ProjectDb::open_existing_project(&special_db, None, probe_err).is_ok());
+        #[cfg(unix)]
         {
             use std::ffi::OsStr;
             use std::os::unix::ffi::OsStrExt;
             let raw_dir = dir.join(OsStr::from_bytes(b"proj_\xff"));
             let repl_dir = dir.join("proj_\u{FFFD}");
-            std::fs::create_dir_all(&raw_dir).unwrap();
             std::fs::create_dir_all(&repl_dir).unwrap();
             let raw_db = raw_dir.join("meta.sqlite");
             let repl_db = repl_dir.join("meta.sqlite");
-            drop(ProjectDb::open(&raw_db).unwrap());
             std::fs::write(&repl_db, b"not a sqlite database at all\n").unwrap();
-            assert_eq!(ProjectDb::probe_layr_project_db(&raw_db), Some(true));
+            assert!(ProjectDb::open(&raw_db).is_err(), "non-UTF-8 DB path must be rejected on all OSes");
+            assert!(!raw_dir.exists(), "rejected non-UTF-8 open must not create directories");
+            assert!(ProjectDb::open_existing(&raw_db).is_err());
+            assert!(ProjectDb::open_existing_project(&raw_db, None, probe_err).is_err());
+            assert!(ProjectDb::open_ro_wal_aware(&raw_db).is_err());
+            assert_eq!(ProjectDb::probe_layr_project_db(&raw_db), None, "non-UTF-8 probe must fail closed");
+            assert!(crate::Repo::init(&raw_dir, "demo").is_err(), "non-UTF-8 Layr home must be rejected");
+            let utf8_repo = crate::Repo::init(dir.join("utf8-home"), "demo").unwrap();
+            assert!(
+                utf8_repo.line_new_with_options("bad-att", None, Some(&raw_dir), false).is_err(),
+                "non-UTF-8 --attach path must be rejected"
+            );
+            // If the host filesystem permits creating a non-UTF-8 entry inside a workspace (e.g. Linux),
+            // Layr still rejects it when unignored and ignores it when .gitignored (on APFS creation
+            // itself already fails with EILSEQ).
+            let main_dir = PathBuf::from(utf8_repo.get_line("main").unwrap().unwrap().path);
+            let bad_ws_file = main_dir.join(OsStr::from_bytes(b"bad_\xff.txt"));
+            if std::fs::write(&bad_ws_file, b"x").is_ok() {
+                assert!(utf8_repo.status("main").is_err(), "unignored non-UTF-8 workspace entry must be rejected");
+                std::fs::write(main_dir.join(".gitignore"), "bad_*\n").unwrap();
+                assert!(utf8_repo.status("main").is_ok(), "ignored non-UTF-8 workspace entry must be skipped");
+            }
             assert_eq!(ProjectDb::probe_layr_project_db(&repl_db), Some(false));
-            assert!(ProjectDb::open_existing_project(&raw_db, None, probe_err).is_ok());
             assert!(ProjectDb::open_existing_project(&repl_db, None, probe_err).is_err());
         }
 
