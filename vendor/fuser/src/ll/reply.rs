@@ -4,10 +4,10 @@ use std::io::IoSlice;
 use std::os::unix::prelude::OsStrExt;
 use std::path::Path;
 use std::time::Duration;
-#[cfg(target_os = "macos")]
 use std::time::SystemTime;
 
 use smallvec::SmallVec;
+use zerocopy::FromZeros;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 
@@ -58,6 +58,22 @@ impl Response for ResponseSlice<'_> {
         } else {
             Some([IoSlice::new(self.0)])
         }
+    }
+}
+
+/// The most buffers one `writev` accepts
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) const MAX_IOVECS: usize = libc::UIO_MAXIOV as usize;
+/// The most buffers one `writev` accepts
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) const MAX_IOVECS: usize = libc::IOV_MAX as usize;
+
+/// A payload gathered from several buffers. With the header it must fit in [`MAX_IOVECS`]
+pub(crate) struct ResponseIoSlices<'a>(pub(crate) &'a [IoSlice<'a>]);
+
+impl<'a> Response for ResponseIoSlices<'a> {
+    fn payload(&self) -> &[IoSlice<'a>] {
+        self.0
     }
 }
 
@@ -116,20 +132,6 @@ impl ResponseStruct<abi::fuse_attr_out> {
             attr_valid_nsec: ttl.subsec_nanos(),
             dummy: 0,
             attr: attr.attr,
-        })
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl ResponseStruct<abi::fuse_getxtimes_out> {
-    pub(crate) fn new_xtimes(bkuptime: SystemTime, crtime: SystemTime) -> Self {
-        let (bkuptime_secs, bkuptime_nanos) = time_from_system_time(&bkuptime);
-        let (crtime_secs, crtime_nanos) = time_from_system_time(&crtime);
-        ResponseStruct(abi::fuse_getxtimes_out {
-            bkuptime: bkuptime_secs as u64,
-            crtime: crtime_secs as u64,
-            bkuptimensec: bkuptime_nanos,
-            crtimensec: crtime_nanos,
         })
     }
 }
@@ -203,7 +205,8 @@ impl ResponseStruct<abi::fuse_statfs_out> {
 
 impl ResponseStruct<abi::fuse_create_out> {
     pub(crate) fn new_create(
-        ttl: &Duration,
+        attr_ttl: Duration,
+        entry_ttl: Duration,
         attr: &Attr,
         generation: Generation,
         fh: FileHandle,
@@ -212,12 +215,12 @@ impl ResponseStruct<abi::fuse_create_out> {
     ) -> Self {
         ResponseStruct(abi::fuse_create_out(
             abi::fuse_entry_out {
-                nodeid: attr.nodeid,
+                nodeid: attr.attr.ino,
                 generation: generation.into(),
-                entry_valid: ttl.as_secs(),
-                attr_valid: ttl.as_secs(),
-                entry_valid_nsec: ttl.subsec_nanos(),
-                attr_valid_nsec: ttl.subsec_nanos(),
+                entry_valid: entry_ttl.as_secs(),
+                attr_valid: attr_ttl.as_secs(),
+                entry_valid_nsec: entry_ttl.subsec_nanos(),
+                attr_valid_nsec: attr_ttl.subsec_nanos(),
                 attr: attr.attr,
             },
             abi::fuse_open_out {
@@ -250,13 +253,19 @@ impl ResponseStruct<abi::fuse_lseek_out> {
     }
 }
 
+impl ResponseStruct<abi::fuse_copy_file_range_out> {
+    pub(crate) fn new_copy_file_range(bytes_copied: u64) -> Self {
+        ResponseStruct(abi::fuse_copy_file_range_out { bytes_copied })
+    }
+}
+
 pub(crate) struct ResponseIoctl<'a> {
     out: abi::fuse_ioctl_out,
     iovs: &'a [IoSlice<'a>],
 }
 
 impl<'a> ResponseIoctl<'a> {
-    // TODO: Are you allowed to send data while result != 0?
+    // The kernel copies the data out whatever `result` is, and returns `result` from ioctl(2)
     pub(crate) fn new_ioctl(result: i32, iovs: &'a [IoSlice<'a>]) -> Self {
         let out = abi::fuse_ioctl_out {
             result,
@@ -330,11 +339,7 @@ pub(crate) fn fuse_attr_from_attr(attr: &crate::FileAttr) -> abi::fuse_attr {
     let (crtime_secs, crtime_nanos) = time_from_system_time(&attr.crtime);
 
     abi::fuse_attr {
-        ino: if attr.st_ino != 0 {
-            attr.st_ino
-        } else {
-            attr.ino.0
-        },
+        ino: attr.ino.0,
         size: attr.size,
         blocks: attr.blocks,
         atime: atime_secs,
@@ -359,18 +364,85 @@ pub(crate) fn fuse_attr_from_attr(attr: &crate::FileAttr) -> abi::fuse_attr {
     }
 }
 
-// TODO: Add methods for creating this without making a `FileAttr` first.
+impl ResponseStruct<abi::fuse_statx_out> {
+    pub(crate) fn new_statx(ttl: &Duration, attr: &crate::StatxAttr) -> Self {
+        ResponseStruct(abi::fuse_statx_out {
+            attr_valid: ttl.as_secs(),
+            attr_valid_nsec: ttl.subsec_nanos(),
+            flags: 0,
+            spare: [0; 2],
+            stat: fuse_statx_from_attr(attr),
+        })
+    }
+}
+
+/// Splits a device number the way `struct statx` reports it, as a major and minor pair rather
+/// than the single encoded number `fuse_attr` carries.
+///
+/// This is the kernel's `new_decode_dev()`, which is what it applies to `fuse_attr.rdev`, and
+/// it re-encodes the pair with `new_encode_dev()` on the way back out of a statx reply
+fn major_minor(rdev: u32) -> (u32, u32) {
+    let major = (rdev & 0x000f_ff00) >> 8;
+    let minor = (rdev & 0xff) | ((rdev >> 12) & 0x000f_ff00);
+    (major, minor)
+}
+
+fn sx_time(time: &SystemTime) -> abi::fuse_sx_time {
+    let (secs, nanos) = time_from_system_time(time);
+    abi::fuse_sx_time {
+        tv_sec: secs,
+        tv_nsec: nanos,
+        __reserved: 0,
+    }
+}
+
+/// Returns a `fuse_statx` from `StatxAttr`. The mask is derived from what was actually
+/// filled in rather than taken from the caller, so it cannot claim a field that is not there
+pub(crate) fn fuse_statx_from_attr(attr: &crate::StatxAttr) -> abi::fuse_statx {
+    let (rdev_major, rdev_minor) = major_minor(attr.attr.rdev);
+    let mode = mode_from_kind_and_perm(attr.attr.kind, attr.attr.perm);
+    let mut mask = crate::StatxMask::BASIC_STATS;
+    if attr.btime.is_some() {
+        mask |= crate::StatxMask::BTIME;
+    }
+
+    abi::fuse_statx {
+        mask: mask.bits(),
+        blksize: attr.attr.blksize,
+        attributes: attr.attributes.bits(),
+        nlink: attr.attr.nlink,
+        uid: attr.attr.uid,
+        gid: attr.attr.gid,
+        // `struct statx` narrows this to 16 bits, which every file type and permission bit
+        // fits in - the width is all that differs from `fuse_attr`
+        mode: mode as u16,
+        __spare0: [0; 1],
+        ino: attr.attr.ino.0,
+        size: attr.attr.size,
+        blocks: attr.attr.blocks,
+        attributes_mask: attr.attributes_mask.bits(),
+        atime: sx_time(&attr.attr.atime),
+        btime: attr.btime.as_ref().map(sx_time).unwrap_or_default(),
+        ctime: sx_time(&attr.attr.ctime),
+        mtime: sx_time(&attr.attr.mtime),
+        rdev_major,
+        rdev_minor,
+        // The device the file lives on is the kernel's to fill in: it knows the connection's
+        // anonymous device number, and the filesystem does not
+        dev_major: 0,
+        dev_minor: 0,
+        __spare2: [0; 14],
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Attr {
     pub(crate) attr: abi::fuse_attr,
-    /// The node id (the inode number of `attr` can differ: `FileAttr::st_ino`).
-    pub(crate) nodeid: u64,
 }
 impl From<&crate::FileAttr> for Attr {
     fn from(attr: &crate::FileAttr) -> Self {
         Self {
             attr: fuse_attr_from_attr(attr),
-            nodeid: attr.ino.0,
         }
     }
 }
@@ -378,7 +450,6 @@ impl From<crate::FileAttr> for Attr {
     fn from(attr: crate::FileAttr) -> Self {
         Self {
             attr: fuse_attr_from_attr(&attr),
-            nodeid: attr.ino.0,
         }
     }
 }
@@ -395,6 +466,11 @@ impl EntListBuf {
             max_size,
             buf: ResponseBuf::new(),
         }
+    }
+
+    /// Bytes still available in the reply buffer.
+    pub(crate) fn remaining_capacity(&self) -> usize {
+        self.max_size.saturating_sub(self.buf.len())
     }
 
     /// Add an entry to the directory reply buffer. Returns true if the buffer is full.
@@ -438,6 +514,16 @@ impl<T: AsRef<Path>> DirEntry<T> {
             name,
         }
     }
+
+    /// The `fuse_dirent` that comes before `name` in a reply
+    fn header(&self, name: &[u8]) -> abi::fuse_dirent {
+        abi::fuse_dirent {
+            ino: self.ino.into(),
+            off: self.offset.0,
+            namelen: name.len().try_into().expect("Name too long"),
+            typ: mode_from_kind_and_perm(self.kind, 0) >> 12,
+        }
+    }
 }
 
 /// Data buffer used to respond to [`Readdir`] requests.
@@ -454,26 +540,21 @@ impl DirEntList {
     pub(crate) fn new(max_size: usize) -> Self {
         Self(EntListBuf::new(max_size))
     }
+    pub(crate) fn remaining_capacity(&self) -> usize {
+        self.0.remaining_capacity()
+    }
     /// Add an entry to the directory reply buffer. Returns true if the buffer is full.
     /// A transparent offset value can be provided for each entry. The kernel uses these
     /// value to request the next entries in further readdir calls
     #[must_use]
     pub(crate) fn push<T: AsRef<Path>>(&mut self, ent: &DirEntry<T>) -> bool {
         let name = ent.name.as_ref().as_os_str().as_bytes();
-        let header = abi::fuse_dirent {
-            ino: ent.ino.into(),
-            off: ent.offset.0,
-            namelen: name.len().try_into().expect("Name too long"),
-            typ: mode_from_kind_and_perm(ent.kind, 0) >> 12,
-        };
-        self.0.push([header.as_bytes(), name])
+        self.0.push([ent.header(name).as_bytes(), name])
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct DirEntryPlus<T: AsRef<Path>> {
-    #[allow(unused)] // We use `attr.ino` instead
-    ino: INodeNo,
     generation: Generation,
     offset: DirEntOffset,
     name: T,
@@ -484,7 +565,6 @@ pub(crate) struct DirEntryPlus<T: AsRef<Path>> {
 
 impl<T: AsRef<Path>> DirEntryPlus<T> {
     pub(crate) fn new(
-        ino: INodeNo,
         generation: Generation,
         offset: DirEntOffset,
         name: T,
@@ -493,7 +573,6 @@ impl<T: AsRef<Path>> DirEntryPlus<T> {
         attr_valid: Duration,
     ) -> Self {
         Self {
-            ino,
             generation,
             offset,
             name,
@@ -518,6 +597,9 @@ impl DirEntPlusList {
     pub(crate) fn new(max_size: usize) -> Self {
         Self(EntListBuf::new(max_size))
     }
+    pub(crate) fn remaining_capacity(&self) -> usize {
+        self.0.remaining_capacity()
+    }
     /// Add an entry to the directory reply buffer. Returns true if the buffer is full.
     /// A transparent offset value can be provided for each entry. The kernel uses these
     /// value to request the next entries in further readdir calls
@@ -526,7 +608,7 @@ impl DirEntPlusList {
         let name = x.name.as_ref().as_os_str().as_bytes();
         let header = abi::fuse_direntplus {
             entry_out: abi::fuse_entry_out {
-                nodeid: x.attr.nodeid,
+                nodeid: x.attr.attr.ino,
                 generation: x.generation.into(),
                 entry_valid: x.entry_valid.as_secs(),
                 attr_valid: x.attr_valid.as_secs(),
@@ -543,387 +625,17 @@ impl DirEntPlusList {
         };
         self.0.push([header.as_bytes(), name])
     }
-}
 
-#[cfg(test)]
-mod test {
-    use std::num::NonZeroI32;
-    use std::time::UNIX_EPOCH;
-
-    use crate::ll::reply::*;
-    use crate::ll::test::ioslice_to_vec;
-
-    #[test]
-    fn reply_empty() {
-        let r = ResponseEmpty;
-        assert_eq!(
-            r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
-            vec![
-                0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00,
-            ],
-        );
-    }
-
-    #[test]
-    fn reply_error() {
-        let r = ResponseErrno(Errno(NonZeroI32::new(66).unwrap()));
-        assert_eq!(
-            r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
-            vec![
-                0x10, 0x00, 0x00, 0x00, 0xbe, 0xff, 0xff, 0xff, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00,
-            ],
-        );
-    }
-
-    #[test]
-    fn reply_data() {
-        let r = ResponseData::new_data([0xde, 0xad, 0xbe, 0xef].as_ref());
-        assert_eq!(
-            r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
-            vec![
-                0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0xde, 0xad, 0xbe, 0xef,
-            ],
-        );
-    }
-
-    #[test]
-    fn reply_entry() {
-        let mut expected = if cfg!(target_os = "macos") {
-            vec![
-                0x98, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xaa, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x65, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0x87,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00,
-                0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x78, 0x56, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0x78, 0x56,
-                0x00, 0x00, 0xa4, 0x81, 0x00, 0x00, 0x55, 0x00, 0x00, 0x00, 0x66, 0x00, 0x00, 0x00,
-                0x77, 0x00, 0x00, 0x00, 0x88, 0x00, 0x00, 0x00, 0x99, 0x00, 0x00, 0x00,
-            ]
-        } else {
-            vec![
-                0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xaa, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x65, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0x87,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00,
-                0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00,
-                0x78, 0x56, 0x00, 0x00, 0xa4, 0x81, 0x00, 0x00, 0x55, 0x00, 0x00, 0x00, 0x66, 0x00,
-                0x00, 0x00, 0x77, 0x00, 0x00, 0x00, 0x88, 0x00, 0x00, 0x00,
-            ]
+    /// Add an entry as a readdir would, without attributes. Its node id of 0 tells the kernel
+    /// to list it without linking an inode to it, so it is not a lookup. Returns true if the
+    /// buffer is full
+    #[must_use]
+    pub(crate) fn push_without_attr<T: AsRef<Path>>(&mut self, ent: &DirEntry<T>) -> bool {
+        let name = ent.name.as_ref().as_os_str().as_bytes();
+        let header = abi::fuse_direntplus {
+            entry_out: abi::fuse_entry_out::new_zeroed(),
+            dirent: ent.header(name),
         };
-
-        expected.extend(vec![0xbb, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-        expected[0] = (expected.len()) as u8;
-
-        let time = UNIX_EPOCH + Duration::new(0x1234, 0x5678);
-        let ttl = Duration::new(0x8765, 0x4321);
-        let attr = crate::FileAttr {
-            ino: INodeNo(0x11),
-            size: 0x22,
-            blocks: 0x33,
-            atime: time,
-            mtime: time,
-            ctime: time,
-            crtime: time,
-            kind: FileType::RegularFile,
-            perm: 0o644,
-            nlink: 0x55,
-            uid: 0x66,
-            gid: 0x77,
-            rdev: 0x88,
-            flags: 0x99,
-            blksize: 0xbb,
-        };
-        let r = ResponseStruct::new_entry(INodeNo(0x11), Generation(0xaa), &attr.into(), ttl, ttl);
-        assert_eq!(
-            r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
-            expected
-        );
-    }
-
-    #[test]
-    fn reply_attr() {
-        let mut expected = if cfg!(target_os = "macos") {
-            vec![
-                0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0x65, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0x78, 0x56,
-                0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0xa4, 0x81, 0x00, 0x00, 0x55, 0x00, 0x00, 0x00,
-                0x66, 0x00, 0x00, 0x00, 0x77, 0x00, 0x00, 0x00, 0x88, 0x00, 0x00, 0x00, 0x99, 0x00,
-                0x00, 0x00,
-            ]
-        } else {
-            vec![
-                0x70, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0x65, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00,
-                0x78, 0x56, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0xa4, 0x81, 0x00, 0x00, 0x55, 0x00,
-                0x00, 0x00, 0x66, 0x00, 0x00, 0x00, 0x77, 0x00, 0x00, 0x00, 0x88, 0x00, 0x00, 0x00,
-            ]
-        };
-
-        expected.extend_from_slice(&[0xbb, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-        expected[0] = expected.len() as u8;
-
-        let time = UNIX_EPOCH + Duration::new(0x1234, 0x5678);
-        let ttl = Duration::new(0x8765, 0x4321);
-        let attr = crate::FileAttr {
-            ino: INodeNo(0x11),
-            size: 0x22,
-            blocks: 0x33,
-            atime: time,
-            mtime: time,
-            ctime: time,
-            crtime: time,
-            kind: FileType::RegularFile,
-            perm: 0o644,
-            nlink: 0x55,
-            uid: 0x66,
-            gid: 0x77,
-            rdev: 0x88,
-            flags: 0x99,
-            blksize: 0xbb,
-        };
-        let r = ResponseStruct::new_attr(&ttl, &attr.into());
-        assert_eq!(
-            r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
-            expected
-        );
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn reply_xtimes() {
-        let expected = vec![
-            0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-            0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00,
-        ];
-        let time = UNIX_EPOCH + Duration::new(0x1234, 0x5678);
-        let r = ResponseStruct::new_xtimes(time, time);
-        assert_eq!(
-            r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
-            expected
-        );
-    }
-
-    #[test]
-    fn reply_open() {
-        let expected = vec![
-            0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-            0x00, 0x00, 0x22, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x33, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00,
-        ];
-        let r = ResponseStruct::new_open(FileHandle(0x1122), FopenFlags::from_bits_retain(0x33), 0);
-        assert_eq!(
-            r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
-            expected
-        );
-    }
-
-    #[test]
-    fn reply_write() {
-        let expected = vec![
-            0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-            0x00, 0x00, 0x22, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        ];
-        let r = ResponseStruct::new_write(0x1122);
-        assert_eq!(
-            r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
-            expected
-        );
-    }
-
-    #[test]
-    fn reply_statfs() {
-        let expected = vec![
-            0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-            0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x44, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x55, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x66, 0x00, 0x00, 0x00, 0x77, 0x00, 0x00, 0x00, 0x88, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        ];
-        let r = ResponseStruct::new_statfs(0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88);
-        assert_eq!(
-            r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
-            expected
-        );
-    }
-
-    #[test]
-    fn reply_create() {
-        let mut expected = if cfg!(target_os = "macos") {
-            vec![
-                0xa8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xaa, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x65, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0x87,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00,
-                0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x78, 0x56, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0x78, 0x56,
-                0x00, 0x00, 0xa4, 0x81, 0x00, 0x00, 0x55, 0x00, 0x00, 0x00, 0x66, 0x00, 0x00, 0x00,
-                0x77, 0x00, 0x00, 0x00, 0x88, 0x00, 0x00, 0x00, 0x99, 0x00, 0x00, 0x00, 0xbb, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xcc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            ]
-        } else {
-            vec![
-                0x98, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xaa, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x65, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0x87,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00, 0x21, 0x43, 0x00, 0x00,
-                0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00,
-                0x78, 0x56, 0x00, 0x00, 0xa4, 0x81, 0x00, 0x00, 0x55, 0x00, 0x00, 0x00, 0x66, 0x00,
-                0x00, 0x00, 0x77, 0x00, 0x00, 0x00, 0x88, 0x00, 0x00, 0x00, 0xbb, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0xcc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            ]
-        };
-
-        let insert_at = expected.len() - 16;
-        expected.splice(
-            insert_at..insert_at,
-            vec![0xdd, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-        );
-        expected[0] = (expected.len()) as u8;
-
-        let time = UNIX_EPOCH + Duration::new(0x1234, 0x5678);
-        let ttl = Duration::new(0x8765, 0x4321);
-        let attr = crate::FileAttr {
-            ino: INodeNo(0x11),
-            size: 0x22,
-            blocks: 0x33,
-            atime: time,
-            mtime: time,
-            ctime: time,
-            crtime: time,
-            kind: FileType::RegularFile,
-            perm: 0o644,
-            nlink: 0x55,
-            uid: 0x66,
-            gid: 0x77,
-            rdev: 0x88,
-            flags: 0x99,
-            blksize: 0xdd,
-        };
-        let r = ResponseStruct::new_create(
-            &ttl,
-            &attr.into(),
-            Generation(0xaa),
-            FileHandle(0xbb),
-            FopenFlags::from_bits_retain(0xcc),
-            0,
-        );
-        assert_eq!(
-            r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
-            expected
-        );
-    }
-
-    #[test]
-    fn reply_lock() {
-        let expected = vec![
-            0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-            0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x33, 0x00, 0x00, 0x00, 0x44, 0x00, 0x00, 0x00,
-        ];
-        let r = ResponseStruct::new_lock(&Lock {
-            range: (0x11, 0x22),
-            typ: 0x33,
-            pid: 0x44,
-        });
-        assert_eq!(
-            r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
-            expected
-        );
-    }
-
-    #[test]
-    fn reply_bmap() {
-        let expected = vec![
-            0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-            0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        ];
-        let r = ResponseStruct::new_bmap(0x1234);
-        assert_eq!(
-            r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
-            expected
-        );
-    }
-
-    #[test]
-    fn reply_xattr_size() {
-        let expected = vec![
-            0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF, 0xBE, 0xAD, 0xDE, 0x00, 0x00,
-            0x00, 0x00, 0x78, 0x56, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00,
-        ];
-        let r = ResponseStruct::new_xattr_size(0x12345678);
-        assert_eq!(
-            r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
-            expected
-        );
-    }
-
-    #[test]
-    fn reply_xattr_data() {
-        let expected = vec![
-            0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEF, 0xBE, 0xAD, 0xDE, 0x00, 0x00,
-            0x00, 0x00, 0x11, 0x22, 0x33, 0x44,
-        ];
-        let r = ResponseData::new_data([0x11, 0x22, 0x33, 0x44].as_ref());
-        assert_eq!(
-            r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
-            expected
-        );
-    }
-
-    #[test]
-    fn reply_directory() {
-        let expected = vec![
-            0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-            0x00, 0x00, 0xbb, 0xaa, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x68, 0x65,
-            0x6c, 0x6c, 0x6f, 0x00, 0x00, 0x00, 0xdd, 0xcc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x08, 0x00,
-            0x00, 0x00, 0x77, 0x6f, 0x72, 0x6c, 0x64, 0x2e, 0x72, 0x73,
-        ];
-        let mut buf = DirEntList::new(4096);
-        assert!(!buf.push(&DirEntry::new(
-            INodeNo(0xaabb),
-            DirEntOffset(1),
-            FileType::Directory,
-            "hello"
-        )));
-        assert!(!buf.push(&DirEntry::new(
-            INodeNo(0xccdd),
-            DirEntOffset(2),
-            FileType::RegularFile,
-            "world.rs"
-        )));
-        let r: ResponseData = buf.into();
-        assert_eq!(
-            r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
-            expected
-        );
+        self.0.push([header.as_bytes(), name])
     }
 }

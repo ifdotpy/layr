@@ -2,32 +2,60 @@
 //!
 //! A request represents information about a filesystem operation the kernel driver wants us to
 //! perform.
-//!
-//! TODO: This module is meant to go away soon in favor of `ll::Request`.
 
-use std::convert::TryFrom;
+use std::cell::RefCell;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::Arc;
 
 use log::debug;
 use log::error;
 
+use crate::FallocateFlags;
 use crate::Filesystem;
+use crate::Forget;
+use crate::LockType;
+use crate::Mode;
+use crate::OpenFlags;
+use crate::Owner;
+use crate::PollFlags;
 use crate::PollNotifier;
-use crate::RenameFlags;
 use crate::Request;
+use crate::SecurityContext;
+use crate::SetAttr;
+use crate::Whence;
+use crate::XattrFlags;
 use crate::channel::ChannelSender;
-use crate::forget_one::ForgetOne;
+use crate::interrupt;
+use crate::interrupt::Begun;
+use crate::interrupt::Interrupted;
+use crate::interrupt::LoopRequests;
 use crate::ll;
 use crate::ll::Errno;
 use crate::ll::ResponseData;
 use crate::ll::ResponseErrno;
+use crate::ll::flags::init_flags::InitFlags;
+use crate::ll::fuse_abi::FUSE_SETXATTR_ACL_KILL_SGID;
+use crate::ll::fuse_abi::fuse_in_header;
+use crate::ll::request::RequestError;
+use crate::mode::file_type_of;
 use crate::reply::Reply;
+use crate::reply::ReplyCopyFileRange;
 use crate::reply::ReplyDirectory;
 use crate::reply::ReplyDirectoryPlus;
 use crate::reply::ReplyRaw;
 use crate::reply::ReplySender;
 use crate::session::SessionACL;
 use crate::session::SessionEventLoop;
+
+/// The longest copy that a `FUSE_COPY_FILE_RANGE` request is passed on for. Its reply counts
+/// the bytes copied in 32 bits, and an older kernel may ask for more than that, so a copy is cut
+/// down for no more to be copied than the caller is told of. Newer kernels cut the length to
+/// this themselves: the largest multiple of the page size that the reply can hold
+fn max_32_bit_copy_len() -> u64 {
+    u64::from(u32::MAX) & !(crate::page_size() as u64 - 1)
+}
 
 /// Request data structure
 #[derive(Debug)]
@@ -36,39 +64,139 @@ pub(crate) struct RequestWithSender<'a> {
     ch: ChannelSender,
     /// Parsed request
     pub(crate) request: ll::AnyRequest<'a>,
+    /// The header as the filesystem sees it, where that differs from the one on the wire.
+    ///
+    /// An idmapped mount has no caller ids to report. The kernel already leaves them out of
+    /// most requests; the ones it does send ids for are sending the owner for an inode they
+    /// create, which is those ids mapped through the mount and so not the caller's. Reporting
+    /// them as the caller's would invite a filesystem to decide policy against a mapped id -
+    /// letting an idmapping that lands on uid 0 pass a check for root. They reach the
+    /// filesystem as an `Owner` argument instead, and the caller reads as unknown here
+    masked_header: Option<fuse_in_header>,
+    /// The requests that its event loop is handling, once this one is among them, for its
+    /// reply to take it out
+    tracked: RefCell<Option<Arc<LoopRequests>>>,
 }
 
 impl<'a> RequestWithSender<'a> {
     /// Create a new request from the given data
-    pub(crate) fn new(ch: ChannelSender, data: &'a [u8]) -> Option<RequestWithSender<'a>> {
-        let request = match ll::AnyRequest::try_from(data) {
+    pub(crate) fn new(
+        ch: ChannelSender,
+        data: &'a [u8],
+        negotiated: InitFlags,
+    ) -> Option<RequestWithSender<'a>> {
+        let mut request = match ll::AnyRequest::try_from(data) {
             Ok(request) => request,
             Err(err) => {
                 error!("{err}");
                 return None;
             }
         };
+        request.set_negotiated(negotiated);
 
-        Some(Self { ch, request })
+        // macFUSE has no FUSE_ALLOW_IDMAP
+        #[cfg(target_os = "macos")]
+        let idmapped = false;
+        #[cfg(not(target_os = "macos"))]
+        let idmapped = negotiated.contains(InitFlags::FUSE_ALLOW_IDMAP);
+        let masked_header = idmapped.then(|| fuse_in_header {
+            uid: crate::FUSE_INVALID_UIDGID,
+            gid: crate::FUSE_INVALID_UIDGID,
+            ..request.header().clone()
+        });
+
+        Some(Self {
+            ch,
+            request,
+            masked_header,
+            tracked: RefCell::new(None),
+        })
     }
 
     /// Dispatch request to the given filesystem.
     /// This calls the appropriate filesystem operation method for the
     /// request and sends back the returned reply to the kernel
     pub(crate) fn dispatch<FS: Filesystem>(&self, se: &SessionEventLoop<FS>) {
+        // As soon as it can be: the kernel may send an interrupt of it once it was read
+        let _dispatching = se.in_flight.dispatching(se.index, self.request.unique().0);
         debug!("{} thread={}", self.request, se.thread_name);
-        match self.dispatch_req(se) {
+        let operation = self.request.operation();
+        if let Ok(ll::Operation::Interrupt(x)) = &operation {
+            self.interrupt(se, x.unique());
+            return;
+        }
+        // Forgets take no answer, and so are never interrupted
+        let answered = !matches!(
+            operation,
+            Ok(ll::Operation::Forget(_) | ll::Operation::BatchForget(_))
+        );
+        let Some(_dispatching) = se.filesystem.begin_dispatch() else {
+            // destroy() has been called. As libfuse does, refuse whatever the kernel still
+            // sends before the connection ends
+            debug!("{} after destroy(), not dispatched", self.request);
+            if answered {
+                self.reply::<ReplyRaw>().send_ll(&ResponseErrno(Errno::EIO));
+            }
+            return;
+        };
+        let unique = self.request.unique().0;
+        let tracked = answered
+            && match se.in_flight.begin(se.index, unique) {
+                Begun::Untracked => false,
+                Begun::Tracked => true,
+                Begun::StartThread => {
+                    interrupt::start_thread(&se.in_flight, &se.filesystem);
+                    true
+                }
+            };
+        if tracked {
+            *self.tracked.borrow_mut() = Some(se.in_flight.requests(se.index).clone());
+        }
+        match self.dispatch_req(se, operation) {
             Ok(Some(resp)) => self.reply::<ReplyRaw>().send_ll(&resp),
-            Ok(None) => {}
+            Ok(None) => {
+                debug_assert!(
+                    !tracked || self.tracked.borrow().is_none(),
+                    "{} was passed to its handler without a reply that untracks it",
+                    self.request
+                );
+                // An interrupt that came before the handler had recorded the request is passed
+                // on again, now that it has had the chance
+                let returned = tracked.then(|| se.in_flight.returned(se.index, unique));
+                if let Some(interrupt) = returned.flatten() {
+                    let target = ll::RequestId(unique);
+                    interrupt::pass_on(&se.in_flight, &se.filesystem, se.index, &interrupt, target);
+                }
+            }
             Err(errno) => self.reply::<ReplyRaw>().send_ll(&ResponseErrno(errno)),
+        }
+    }
+
+    /// `FUSE_INTERRUPT` of the request `target`. It takes no answer unless it is `ENOSYS`, as the
+    /// kernel would send an interrupt answered `EAGAIN` again at once
+    fn interrupt<FS: Filesystem>(&self, se: &SessionEventLoop<FS>, target: ll::RequestId) {
+        // As the filesystem sees it
+        let interrupt = self.masked_header.as_ref().unwrap_or(self.request.header());
+        match se.in_flight.interrupted(interrupt, target.0, &self.ch) {
+            Interrupted::PassOn(index) => {
+                interrupt::pass_on(&se.in_flight, &se.filesystem, index, interrupt, target);
+            }
+            Interrupted::Held => debug!("{} held until its request is handled", self.request),
+            Interrupted::Unsupported(sender) => {
+                // Not once destroy() has been called
+                if se.filesystem.begin_interrupt().is_some() {
+                    interrupt::answer_enosys(&se.in_flight, sender, interrupt.unique);
+                }
+            }
         }
     }
 
     fn dispatch_req<FS: Filesystem>(
         &self,
         se: &SessionEventLoop<FS>,
+        operation: Result<ll::Operation<'a>, RequestError>,
     ) -> Result<Option<ResponseData>, Errno> {
-        let op = self.request.operation().map_err(|_| Errno::ENOSYS)?;
+        let op = operation.map_err(|_| Errno::ENOSYS)?;
         // Implement allow_root & access check for auto_unmount
         if (se.allowed == SessionACL::RootAndOwner
             && self.request.uid() != se.session_owner
@@ -77,20 +205,39 @@ impl<'a> RequestWithSender<'a> {
         {
             {
                 match op {
-                    // Only allow operations that the kernel may issue without a uid set
+                    // What the kernel sends with no caller ids, or with those of whoever
+                    // else has the mount, as with sync(2)
                     ll::Operation::Init(_)
                     | ll::Operation::Destroy(_)
-                    | ll::Operation::Read(_)
-                    | ll::Operation::ReadDir(_)
+                    | ll::Operation::Interrupt(_)
                     | ll::Operation::BatchForget(_)
                     | ll::Operation::Forget(_)
+                    | ll::Operation::SyncFs(_) => {}
+                    // Requests on a handle that is already open, sent for whichever process
+                    // has it, as one that inherited it: the open was checked
+                    ll::Operation::Read(_)
+                    | ll::Operation::ReadDir(_)
+                    | ll::Operation::ReadDirPlus(_)
                     | ll::Operation::Write(_)
+                    | ll::Operation::Flush(_)
                     | ll::Operation::FSync(_)
                     | ll::Operation::FSyncDir(_)
                     | ll::Operation::Release(_)
-                    | ll::Operation::ReleaseDir(_) => {}
-                    ll::Operation::ReadDirPlus(_) => {}
+                    | ll::Operation::ReleaseDir(_)
+                    | ll::Operation::Lseek(_)
+                    | ll::Operation::GetLk(_)
+                    | ll::Operation::SetLk(_)
+                    | ll::Operation::FAllocate(_)
+                    | ll::Operation::CopyFileRange(_)
+                    | ll::Operation::IoCtl(_)
+                    | ll::Operation::Poll(_) => {}
                     _ => {
+                        debug!(
+                            "{} refused: uid {} is not allowed by SessionACL::{:?}",
+                            self.request,
+                            self.request.uid(),
+                            se.allowed
+                        );
                         return Err(Errno::EACCES);
                     }
                 }
@@ -115,8 +262,8 @@ impl<'a> RequestWithSender<'a> {
             }
 
             ll::Operation::Interrupt(_) => {
-                // TODO: handle FUSE_INTERRUPT
-                return Err(Errno::ENOSYS);
+                // Handled by dispatch()
+                return Ok(None);
             }
 
             ll::Operation::Lookup(x) => {
@@ -139,21 +286,25 @@ impl<'a> RequestWithSender<'a> {
                 );
             }
             ll::Operation::SetAttr(x) => {
+                let changes = SetAttr {
+                    mode: x.mode().map(Mode::permissions_of),
+                    uid: x.uid(),
+                    gid: x.gid(),
+                    size: x.size(),
+                    atime: x.atime(),
+                    mtime: x.mtime(),
+                    ctime: x.ctime(),
+                    crtime: x.crtime(),
+                    chgtime: x.chgtime(),
+                    bkuptime: x.bkuptime(),
+                    flags: x.flags(),
+                };
                 filesystem.setattr(
                     self.request_header(),
                     self.request.nodeid(),
-                    x.mode(),
-                    x.uid(),
-                    x.gid(),
-                    x.size(),
-                    x.atime(),
-                    x.mtime(),
-                    x.ctime(),
+                    changes,
                     x.file_handle(),
-                    x.crtime(),
-                    x.chgtime(),
-                    x.bkuptime(),
-                    x.flags(),
+                    x.kill_suid_gid(),
                     self.reply(),
                 );
             }
@@ -161,13 +312,17 @@ impl<'a> RequestWithSender<'a> {
                 filesystem.readlink(self.request_header(), self.request.nodeid(), self.reply());
             }
             ll::Operation::MkNod(x) => {
+                let kind = file_type_of(x.mode()).ok_or(Errno::EINVAL)?;
                 filesystem.mknod(
                     self.request_header(),
                     self.request.nodeid(),
                     x.name().as_ref(),
-                    x.mode(),
-                    x.umask(),
+                    kind,
+                    Mode::permissions_of(x.mode()),
+                    Mode::permissions_of(x.umask()),
                     x.rdev(),
+                    self.owner(),
+                    &self.security_contexts(),
                     self.reply(),
                 );
             }
@@ -176,8 +331,10 @@ impl<'a> RequestWithSender<'a> {
                     self.request_header(),
                     self.request.nodeid(),
                     x.name().as_ref(),
-                    x.mode(),
-                    x.umask(),
+                    Mode::permissions_of(x.mode()),
+                    Mode::permissions_of(x.umask()),
+                    self.owner(),
+                    &self.security_contexts(),
                     self.reply(),
                 );
             }
@@ -203,17 +360,26 @@ impl<'a> RequestWithSender<'a> {
                     self.request.nodeid(),
                     x.link_name().as_ref(),
                     Path::new(x.target()),
+                    self.owner(),
+                    &self.security_contexts(),
                     self.reply(),
                 );
             }
             ll::Operation::Rename(x) => {
+                // Only macFUSE carries flags on the plain rename opcode. Everywhere else the
+                // extended flags arrive via FUSE_RENAME2.
+                #[cfg(target_os = "macos")]
+                let flags = x.flags();
+                #[cfg(not(target_os = "macos"))]
+                let flags = crate::RenameFlags::empty();
                 filesystem.rename(
                     self.request_header(),
                     self.request.nodeid(),
                     x.src().name.as_ref(),
                     x.dest().dir,
                     x.dest().name.as_ref(),
-                    RenameFlags::empty(),
+                    flags,
+                    self.whiteout_owner(flags),
                     self.reply(),
                 );
             }
@@ -231,6 +397,7 @@ impl<'a> RequestWithSender<'a> {
                     self.request_header(),
                     self.request.nodeid(),
                     x.flags(),
+                    x.kill_suid_gid(),
                     self.reply(),
                 );
             }
@@ -302,11 +469,7 @@ impl<'a> RequestWithSender<'a> {
                     self.request.nodeid(),
                     x.file_handle(),
                     x.offset(),
-                    ReplyDirectory::new(
-                        self.request.unique(),
-                        ReplySender::Channel(self.ch.clone()),
-                        x.size() as usize,
-                    ),
+                    ReplyDirectory::new(self.request.unique(), self.sender(), x.size() as usize),
                 );
             }
             ll::Operation::ReleaseDir(x) => {
@@ -331,13 +494,19 @@ impl<'a> RequestWithSender<'a> {
                 filesystem.statfs(self.request_header(), self.request.nodeid(), self.reply());
             }
             ll::Operation::SetXAttr(x) => {
+                // A flag the filesystem cannot be told of may ask it to drop privileges, and
+                // acknowledging that without doing so would leave them in place
+                if x.setxattr_flags() & !FUSE_SETXATTR_ACL_KILL_SGID != 0 {
+                    return Err(Errno::ENOTSUP);
+                }
                 filesystem.setxattr(
                     self.request_header(),
                     self.request.nodeid(),
                     x.name(),
                     x.value(),
-                    x.flags(),
+                    XattrFlags::from_bits_retain(x.flags()),
                     x.position(),
+                    x.setxattr_flags() & FUSE_SETXATTR_ACL_KILL_SGID != 0,
                     self.reply(),
                 );
             }
@@ -346,7 +515,7 @@ impl<'a> RequestWithSender<'a> {
                     self.request_header(),
                     self.request.nodeid(),
                     x.name(),
-                    x.size_u32(),
+                    x.size(),
                     self.reply(),
                 );
             }
@@ -379,13 +548,19 @@ impl<'a> RequestWithSender<'a> {
                     self.request_header(),
                     self.request.nodeid(),
                     x.name().as_ref(),
-                    x.mode(),
-                    x.umask(),
-                    x.flags(),
+                    Mode::permissions_of(x.mode()),
+                    Mode::permissions_of(x.umask()),
+                    OpenFlags(x.flags()),
+                    x.kill_suid_gid(),
+                    self.owner(),
+                    &self.security_contexts(),
                     self.reply(),
                 );
             }
             ll::Operation::GetLk(x) => {
+                // The pid of the request is always 0: it is not made on behalf of a process
+                // that holds a lock
+                let lock_type = LockType::from_raw(x.lock().typ).ok_or(Errno::EINVAL)?;
                 filesystem.getlk(
                     self.request_header(),
                     self.request.nodeid(),
@@ -393,12 +568,25 @@ impl<'a> RequestWithSender<'a> {
                     x.lock_owner(),
                     x.lock().range.0,
                     x.lock().range.1,
-                    x.lock().typ,
+                    lock_type,
+                    self.reply(),
+                );
+            }
+            ll::Operation::SetLk(x) if x.flock() => {
+                let lock_type = LockType::from_raw(x.lock().typ).ok_or(Errno::EINVAL)?;
+                filesystem.flock(
+                    self.request_header(),
+                    self.request.nodeid(),
+                    x.file_handle(),
+                    x.lock_owner(),
+                    lock_type,
                     x.lock().pid,
+                    x.sleep(),
                     self.reply(),
                 );
             }
             ll::Operation::SetLk(x) => {
+                let lock_type = LockType::from_raw(x.lock().typ).ok_or(Errno::EINVAL)?;
                 filesystem.setlk(
                     self.request_header(),
                     self.request.nodeid(),
@@ -406,7 +594,7 @@ impl<'a> RequestWithSender<'a> {
                     x.lock_owner(),
                     x.lock().range.0,
                     x.lock().range.1,
-                    x.lock().typ,
+                    lock_type,
                     x.lock().pid,
                     x.sleep(),
                     self.reply(),
@@ -438,27 +626,31 @@ impl<'a> RequestWithSender<'a> {
                 );
             }
             ll::Operation::Poll(x) => {
-                let ph = PollNotifier::new(se.ch.sender(), x.kernel_handle());
-
+                // The kernel wants to be notified only if something waits for the file
+                let waited_for = x.flags().contains(PollFlags::FUSE_POLL_SCHEDULE_NOTIFY);
+                let notifier = waited_for.then(|| {
+                    PollNotifier::new(
+                        se.ch.sender(),
+                        x.kernel_handle(),
+                        se.kernel_capabilities,
+                        se.kernel_abi,
+                    )
+                });
                 filesystem.poll(
                     self.request_header(),
                     self.request.nodeid(),
                     x.file_handle(),
-                    ph,
                     x.events(),
-                    x.flags(),
+                    notifier,
                     self.reply(),
                 );
             }
             ll::Operation::NotifyReply(_) => {
-                // TODO: handle FUSE_NOTIFY_REPLY
+                // Answers FUSE_NOTIFY_RETRIEVE, which fuser never sends
                 return Err(Errno::ENOSYS);
             }
             ll::Operation::BatchForget(x) => {
-                filesystem.batch_forget(
-                    self.request_header(),
-                    ForgetOne::slice_from_inner(x.nodes()),
-                ); // no reply
+                filesystem.batch_forget(self.request_header(), Forget::slice_from_inner(x.nodes())); // no reply
             }
             ll::Operation::FAllocate(x) => {
                 filesystem.fallocate(
@@ -467,7 +659,7 @@ impl<'a> RequestWithSender<'a> {
                     x.file_handle(),
                     x.offset()?,
                     x.len()?,
-                    x.mode(),
+                    FallocateFlags::from_bits_retain(x.mode()),
                     self.reply(),
                 );
             }
@@ -479,7 +671,7 @@ impl<'a> RequestWithSender<'a> {
                     x.offset(),
                     ReplyDirectoryPlus::new(
                         self.request.unique(),
-                        ReplySender::Channel(self.ch.clone()),
+                        self.sender(),
                         x.size() as usize,
                     ),
                 );
@@ -492,21 +684,33 @@ impl<'a> RequestWithSender<'a> {
                     x.to().dir,
                     x.to().name.as_ref(),
                     x.flags(),
+                    self.whiteout_owner(x.flags()),
                     self.reply(),
                 );
             }
             ll::Operation::Lseek(x) => {
+                // As the kernel answers a whence that it does not know
+                let whence = Whence::from_raw(x.whence()).ok_or(Errno::EINVAL)?;
+                // There is neither data nor a hole before the start of a file
+                let offset = u64::try_from(x.offset()).map_err(|_| Errno::ENXIO)?;
                 filesystem.lseek(
                     self.request_header(),
                     self.request.nodeid(),
                     x.file_handle(),
-                    x.offset(),
-                    x.whence(),
+                    offset,
+                    whence,
                     self.reply(),
                 );
             }
             ll::Operation::CopyFileRange(x) => {
                 let (i, o) = (x.src()?, x.dest()?);
+                let len = if x.is_64_bit() {
+                    x.len()
+                } else {
+                    x.len().min(max_32_bit_copy_len())
+                };
+                let reply =
+                    ReplyCopyFileRange::new(self.request.unique(), self.sender(), x.is_64_bit());
                 filesystem.copy_file_range(
                     self.request_header(),
                     i.inode,
@@ -515,8 +719,33 @@ impl<'a> RequestWithSender<'a> {
                     o.inode,
                     o.file_handle,
                     o.offset,
-                    x.len(),
+                    len,
                     x.flags(),
+                    reply,
+                );
+            }
+            ll::Operation::SyncFs(_x) => {
+                filesystem.syncfs(self.request_header(), self.request.nodeid(), self.reply());
+            }
+            ll::Operation::StatX(x) => {
+                filesystem.statx(
+                    self.request_header(),
+                    self.request.nodeid(),
+                    x.file_handle(),
+                    x.mask(),
+                    self.reply(),
+                );
+            }
+            ll::Operation::TmpFile(x) => {
+                filesystem.tmpfile(
+                    self.request_header(),
+                    self.request.nodeid(),
+                    Mode::permissions_of(x.mode()),
+                    Mode::permissions_of(x.umask()),
+                    OpenFlags(x.flags()),
+                    x.kill_suid_gid(),
+                    self.owner(),
+                    &self.security_contexts(),
                     self.reply(),
                 );
             }
@@ -524,40 +753,76 @@ impl<'a> RequestWithSender<'a> {
             ll::Operation::SetVolName(x) => {
                 filesystem.setvolname(self.request_header(), x.name(), self.reply());
             }
-            #[cfg(target_os = "macos")]
-            ll::Operation::GetXTimes(x) => {
-                filesystem.getxtimes(self.request_header(), x.nodeid(), self.reply());
-            }
-            #[cfg(target_os = "macos")]
-            ll::Operation::Exchange(x) => {
-                filesystem.exchange(
-                    self.request_header(),
-                    x.from().dir,
-                    x.from().name.as_ref(),
-                    x.to().dir,
-                    x.to().name.as_ref(),
-                    x.options(),
-                    self.reply(),
-                );
-            }
-
-            ll::Operation::CuseInit(_) => {
-                // TODO: handle CUSE_INIT
-                return Err(Errno::ENOSYS);
-            }
         }
         Ok(None)
+    }
+
+    /// The owner for an inode this request creates.
+    ///
+    /// On an idmapped mount these are the caller's ids mapped through the mount's idmapping,
+    /// which is why they are not the caller's ids; otherwise they are the caller's unchanged.
+    fn owner(&self) -> Owner {
+        Owner {
+            uid: self.request.header().uid,
+            gid: self.request.header().gid,
+            // The kernel sends just the one, and only to the requests that create an inode
+            supplementary_gid: self.request.extensions().supplementary_groups().next(),
+        }
+    }
+
+    /// The labels the kernel sent for the inode this request creates
+    fn security_contexts(&self) -> Vec<SecurityContext<'a>> {
+        self.request
+            .extensions()
+            .security_contexts()
+            .map(|(name, value)| SecurityContext {
+                name: OsStr::from_bytes(name),
+                value,
+            })
+            .collect()
+    }
+
+    /// The owner for the inode a `RENAME_WHITEOUT` leaves behind, and `None` for any other
+    /// rename, which creates no inode for anyone to own.
+    ///
+    /// The flags decide this rather than whether ids were sent: off an idmapped mount every
+    /// request carries them, so reading them alone would name an owner for renames that
+    /// create nothing.
+    #[cfg_attr(not(target_os = "linux"), expect(unused_variables))]
+    fn whiteout_owner(&self, flags: crate::RenameFlags) -> Option<Owner> {
+        // Whiteouts are Linux's; no other platform has a rename that creates an inode
+        #[cfg(not(target_os = "linux"))]
+        return None;
+
+        #[cfg(target_os = "linux")]
+        {
+            if !flags.contains(crate::RenameFlags::RENAME_WHITEOUT) {
+                return None;
+            }
+            let owner = self.owner();
+            (owner.uid != crate::FUSE_INVALID_UIDGID && owner.gid != crate::FUSE_INVALID_UIDGID)
+                .then_some(owner)
+        }
     }
 
     /// Create a reply object for this request that can be passed to the filesystem
     /// implementation and makes sure that a request is replied exactly once
     pub(crate) fn reply<T: Reply>(&self) -> T {
-        Reply::new(self.request.unique(), ReplySender::Channel(self.ch.clone()))
+        Reply::new(self.request.unique(), self.sender())
+    }
+
+    /// Where a reply to this request is sent. The first one taken takes the request out of
+    /// those its event loop tracks, once it is sent: every reply is to be made with one
+    fn sender(&self) -> ReplySender {
+        match self.tracked.take() {
+            Some(requests) => ReplySender::Tracked(requests),
+            None => ReplySender::Channel(self.ch.clone()),
+        }
     }
 
     /// Returns a Request reference for this request
     #[inline]
     fn request_header(&self) -> &Request {
-        Request::ref_cast(self.request.header())
+        Request::ref_cast(self.masked_header.as_ref().unwrap_or(self.request.header()))
     }
 }

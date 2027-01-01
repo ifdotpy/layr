@@ -1124,8 +1124,7 @@ mod linux_tracer {
             return None;
         }
         let slice = &buf[..(n as usize)];
-        let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-        Some(lossy(&slice[..nul]).to_string())
+        Some(lossy(slice.split_once(|&b| b == 0).map_or(slice, |p| p.0)).to_string())
     }
 }
 

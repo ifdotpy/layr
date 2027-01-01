@@ -1488,7 +1488,7 @@ impl PeerServer {
                         spawn(async move {
                             let svc = service_fn(move |req: Request<Incoming>| {
                                 let state = state.clone();
-                                async move { Ok::<_, std::convert::Infallible>(handle_http_request(state, req).await) }
+                                async move { Ok::<_, !>(handle_http_request(state, req).await) }
                             });
                             let _ = AutoConnBuilder::new(TokioExecutor::new()).serve_connection(TokioIo::new(stream), svc).await;
                         });

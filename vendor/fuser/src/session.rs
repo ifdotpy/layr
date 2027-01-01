@@ -6,6 +6,7 @@
 //! for filesystem operations under its mount point.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsFd;
@@ -13,6 +14,8 @@ use std::os::fd::BorrowedFd;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use std::thread::{self};
 
@@ -23,6 +26,8 @@ use log::warn;
 use nix::unistd::Uid;
 use nix::unistd::geteuid;
 use parking_lot::Mutex;
+use parking_lot::RwLock;
+use parking_lot::RwLockReadGuard;
 
 use crate::Errno;
 use crate::Filesystem;
@@ -33,6 +38,7 @@ use crate::Request;
 use crate::channel::Channel;
 use crate::channel::ChannelSender;
 use crate::dev_fuse::DevFuse;
+use crate::interrupt::InFlight;
 use crate::ll;
 use crate::ll::Operation;
 use crate::ll::ResponseErrno;
@@ -40,6 +46,7 @@ use crate::ll::Version;
 use crate::ll::flags::init_flags::InitFlags;
 use crate::ll::fuse_abi as abi;
 use crate::mnt::Mount;
+use crate::mnt::Unmount;
 use crate::mnt::mount_options::Config;
 use crate::mnt::mount_options::check_option_conflicts;
 use crate::notify::Notifier;
@@ -54,23 +61,83 @@ use crate::request::RequestWithSender;
 /// and 128k on other systems.
 pub(crate) const MAX_WRITE_SIZE: usize = 16 * 1024 * 1024;
 
+/// Identifies a spawned session, so that a `BackgroundSession` can tell whether it is
+/// being dropped or joined from one of that session's own threads. 0 is no session
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// The spawned session this thread runs, or 0. Set on the session's background
+    /// thread and inherited by its worker threads, which run the filesystem callbacks
+    static CURRENT_SESSION: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The spawned session this thread runs, or 0
+pub(crate) fn current_session() -> u64 {
+    CURRENT_SESSION.get()
+}
+
+/// Has this thread, which runs filesystem callbacks, count as one of the session `id`'s own
+pub(crate) fn set_current_session(id: u64) {
+    CURRENT_SESSION.set(id);
+}
+
+/// The minimum write size the kernel will honor: process_init_reply() in the
+/// kernel's fs/fuse/inode.c clamps a smaller negotiated max_write up to 4096,
+/// so advertising less would not stop larger write requests from arriving.
+pub(crate) const MIN_WRITE_SIZE: usize = 4096;
+
 #[derive(Default, Debug, Eq, PartialEq, Clone, Copy)]
 /// How requests should be filtered based on the calling UID.
+///
+/// # macOS
+///
+/// With macFUSE, nothing below fuser keeps other users out: its FSKit backend implements
+/// neither `allow_other` nor `allow_root`. [`Owner`](Self::Owner) is therefore enforced by
+/// fuser alone, as [`RootAndOwner`](Self::RootAndOwner) is, so it allows root too and has the
+/// same limits. The requests that macFUSE makes itself, as when it mounts, read as root's.
+///
+/// macFUSE's FSKit backend says who makes a request on macOS 27 or later only. Before macOS 27
+/// every request reads as root's, and mounting fails unless the session allows
+/// [`All`](Self::All).
 pub enum SessionACL {
     /// Allow requests from any user. Corresponds to the `allow_other` mount option.
     All,
     /// Allow requests from root. Corresponds to the `allow_root` mount option.
+    ///
+    /// The kernel has no such option, so this mounts with `allow_other` and fuser refuses
+    /// requests from other users itself, as libfuse does. Requests on a handle that is
+    /// already open (reads, writes, releases and the like) are let through whoever sends
+    /// them, since the open was checked.
+    ///
+    /// Only requests reach fuser, though, and the kernel answers some from its caches, which
+    /// every user can then see: names and attributes within their TTLs, and file data and
+    /// directory listings once opened. If [`open()`](crate::Filesystem::open) or
+    /// [`opendir()`](crate::Filesystem::opendir) replies `ENOSYS`, the kernel stops sending
+    /// opens, so those are never checked either. To keep other users out, use
+    /// [`MountOption::DefaultPermissions`](crate::MountOption::DefaultPermissions) with
+    /// accurate permissions, so that the kernel checks every access itself.
+    ///
+    /// That is no remedy with macFUSE on macOS, which mounts with `noowners`: macOS ignores
+    /// the owner that a filesystem reports, so permissions do not tell users apart. macFUSE
+    /// may also answer requests from its own caches, and let a process that opens a file share
+    /// a handle that another process opened, without an open that fuser could refuse. To keep
+    /// other users out there, mount where they cannot reach the mount point, as in a directory
+    /// that only its owner may enter (mode 0700).
     RootAndOwner,
-    /// Allow requests from the owning UID. This is FUSE's default mode of operation.
+    /// Allow requests from the owning UID. This is FUSE's default mode of operation, in which
+    /// the kernel itself keeps other users out.
+    ///
+    /// Not with macFUSE on macOS: there this allows root too, and is enforced by fuser alone,
+    /// with the limits of [`RootAndOwner`](Self::RootAndOwner).
     #[default]
     Owner,
 }
 
 impl SessionACL {
-    /// Returns the mount option string for kernel/fusermount/libfuse paths.
+    /// Returns the mount option string for the kernel, fusermount and MFMount().
     /// Both `All` and `RootAndOwner` map to `allow_other` - the kernel only
     /// understands `allow_other`, and fuser enforces the root-only restriction internally.
-    #[allow(dead_code)]
+    #[cfg(any(fuser_mount_impl = "pure-rust", fuser_mount_impl = "fskit"))]
     pub(crate) fn to_mount_option(self) -> Option<&'static str> {
         match self {
             SessionACL::All | SessionACL::RootAndOwner => Some("allow_other"),
@@ -79,16 +146,48 @@ impl SessionACL {
     }
 }
 
-/// Calls `destroy` on drop.
+/// Holds the filesystem and calls its `destroy` exactly once: on `FUSE_DESTROY`, or else
+/// when the session ends or is dropped. No other method runs during or after it: every
+/// dispatch, and every interrupt passed on, holds `destroyed` for reading, and `destroy` holds
+/// it for writing.
 #[derive(Debug)]
 pub(crate) struct FilesystemHolder<FS: Filesystem> {
     pub(crate) fs: Option<FS>,
+    destroyed: RwLock<bool>,
 }
 
 impl<FS: Filesystem> FilesystemHolder<FS> {
-    fn destroy(&mut self) {
-        if let Some(mut fs) = self.fs.take() {
-            fs.destroy();
+    pub(crate) fn new(fs: FS) -> Self {
+        Self {
+            fs: Some(fs),
+            destroyed: RwLock::new(false),
+        }
+    }
+
+    /// Held while a request is dispatched, which holds off `destroy` until it returns.
+    /// None once `destroy` has been called, when requests are no longer dispatched.
+    pub(crate) fn begin_dispatch(&self) -> Option<RwLockReadGuard<'_, bool>> {
+        let destroyed = self.destroyed.read();
+        (!*destroyed).then_some(destroyed)
+    }
+
+    /// Held while an interrupt is passed to the filesystem. Unlike `begin_dispatch`, not held
+    /// off by a `destroy` that waits for the requests being dispatched, so that one waiting
+    /// for its interrupt can return. None once `destroy` has been called
+    pub(crate) fn begin_interrupt(&self) -> Option<RwLockReadGuard<'_, bool>> {
+        let destroyed = self.destroyed.read_recursive();
+        (!*destroyed).then_some(destroyed)
+    }
+
+    /// Waits for requests being dispatched to return, then calls `destroy` unless it
+    /// already has been
+    pub(crate) fn destroy(&self) {
+        let mut destroyed = self.destroyed.write();
+        if !*destroyed {
+            *destroyed = true;
+            if let Some(fs) = &self.fs {
+                fs.destroy();
+            }
         }
     }
 }
@@ -106,19 +205,30 @@ struct UmountOnDrop {
 
 impl UmountOnDrop {
     fn umount(&self) -> io::Result<()> {
-        if let Some(mount) = self.mount.lock().take() {
-            mount.umount()?;
-        }
-        Ok(())
+        try_umount(&self.mount)
     }
 }
 
 impl Drop for UmountOnDrop {
     fn drop(&mut self) {
-        if let Err(e) = self.umount() {
-            warn!("Failed to umount filesystem: {}", e);
+        // The last try
+        if let Some(mount) = self.mount.lock().take() {
+            if let Err(e) = mount.umount(Unmount::Final) {
+                warn!("Failed to umount filesystem: {}", e);
+            }
         }
     }
+}
+
+/// Unmounts a session's mount, unless that was done already. A mount that could not be
+/// unmounted is kept: for another try, and for the session's end
+fn try_umount(mount: &Mutex<Option<Mount>>) -> io::Result<()> {
+    let mut mount = mount.lock();
+    if let Some(mounted) = mount.as_mut() {
+        mounted.try_umount()?;
+        *mount = None;
+    }
+    Ok(())
 }
 
 /// The session data structure
@@ -138,13 +248,23 @@ pub struct Session<FS: Filesystem> {
     /// FUSE protocol version, as reported by the kernel.
     /// The field is set to `Some` when the init message is received.
     pub(crate) proto_version: Option<Version>,
+    /// Capabilities agreed with the kernel during init. Some request layouts depend on
+    /// them, so the event loops need them to parse correctly
+    pub(crate) negotiated: InitFlags,
+    /// Everything the kernel advertised during init, whether or not it was requested.
+    /// Some operations are honoured by the kernel without being negotiated, so this,
+    /// not `negotiated`, says whether the kernel can perform them
+    pub(crate) kernel_capabilities: InitFlags,
     pub(crate) config: Config,
-    /// layr patch: set by `BackgroundSession::pause_and_take`; the readers stop after their
-    /// current request (they read without blocking and poll in between).
-    pub(crate) pause: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl<FS: Filesystem> AsFd for Session<FS> {
+    /// The FUSE device fd the session reads requests from, e.g. to pass it to another
+    /// process.
+    ///
+    /// On macOS there is no such fd: macFUSE's FSKit backend connects through its MFMount
+    /// framework, and the NFS backend within the process. This returns a placeholder
+    /// (`/dev/null`) that is not connected to the session, so do not poll or read it.
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.ch.as_fd()
     }
@@ -161,35 +281,32 @@ impl<FS: Filesystem> Session<FS> {
     ) -> io::Result<Session<FS>> {
         check_option_conflicts(options)?;
 
+        crate::mnt::check_auto_unmount(&options.mount_options, options.acl)?;
+
         let mountpoint = mountpoint.as_ref();
         info!("Mounting {}", mountpoint.display());
-        // If AutoUnmount is requested, but not AllowRoot or AllowOther, return an error
-        // because fusermount needs allow_root or allow_other to handle the auto_unmount option
-        if options.mount_options.contains(&MountOption::AutoUnmount)
-            && options.acl == SessionACL::Owner
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("auto_unmount requires acl != Owner, got: {:?}", options.acl),
-            ));
-        }
         let (file, mount) = Mount::new(mountpoint, &options.mount_options, options.acl)?;
+        #[allow(unused_mut)]
+        let mut allowed = options.acl;
+        #[cfg(fuser_mount_impl = "fskit")]
+        if file.mf_channel.is_some() {
+            allowed = crate::mnt::mfmount::filtered_acl(allowed);
+        }
 
         let ch = Channel::new(file);
 
         let mut session = Session {
-            filesystem: FilesystemHolder {
-                fs: Some(filesystem),
-            },
+            filesystem: FilesystemHolder::new(filesystem),
             ch,
             mount: UmountOnDrop {
                 mount: Arc::new(Mutex::new(Some(mount))),
             },
-            allowed: options.acl,
+            allowed,
             session_owner: geteuid(),
             proto_version: None,
+            negotiated: InitFlags::empty(),
+            kernel_capabilities: InitFlags::empty(),
             config: options.clone(),
-            pause: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
 
         session.handshake()?;
@@ -199,17 +316,32 @@ impl<FS: Filesystem> Session<FS> {
 
     /// Wrap an existing /dev/fuse file descriptor. This doesn't mount the
     /// filesystem anywhere; that must be done separately.
+    ///
+    /// Not supported on macOS, which has no FUSE device to wrap: macFUSE's FSKit backend
+    /// connects through its MFMount framework, and the NFS backend within the process.
     pub fn from_fd(
         filesystem: FS,
         fd: OwnedFd,
         acl: SessionACL,
         config: Config,
     ) -> io::Result<Self> {
-        let ch = Channel::new(Arc::new(DevFuse(File::from(fd))));
+        Self::from_channel(
+            filesystem,
+            Channel::new(Arc::new(DevFuse::new(File::from(fd)))),
+            acl,
+            config,
+        )
+    }
+
+    /// A session over a connection that is not mounted here
+    pub(crate) fn from_channel(
+        filesystem: FS,
+        ch: Channel,
+        acl: SessionACL,
+        config: Config,
+    ) -> io::Result<Self> {
         let mut session = Session {
-            filesystem: FilesystemHolder {
-                fs: Some(filesystem),
-            },
+            filesystem: FilesystemHolder::new(filesystem),
             ch,
             mount: UmountOnDrop {
                 mount: Arc::new(Mutex::new(None)),
@@ -217,8 +349,9 @@ impl<FS: Filesystem> Session<FS> {
             allowed: acl,
             session_owner: geteuid(),
             proto_version: None,
+            negotiated: InitFlags::empty(),
+            kernel_capabilities: InitFlags::empty(),
             config,
-            pause: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
 
         session.handshake()?;
@@ -226,68 +359,74 @@ impl<FS: Filesystem> Session<FS> {
         Ok(session)
     }
 
-    /// layr patch: wrap the /dev/fuse descriptor of a connection that another process set up
-    /// (it passed the descriptor after `BackgroundSession::pause_and_take`). No INIT follows.
-    pub fn from_fd_ready(filesystem: FS, fd: OwnedFd, acl: SessionACL, config: Config) -> Self {
-        let ch = Channel::new(Arc::new(DevFuse(File::from(fd))));
-        Session {
-            filesystem: FilesystemHolder {
-                fs: Some(filesystem),
-            },
-            ch,
-            mount: UmountOnDrop {
-                mount: Arc::new(Mutex::new(None)),
-            },
-            allowed: acl,
-            session_owner: geteuid(),
-            proto_version: None,
-            config,
-            pause: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        }
-    }
-
     /// Run the session loop in a background thread. If the returned handle is dropped,
-    /// the filesystem is unmounted and the given session ends.
-    pub fn spawn(self) -> io::Result<BackgroundSession> {
+    /// the filesystem is unmounted and the session is waited for, so that
+    /// `Filesystem::destroy` has run when drop returns - except in the cases documented
+    /// on [`BackgroundSession`], where the session thread is detached instead.
+    pub fn spawn(mut self) -> io::Result<BackgroundSession> {
         let sender = self.ch.sender();
-        // Take the fuse_session, so that we can unmount it
-        let mount = std::mem::take(&mut *self.mount.mount.lock());
-        let pause = self.pause.clone();
+        let fuse_device = self.ch.device();
+        let kernel_capabilities = self.kernel_capabilities;
+        let kernel_abi = self.proto_version;
+        // The mount goes with the handle, still shared with the session's unmounters. The
+        // session thread keeps none, so that it does not unmount when the session ends
+        let mount = std::mem::replace(&mut self.mount.mount, Arc::new(Mutex::new(None)));
+        let mounted = mount.lock().is_some();
+        let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let guard = thread::Builder::new()
             .name("fuser-bg".to_string())
-            .spawn(move || self.run())?;
-        Ok(BackgroundSession {
-            guard,
+            .spawn(move || {
+                CURRENT_SESSION.set(id);
+                self.run()
+            })?;
+        let session = BackgroundSession {
+            id,
+            guard: Some(guard),
             sender,
+            fuse_device,
             mount,
-            pause,
-        })
+            mounted,
+            kernel_capabilities,
+            kernel_abi,
+        };
+        // A mount that completes in the background must be done before the caller uses it.
+        // If it fails, dropping the session unmounts what there is and waits for it to end
+        if let Some(mount) = &*session.mount.lock() {
+            mount.wait_mounted()?;
+        }
+        Ok(session)
     }
 
     /// Run the session loop that receives kernel requests and dispatches them to method
-    /// calls into the filesystem. This read-dispatch-loop is non-concurrent to prevent
-    /// having multiple buffers (which take up much memory), but the filesystem methods
-    /// may run concurrent by spawning threads.
+    /// calls into the filesystem, and return when the session ends.
+    ///
+    /// [`Config::n_threads`](crate::Config::n_threads) event loops run this, each on its own
+    /// thread with its own request buffer, so filesystem methods may be called concurrently.
+    /// With one thread, the default, requests are dispatched one at a time, but a method may
+    /// still reply later from a thread of its own. More than one thread is supported on
+    /// Linux and macOS.
     /// # Errors
     /// Returns any final error when the session comes to an end.
     pub fn run(self) -> io::Result<()> {
         let Session {
             filesystem,
             ch,
-            mount: _do_not_umount_yet,
+            // Not unmounted until this returns
+            mount,
             allowed,
             session_owner,
-            proto_version: _,
+            proto_version,
+            negotiated,
+            kernel_capabilities,
             config,
-            pause,
         } = self;
 
         let n_threads = config.n_threads.unwrap_or(1);
 
-        if !cfg!(target_os = "linux") && n_threads != 1 {
-            // TODO: check whether it works on macOS/FreeBSD and enable if it works.
+        if !cfg!(any(target_os = "linux", target_os = "macos")) && n_threads != 1 {
+            // TODO: check whether it works on the BSDs and enable if it works.
             return Err(io::Error::other(
-                "n_threads != 1 is only supported on Linux",
+                "n_threads != 1 is only supported on Linux and macOS",
             ));
         }
 
@@ -295,7 +434,7 @@ impl<FS: Filesystem> Session<FS> {
             return Err(io::Error::other("n_threads"));
         };
 
-        let mut filesystem = Arc::new(filesystem);
+        let filesystem = Arc::new(filesystem);
 
         let mut channels = Vec::with_capacity(n_threads);
 
@@ -317,16 +456,36 @@ impl<FS: Filesystem> Session<FS> {
         channels.push(ch);
 
         let mut threads = Vec::with_capacity(n_threads);
+        let session_id = CURRENT_SESSION.get();
+        #[cfg(target_os = "linux")]
+        let uring_count = if crate::uring::PAYLOAD.load(Ordering::Relaxed) > 0 {
+            crate::uring::possible_cpus()
+        } else {
+            0
+        };
+        #[cfg(not(target_os = "linux"))]
+        let uring_count = 0usize;
+        let in_flight = Arc::new(InFlight::new(
+            channels
+                .iter()
+                .map(Channel::sender)
+                .chain((0..uring_count).map(|_| channels[0].sender())),
+        ));
 
         // layr patch: ring threads of FUSE over io_uring, when asked for (`crate::set_uring`).
         #[cfg(target_os = "linux")]
-        let uring_threads = if crate::uring::PAYLOAD.load(std::sync::atomic::Ordering::Relaxed) > 0
-        {
+        let uring_threads = if uring_count > 0 {
             crate::uring::spawn(
                 filesystem.clone(),
-                channels[0].dev(),
+                channels[0].device(),
                 allowed,
                 session_owner,
+                negotiated,
+                kernel_capabilities,
+                proto_version,
+                in_flight.clone(),
+                n_threads,
+                session_id,
             )
         } else {
             Vec::new()
@@ -340,15 +499,16 @@ impl<FS: Filesystem> Session<FS> {
                 ch,
                 allowed,
                 session_owner,
-                pause: crate::PAUSABLE
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    .then(|| pause.clone()),
+                negotiated,
+                kernel_capabilities,
+                kernel_abi: proto_version,
+                in_flight: in_flight.clone(),
+                index: i,
             };
-            threads.push(
-                thread::Builder::new()
-                    .name(thread_name)
-                    .spawn(move || event_loop.event_loop())?,
-            );
+            threads.push(thread::Builder::new().name(thread_name).spawn(move || {
+                CURRENT_SESSION.set(session_id);
+                event_loop.event_loop()
+            })?);
         }
 
         let mut reply: io::Result<()> = Ok(());
@@ -370,18 +530,20 @@ impl<FS: Filesystem> Session<FS> {
             }
         }
 
-        let Some(filesystem) = Arc::get_mut(&mut filesystem) else {
-            return Err(io::Error::other(
-                "BUG: must have one refcount for filesystem",
-            ));
+        // No interrupt is passed on to the filesystem any longer, nor holds on to it
+        in_flight.end();
+        // Unless FUSE_DESTROY already did. The filesystem itself is dropped with the last
+        // reference to it, normally here
+        filesystem.destroy();
+
+        // A mount that completes in the background ends the session when it fails. Why it
+        // failed is then what to report, rather than the end of the connection that the
+        // event loop saw
+        let mounted = match &*mount.mount.lock() {
+            Some(mount) => mount.outcome(),
+            None => Ok(()),
         };
-
-        // A paused session goes on in another process: no destroy.
-        if !pause.load(std::sync::atomic::Ordering::SeqCst) {
-            filesystem.destroy();
-        }
-
-        reply
+        mounted.and(reply)
     }
 
     fn handshake(&mut self) -> io::Result<()> {
@@ -392,7 +554,7 @@ impl<FS: Filesystem> Session<FS> {
             // Read the init request from the kernel
             let size = match self.ch.receive_retrying(buf) {
                 Ok(size) => size,
-                Err(nix::errno::Errno::ENODEV) => {
+                Err(nix::errno::Errno::ENODEV | nix::errno::Errno::ECONNABORTED) => {
                     return Err(io::Error::new(
                         io::ErrorKind::NotConnected,
                         "FUSE device disconnected during handshake",
@@ -464,7 +626,15 @@ impl<FS: Filesystem> Session<FS> {
                 ));
             }
 
-            let mut config = KernelConfig::new(init.capabilities(), init.max_readahead(), v);
+            let mut config = KernelConfig::new(
+                init.capabilities(),
+                init.max_readahead(),
+                v,
+                self.config
+                    .mount_options
+                    .contains(&MountOption::DefaultPermissions),
+                self.allowed,
+            );
 
             // Call filesystem init method and give it a chance to return an error
             let Some(filesystem) = &mut self.filesystem.fs else {
@@ -483,19 +653,20 @@ impl<FS: Filesystem> Session<FS> {
 
             // Remember the ABI version supported by kernel and mark the session initialized.
             self.proto_version = Some(v);
+            self.negotiated = init.capabilities() & config.requested;
+            self.kernel_capabilities = init.capabilities();
 
             // Log capability status for debugging
             for bit in 0..64 {
                 let bitflags = InitFlags::from_bits_retain(1 << bit);
+                #[cfg(not(target_os = "macos"))]
                 if bitflags == InitFlags::FUSE_INIT_EXT {
                     continue;
                 }
                 let bitflag_is_known = InitFlags::all().contains(bitflags);
                 let kernel_supports = init.capabilities().contains(bitflags);
                 let we_requested = config.requested.contains(bitflags);
-                // On macOS, there's a clash between linux and macOS constants,
-                // so we pick macOS ones (last).
-                let name = if let Some((name, _)) = bitflags.iter_names().last() {
+                let name = if let Some((name, _)) = bitflags.iter_names().next() {
                     Cow::Borrowed(name)
                 } else {
                     Cow::Owned(format!("(1 << {bit})"))
@@ -530,11 +701,15 @@ impl<FS: Filesystem> Session<FS> {
     }
 
     /// Unmount the filesystem
+    ///
+    /// # Errors
+    /// The unmount's error if it failed: see [`SessionUnmounter::unmount()`].
     pub fn unmount(&mut self) -> io::Result<()> {
         self.mount.umount()
     }
 
-    /// Returns a thread-safe object that can be used to unmount the Filesystem
+    /// Returns a thread-safe object that can be used to unmount the Filesystem, here or once
+    /// spawned: unmounting ends the session
     pub fn unmount_callable(&mut self) -> SessionUnmounter {
         SessionUnmounter {
             mount: self.mount.mount.clone(),
@@ -543,7 +718,11 @@ impl<FS: Filesystem> Session<FS> {
 
     /// Returns an object that can be used to send notifications to the kernel
     pub fn notifier(&self) -> Notifier {
-        Notifier::new(self.ch.sender())
+        Notifier::new(
+            self.ch.sender(),
+            self.kernel_capabilities,
+            self.proto_version,
+        )
     }
 }
 
@@ -555,11 +734,14 @@ pub struct SessionUnmounter {
 
 impl SessionUnmounter {
     /// Unmount the filesystem
+    ///
+    /// # Errors
+    /// The unmount's error if it failed, as it does with `EBUSY` for a filesystem in use
+    /// where unmounting is eager, as on macOS and the BSDs. The filesystem is then still
+    /// mounted and served, and this can be called again. On macOS, what is still mounted
+    /// when the session ends or is dropped is unmounted by force.
     pub fn unmount(&mut self) -> io::Result<()> {
-        if let Some(mount) = std::mem::take(&mut *self.mount.lock()) {
-            mount.umount()?;
-        }
-        Ok(())
+        try_umount(&self.mount)
     }
 }
 
@@ -570,8 +752,13 @@ pub(crate) struct SessionEventLoop<FS: Filesystem> {
     pub(crate) filesystem: Arc<FilesystemHolder<FS>>,
     pub(crate) allowed: SessionACL,
     pub(crate) session_owner: Uid,
-    /// layr patch: a pausable reader (`crate::set_pausable`).
-    pub(crate) pause: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) negotiated: InitFlags,
+    pub(crate) kernel_capabilities: InitFlags,
+    pub(crate) kernel_abi: Option<Version>,
+    /// The requests being handled, shared by the session's event loops
+    pub(crate) in_flight: Arc<InFlight>,
+    /// Which of them this is, as `in_flight` knows them
+    pub(crate) index: usize,
 }
 
 impl<FS: Filesystem> SessionEventLoop<FS> {
@@ -580,63 +767,42 @@ impl<FS: Filesystem> SessionEventLoop<FS> {
         // it is reused immediately after dispatching to conserve memory and allocations.
         let mut buf = FuseReadBuf::new();
         let buf = buf.as_mut();
-        // A pausable reader registers its thread: a pause interrupts its blocking read with a
-        // signal (`crate::pause`), and it stops between two requests, so no request it read
-        // stays without a reply.
-        let _reg = self.pause.as_ref().map(|_| crate::pause::Registered::new());
         loop {
-            if let Some(pause) = &self.pause {
-                if pause.load(std::sync::atomic::Ordering::SeqCst) {
-                    return Ok(());
-                }
-                match self.ch.receive(buf) {
-                    Ok(size) => match RequestWithSender::new(self.ch.sender(), &buf[..size]) {
+            // Read the next request from the given channel to kernel driver
+            // The kernel driver makes sure that we get exactly one request per read
+            match self.ch.receive_retrying(buf) {
+                Ok(size) => {
+                    match RequestWithSender::new(self.ch.sender(), &buf[..size], self.negotiated) {
+                        // Dispatch request
                         Some(req) => {
                             if let Ok(Operation::Destroy(_)) = req.request.operation() {
-                                req.reply::<ReplyEmpty>().ok();
+                                // As libfuse does, finish destroy() before replying: the
+                                // kernel completes umount once it has the reply, and on a
+                                // fuseblk mount releases the block device with it. The reply
+                                // exists first, so that a panic in destroy() still sends EIO
+                                // rather than leaving umount waiting
+                                let reply: ReplyEmpty = req.reply();
+                                self.filesystem.destroy();
+                                reply.ok();
                                 return Ok(());
+                            } else {
+                                req.dispatch(self)
                             }
-                            req.dispatch(self)
                         }
+                        // Quit loop on illegal request
                         None => {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "Invalid request",
                             ));
                         }
-                    },
-                    Err(
-                        nix::errno::Errno::ENOENT
-                        | nix::errno::Errno::EINTR
-                        | nix::errno::Errno::EAGAIN,
-                    ) => {}
-                    Err(nix::errno::Errno::ENODEV) => return Ok(()),
-                    Err(err) => return Err(err.into()),
+                    }
                 }
-                continue;
-            }
-            // Read the next request from the given channel to kernel driver
-            // The kernel driver makes sure that we get exactly one request per read
-            match self.ch.receive_retrying(buf) {
-                Ok(size) => match RequestWithSender::new(self.ch.sender(), &buf[..size]) {
-                    // Dispatch request
-                    Some(req) => {
-                        if let Ok(Operation::Destroy(_)) = req.request.operation() {
-                            req.reply::<ReplyEmpty>().ok();
-                            return Ok(());
-                        } else {
-                            req.dispatch(self)
-                        }
-                    }
-                    // Quit loop on illegal request
-                    None => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "Invalid request",
-                        ));
-                    }
-                },
-                Err(nix::errno::Errno::ENODEV) => return Ok(()),
+                // The kernel returns ENODEV when the filesystem was unmounted, or
+                // ECONNABORTED when the connection was aborted with FUSE_ABORT_ERROR
+                // negotiated. Either way the connection is gone: a normal end of the
+                // session, not an operation failure (issue #212)
+                Err(nix::errno::Errno::ENODEV | nix::errno::Errno::ECONNABORTED) => return Ok(()),
                 Err(err) => return Err(err.into()),
             }
         }
@@ -644,68 +810,165 @@ impl<FS: Filesystem> SessionEventLoop<FS> {
 }
 
 /// The background session data structure
+///
+/// Dropping this unmounts the filesystem and blocks until the session has ended,
+/// which guarantees that `Filesystem::destroy` has run when drop returns. The
+/// session's own threads, which run the filesystem callbacks and `destroy`, cannot
+/// wait for it to end: dropped there, it unmounts and leaves the session to end on
+/// its own, and `join` and `umount_and_join` return an error. Waiting can still
+/// deadlock if the dropping thread holds something `destroy` or a callback in
+/// progress needs, such as a lock. For a session created via
+/// `Session::from_fd` there is no mount to remove, so dropping cannot end the
+/// session and leaves its thread detached; end the session externally and use
+/// `join` to wait for it instead. The thread is likewise left detached, with a
+/// warning, rather than waiting for a session that may never end when the
+/// unmount fails, or when the kernel connection is still alive a few seconds
+/// after a successful unmount request (e.g. a lazily unmounted filesystem that
+/// is still in use, or an unmount helper that failed without reporting it).
+///
+/// On macOS a filesystem cannot be unmounted lazily. One that is still in use
+/// when this is dropped is unmounted by force, which fails whatever its users
+/// do from then on. Not on one of the session's own threads, which a forced
+/// unmount could wait for: dropped there, a filesystem in use stays mounted.
 #[derive(Debug)]
 pub struct BackgroundSession {
-    /// Thread guard of the background session
-    pub guard: JoinHandle<io::Result<()>>,
+    /// Which spawned session this is, as recorded in `CURRENT_SESSION`
+    id: u64,
+    /// Thread guard of the background session. None once joined.
+    guard: Option<JoinHandle<io::Result<()>>>,
     /// Object for creating Notifiers for client use
     sender: ChannelSender,
-    /// Ensures the filesystem is unmounted when the session ends
-    mount: Option<Mount>,
-    pause: Arc<std::sync::atomic::AtomicBool>,
+    /// The FUSE device fd of the session's kernel connection
+    fuse_device: Arc<DevFuse>,
+    /// Ensures the filesystem is unmounted when the session ends. Shared with the session's
+    /// `SessionUnmounter`s, which may unmount it first
+    mount: Arc<Mutex<Option<Mount>>>,
+    /// Whether the session was mounted when it was spawned, rather than created with
+    /// `Session::from_fd`: then unmounting ends it, whoever unmounts
+    mounted: bool,
+    /// Everything the kernel advertised during init, for notifications whose support
+    /// depends on it
+    kernel_capabilities: InitFlags,
+    /// The ABI version agreed during init, for notifications with no capability bit
+    kernel_abi: Option<Version>,
 }
 
-impl BackgroundSession {
-    /// layr patch: stop the readers after their current requests and end the session without
-    /// an unmount; returns a descriptor of the connection for another process. Needs
-    /// `crate::set_pausable(true)` before the session started (and no io_uring).
-    pub fn pause_and_take(mut self) -> io::Result<OwnedFd> {
-        use std::os::fd::AsFd;
-        let fd = self.sender.dev_fd().as_fd().try_clone_to_owned()?;
-        self.pause.store(true, std::sync::atomic::Ordering::SeqCst);
-        // The mount stays: the other process serves it.
-        std::mem::forget(self.mount.take());
-        // Wake the readers until the session ends (a signal can come just before a read).
-        while !self.guard.is_finished() {
-            crate::pause::interrupt_all();
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        self.join()?;
-        Ok(fd)
-    }
+/// How long teardown waits for the kernel connection to end after a successful
+/// unmount request, before giving up on joining the session thread. The
+/// connection can end asynchronously (auto_unmount, kernel teardown), but a few
+/// seconds only pass without it ending when the session cannot be waited for,
+/// e.g. a lazily unmounted filesystem still in use
+const UNMOUNT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+impl BackgroundSession {
     /// Unmount the filesystem; `join` later. (layr patch)
     pub fn umount(&mut self) -> io::Result<()> {
-        if let Some(mount) = self.mount.take() {
-            mount.umount()?;
+        if let Some(mount) = self.mount.lock().take() {
+            mount.umount(self.last_unmount())?;
         }
+        self.mounted = false;
         Ok(())
     }
 
     /// Release the mount handle without invoking `umount` (layr patch: call only after
     /// verifying the mount point was already detached, so `Drop` never touches a new mount).
     pub fn disarm_mount(&mut self) {
-        if let Some(mut mount) = self.mount.take() {
+        if let Some(mut mount) = self.mount.lock().take() {
             mount.disarm();
         }
+        self.mounted = false;
     }
 
-    /// Unmount the filesystem and join the background thread.
+    /// Unmount the filesystem and join the background thread, returning the
+    /// session result. `Filesystem::destroy` has run when this returns `Ok`.
+    ///
+    /// # Errors
+    /// Besides the session's own result: the unmount's error if it failed, and
+    /// `EBUSY` if the filesystem is still in use a few seconds after a lazy unmount
+    /// detached it. Either way the session thread is left detached, as waiting for
+    /// it could block indefinitely; a detached filesystem's session ends once it is
+    /// no longer in use. On macOS a filesystem in use is unmounted by force instead,
+    /// as when the session is dropped.
     pub fn umount_and_join(mut self) -> io::Result<()> {
-        if let Some(mount) = self.mount.take() {
-            mount.umount()?;
+        if self.mounted {
+            // Unless a SessionUnmounter got there first
+            let mount = self.mount.lock().take();
+            if let Some(Err(err)) = mount.map(|mount| mount.umount(self.last_unmount())) {
+                // The filesystem is still mounted and the session still running,
+                // so joining would block indefinitely; leave the thread detached,
+                // as before
+                self.guard.take();
+                return Err(err);
+            }
+            // On one of the session's own threads the connection cannot end before this
+            // returns, which is reported below rather than waited out
+            if !self.on_session_thread()
+                && !crate::mnt::connection_ended(&self.fuse_device, UNMOUNT_WAIT)
+            {
+                // Lazily detached but still in use, which can last indefinitely (a
+                // shell's working directory, say). An eager unmount would have failed
+                // with EBUSY here, so report the same
+                warn!("FUSE connection still alive after unmount; detaching session thread");
+                self.guard.take();
+                return Err(io::Error::from_raw_os_error(libc::EBUSY));
+            }
         }
-        self.join()
+        if self.on_session_thread() {
+            // Unmounted, so the session ends once this callback returns
+            self.guard.take();
+            return Err(Self::own_thread_error());
+        }
+        self.join_impl()
     }
 
     /// Returns an object that can be used to send notifications to the kernel
     pub fn notifier(&self) -> Notifier {
-        Notifier::new(self.sender.clone())
+        Notifier::new(
+            self.sender.clone(),
+            self.kernel_capabilities,
+            self.kernel_abi,
+        )
     }
 
-    /// Join the filesystem thread.
-    pub fn join(self) -> io::Result<()> {
-        self.guard
+    /// Join the filesystem thread without unmounting first: blocks until
+    /// something else ends the session, e.g. an external unmount.
+    pub fn join(mut self) -> io::Result<()> {
+        if self.on_session_thread() {
+            self.guard.take();
+            return Err(Self::own_thread_error());
+        }
+        self.join_impl()
+    }
+
+    /// Whether the current thread is one of this session's own, which the session
+    /// cannot end without: joining it from here would wait on itself
+    fn on_session_thread(&self) -> bool {
+        CURRENT_SESSION.get() == self.id
+    }
+
+    /// How the mount is unmounted when it is given up. Not by force on one of the session's
+    /// own threads: where an orderly unmount fails, a forced one may ask something of the
+    /// filesystem, which this thread would be the one to answer
+    fn last_unmount(&self) -> Unmount {
+        if self.on_session_thread() {
+            Unmount::Orderly
+        } else {
+            Unmount::Final
+        }
+    }
+
+    fn own_thread_error() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Deadlock,
+            "cannot wait for a FUSE session from one of its own threads",
+        )
+    }
+
+    fn join_impl(&mut self) -> io::Result<()> {
+        let Some(guard) = self.guard.take() else {
+            return Ok(());
+        };
+        guard
             .join()
             .map_err(|_panic: Box<dyn std::any::Any + Send>| {
                 io::Error::new(
@@ -715,3 +978,48 @@ impl BackgroundSession {
             })?
     }
 }
+
+impl Drop for BackgroundSession {
+    fn drop(&mut self) {
+        // Unmount and wait for the session to end, so that Filesystem::destroy
+        // has run by the time drop returns (issues #239 and #411). Without the
+        // join, the process could exit before the detached session thread got
+        // around to calling destroy
+        if !self.mounted {
+            // No mount to remove (Session::from_fd): nothing here can end the
+            // session, so joining could block forever; leave the thread detached
+            return;
+        }
+        // Unless a SessionUnmounter got there first
+        let mount = self.mount.lock().take();
+        if let Some(Err(err)) = mount.map(|mount| mount.umount(self.last_unmount())) {
+            // Still mounted, so the session is still running and joining would
+            // block indefinitely
+            warn!("Failed to unmount filesystem during drop: {err}");
+            return;
+        }
+        if self.guard.is_none() {
+            // Joined already, or left detached by umount_and_join or join
+            return;
+        }
+        if self.on_session_thread() {
+            // Waiting here would wait on this very thread, so the session is left to
+            // end once the callback returns
+            warn!("BackgroundSession dropped on one of its own threads; not waiting for it");
+            return;
+        }
+        // The connection can end asynchronously (e.g. auto_unmount), and some
+        // unmount helpers cannot report failures. Wait boundedly, and if the
+        // session lives on, detach rather than block indefinitely
+        if !crate::mnt::connection_ended(&self.fuse_device, UNMOUNT_WAIT) {
+            warn!("FUSE connection still alive after unmount; detaching session thread");
+            return;
+        }
+        if let Err(err) = self.join_impl() {
+            warn!("Session ended with an error during drop: {err}");
+        }
+    }
+}
+
+// The abort test uses fusectl, which only exists on Linux; on other targets the
+// whole module would be dead code

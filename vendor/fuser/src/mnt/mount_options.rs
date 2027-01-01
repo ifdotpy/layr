@@ -12,7 +12,8 @@ pub struct Config {
     pub mount_options: Vec<MountOption>,
     /// Who can access the filesystem.
     pub acl: SessionACL,
-    /// Number of event loop threads. If unspecified, one thread is used.
+    /// Number of event loop threads. If unspecified, one thread is used. More than one is
+    /// supported on Linux and macOS.
     pub n_threads: Option<usize>,
     /// Use `FUSE_DEV_IOC_CLONE` to give each worker thread its own fd.
     /// This enables more efficient request processing
@@ -22,21 +23,47 @@ pub struct Config {
 
 /// Mount options accepted by the FUSE filesystem type
 /// See 'man mount.fuse' for details
-// TODO: add all options that 'man mount.fuse' documents and libfuse supports
 #[derive(Debug, Eq, PartialEq, Hash, Clone)]
 pub enum MountOption {
     /// Set the name of the source in mtab
+    ///
+    /// On Linux the value may contain any character except NUL. On other platforms it may
+    /// contain neither comma nor backslash, because the mount helpers there cannot escape them.
     FSName(String),
     /// Set the filesystem subtype in mtab
+    ///
+    /// The value may not contain NUL, comma, or backslash. macOS has no subtypes, and ignores
+    /// it.
     Subtype(String),
     /// Allows passing an option which is not otherwise supported in these enums
+    ///
+    /// The value may not contain NUL, comma, or backslash.
     #[allow(clippy::upper_case_acronyms)]
     CUSTOM(String),
 
     /* Parameterless options */
     /// Automatically unmount when the mounting process exits
     ///
-    /// `AutoUnmount` requires `AllowOther` or `AllowRoot`. If `AutoUnmount` is set and neither `Allow...` is set, the FUSE configuration must permit `allow_other`, otherwise mounting will fail.
+    /// This needs a FUSE mount helper (`fusermount3`), which unmounts once the process exits.
+    /// With the default [`SessionACL::Owner`], which mounts without `allow_other`, only
+    /// fusermount3 3.15 or later does so for a user other than root, so mounting fails with
+    /// `InvalidInput` if the helper is older. [`SessionACL::All`] and
+    /// [`SessionACL::RootAndOwner`] mount with `allow_other`, which works with any helper, but a
+    /// user other than root then needs `user_allow_other` in `/etc/fuse.conf`, or the helper
+    /// refuses the mount.
+    ///
+    /// On macOS there is no helper. macFUSE's FSKit backend cannot unmount once the process
+    /// has gone, so this has no effect there: the mount stays, answering "Device not
+    /// configured", until unmounted with `umount`. The experimental NFS backend forks a process of
+    /// its own, without exec, which unmounts the mount by force as the process exits. It keeps
+    /// the pages of memory that the process had as it mounted, as the process changes them, and
+    /// files that the process then had mapped into memory stay in use until the mount goes. It
+    /// does not end an exit that waits on the mount itself, as with a thread of the process
+    /// inside an open, close or lock there, or a file open there above the watcher's pipe. See
+    /// [`docs/macos-nfs.md`] for the rest of what it does and does not do, and for when macOS
+    /// drops such a mount by itself.
+    ///
+    /// [`docs/macos-nfs.md`]: https://github.com/cberner/fuser/blob/master/docs/macos-nfs.md
     AutoUnmount,
     /// Enable permission checking in the kernel
     DefaultPermissions,
@@ -62,7 +89,8 @@ pub enum MountOption {
     Atime,
     /// Don't update inode access time
     NoAtime,
-    /// All modifications to directories will be done synchronously
+    /// All modifications to directories will be done synchronously. macOS has no such option,
+    /// and ignores it with a warning
     DirSync,
     /// All I/O will be done synchronously
     Sync,
@@ -98,7 +126,7 @@ impl MountOption {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[derive(PartialEq)]
 pub(crate) enum MountOptionGroup {
     KernelOption,
@@ -125,6 +153,45 @@ pub(crate) fn check_option_conflicts(options: &Config) -> Result<(), io::Error> 
     }
 }
 
+/// Option values reach the kernel, a fusermount helper or MFMount() inside a comma
+/// separated list, so an unescaped comma in a value is read as the start of the next
+/// option. fusermount decodes backslash escapes in `fsname` and `subtype`, and fuser
+/// escapes `fsname` alone, so every other value must be free of both characters. NUL
+/// terminates the list and can never be represented.
+pub(crate) fn check_option_values(options: &[MountOption]) -> Result<(), io::Error> {
+    for option in options {
+        match option {
+            // Linux is the only platform where every consumer of fsname either takes it
+            // verbatim (as the mount(2) source) or decodes the escapes added by
+            // option_to_escaped_string
+            MountOption::FSName(name) if cfg!(target_os = "linux") => {
+                check_option_value(option, name, &['\0'])?;
+            }
+            MountOption::FSName(value)
+            | MountOption::Subtype(value)
+            | MountOption::CUSTOM(value) => {
+                check_option_value(option, value, &['\0', ',', '\\'])?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_option_value(
+    option: &MountOption,
+    value: &str,
+    invalid: &[char],
+) -> Result<(), io::Error> {
+    match value.chars().find(|c| invalid.contains(c)) {
+        Some(c) => Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("Mount option {option:?} contains an invalid character: {c:?}"),
+        )),
+        None => Ok(()),
+    }
+}
+
 fn conflicts_with(option: &MountOption) -> Vec<MountOption> {
     match option {
         MountOption::FSName(_)
@@ -148,8 +215,8 @@ fn conflicts_with(option: &MountOption) -> Vec<MountOption> {
     }
 }
 
-// Format option to be passed to libfuse or kernel
-#[allow(dead_code)]
+// Format option to be passed to the kernel
+#[cfg(any(fuser_mount_impl = "pure-rust", fuser_mount_impl = "fskit", test))]
 pub(crate) fn option_to_string(option: &MountOption) -> String {
     match option {
         MountOption::FSName(name) => format!("fsname={name}"),
@@ -173,7 +240,32 @@ pub(crate) fn option_to_string(option: &MountOption) -> String {
     }
 }
 
-#[allow(dead_code)]
+// Format option to be passed to a fusermount helper or MFMount(), which split the option
+// list on commas and decode backslash escapes, unlike the kernel, which takes option
+// values verbatim
+#[cfg(any(fuser_mount_impl = "pure-rust", fuser_mount_impl = "fskit", test))]
+pub(crate) fn option_to_escaped_string(option: &MountOption) -> String {
+    match option {
+        // fsname is the only value allowed to contain characters that need escaping,
+        // see check_option_values()
+        MountOption::FSName(name) => format!("fsname={}", escape_option_value(name)),
+        option => option_to_string(option),
+    }
+}
+
+#[cfg(any(fuser_mount_impl = "pure-rust", fuser_mount_impl = "fskit", test))]
+fn escape_option_value(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for c in value.chars() {
+        if c == ',' || c == '\\' {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn option_group(option: &MountOption) -> MountOptionGroup {
     match option {
         MountOption::FSName(_) => MountOptionGroup::Fusermount,
@@ -197,8 +289,7 @@ pub(crate) fn option_group(option: &MountOption) -> MountOptionGroup {
     }
 }
 
-#[cfg(target_os = "linux")]
-#[allow(dead_code)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn option_to_flag(option: &MountOption) -> io::Result<nix::mount::MsFlags> {
     match option {
         MountOption::Dev => Ok(nix::mount::MsFlags::empty()), // There is no option for dev. It's the absence of NoDev
@@ -218,120 +309,5 @@ pub(crate) fn option_to_flag(option: &MountOption) -> io::Result<nix::mount::MsF
             io::ErrorKind::InvalidInput,
             format!("Invalid mount option for flag conversion: {option:?}"),
         )),
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[allow(dead_code)]
-pub(crate) fn option_to_flag(option: &MountOption) -> io::Result<nix::mount::MntFlags> {
-    match option {
-        MountOption::Dev => Ok(nix::mount::MntFlags::empty()), // There is no option for dev. It's the absence of NoDev
-        MountOption::NoDev => Ok(nix::mount::MntFlags::MNT_NODEV),
-        MountOption::Suid => Ok(nix::mount::MntFlags::empty()),
-        MountOption::NoSuid => Ok(nix::mount::MntFlags::MNT_NOSUID),
-        MountOption::RW => Ok(nix::mount::MntFlags::empty()),
-        MountOption::RO => Ok(nix::mount::MntFlags::MNT_RDONLY),
-        MountOption::Exec => Ok(nix::mount::MntFlags::empty()),
-        MountOption::NoExec => Ok(nix::mount::MntFlags::MNT_NOEXEC),
-        MountOption::Atime => Ok(nix::mount::MntFlags::empty()),
-        MountOption::NoAtime => Ok(nix::mount::MntFlags::MNT_NOATIME),
-        MountOption::Async => Ok(nix::mount::MntFlags::empty()),
-        MountOption::Sync => Ok(nix::mount::MntFlags::MNT_SYNCHRONOUS),
-        option => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("Invalid mount option for flag conversion: {option:?}"),
-        )),
-    }
-}
-
-#[cfg_attr(
-    any(
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ),
-    allow(dead_code)
-)]
-#[cfg(any(
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "openbsd",
-    target_os = "netbsd"
-))]
-pub(crate) fn option_to_flag(option: &MountOption) -> io::Result<nix::mount::MntFlags> {
-    match option {
-        MountOption::Dev => Ok(nix::mount::MntFlags::empty()),
-        #[cfg(target_os = "freebsd")]
-        MountOption::NoDev => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "NoDev option is not supported on FreeBSD",
-        )),
-        #[cfg(not(target_os = "freebsd"))]
-        MountOption::NoDev => Ok(nix::mount::MntFlags::MNT_NODEV),
-        MountOption::Suid => Ok(nix::mount::MntFlags::empty()),
-        MountOption::NoSuid => Ok(nix::mount::MntFlags::MNT_NOSUID),
-        MountOption::RW => Ok(nix::mount::MntFlags::empty()),
-        MountOption::RO => Ok(nix::mount::MntFlags::MNT_RDONLY),
-        MountOption::Exec => Ok(nix::mount::MntFlags::empty()),
-        MountOption::NoExec => Ok(nix::mount::MntFlags::MNT_NOEXEC),
-        MountOption::Atime => Ok(nix::mount::MntFlags::empty()),
-        MountOption::NoAtime => Ok(nix::mount::MntFlags::MNT_NOATIME),
-        MountOption::Async => Ok(nix::mount::MntFlags::MNT_ASYNC),
-        MountOption::Sync => Ok(nix::mount::MntFlags::MNT_SYNCHRONOUS),
-        MountOption::DirSync => Ok(nix::mount::MntFlags::MNT_SYNCHRONOUS),
-        option => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("Invalid mount option for flag conversion: {option:?}"),
-        )),
-    }
-}
-
-#[cfg(test)]
-mod test {
-    use crate::mnt::mount_options::*;
-
-    #[test]
-    fn option_checking() {
-        assert!(
-            check_option_conflicts(&Config {
-                mount_options: vec![MountOption::Suid, MountOption::NoSuid],
-                ..Config::default()
-            })
-            .is_err()
-        );
-        assert!(
-            check_option_conflicts(&Config {
-                mount_options: vec![MountOption::Suid, MountOption::NoExec],
-                ..Config::default()
-            })
-            .is_ok()
-        );
-    }
-    #[test]
-    fn option_round_trip() {
-        use crate::mnt::mount_options::MountOption::*;
-        for x in &[
-            FSName("Blah".to_owned()),
-            Subtype("Bloo".to_owned()),
-            CUSTOM("bongos".to_owned()),
-            AutoUnmount,
-            DefaultPermissions,
-            Dev,
-            NoDev,
-            Suid,
-            NoSuid,
-            RO,
-            RW,
-            Exec,
-            NoExec,
-            Atime,
-            NoAtime,
-            DirSync,
-            Sync,
-            Async,
-        ] {
-            assert_eq!(*x, MountOption::from_str(option_to_string(x).as_ref()));
-        }
     }
 }

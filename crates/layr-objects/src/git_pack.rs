@@ -1320,15 +1320,15 @@ impl SourceGitObjects {
             let mut dec = flate2::read::ZlibDecoder::new(BufReader::new(file));
             let mut first = Vec::with_capacity(64);
             (&mut dec).take(64).read_to_end(&mut first).with_context(|| format!("inflate {}", path.display()))?;
-            let nul = first.iter().position(|&b| b == 0).ok_or_else(bad)?;
-            let (kind, size) = std::str::from_utf8(&first[..nul])
+            let (hdr, rem) = first.split_once(|&b| b == 0).ok_or_else(bad)?;
+            let (kind, size) = std::str::from_utf8(hdr)
                 .ok()
                 .and_then(|h| h.split_once(' '))
                 .and_then(|(k, n)| Some((GitObjKind::from_str(k).ok()?, n.parse::<u64>().ok()?)))
                 .ok_or_else(bad)?;
             too_large(|| format!("loose object {}", path.display()), size, limit)?;
             let mut body = Vec::with_capacity((size as usize).min(MAX_PREALLOC));
-            body.extend_from_slice(&first[nul + 1..]);
+            body.extend_from_slice(rem);
             let rest = size.saturating_add(1).saturating_sub(body.len() as u64);
             dec.take(rest).read_to_end(&mut body).with_context(|| format!("inflate {}", path.display()))?;
             if body.len() as u64 != size || git_hash_with(self.algo, kind, &body) != *oid {

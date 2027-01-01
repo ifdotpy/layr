@@ -1,7 +1,5 @@
-//! Native FFI bindings to libfuse.
-//!
-//! This is a small set of bindings that are required to mount/unmount FUSE filesystems and
-//! open/close a fd to the FUSE kernel driver.
+//! Mounts and unmounts FUSE filesystems, and opens the fd to the FUSE kernel driver, without
+//! libfuse: with mount(2) where the caller may, and otherwise through the fusermount helper.
 
 use std::env;
 use std::ffi::CStr;
@@ -13,7 +11,6 @@ use std::io::Error;
 use std::io::ErrorKind;
 use std::io::IoSliceMut;
 use std::io::Read;
-use std::mem;
 use std::os::fd::AsFd;
 use std::os::fd::BorrowedFd;
 use std::os::unix::ffi::OsStrExt;
@@ -23,27 +20,30 @@ use std::os::unix::io::RawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
+use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
 use std::sync::Arc;
 
 use log::debug;
-use log::error;
+use log::warn;
 use nix::fcntl::FcntlArg;
 use nix::fcntl::FdFlag;
 use nix::fcntl::OFlag;
 use nix::fcntl::fcntl;
 use nix::sys::socket::ControlMessageOwned;
 use nix::sys::socket::MsgFlags;
-use nix::sys::socket::SockaddrStorage;
 use nix::sys::socket::recvmsg;
 
 use crate::SessionACL;
 use crate::dev_fuse::DevFuse;
-use crate::mnt::is_mounted;
 use crate::mnt::mount_options::MountOption;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::mnt::mount_options::MountOptionGroup;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::mnt::mount_options::option_group;
+use crate::mnt::mount_options::option_to_escaped_string;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::mnt::mount_options::option_to_flag;
 use crate::mnt::mount_options::option_to_string;
 
@@ -55,8 +55,32 @@ const MOUNT_FUSEFS_BIN: &str = "mount_fusefs";
 #[derive(Debug)]
 pub(crate) struct MountImpl {
     mountpoint: CString,
-    auto_unmount_socket: Option<UnixStream>,
-    fuse_device: Arc<DevFuse>,
+    auto_unmount: Option<AutoUnmountWatcher>,
+}
+
+/// The fusermount process that `auto_unmount` leaves running: it unmounts, if this process has
+/// not, once the socket closes, and then exits
+#[derive(Debug)]
+struct AutoUnmountWatcher {
+    socket: Option<UnixStream>,
+    process: Option<Child>,
+}
+
+impl Drop for AutoUnmountWatcher {
+    fn drop(&mut self) {
+        drop(self.socket.take());
+        // Until it is waited for, the exited helper stays a zombie for the rest of this
+        // process's life. It may take a while to exit, as it opens the mountpoint if that is
+        // still mounted, so it is waited for on a thread of its own
+        if let Some(mut process) = self.process.take() {
+            let reaper = std::thread::Builder::new()
+                .name("fuser-fusermount".to_string())
+                .spawn(move || process.wait());
+            if let Err(err) = reaper {
+                warn!("Leaving fusermount unreaped: {err}");
+            }
+        }
+    }
 }
 impl MountImpl {
     pub(crate) fn new(
@@ -64,36 +88,43 @@ impl MountImpl {
         options: &[MountOption],
         acl: SessionACL,
     ) -> io::Result<(Arc<DevFuse>, MountImpl)> {
-        let mountpoint = mountpoint.canonicalize()?;
-        let (file, sock) = fuse_mount_pure(mountpoint.as_os_str(), options, acl)?;
+        let mountpoint = mountpoint
+            .canonicalize()
+            .map_err(|err| crate::mnt::context(format_args!("{}", mountpoint.display()), err))?;
+        let (file, auto_unmount) = fuse_mount_pure(mountpoint.as_os_str(), options, acl)?;
         let file = Arc::new(file);
         Ok((
-            file.clone(),
+            file,
             MountImpl {
                 mountpoint: CString::new(mountpoint.as_os_str().as_bytes())?,
-                auto_unmount_socket: sock,
-                fuse_device: file,
+                auto_unmount,
             },
         ))
     }
 
     pub(crate) fn umount_impl(&mut self) -> io::Result<()> {
-        if !is_mounted(&self.fuse_device) {
-            // If the filesystem has already been unmounted, avoid unmounting it again.
-            // Unmounting it a second time could cause a race with a newly mounted filesystem
-            // living at the same mountpoint
-            return Ok(());
-        }
-        if let Some(sock) = mem::take(&mut self.auto_unmount_socket) {
-            drop(sock);
-            // fusermount in auto-unmount mode, no more work to do.
-            return Ok(());
-        }
+        // The auto_unmount watcher only reacts once this process lets go of the mount, so
+        // leaving the unmount to it keeps the mountpoint occupied for the rest of the
+        // process's life. Unmount here, as libfuse does, and close the socket afterwards
+        // so the watcher exits without a mount left to clean up (issue #407)
+        let result = self.umount_now();
+        drop(self.auto_unmount.take());
+        result
+    }
+
+    /// The auto_unmount helper's process id, while it runs
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn auto_unmount_pid(&self) -> Option<u32> {
+        let watcher = self.auto_unmount.as_ref()?;
+        watcher.process.as_ref().map(Child::id)
+    }
+
+    fn umount_now(&self) -> io::Result<()> {
         if let Err(err) = crate::mnt::libc_umount(&self.mountpoint) {
             if err == nix::errno::Errno::EPERM {
                 // Linux always returns EPERM for non-root users.  We have to let the
                 // library go through the setuid-root "fusermount -u" to unmount.
-                fuse_unmount_pure(&self.mountpoint);
+                fuse_unmount_pure(&self.mountpoint)?;
                 return Ok(());
             } else {
                 return Err(err.into());
@@ -107,16 +138,29 @@ fn fuse_mount_pure(
     mountpoint: &OsStr,
     options: &[MountOption],
     acl: SessionACL,
-) -> Result<(DevFuse, Option<UnixStream>), io::Error> {
+) -> Result<(DevFuse, Option<AutoUnmountWatcher>), io::Error> {
     if options.contains(&MountOption::AutoUnmount) {
-        // Auto unmount is only supported via fusermount
-        return fuse_mount_fusermount(mountpoint, options, acl);
+        // Auto unmount is only supported via fusermount. A plain mount may not need a helper at
+        // all, so say which option required one
+        return fuse_mount_fusermount(mountpoint, options, acl).map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                Error::new(
+                    ErrorKind::NotFound,
+                    format!(
+                        "MountOption::AutoUnmount needs a FUSE mount helper, and mounting \
+                         without it does not: {e}"
+                    ),
+                )
+            } else {
+                e
+            }
+        });
     }
 
-    // The direct mount path is currently implemented only for Linux and macOS.
+    // The direct mount path is currently implemented only for Linux and Android.
     // Other supported Unix targets (such as the BSDs) rely on the setuid
     // mount helper, which mirrors libfuse's approach.
-    if cfg!(target_os = "linux") || cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "linux", target_os = "android")) {
         let res = fuse_mount_sys(mountpoint, options, acl)?;
         match res {
             Some(file) => return Ok((file, None)),
@@ -129,44 +173,21 @@ fn fuse_mount_pure(
     fuse_mount_fusermount(mountpoint, options, acl)
 }
 
-fn fuse_unmount_pure(mountpoint: &CStr) {
-    #[cfg(target_os = "linux")]
-    {
-        if nix::mount::umount2(mountpoint, nix::mount::MntFlags::MNT_DETACH).is_ok() {
-            return;
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if nix::mount::unmount(mountpoint, nix::mount::MntFlags::MNT_FORCE).is_ok() {
-            return;
-        }
-    }
-
-    let mut builder = Command::new(detect_fusermount_bin());
-    builder.stdout(Stdio::piped()).stderr(Stdio::piped());
-    builder
-        .arg("-u")
-        .arg("-q")
-        .arg("-z")
-        .arg("--")
-        .arg(OsStr::new(&mountpoint.to_string_lossy().into_owned()));
-
-    if let Ok(output) = builder.output() {
-        debug!("fusermount: {}", String::from_utf8_lossy(&output.stdout));
-        debug!("fusermount: {}", String::from_utf8_lossy(&output.stderr));
-    }
+/// Only reached once `libc_umount()` has failed with EPERM, i.e. unprivileged, so
+/// there is no point in retrying the same unmount syscall with different flags
+fn fuse_unmount_pure(mountpoint: &CStr) -> io::Result<()> {
+    crate::mnt::fusermount_unmount(&detect_fusermount_bin()?, mountpoint)
 }
 
-fn detect_fusermount_bin() -> String {
+pub(crate) fn detect_fusermount_bin() -> io::Result<String> {
     if let Some(fusermount) = env::var_os("FUSERMOUNT_PATH") {
-        return fusermount
+        return Ok(fusermount
             .to_str()
             .expect("FUSERMOUNT_PATH is not UTF-8")
-            .to_owned();
+            .to_owned());
     }
 
-    for name in [
+    let candidates = [
         FUSERMOUNT3_BIN.to_string(),
         FUSERMOUNT_BIN.to_string(),
         MOUNT_FUSEFS_BIN.to_string(),
@@ -175,15 +196,20 @@ fn detect_fusermount_bin() -> String {
         format!("/sbin/{MOUNT_FUSEFS_BIN}"),
         format!("/bin/{FUSERMOUNT3_BIN}"),
         format!("/bin/{FUSERMOUNT_BIN}"),
-    ]
-    .iter()
-    {
+    ];
+    for name in candidates.iter() {
         if Command::new(name).arg("-h").output().is_ok() {
-            return name.to_string();
+            return Ok(name.to_string());
         }
     }
-    // Default to fusermount3
-    FUSERMOUNT3_BIN.to_string()
+    // None of these could be started, so naming a single guessed default would be misleading
+    Err(Error::new(
+        ErrorKind::NotFound,
+        format!(
+            "no FUSE mount helper found, tried {} (set FUSERMOUNT_PATH to override)",
+            candidates.join(", ")
+        ),
+    ))
 }
 
 fn receive_fusermount_message(socket: &UnixStream) -> Result<DevFuse, Error> {
@@ -191,8 +217,10 @@ fn receive_fusermount_message(socket: &UnixStream) -> Result<DevFuse, Error> {
     let mut iov = [IoSliceMut::new(&mut io_vec_buf)];
     let mut cmsg_buffer = nix::cmsg_space!(RawFd);
 
+    // A connected socket carries no peer address. Asking nix for one makes it read the
+    // address family of storage the kernel never wrote
     let msg = loop {
-        match recvmsg::<SockaddrStorage>(
+        match recvmsg::<()>(
             socket.as_raw_fd(),
             &mut iov,
             Some(&mut cmsg_buffer),
@@ -221,7 +249,7 @@ fn receive_fusermount_message(socket: &UnixStream) -> Result<DevFuse, Error> {
                     if fd < 0 {
                         return Err(ErrorKind::InvalidData.into());
                     }
-                    return Ok(DevFuse(unsafe { File::from_raw_fd(fd) }));
+                    return Ok(DevFuse::new(unsafe { File::from_raw_fd(fd) }));
                 }
             }
             other => {
@@ -261,8 +289,8 @@ fn fuse_mount_fusermount(
     mountpoint: &OsStr,
     options: &[MountOption],
     acl: SessionACL,
-) -> Result<(DevFuse, Option<UnixStream>), Error> {
-    let fusermount_bin = detect_fusermount_bin();
+) -> Result<(DevFuse, Option<AutoUnmountWatcher>), Error> {
+    let fusermount_bin = detect_fusermount_bin()?;
 
     if fusermount_bin.ends_with(MOUNT_FUSEFS_BIN) {
         return fuse_mount_mount_fusefs(&fusermount_bin, mountpoint, options, acl);
@@ -282,7 +310,7 @@ fn fuse_mount_fusermount(
 
     let mut builder = Command::new(&fusermount_bin);
     builder.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut options_strs: Vec<String> = options.iter().map(option_to_string).collect();
+    let mut options_strs: Vec<String> = options.iter().map(option_to_escaped_string).collect();
     options_strs.extend(acl.to_mount_option().map(|s| s.to_owned()));
     if !options_strs.is_empty() {
         builder.arg("-o");
@@ -293,7 +321,9 @@ fn fuse_mount_fusermount(
         .arg(mountpoint)
         .env(FUSERMOUNT_COMM_ENV, child_socket.as_raw_fd().to_string());
 
-    let fusermount_child = builder.spawn()?;
+    let mut fusermount_child = builder
+        .spawn()
+        .map_err(|err| crate::mnt::context(format_args!("spawning {fusermount_bin}"), err))?;
 
     drop(child_socket); // close socket in parent
 
@@ -311,17 +341,16 @@ fn fuse_mount_fusermount(
             };
         }
     };
-    let mut receive_socket = Some(receive_socket);
-
-    if !options.contains(&MountOption::AutoUnmount) {
+    let auto_unmount = if !options.contains(&MountOption::AutoUnmount) {
         // Only close the socket, if auto unmount is not set.
         // fusermount will keep running until the socket is closed, if auto unmount is set
-        drop(mem::take(&mut receive_socket));
+        drop(receive_socket);
         let output = fusermount_child.wait_with_output()?;
         debug!("fusermount: {}", String::from_utf8_lossy(&output.stdout));
         debug!("fusermount: {}", String::from_utf8_lossy(&output.stderr));
+        None
     } else {
-        if let Some(mut stdout) = fusermount_child.stdout {
+        if let Some(mut stdout) = fusermount_child.stdout.take() {
             // TODO: do not ignore error.
             if let Ok(flags) = fcntl(&stdout, FcntlArg::F_GETFL) {
                 let new_flags = OFlag::from_bits_retain(flags) | OFlag::O_NONBLOCK;
@@ -332,7 +361,7 @@ fn fuse_mount_fusermount(
                 debug!("fusermount: {}", String::from_utf8_lossy(&buf[..len]));
             }
         }
-        if let Some(mut stderr) = fusermount_child.stderr {
+        if let Some(mut stderr) = fusermount_child.stderr.take() {
             // TODO: do not ignore error.
             if let Ok(flags) = fcntl(&stderr, FcntlArg::F_GETFL) {
                 let new_flags = OFlag::from_bits_retain(flags) | OFlag::O_NONBLOCK;
@@ -343,12 +372,16 @@ fn fuse_mount_fusermount(
                 debug!("fusermount: {}", String::from_utf8_lossy(&buf[..len]));
             }
         }
-    }
+        Some(AutoUnmountWatcher {
+            socket: Some(receive_socket),
+            process: Some(fusermount_child),
+        })
+    };
 
     // TODO: do not ignore error.
     let _ = fcntl(&file, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC));
 
-    Ok((file, receive_socket))
+    Ok((file, auto_unmount))
 }
 
 fn fuse_mount_mount_fusefs(
@@ -356,13 +389,15 @@ fn fuse_mount_mount_fusefs(
     mountpoint: &OsStr,
     options: &[MountOption],
     acl: SessionACL,
-) -> Result<(DevFuse, Option<UnixStream>), Error> {
+) -> Result<(DevFuse, Option<AutoUnmountWatcher>), Error> {
     let fuse_device = DevFuse::open()?;
 
     let fuse_fd = fuse_device.as_raw_fd();
 
     let mut builder = Command::new(fusermount_bin);
     builder.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Unlike fusermount, mount_fusefs decodes no escapes. That is why the platforms
+    // using it reject comma and backslash in option values outright
     let mut options_strs: Vec<String> = options.iter().map(option_to_string).collect();
     options_strs.extend(acl.to_mount_option().map(|s| s.to_owned()));
     if !options_strs.is_empty() {
@@ -374,7 +409,9 @@ fn fuse_mount_mount_fusefs(
 
     unsafe { clear_cloexec_in_pre_exec(&mut builder, fuse_device.as_fd()) };
 
-    let output = builder.output()?;
+    let output = builder
+        .output()
+        .map_err(|err| crate::mnt::context(format_args!("running {fusermount_bin}"), err))?;
     if !output.status.success() {
         return Err(io::Error::new(
             ErrorKind::Other,
@@ -386,7 +423,7 @@ fn fuse_mount_mount_fusefs(
 }
 
 // If returned option is none. Then fusermount binary should be tried
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn fuse_mount_sys(
     mountpoint: &OsStr,
     options: &[MountOption],
@@ -394,20 +431,16 @@ fn fuse_mount_sys(
 ) -> Result<Option<DevFuse>, Error> {
     use std::os::unix::fs::PermissionsExt;
 
-    let mountpoint_mode = File::open(mountpoint)?.metadata()?.permissions().mode();
+    let mountpoint_mode = File::open(mountpoint)
+        .map_err(|err| crate::mnt::context(Path::new(mountpoint).display(), err))?
+        .metadata()?
+        .permissions()
+        .mode();
 
     // Auto unmount requests must be sent to fusermount binary
     assert!(!options.contains(&MountOption::AutoUnmount));
 
-    let file = match DevFuse::open() {
-        Ok(dev_fuse) => dev_fuse,
-        Err(error) => {
-            if error.kind() == ErrorKind::NotFound {
-                error!("{} not found. Try 'modprobe fuse'", DevFuse::PATH);
-            }
-            return Err(error);
-        }
-    };
+    let file = DevFuse::open()?;
     assert!(
         file.as_raw_fd() > 2,
         "Conflict with stdin/stdout/stderr. fd={}",
@@ -434,32 +467,14 @@ fn fuse_mount_sys(
         mount_options.push_str(acl_option);
     }
 
-    #[cfg(target_os = "linux")]
     let mut flags = nix::mount::MsFlags::empty();
-    #[cfg(target_os = "macos")]
-    let mut flags = nix::mount::MntFlags::empty();
-
     if !options.contains(&MountOption::Dev) {
         // Default to nodev
-        #[cfg(target_os = "linux")]
-        {
-            flags |= nix::mount::MsFlags::MS_NODEV;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            flags |= nix::mount::MntFlags::MNT_NODEV;
-        }
+        flags |= nix::mount::MsFlags::MS_NODEV;
     }
     if !options.contains(&MountOption::Suid) {
         // Default to nosuid
-        #[cfg(target_os = "linux")]
-        {
-            flags |= nix::mount::MsFlags::MS_NOSUID;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            flags |= nix::mount::MntFlags::MNT_NOSUID;
-        }
+        flags |= nix::mount::MsFlags::MS_NOSUID;
     }
     for flag in options
         .iter()
@@ -470,11 +485,15 @@ fn fuse_mount_sys(
 
     // Default name is "/dev/fuse", then use the subtype, and lastly prefer the name
     let mut source = DevFuse::PATH;
+    // The kernel shows the subtype in the filesystem type, as "fuse.<subtype>", as it does
+    // for mounts that fusermount makes
+    let mut fstype = "fuse".to_owned();
     if let Some(MountOption::Subtype(subtype)) = options
         .iter()
         .find(|x| matches!(**x, MountOption::Subtype(_)))
     {
         source = subtype;
+        fstype = format!("fuse.{subtype}");
     }
     if let Some(MountOption::FSName(name)) = options
         .iter()
@@ -483,16 +502,13 @@ fn fuse_mount_sys(
         source = name;
     }
 
-    #[cfg(target_os = "linux")]
     let result = nix::mount::mount(
         Some(source),
         mountpoint,
-        Some("fuse"),
+        Some(fstype.as_str()),
         flags,
         Some(mount_options.as_str()),
     );
-    #[cfg(target_os = "macos")]
-    let result = nix::mount::mount(source, mountpoint, flags, Some(mount_options.as_str()));
 
     match result {
         Ok(()) => Ok(Some(file)),
@@ -506,7 +522,7 @@ fn fuse_mount_sys(
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn fuse_mount_sys(
     _mountpoint: &OsStr,
     _options: &[MountOption],

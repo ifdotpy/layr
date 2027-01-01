@@ -22,10 +22,14 @@ use crate::Filesystem;
 use crate::channel::Channel;
 use crate::channel::ChannelSender;
 use crate::dev_fuse::DevFuse;
+use crate::interrupt::InFlight;
+use crate::ll::Version;
+use crate::ll::flags::init_flags::InitFlags;
 use crate::request::RequestWithSender;
 use crate::session::FilesystemHolder;
 use crate::session::SessionACL;
 use crate::session::SessionEventLoop;
+use crate::session::set_current_session;
 
 const IORING_OP_URING_CMD: u8 = 46;
 const IORING_SETUP_SQE128: u32 = 1 << 10;
@@ -288,7 +292,7 @@ fn pin(cpu: usize) {
     }
 }
 
-fn possible_cpus() -> usize {
+pub(crate) fn possible_cpus() -> usize {
     std::fs::read_to_string("/sys/devices/system/cpu/possible")
         .ok()
         .and_then(|s| {
@@ -302,20 +306,39 @@ fn possible_cpus() -> usize {
 }
 
 /// Start the ring threads; they end when the connection ends.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn<FS: Filesystem>(
     fs: Arc<FilesystemHolder<FS>>,
     dev: Arc<DevFuse>,
     allowed: SessionACL,
     session_owner: nix::unistd::Uid,
+    negotiated: InitFlags,
+    kernel_capabilities: InitFlags,
+    kernel_abi: Option<Version>,
+    in_flight: Arc<InFlight>,
+    base_index: usize,
+    session_id: u64,
 ) -> Vec<JoinHandle<()>> {
     let n = possible_cpus();
     let mut threads = Vec::new();
     for q in 0..n {
-        let (fs, dev) = (fs.clone(), dev.clone());
+        let (fs, dev, in_flight) = (fs.clone(), dev.clone(), in_flight.clone());
         let t = std::thread::Builder::new()
             .name(format!("fuser-uring-{q}"))
             .spawn(move || {
-                if let Err(e) = queue_loop(q, fs, dev, allowed, session_owner) {
+                set_current_session(session_id);
+                if let Err(e) = queue_loop(
+                    q,
+                    fs,
+                    dev,
+                    allowed,
+                    session_owner,
+                    negotiated,
+                    kernel_capabilities,
+                    kernel_abi,
+                    in_flight,
+                    base_index + q,
+                ) {
                     if q == 0 {
                         log::warn!("fuse io_uring queue {q}: {e}");
                         eprintln!("fuser: io_uring queue {q} ended: {e}");
@@ -329,12 +352,18 @@ pub(crate) fn spawn<FS: Filesystem>(
     threads
 }
 
+#[allow(clippy::too_many_arguments)]
 fn queue_loop<FS: Filesystem>(
     q: usize,
     fs: Arc<FilesystemHolder<FS>>,
     dev: Arc<DevFuse>,
     allowed: SessionACL,
     session_owner: nix::unistd::Uid,
+    negotiated: InitFlags,
+    kernel_capabilities: InitFlags,
+    kernel_abi: Option<Version>,
+    in_flight: Arc<InFlight>,
+    index: usize,
 ) -> io::Result<()> {
     pin(q);
     let payload = PAYLOAD.load(Ordering::Relaxed).max(1 << 20);
@@ -379,7 +408,11 @@ fn queue_loop<FS: Filesystem>(
         filesystem: fs,
         allowed,
         session_owner,
-        pause: None,
+        negotiated,
+        kernel_capabilities,
+        kernel_abi,
+        in_flight,
+        index,
     };
     let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
     let mut done = Vec::new();
@@ -413,10 +446,13 @@ fn queue_loop<FS: Filesystem>(
             match RequestWithSender::new(
                 ChannelSender::capture(dev.clone(), captured.clone()),
                 &buf,
+                negotiated,
             ) {
                 Some(req) => {
                     if let Ok(crate::ll::Operation::Destroy(_)) = req.request.operation() {
-                        req.reply::<crate::reply::ReplyEmpty>().ok();
+                        let reply: crate::reply::ReplyEmpty = req.reply();
+                        se.filesystem.destroy();
+                        reply.ok();
                     } else {
                         req.dispatch(&se);
                     }

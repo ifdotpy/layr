@@ -52,7 +52,7 @@ jobs:
           persist-credentials: false
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
-          tool: cargo-nextest@0.9.154
+          tool: cargo-nextest@0.9.155
       - name: Read declared adapter floors from adapters.json
         id: floors
         run: |
@@ -99,7 +99,7 @@ jobs:
           persist-credentials: false
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
-          tool: cargo-nextest@0.9.154
+          tool: cargo-nextest@0.9.155
       - name: Read declared adapter floors from adapters.json
         id: floors
         run: |

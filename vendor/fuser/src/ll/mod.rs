@@ -12,9 +12,11 @@ pub(crate) mod request;
 use std::num::NonZeroI32;
 use std::time::SystemTime;
 
+pub(crate) use reply::MAX_IOVECS;
 pub(crate) use reply::ResponseData;
 pub(crate) use reply::ResponseEmpty;
 pub(crate) use reply::ResponseErrno;
+pub(crate) use reply::ResponseIoSlices;
 pub(crate) use reply::ResponseIoctl;
 pub(crate) use reply::ResponseSlice;
 pub(crate) use reply::ResponseStruct;
@@ -144,11 +146,13 @@ impl Errno {
     pub const EIDRM: Errno = errno!(libc::EIDRM);
     /// Object is remote
     pub const EREMOTE: Errno = errno!(libc::EREMOTE);
-    /// Link has been severed
+    /// Link has been severed. Not defined on OpenBSD
+    #[cfg(not(target_os = "openbsd"))]
     pub const ENOLINK: Errno = errno!(libc::ENOLINK);
     /// Protocol error
     pub const EPROTO: Errno = errno!(libc::EPROTO);
-    /// Multihop attempted
+    /// Multihop attempted. Not defined on OpenBSD
+    #[cfg(not(target_os = "openbsd"))]
     pub const EMULTIHOP: Errno = errno!(libc::EMULTIHOP);
     /// Bad message
     pub const EBADMSG: Errno = errno!(libc::EBADMSG);
@@ -231,17 +235,17 @@ impl Errno {
     pub const EFTYPE: Errno = errno!(libc::EFTYPE);
 
     /// No data available
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub const ENODATA: Errno = errno!(libc::ENODATA);
     #[doc = no_xattr_doc!()]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub const NO_XATTR: Errno = Self::ENODATA;
 
     /// Attribute not found
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     pub const ENOATTR: Errno = errno!(libc::ENOATTR);
     #[doc = no_xattr_doc!()]
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     pub const NO_XATTR: Errno = Self::ENOATTR;
 
     /// Make errno from `i32`, defaulting to `EIO` if it is not positive.
@@ -257,16 +261,58 @@ impl Errno {
         self.0.get()
     }
 }
+/// The error's OS error number, or else the one its kind stands for
 impl From<std::io::Error> for Errno {
     fn from(err: std::io::Error) -> Self {
-        let errno = err.raw_os_error().unwrap_or(0);
-        Errno::from_i32(errno)
+        match err.raw_os_error() {
+            Some(errno) => Errno::from_i32(errno),
+            None => err.kind().into(),
+        }
     }
 }
+/// The error number that std reads as this kind, or `EIO` for a kind that none stands for.
+/// `Unsupported` is `ENOTSUP` rather than `ENOSYS`, which the kernel takes to mean that the
+/// filesystem implements no such operation at all, and stops sending it
 impl From<std::io::ErrorKind> for Errno {
-    fn from(x: std::io::ErrorKind) -> Self {
-        let err: std::io::Error = x.into();
-        err.into()
+    fn from(kind: std::io::ErrorKind) -> Self {
+        use std::io::ErrorKind;
+        match kind {
+            ErrorKind::NotFound => Errno::ENOENT,
+            ErrorKind::PermissionDenied => Errno::EACCES,
+            ErrorKind::ConnectionRefused => Errno::ECONNREFUSED,
+            ErrorKind::ConnectionReset => Errno::ECONNRESET,
+            ErrorKind::HostUnreachable => Errno::EHOSTUNREACH,
+            ErrorKind::NetworkUnreachable => Errno::ENETUNREACH,
+            ErrorKind::ConnectionAborted => Errno::ECONNABORTED,
+            ErrorKind::NotConnected => Errno::ENOTCONN,
+            ErrorKind::AddrInUse => Errno::EADDRINUSE,
+            ErrorKind::AddrNotAvailable => Errno::EADDRNOTAVAIL,
+            ErrorKind::NetworkDown => Errno::ENETDOWN,
+            ErrorKind::BrokenPipe => Errno::EPIPE,
+            ErrorKind::AlreadyExists => Errno::EEXIST,
+            ErrorKind::WouldBlock => Errno::EAGAIN,
+            ErrorKind::NotADirectory => Errno::ENOTDIR,
+            ErrorKind::IsADirectory => Errno::EISDIR,
+            ErrorKind::DirectoryNotEmpty => Errno::ENOTEMPTY,
+            ErrorKind::ReadOnlyFilesystem => Errno::EROFS,
+            ErrorKind::StaleNetworkFileHandle => Errno::ESTALE,
+            ErrorKind::InvalidInput => Errno::EINVAL,
+            ErrorKind::TimedOut => Errno::ETIMEDOUT,
+            ErrorKind::StorageFull => Errno::ENOSPC,
+            ErrorKind::NotSeekable => Errno::ESPIPE,
+            ErrorKind::QuotaExceeded => Errno::EDQUOT,
+            ErrorKind::FileTooLarge => Errno::EFBIG,
+            ErrorKind::ResourceBusy => Errno::EBUSY,
+            ErrorKind::ExecutableFileBusy => Errno::ETXTBSY,
+            ErrorKind::Deadlock => Errno::EDEADLK,
+            ErrorKind::CrossesDevices => Errno::EXDEV,
+            ErrorKind::TooManyLinks => Errno::EMLINK,
+            ErrorKind::ArgumentListTooLong => Errno::E2BIG,
+            ErrorKind::Interrupted => Errno::EINTR,
+            ErrorKind::Unsupported => Errno::ENOTSUP,
+            ErrorKind::OutOfMemory => Errno::ENOMEM,
+            _ => Errno::EIO,
+        }
     }
 }
 impl From<Errno> for i32 {
@@ -287,37 +333,5 @@ pub struct Generation(pub u64);
 impl From<Generation> for u64 {
     fn from(fh: Generation) -> Self {
         fh.0
-    }
-}
-
-#[cfg(test)]
-mod test {
-    use std::io::IoSlice;
-    use std::ops::Deref;
-    use std::ops::DerefMut;
-    /// If we want to be able to cast bytes to our fuse C struct types we need it
-    /// to be aligned.  This struct helps getting &[u8]s which are 8 byte aligned.
-    #[cfg(test)]
-    #[repr(align(8))]
-    pub(crate) struct AlignedData<T>(pub T);
-    impl<T> Deref for AlignedData<T> {
-        type Target = T;
-
-        fn deref(&self) -> &Self::Target {
-            &self.0
-        }
-    }
-    impl<T> DerefMut for AlignedData<T> {
-        fn deref_mut(&mut self) -> &mut Self::Target {
-            &mut self.0
-        }
-    }
-
-    pub(crate) fn ioslice_to_vec(s: &[IoSlice<'_>]) -> Vec<u8> {
-        let mut v = Vec::with_capacity(s.iter().map(|x| x.len()).sum());
-        for x in s {
-            v.extend_from_slice(x);
-        }
-        v
     }
 }
