@@ -1808,6 +1808,43 @@ mod tests {
             assert_eq!(res.stdout.trim(), "blocked-ok");
         }
 
+        // 5. On Linux with Landlock ABI >= 6, --no-net scopes abstract AF_UNIX sockets so
+        //    sandboxed processes cannot connect to out-of-domain abstract brokers.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::linux::net::SocketAddrExt;
+            use std::os::unix::net::{SocketAddr, UnixListener};
+            let abi = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0usize, 1u32) };
+            if abi >= 6 {
+                let abs_name = format!("layr-test-abs-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple());
+                let listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(&abs_name).unwrap()).unwrap();
+                let abs_probe = [
+                    "import errno, socket, sys",
+                    "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+                    "try:",
+                    &format!("    s.connect(b'\\x00{abs_name}')"),
+                    "    sys.exit(2)",
+                    "except OSError as e:",
+                    "    assert e.errno in (errno.EPERM, errno.EACCES), e",
+                    "print('abs-blocked-ok')",
+                ]
+                .join("\n");
+                let res = run_workspace(
+                    &repo,
+                    RunSpec {
+                        rev: pub_c[0].oid.clone(),
+                        command: vec!["python3".into(), "-c".into(), abs_probe],
+                        sandbox: SandboxPolicy { no_network: true, ..Default::default() },
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                drop(listener);
+                assert_eq!(res.exit_code, 0, "abstract unix probe failed: stdout={} stderr={}", res.stdout, res.stderr);
+                assert_eq!(res.stdout.trim(), "abs-blocked-ok");
+            }
+        }
+
         let _ = fs::remove_dir_all(&home);
         let _ = fs::remove_dir_all(&outside);
     }

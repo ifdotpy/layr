@@ -29,8 +29,9 @@ pub struct SandboxPolicy {
     /// Hide private/encrypted layers from the ephemeral workspace (VFS isolation).
     pub no_private: bool,
     /// Block direct network sockets (macOS Seatbelt `(deny network*)`; Linux Landlock ABI v4 TCP +
-    /// seccomp-BPF denying non-`AF_UNIX` sockets and `io_uring_setup`, while permitting local
-    /// `AF_UNIX` IPC—so host Unix-socket brokers reachable in the filesystem remain accessible).
+    /// ABI v6 abstract `AF_UNIX` socket scoping + seccomp-BPF denying non-`AF_UNIX` sockets and
+    /// `io_uring_setup`, while permitting local path-bound/unnamed `AF_UNIX` IPC—so host filesystem
+    /// Unix-socket brokers reachable inside the sandbox remain accessible).
     pub no_network: bool,
     /// Additional writable host paths (e.g. native cache directories linked into the workspace).
     pub extra_rw_paths: Vec<PathBuf>,
@@ -207,7 +208,8 @@ fn build_linux_sandbox_command(
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::CommandExt;
 
-    // Landlock ABI constants (linux/landlock.h): v1 bits 0..=12, v2 REFER (13), v3 TRUNCATE (14).
+    // Landlock ABI constants (linux/landlock.h): v1 bits 0..=12, v2 REFER (13), v3 TRUNCATE (14),
+    // v4 TCP BIND/CONNECT, v6 SCOPE_ABSTRACT_UNIX_SOCKET (bit 0; SCOPE_SIGNAL stays off for job control).
     const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
     const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
     const ACCESS_EXECUTE: u64 = 1 << 0;
@@ -218,11 +220,13 @@ fn build_linux_sandbox_command(
     const ACCESS_REFER: u64 = 1 << 13;
     const ACCESS_TRUNCATE: u64 = 1 << 14;
     const ACCESS_NET_TCP: u64 = (1 << 0) | (1 << 1); // BIND_TCP | CONNECT_TCP
+    const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
 
     #[repr(C)]
     struct LandlockRulesetAttr {
         handled_access_fs: u64,
         handled_access_net: u64,
+        scoped: u64,
     }
     #[repr(C, packed)]
     struct LandlockPathBeneathAttr {
@@ -249,7 +253,14 @@ fn build_linux_sandbox_command(
         0
     };
     let handled_net: u64 = if policy.no_network && abi >= 4 { ACCESS_NET_TCP } else { 0 };
-    let attr_size = if abi >= 4 { size_of::<LandlockRulesetAttr>() } else { size_of::<u64>() };
+    let scoped: u64 = if policy.no_network && abi >= 6 { SCOPE_ABSTRACT_UNIX_SOCKET } else { 0 };
+    let attr_size = if abi >= 6 {
+        size_of::<LandlockRulesetAttr>()
+    } else if abi >= 4 {
+        2 * size_of::<u64>()
+    } else {
+        size_of::<u64>()
+    };
     let no_network = policy.no_network;
 
     let ro_access: u64 = ACCESS_EXECUTE | ACCESS_READ_FILE | ACCESS_READ_DIR;
@@ -283,8 +294,8 @@ fn build_linux_sandbox_command(
             if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                 return Err(Error::last_os_error());
             }
-            if handled_fs != 0 || handled_net != 0 {
-                let attr = LandlockRulesetAttr { handled_access_fs: handled_fs, handled_access_net: handled_net };
+            if handled_fs != 0 || handled_net != 0 || scoped != 0 {
+                let attr = LandlockRulesetAttr { handled_access_fs: handled_fs, handled_access_net: handled_net, scoped };
                 let ruleset_fd =
                     syscall(SYS_landlock_create_ruleset, &attr as *const LandlockRulesetAttr, attr_size, 0u32) as i32;
                 if ruleset_fd < 0 {

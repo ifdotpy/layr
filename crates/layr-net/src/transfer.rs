@@ -171,16 +171,16 @@ pub(crate) fn check_has_objects(
 
 pub(crate) fn store_batch_frames(pool: &ObjectPool, frames: Vec<BatchFrame>) -> Result<(Vec<ObjectId>, Vec<GitOid>)> {
     let (mut bs, mut gs, mut gr) = (vec![], vec![], vec![]);
-    for (k, id, d) in frames {
-        match k {
+    for (k, id, d) in &frames {
+        match *k {
             BATCH_KIND_BLOB => {
-                validate_raw_blob_frame(&d)?;
-                bs.push((parse_obj(&id)?, d));
+                validate_raw_blob_frame(d)?;
+                bs.push((parse_obj(id)?, d.as_slice()));
             }
-            BATCH_KIND_GIT => gs.push((parse_oid(&id)?, d)),
+            BATCH_KIND_GIT => gs.push((parse_oid(id)?, d.as_slice())),
             BATCH_KIND_GIT_RAW => {
-                let (gk, b) = decode_git_raw(&d)?;
-                gr.push((parse_oid(&id)?, gk, b.to_vec()));
+                let (gk, b) = decode_git_raw(d)?;
+                gr.push((parse_oid(id)?, gk, b));
             }
             _ => bail!("unknown LBP1 kind {k}"),
         }
@@ -188,8 +188,7 @@ pub(crate) fn store_batch_frames(pool: &ObjectPool, frames: Vec<BatchFrame>) -> 
     bs.par_iter().try_for_each(|(o, d)| pool.put_blob_raw_frame(o, d, false))?;
     gs.par_iter().try_for_each(|(o, d)| pool.put_git_raw(o, d))?;
     if !gr.is_empty() {
-        let refs: Vec<_> = gr.iter().map(|(o, k, b)| (*o, *k, b.as_slice())).collect();
-        pool.put_git_objects_batch(&refs)?;
+        pool.put_git_objects_batch(&gr)?;
     }
     Ok((
         bs.into_iter().map(|(o, _)| o).collect(),

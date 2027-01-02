@@ -95,6 +95,7 @@ impl SigV4S3Client {
         body: Vec<u8>,
         extra: &[(&str, &str)],
     ) -> Result<MeteredResponse> {
+        let body = bytes::Bytes::from(body);
         let region = self.region.read().unwrap().clone();
         let resp = self.send_signed_once(op, method.clone(), key, &body, &region, extra).await?;
         // Auto-follow AWS S3 bucket region redirect header (`x-amz-bucket-region`) once
@@ -114,7 +115,7 @@ impl SigV4S3Client {
         op: NetOp,
         method: Method,
         key: &str,
-        body: &[u8],
+        body: &bytes::Bytes,
         region: &str,
         extra: &[(&str, &str)],
     ) -> Result<MeteredResponse> {
@@ -159,7 +160,7 @@ impl SigV4S3Client {
         if !body.is_empty() {
             req_hdrs.push(("content-type", "application/octet-stream"));
         }
-        self.client.send(op, method, &url, &req_hdrs, body.to_vec()).await
+        self.client.send(op, method, &url, &req_hdrs, body.clone()).await
     }
 
     pub async fn head_object(&self, key: &str) -> Result<bool> {

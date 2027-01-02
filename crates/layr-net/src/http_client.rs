@@ -121,9 +121,9 @@ impl MeteredHttpClient {
         mut method: Method,
         url: &str,
         headers: &[(&str, &str)],
-        body: Vec<u8>,
+        body: impl Into<Bytes>,
     ) -> Result<MeteredResponse> {
-        let mut body = Bytes::from(body);
+        let mut body = body.into();
         let mut cur_url = url.to_string();
         let mut strip_auth = false;
         for hop in 0..=MAX_REDIRECTS {
