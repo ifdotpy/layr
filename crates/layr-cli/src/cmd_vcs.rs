@@ -1,10 +1,10 @@
-use crate::cmd_collab::{
-    CacheOutcomes, cache_outcome, print_attachments, print_caches, report_missing, warm_line, warm_line_best_effort,
-    warm_line_mode,
-};
 #[cfg(unix)]
 use crate::host_vfs;
 use crate::{
+    cmd_collab::{
+        CacheOutcomes, cache_outcome, print_attachments, print_caches, report_missing, warm_line, warm_line_best_effort,
+        warm_line_mode,
+    },
     cmd_node::cmd_node_unmount,
     cmd_surface::{CloseArgs, ForkOptions},
     context::{CliCtx, canon_or, clip_chars, preview},
@@ -27,18 +27,23 @@ use layr_collab::{
 };
 use layr_core::{
     conflict::Diff,
-    git::{FSMONITOR_OFFLINE_NOTICE, LocalGitSubcmd, live_fsmonitor_hook, local_git_cmd, mark_index_fsmonitor_valid},
+    git::{
+        FSMONITOR_OFFLINE_NOTICE, LocalGitSubcmd, live_fsmonitor_hook, local_git_cmd, mark_index_fsmonitor_valid, short_branch,
+    },
     git_remotes::{GIT_ORIGIN_KEY, origin_setting_ok, sync_git_info_exclude},
     repo::{LineWorkspaceGuard, MergeTargetChanged},
     *,
 };
 use layr_net::{decode_box_public, find_peer_in_home, get_peer, grant_caps, open_home_peers_db};
-use layr_objects::fsutil::LstatExt;
-use layr_objects::{GitObjKind, fsutil::write_file_atomic, reflink_file};
+use layr_objects::{
+    GitObjKind,
+    fsutil::{LstatExt, ensure_parent_dir, lossy, path_lossy, write_file_atomic},
+    reflink_file,
+};
 use layr_run::{GateCaches, Job, RunSpec};
 use layr_vfs_core::{JournalOp, MetadataJournal, WritePolicy, overlap::fsmonitor_position};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json, to_string, to_value};
+use serde_json::{Value, from_str, json, to_string, to_value, to_vec_pretty};
 use std::{
     cell::OnceCell,
     collections::{BTreeMap, HashMap, HashSet},
@@ -79,7 +84,7 @@ pub fn cmd_init(ctx: &CliCtx, name: Option<String>, from_git: Option<PathBuf>) -
             .as_deref()
             .and_then(Path::file_name)
             .or_else(|| ctx.cwd.file_name())
-            .map(|s| s.to_string_lossy().into_owned())
+            .map(path_lossy)
             .unwrap_or_else(|| "project".into())
     });
     // An import reserves the project: until it succeeds no command opens it, and a failure removes it.
@@ -1102,7 +1107,7 @@ pub(crate) fn execute_land(
     let merge_dest_line = if queue {
         line.clone()
     } else if let Some(t) = &target_ref {
-        let tb = t.strip_prefix("refs/heads/").unwrap_or(t);
+        let tb = short_branch(t);
         if repo.get_line(tb)?.is_none() {
             bail!("target line '{tb}' not found (from --target '{t}')");
         }
@@ -1162,7 +1167,7 @@ pub(crate) fn execute_land(
     let check_source_clean = |expr: &str, resolved_oid: &str, strict_match: bool| -> Result<()> {
         let from = match expr {
             "@" | "HEAD" | "head" => line.as_str(),
-            name => name.strip_prefix("refs/heads/").unwrap_or(name),
+            name => short_branch(name),
         };
         let Some(src) = repo.get_line(from)? else {
             return Ok(());
@@ -1375,7 +1380,7 @@ pub(crate) fn execute_land(
     let merge_union = mem::take(&mut res.union_merged);
     res.union_merged = rebase_union;
     add_union_merges(&mut res.union_merged, merge_union);
-    let source_name = source.strip_prefix("refs/heads/").unwrap_or(source);
+    let source_name = short_branch(source);
     let source_line_name = if res.has_conflicts {
         None
     } else if source_name != merge_dest_line && repo.get_line(source_name)?.is_some() {
@@ -1738,9 +1743,7 @@ pub fn cmd_op_log(ctx: &CliCtx, limit: usize) -> Result<()> {
 pub(crate) struct OwnedDirsGuard(Vec<PathBuf>);
 impl OwnedDirsGuard {
     pub(crate) fn create_fresh(&mut self, p: &Path) -> Result<()> {
-        if let Some(par) = p.parent() {
-            create_dir_all(par)?;
-        }
+        ensure_parent_dir(p)?;
         create_dir(p).map_err(|e| {
             if e.kind() == AlreadyExists {
                 anyhow!("refusing to overwrite occupied destination '{}'", p.display())
@@ -2197,7 +2200,7 @@ fn create_live_line(
         }
     };
     let vfs_dir = repo.project_dir.join("vfs-state");
-    if vfs_dir.symlink_metadata().is_err() {
+    if !vfs_dir.lstat_exists() {
         create_dir_all(&vfs_dir)?;
     }
     let state = repo
@@ -2207,7 +2210,7 @@ fn create_live_line(
     owned.create_fresh(&state)?;
     let line = LineRecord {
         name: name.clone(),
-        path: mount.to_string_lossy().into_owned(),
+        path: path_lossy(&mount),
         mount_kind: "fuse".into(),
         layer_heads,
         attached_ref: Some(format!("refs/heads/{name}")),
@@ -2227,12 +2230,12 @@ fn create_live_line(
     let mut managed_links = mem::take(&mut warm.managed_links);
     let cache_links: Vec<_> = managed_links.keys().map(String::as_str).collect();
     sync_git_info_exclude(&git, &cache_links)?;
-    managed_links.insert(".git".into(), git.to_string_lossy().into_owned());
+    managed_links.insert(".git".into(), path_lossy(&git));
     let mut req = MountLineRequest {
         project: repo.project.clone(),
         line_name: line.name.clone(),
         mount_point: line.path.clone(),
-        state_dir: state.to_string_lossy().into_owned(),
+        state_dir: path_lossy(&state),
         baseline_mtime: warm.baseline_mtime,
         managed_links,
         layer_heads: line.layer_heads.clone(),
@@ -2363,7 +2366,7 @@ fn load_cli_checkpoints_checked(dir: &Path) -> (Vec<CliCheckpointMeta>, Vec<(Str
     // Pass order: live VFS (`v_*.meta.json`), native sibling (`e_*.meta.json`), legacy (`e_*/.checkpoint.json`).
     let mut push = |name: String, path: PathBuf, force_live: Option<bool>| match read_to_string(&path)
         .map_err(|e| e.to_string())
-        .and_then(|s| serde_json::from_str::<CliCheckpointMeta>(&s).map_err(|e| e.to_string()))
+        .and_then(|s| from_str::<CliCheckpointMeta>(&s).map_err(|e| e.to_string()))
     {
         Ok(mut m) => {
             let has_tree = dir.join(format!("e_{}", m.epoch)).join("tree").is_dir();
@@ -2406,17 +2409,17 @@ fn checkpoint_epoch(name: &str, kind: char) -> Option<u64> {
     rest.strip_suffix(".meta.json").or_else(|| rest.strip_suffix("/.checkpoint.json"))?.parse().ok()
 }
 
+fn set_active_epoch_tx(tx: &rusqlite::Transaction<'_>, line_name: &str, epoch: i64) -> Result<()> {
+    tx.execute("UPDATE lines SET active_epoch = ?1 WHERE name = ?2", rusqlite::params![epoch, line_name])?;
+    Ok(())
+}
+
 fn set_line_active_epoch(repo: &Repo, line_name: &str, epoch: u64) -> Result<()> {
-    repo.db.write(|tx| {
-        tx.execute("UPDATE lines SET active_epoch = ?1 WHERE name = ?2", rusqlite::params![epoch as i64, line_name])?;
-        Ok(())
-    })
+    repo.db.write(|tx| set_active_epoch_tx(tx, line_name, epoch as i64))
 }
 
 fn copy_entry_file(src: &Path, dst: &Path, meta: &Metadata) -> Result<()> {
-    if let Some(p) = dst.parent() {
-        create_dir_all(p)?;
-    }
+    ensure_parent_dir(dst)?;
     if meta.file_type().is_symlink() {
         #[cfg(unix)]
         {
@@ -2451,7 +2454,7 @@ pub(crate) fn execute_checkpoint_save(ctx: &CliCtx, message: Option<String>) -> 
             live_vfs: true,
             ..Default::default()
         };
-        write(ckpt_root.join(format!("v_{epoch}.meta.json")), serde_json::to_vec_pretty(&meta)?)?;
+        write(ckpt_root.join(format!("v_{epoch}.meta.json")), to_vec_pretty(&meta)?)?;
         set_line_active_epoch(&repo, &line_name, epoch)?;
         return Ok(json!({ "epoch": epoch, "live_vfs": true, "line": line_name }));
     }
@@ -2472,7 +2475,7 @@ pub(crate) fn execute_checkpoint_save(ctx: &CliCtx, message: Option<String>) -> 
     let (root, mut deleted_paths) = (line.root(), vec![]);
     for entry in repo.workspace_changes_unlocked(&line)?.values().flatten() {
         if entry.kind == Deleted {
-            if root.join(&entry.path).symlink_metadata().is_err() {
+            if !root.join(&entry.path).lstat_exists() {
                 deleted_paths.push(entry.path.clone());
             }
             continue;
@@ -2490,7 +2493,7 @@ pub(crate) fn execute_checkpoint_save(ctx: &CliCtx, message: Option<String>) -> 
         base_heads: Some(line.layer_heads),
         live_vfs: false,
     };
-    write(ckpt_root.join(format!("e_{next_epoch}.meta.json")), serde_json::to_vec_pretty(&meta)?)?;
+    write(ckpt_root.join(format!("e_{next_epoch}.meta.json")), to_vec_pretty(&meta)?)?;
     set_line_active_epoch(&repo, &line_name, u64::from(next_epoch))?;
     Ok(to_value(&meta)?)
 }
@@ -2671,7 +2674,7 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, repo: &Repo, epoch: Opti
     }
     copy_overlay_dir(&src_dir, root, is_new_fmt)?;
     repo.db.write(|tx| {
-        tx.execute("UPDATE lines SET active_epoch = ?1 WHERE name = ?2", rusqlite::params![i64::from(target), line_name])?;
+        set_active_epoch_tx(tx, &line_name, i64::from(target))?;
         Repo::note_workspace_write_tx(tx, &line_name)
     })?;
     Ok(json!({ "line": line_name, "epoch": target }))
@@ -2728,7 +2731,7 @@ fn dir_all_files_removable(dir: &Path, removable: &HashSet<PathBuf>) -> Result<b
 }
 
 fn ensure_no_dir_collision(dp: &Path, removable: &HashSet<PathBuf>) -> Result<()> {
-    if symlink_metadata(dp).is_ok_and(|m| m.is_dir()) && !dir_all_files_removable(dp, removable)? {
+    if dp.is_plain_dir() && !dir_all_files_removable(dp, removable)? {
         bail!("refusing checkpoint rollback: '{}' is a non-empty directory containing untracked or ignored files", dp.display());
     }
     Ok(())
@@ -2777,7 +2780,7 @@ fn copy_overlay_dir(src: &Path, dst: &Path, is_isolated_tree: bool) -> Result<()
             create_dir_all(dp)?;
             copy_overlay_dir(sp, dp, is_isolated_tree)?;
         } else if meta.file_type().is_symlink() || meta.is_file() {
-            if symlink_metadata(dp).is_ok_and(|m| m.is_dir()) {
+            if dp.is_plain_dir() {
                 Repo::remove_empty_dir_tree(dp)?;
             }
             copy_entry_file(sp, dp, meta)?;
@@ -3196,7 +3199,7 @@ fn scan_git_working_tree_unimported(git_src: &Path) -> (Vec<String>, Vec<String>
         return Default::default();
     }
     let (mut uncommitted, mut gitignored) = (vec![], vec![]);
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
+    for line in lossy(&out.stdout).lines() {
         if line.len() < 4 {
             continue;
         }

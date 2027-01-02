@@ -14,6 +14,7 @@
 //! same digest. Every `FULL_EXCHANGE_SECS` one pair does a full exchange again. Peers that
 //! send no ETag get a full pull every cycle, as before.
 
+use Ordering::*;
 use anyhow::Result;
 use layr_core::{CommitOptions, FileChangeKind, MAIN_LAYER, Repo, SyncMode, now_unix};
 use layr_net::{
@@ -27,8 +28,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     env,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{sync::Notify, task::spawn_blocking, time::sleep};
@@ -126,7 +129,7 @@ impl SyncCoordinator {
         let dirty = self.dirty_events.clone();
         let notify = self.notify.clone();
         registry.set_dirty_listener(Some(Arc::new(move |_line, _path, _seq| {
-            dirty.fetch_add(1, Ordering::Relaxed);
+            dirty.fetch_add(1, Relaxed);
             notify.notify_one();
         })));
     }
@@ -134,7 +137,7 @@ impl SyncCoordinator {
     /// Return the latest status snapshot for `/_host/health` and `layr daemon status`.
     pub fn snapshot(&self) -> SyncStatusSnapshot {
         let mut snap = self.status.lock().map_or_default(|g| g.clone());
-        snap.dirty_events_seen = self.dirty_events.load(Ordering::Relaxed);
+        snap.dirty_events_seen = self.dirty_events.load(Relaxed);
         snap
     }
 
@@ -236,7 +239,7 @@ impl SyncCoordinator {
         drop(pairs);
 
         let enabled = !synced_projects.is_empty();
-        let dirty_seen = self.dirty_events.load(Ordering::Relaxed);
+        let dirty_seen = self.dirty_events.load(Relaxed);
         let now = now_unix();
 
         let mut guard = unpoison(self.status.lock());

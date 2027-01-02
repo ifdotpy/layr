@@ -19,6 +19,10 @@ pub struct Config {
     /// This enables more efficient request processing
     /// when multiple threads are used. Requires Linux 4.5+.
     pub clone_fd: bool,
+    /// Per-entry payload size in bytes for Linux FUSE-over-`io_uring` (layr patch; `0` disables
+    /// `io_uring` queues). Must be at least the negotiated `max_write` when `FUSE_OVER_IO_URING`
+    /// is negotiated.
+    pub uring_payload: usize,
 }
 
 /// Mount options accepted by the FUSE filesystem type

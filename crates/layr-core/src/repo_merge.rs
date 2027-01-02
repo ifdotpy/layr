@@ -1,9 +1,6 @@
 //! Lazy Git tree-OID operations, unified 3-way merge/commit engine, fast workspace sync,
 //! and racy-safe `stat_cache` for native `status()` (avoids decompressing unchanged blobs).
 
-use crate::workspace_walk::{
-    WorkspaceFilter, ensure_listing_complete, is_apple_double, walk_workspace_dir, walk_workspace_paths,
-};
 use crate::{
     conflict::{contains_conflict_markers, extract_conflict_hunks, merge_3way_for_path, merge_3way_union},
     git::parse_oid,
@@ -12,21 +9,21 @@ use crate::{
     model::{CommitRecord, FileChangeKind, FileStatus, LayerRecord, LineRecord, MergeResult, UnionMerge},
     repo::{FlatFile, Repo, parse_author_name_email, push_unique},
     stat_cache::{StatEntry, StatFence, trusted_device},
+    workspace_walk::{WorkspaceFilter, ensure_listing_complete, is_apple_double, walk_workspace_dir, walk_workspace_paths},
 };
-use anyhow::{Context, Result, anyhow, bail};
-use layr_objects::fsutil::LstatExt;
+use anyhow::{Context, Error, Result, anyhow, bail};
 use layr_objects::{
     GitHashAlgo, GitObjKind, GitOid, GitTreeEntry, ObjectPool, cost, encode_git_tree,
-    fsutil::{lstat_opt, opt_io},
+    fsutil::{LstatExt, lstat_opt, opt_io},
     git_hash_with, git_tree_entries_with, hash_git_blob_file_with,
 };
 use rusqlite::{Connection, Transaction, params};
-use std::io::{Error as IoError, ErrorKind::*};
 use std::{
     borrow::Cow,
     cell::OnceCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
+    io::{Error as IoError, ErrorKind::*},
     path::{Path, PathBuf},
     str,
     time::UNIX_EPOCH,
@@ -765,7 +762,7 @@ impl Repo {
             };
         }
         dst.symlink_metadata()
-            .map_err(anyhow::Error::from)
+            .map_err(Error::from)
             .and_then(|meta| Self::entry_matches_leaf(dst, &meta, expected))
             .unwrap_or(false)
     }
@@ -900,10 +897,7 @@ impl Repo {
                     {
                         continue;
                     }
-                    bail!(
-                        "local uncommitted changes to '{rel}' in line '{}' would be overwritten; commit or stash them first",
-                        line.name
-                    );
+                    return Err(Self::uncommitted_overwrite_err(rel, &line.name));
                 }
                 (None, None) => {}
             }
@@ -1247,10 +1241,8 @@ impl Repo {
         let hash_one = |(rel, owner, path, meta): (String, String, PathBuf, fs::Metadata)| match Self::hash_workspace_file_with(
             algo, &path, &meta, fence, keep_bytes,
         ) {
-            Ok(h) => Ok::<_, anyhow::Error>(Some((rel, owner, h))),
-            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) => {
-                Ok(None)
-            }
+            Ok(h) => Ok::<_, Error>(Some((rel, owner, h))),
+            Err(e) if e.downcast_ref::<IoError>().is_some_and(|ioe| ioe.kind() == NotFound) => Ok(None),
             Err(e) => Err(e),
         };
         let hashed: Vec<_> = if to_hash.len() <= 1 {

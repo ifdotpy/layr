@@ -5,7 +5,11 @@
 //! immutable 128 MiB packs) while remaining 100% backwards-compatible with loose `objects/blobs/`
 //! files and lock-free concurrent readers (`pread` on cached open `Arc<File>` descriptors).
 
-use crate::{fsutil::unpoison, id::ObjectId, pool::MIN_BLOB_FRAME_LEN};
+use crate::{
+    fsutil::{now_unix_nanos, path_lossy, unpoison},
+    id::ObjectId,
+    pool::MIN_BLOB_FRAME_LEN,
+};
 use anyhow::{Context, Result, bail};
 use std::{
     collections::{HashMap, HashSet},
@@ -103,8 +107,7 @@ impl PackStore {
         let mut idx_files: Vec<_> =
             rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "idx")).collect();
         idx_files.sort();
-        let idx_names: Vec<_> =
-            idx_files.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+        let idx_names: Vec<_> = idx_files.iter().filter_map(|p| p.file_name().map(path_lossy)).collect();
         for idx_path in idx_files {
             let Some(stem) = idx_path.file_stem().and_then(|s| s.to_str()) else { continue };
             let pack_path = self.root.join(format!("{stem}.pack"));
@@ -158,7 +161,7 @@ impl PackStore {
                     .flatten()
                     .map(|e| e.path())
                     .filter(|p| p.extension().is_some_and(|x| x == "idx"))
-                    .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .filter_map(|p| p.file_name().map(path_lossy))
                     .collect();
                 names.sort();
                 Some(names)
@@ -220,12 +223,7 @@ impl PackStore {
         if items.is_empty() {
             bail!("cannot write empty pack");
         }
-        let stem = format!(
-            "pack-{}-{}-{:08x}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos(),
-            std::process::id(),
-            rand::random::<u32>()
-        );
+        let stem = format!("pack-{}-{}-{:08x}", now_unix_nanos(), std::process::id(), rand::random::<u32>());
         let tmp_pack = self.tmp_dir.join(format!("{stem}.pack.tmp"));
         let tmp_idx = self.tmp_dir.join(format!("{stem}.idx.tmp"));
         let dst_pack = self.root.join(format!("{stem}.pack"));

@@ -3,8 +3,8 @@
 //! Reads the module path table directly from `MODULE_BLOCK` (8) -> `MODULE_STRTAB_BLOCK` (19)
 //! (`MST_CODE_ENTRY` = 1, ignoring `MST_CODE_HASH` = 2) and skips all other subblocks in O(1).
 
-use std::collections::HashMap;
-use std::str::from_utf8;
+use Op::*;
+use std::{collections::HashMap, str::from_utf8};
 
 const BC_MAGIC: &[u8; 4] = b"BC\xc0\xde";
 const WRAP_MAGIC: &[u8; 4] = b"\xde\xc0\x17\x0b";
@@ -28,16 +28,16 @@ enum Op {
 
 impl Op {
     fn is_scalar(self) -> bool {
-        !matches!(self, Op::Array | Op::Blob)
+        !matches!(self, Array | Blob)
     }
 
     fn min_bits(self) -> u64 {
         match self {
-            Op::Lit(_) => 0,
-            Op::Fixed(w) => w as u64,
-            Op::Vbr(w) => w as u64,
-            Op::Char6 => 6,
-            Op::Array | Op::Blob => 0,
+            Lit(_) => 0,
+            Fixed(w) => w as u64,
+            Vbr(w) => w as u64,
+            Char6 => 6,
+            Array | Blob => 0,
         }
     }
 }
@@ -121,11 +121,11 @@ impl<'a> Bits<'a> {
 
     fn read_op(&mut self, op: Op) -> Option<u64> {
         match op {
-            Op::Lit(v) => Some(v),
-            Op::Fixed(w) => self.read(w),
-            Op::Vbr(w) => self.read_vbr(w),
-            Op::Char6 => Some(CHAR6[self.read(6)? as usize] as u64),
-            Op::Array | Op::Blob => None,
+            Lit(v) => Some(v),
+            Fixed(w) => self.read(w),
+            Vbr(w) => self.read_vbr(w),
+            Char6 => Some(CHAR6[self.read(6)? as usize] as u64),
+            Array | Blob => None,
         }
     }
 
@@ -138,24 +138,24 @@ impl<'a> Bits<'a> {
         let mut i = 0;
         while i < n {
             let op = if self.read(1)? != 0 {
-                Op::Lit(self.read_vbr(8)?)
+                Lit(self.read_vbr(8)?)
             } else {
                 match self.read(3)? {
                     1 => {
                         let w = self.read_vbr(5)?;
-                        (w <= 64).then_some(Op::Fixed(w as u32))?
+                        (w <= 64).then_some(Fixed(w as u32))?
                     }
                     2 => {
                         let w = self.read_vbr(5)?;
-                        (2..=32).contains(&w).then_some(Op::Vbr(w as u32))?
+                        (2..=32).contains(&w).then_some(Vbr(w as u32))?
                     }
-                    3 if i > 0 && i + 2 == n => Op::Array,
-                    4 => Op::Char6,
-                    5 if i > 0 && i + 1 == n => Op::Blob,
+                    3 if i > 0 && i + 2 == n => Array,
+                    4 => Char6,
+                    5 if i > 0 && i + 1 == n => Blob,
                     _ => return None,
                 }
             };
-            if matches!(ops.last(), Some(Op::Array)) && !op.is_scalar() {
+            if matches!(ops.last(), Some(Array)) && !op.is_scalar() {
                 return None;
             }
             ops.push(op);
@@ -190,7 +190,7 @@ impl<'a> Bits<'a> {
         let mut i = 1;
         while i < abbrev.len() {
             match abbrev[i] {
-                Op::Array => {
+                Array => {
                     let elt = *abbrev.get(i + 1)?;
                     let count = self.read_vbr(6)?;
                     let mb = elt.min_bits();
@@ -208,7 +208,7 @@ impl<'a> Bits<'a> {
                     }
                     break;
                 }
-                Op::Blob => {
+                Blob => {
                     blob = Some(self.read_blob()?);
                     break;
                 }
@@ -534,8 +534,10 @@ pub(super) mod test_bc {
 
 #[cfg(test)]
 mod tests {
-    use super::test_bc::{Writer, build_test_index, wrap_bitcode};
-    use super::*;
+    use super::{
+        test_bc::{Writer, build_test_index, wrap_bitcode},
+        *,
+    };
 
     fn char6(b: u8) -> u64 {
         CHAR6.iter().position(|&c| c == b).unwrap() as u64

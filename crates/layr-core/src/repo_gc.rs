@@ -13,15 +13,14 @@ use crate::{
 use GitObjKind::*;
 use WriteActivity::*;
 use anyhow::{Result, bail};
-use layr_objects::fsutil::LstatExt;
 use layr_objects::{
     Tree,
-    fsutil::{lossy, lstat_opt, opt_io},
+    fsutil::{LstatExt, lossy, lstat_opt, opt_io, path_lossy},
     git_codec::git_tree_entries_with,
     *,
 };
-use rusqlite::params;
-use serde_json::{Map, Value, from_reader, from_str};
+use rusqlite::{Connection, Row, params};
+use serde_json::{Map, Value, from_reader, from_slice, from_str};
 #[cfg(unix)]
 use std::collections::hash_map;
 #[cfg(unix)]
@@ -285,18 +284,16 @@ impl Repo {
             if name.starts_with(".run-") && (name.ends_with(".log") || name.ends_with(".log.lock")) {
                 if meta.is_file() && older_than_grace(&meta, now, grace) {
                     let is_lock = name.ends_with(".lock");
-                    if is_lock
-                        && !fs::symlink_metadata(canon_runs.join(name.trim_end_matches(".lock")))
-                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                    {
+                    if is_lock && !matches!(lstat_opt(&canon_runs.join(name.trim_end_matches(".lock"))), Ok(None)) {
                         continue;
                     }
                     #[cfg(unix)]
                     let unlocked = File::open(&path).is_ok_and(|f| f.try_lock().is_ok());
                     #[cfg(not(unix))]
-                    let unlocked = match File::open(if is_lock { path.clone() } else { path.with_extension("log.lock") }) {
-                        Ok(f) => f.try_lock().is_ok(),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => !is_lock,
+                    let unlocked = match opt_io(File::open(if is_lock { path.clone() } else { path.with_extension("log.lock") }))
+                    {
+                        Ok(Some(f)) => f.try_lock().is_ok(),
+                        Ok(None) => !is_lock,
                         Err(_) => false,
                     };
                     if unlocked && is_lock {
@@ -394,7 +391,7 @@ impl Repo {
             let Some(root) = self.validated_project_subdir(sub) else { continue };
             let Ok(rd) = read_dir(&root) else { continue };
             for entry in rd.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
+                let name = path_lossy(entry.file_name());
                 let Some(run) = name.strip_suffix(suffix).filter(|r| r.strip_prefix("run-").is_some_and(|id| !id.is_empty()))
                 else {
                     continue;
@@ -763,7 +760,7 @@ fn mark_hex_blob(
 }
 
 /// Run `on_row` on each row of `sql` as it is read. The first failure stops the query.
-fn each_row(conn: &rusqlite::Connection, sql: &str, mut on_row: impl FnMut(&rusqlite::Row<'_>) -> Result<()>) -> Result<()> {
+fn each_row(conn: &Connection, sql: &str, mut on_row: impl FnMut(&Row<'_>) -> Result<()>) -> Result<()> {
     let mut stmt = conn.prepare(sql)?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -1619,7 +1616,7 @@ fn collect_debug_snapshot_blobs(dir: &Path, pool: &ObjectPool, live_blobs: &mut 
         let Some(manifest) = entry
             .file_type()
             .is_ok_and(|t| t.is_file())
-            .then(|| fs::read(path).ok().and_then(|raw| serde_json::from_slice::<Map<String, Value>>(&raw).ok()))
+            .then(|| fs::read(path).ok().and_then(|raw| from_slice::<Map<String, Value>>(&raw).ok()))
             .flatten()
         else {
             return false;

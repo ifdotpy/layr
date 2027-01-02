@@ -18,11 +18,12 @@ use crate::{
 use FileType::*;
 use VfsError::*;
 use std::{
-    collections::btree_map::Entry,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, btree_map::Entry},
     path::Path,
-    sync::atomic::{AtomicU32, Ordering},
-    sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{
+        Arc, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 pub const PROJECT_ROOT_INO: u64 = 1;

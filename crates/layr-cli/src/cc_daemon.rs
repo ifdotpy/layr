@@ -9,18 +9,25 @@ use anyhow::Result;
 use layr_cache::{ActionCache, ActionCacheRemote, ActionExecCtx, ActionLookupOutcome, PreparedCompileMiss};
 use layr_core::Repo;
 use layr_net::PeerActionCache;
-use layr_objects::fsutil::{unpoison, user_exec_cmd};
+use layr_objects::{
+    cost::{Bank, Cost, enter_bank, enter_in_flight, inc},
+    fsutil::{unpoison, user_exec_cmd},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_str, to_vec};
-use std::collections::HashMap;
-use std::future::Future;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader as TokioBufReader};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
-use tokio::task::spawn_blocking;
+use std::{
+    collections::HashMap,
+    future::Future,
+    io::{self, BufRead, BufReader, Read, Write},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader as TokioBufReader},
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
+    task::spawn_blocking,
+};
 
 const PROJECT_CACHE_TTL: Duration = Duration::from_secs(30);
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(120);
@@ -142,8 +149,8 @@ pub(super) fn skip_daemon(args: &[String]) -> bool {
 }
 
 fn handle_request(state: &Arc<CcDaemonState>, req: CcReq, pending: &mut Option<PendingMiss>) -> CcResp {
-    let _bank = layr_objects::cost::enter_bank(layr_objects::cost::Bank::Cc);
-    layr_objects::cost::inc(layr_objects::cost::Cost::Served);
+    let _bank = enter_bank(Bank::Cc);
+    inc(Cost::Served);
     let CcReq { project, local_only, op } = req;
     let entry = match state.get_or_open(&project) {
         Ok(e) => e,
@@ -189,11 +196,11 @@ fn handle_request(state: &Arc<CcDaemonState>, req: CcReq, pending: &mut Option<P
                 && let Ok(permit) = state.remote_put_slots.clone().try_acquire_owned()
             {
                 let bg = entry.clone();
-                let flight = layr_objects::cost::enter_in_flight();
+                let flight = enter_in_flight();
                 spawn_blocking(move || {
                     let _permit = permit;
                     let _flight = flight;
-                    let _bank = layr_objects::cost::enter_bank(layr_objects::cost::Bank::Cc);
+                    let _bank = enter_bank(Bank::Cc);
                     ActionCache::record_remote_errors(&bg.repo.db, &rem.put_action(&key, &oid, &payload));
                 });
             }
@@ -335,13 +342,17 @@ pub use loopback::{spawn_cc_loopback_server as spawn_cc_uds_server, try_exec_via
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::uds::{cc_socket_path, spawn_cc_uds_server_with};
-    use super::*;
-    use std::fs;
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
-    use std::path::Path;
-    use std::time::Duration;
+    use super::{
+        uds::{cc_socket_path, spawn_cc_uds_server_with},
+        *,
+    };
+    use std::{
+        fs,
+        io::{BufRead, BufReader, Write},
+        os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream},
+        path::Path,
+        time::Duration,
+    };
 
     #[test]
     fn cc_socket_includes_the_layr_release() {
@@ -674,14 +685,18 @@ mod tests {
 
 #[cfg(test)]
 mod loopback_tests {
-    use super::loopback::{
-        CcAddrState, cc_addr_path, read_addr_state, remove_addr_state_if_owned, spawn_cc_loopback_server,
-        try_exec_via_cc_loopback,
+    use super::{
+        loopback::{
+            CcAddrState, cc_addr_path, read_addr_state, remove_addr_state_if_owned, spawn_cc_loopback_server,
+            try_exec_via_cc_loopback,
+        },
+        *,
     };
-    use super::*;
-    use std::fs;
-    use std::net::{TcpListener as StdTcpListener, TcpStream};
-    use std::path::Path;
+    use std::{
+        fs,
+        net::{TcpListener as StdTcpListener, TcpStream},
+        path::Path,
+    };
 
     #[test]
     fn read_addr_state_rejects_bad_entries_symlinks_and_loose_modes() {

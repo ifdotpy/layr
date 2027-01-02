@@ -400,8 +400,10 @@ fn mcp_in_process_tools_serve_show_blame_who_else_why_and_review() {
 #[test]
 fn every_declared_mcp_tool_is_exercised_by_tests() {
     use std::collections::BTreeSet;
-    use syn::visit::{self, Visit};
-    use syn::{ExprLit, ExprMacro, Lit};
+    use syn::{
+        ExprLit, ExprMacro, Lit,
+        visit::{self, Visit},
+    };
 
     /// Collects tool names ONLY when paired inside a real JSON object (`{ ... }`)
     /// representing an MCP `tools/call` invocation (`"method": "tools/call"` + `"name": "layr_..."`,

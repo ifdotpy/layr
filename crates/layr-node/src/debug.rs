@@ -24,8 +24,10 @@ use layr_core::{
     git::{LocalGitSubcmd, local_git_cmd},
     now_unix, verify_peer_signature,
 };
-use layr_net::PeerClient;
-use layr_objects::{ObjectId, ObjectPool, Tree};
+use layr_objects::{
+    ObjectId, ObjectPool, Tree,
+    fsutil::{elapsed_ms, lossy},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, to_vec, to_vec_pretty};
 use std::{
@@ -133,6 +135,9 @@ pub fn debug_freeze_with_managed(
         file_count += frep.files;
     }
 
+    let peer = |secs| {
+        spec.remote_url.as_deref().and_then(|u| peer_client_from_cfg(&cfg, u, Some(Duration::from_secs(secs))).ok().flatten())
+    };
     // 2. If `--dir` was passed, compile it directly into a chunked EROFS tree and push delta chunks.
     if let Some(ref dir) = spec.capture_dir {
         if !dir.is_dir() {
@@ -144,9 +149,7 @@ pub fn debug_freeze_with_managed(
         total_bytes += rep.manifest.total_bytes;
         file_count += rep.manifest.file_count;
 
-        if let Some(ref remote_url) = spec.remote_url
-            && let Some(client) = peer_client_from_cfg(&cfg, remote_url, Some(Duration::from_secs(120))).ok().flatten()
-        {
+        if let Some(client) = peer(120) {
             push_tree_closure_to_peer(pool, client, rep.tree_id, None)?;
         }
     }
@@ -157,7 +160,7 @@ pub fn debug_freeze_with_managed(
             .output()
             .ok()
             .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .map(|o| lossy(&o.stdout).trim().to_string())
     });
 
     let body = DebugSnapshotBody {
@@ -188,20 +191,11 @@ pub fn debug_freeze_with_managed(
     let local_dir = layr_home.join("debug_snapshots");
     fs::create_dir_all(&local_dir)?;
     fs::write(local_dir.join(format!("{state_id}.json")), &manifest_bytes)?;
-    if let Some(ref remote_url) = spec.remote_url
-        && let Some(client) = peer_client_from_cfg(&cfg, remote_url, Some(Duration::from_secs(30))).ok().flatten()
-    {
+    if let Some(client) = peer(30) {
         let _ = client.put_action_blocking(&spec.project, &format!("debug-snap:{state_id}"), &state_oid, &manifest_bytes);
     }
 
-    Ok(DebugFreezeReport {
-        state_id,
-        overlay_tree_id,
-        capture_tree_id,
-        total_bytes,
-        file_count,
-        elapsed_ms: t0.elapsed().as_millis() as u64,
-    })
+    Ok(DebugFreezeReport { state_id, overlay_tree_id, capture_tree_id, total_bytes, file_count, elapsed_ms: elapsed_ms(t0) })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -277,21 +271,28 @@ pub fn debug_restore(
         }
 
         if mounted_path.is_none() {
-            let tree_oid = ObjectId::from_hex(tree_hex)?;
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             let fetcher = client.clone().map_or(RemoteChunkFetcher::None, RemoteChunkFetcher::Peer);
-            let ensure_blob = |oid: &ObjectId| ensure_blob_with_peer(pool, oid, client.as_deref(), &rt);
+            let ensure_blob = |oid: &ObjectId| -> Result<()> {
+                if !pool.has_blob(oid) {
+                    let c = client.as_deref().ok_or_else(|| anyhow!("blob {oid} missing locally and no --remote given"))?;
+                    let raw = rt.block_on(c.get_blob(oid))?.ok_or_else(|| anyhow!("blob {oid} not found on peer"))?;
+                    pool.put_blob_raw_frame(oid, &raw, false)?;
+                }
+                Ok(())
+            };
+            let tree_oid = ObjectId::from_hex(tree_hex)?;
             ensure_blob(&tree_oid)?;
             let tree = Tree::decode(&pool.get_blob(&tree_oid)?)?;
             let entry_oid = |name: &str| {
                 tree.entries.get(name).and_then(|e| e.object_id).ok_or_else(|| anyhow!("snapshot tree {tree_hex} missing {name}"))
             };
-            let (img_oid, man_oid) = (entry_oid(IMAGE_ENTRY_EROFS)?, entry_oid(IMAGE_ENTRY_MANIFEST)?);
+            let (man_oid, img_oid) = (entry_oid(IMAGE_ENTRY_MANIFEST)?, entry_oid(IMAGE_ENTRY_EROFS)?);
             ensure_blob(&man_oid)?;
             let img_manifest: BlockImageManifest = from_slice(&pool.get_blob(&man_oid)?)?;
             ensure_blob(&img_oid)?;
             let cm = pool.get_chunk_manifest(&img_oid)?;
-            let dev = Arc::new(ChunkedBlockDevice::new(
+            let dev = ChunkedBlockDevice::new(
                 img_manifest.clone(),
                 cm.chunks,
                 pool.clone(),
@@ -299,7 +300,7 @@ pub fn debug_restore(
                 rt.handle().clone(),
                 64,
                 Arc::new(ChunkStats::default()),
-            ));
+            );
             let mut full = vec![0u8; img_manifest.total_bytes as usize];
             dev.read_at(0, &mut full)?;
             extracted_files = extract_erofs_bytes(&full, &out_dir.join("state"))?;
@@ -312,23 +313,7 @@ pub fn debug_restore(
         signature_verified: true,
         mounted_path,
         extracted_files,
-        elapsed_ms: t0.elapsed().as_millis() as u64,
+        elapsed_ms: elapsed_ms(t0),
         metadata: manifest.body,
     })
-}
-
-/// Make `oid` available in `pool`, pulling its verified frame from `peer` when it is missing locally.
-fn ensure_blob_with_peer(
-    pool: &ObjectPool,
-    oid: &ObjectId,
-    peer: Option<&PeerClient>,
-    rt: &tokio::runtime::Runtime,
-) -> Result<()> {
-    if pool.has_blob(oid) {
-        return Ok(());
-    }
-    let c = peer.ok_or_else(|| anyhow!("blob {} missing locally and no --remote given", oid.to_hex()))?;
-    let raw = rt.block_on(c.get_blob(oid))?.ok_or_else(|| anyhow!("blob {} not found on peer", oid.to_hex()))?;
-    pool.put_blob_raw_frame(oid, &raw, false)?;
-    Ok(())
 }

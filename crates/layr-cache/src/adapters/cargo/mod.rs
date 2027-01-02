@@ -12,7 +12,7 @@ use env_dep::{DepRelocate, relocate_dep_info_file, relocation_pairs, replace_pai
 use watch::{DirHits, WatchCtx, collect_cargo_unit_roots, fingerprint_json_hits};
 
 use anyhow::{Context, Result, bail};
-use layr_objects::fsutil::unpoison;
+use layr_objects::fsutil::{LstatExt, path_lossy, unpoison};
 use rayon::prelude::*;
 use serde_json::{Value, from_slice, from_str, to_vec};
 use std::{
@@ -110,10 +110,8 @@ impl CacheAdapter for CargoAdapter {
     fn skip_dir(&self, dir: &Path) -> bool {
         dir.file_name().is_some_and(|n| n == "incremental")
             && dir.parent().is_some_and(|p| {
-                p.join(".fingerprint").symlink_metadata().is_ok_and(|m| m.is_dir())
-                    || [".cargo-lock", ".cargo-build-lock"]
-                        .iter()
-                        .any(|f| p.join(f).symlink_metadata().is_ok_and(|m| m.is_file()))
+                p.join(".fingerprint").is_plain_dir()
+                    || [".cargo-lock", ".cargo-build-lock"].iter().any(|f| p.join(f).is_plain_file())
             })
             && !is_cargo_profile_dir(dir)
     }
@@ -450,9 +448,7 @@ pub(super) enum CargoDirState {
 }
 
 fn is_cargo_profile_dir(dir: &Path) -> bool {
-    [".fingerprint", "deps", "build", "examples", "incremental"]
-        .iter()
-        .any(|s| dir.join(s).symlink_metadata().is_ok_and(|m| m.is_dir()))
+    [".fingerprint", "deps", "build", "examples", "incremental"].iter().any(|s| dir.join(s).is_plain_dir())
 }
 
 impl CargoDirState {
@@ -586,7 +582,7 @@ pub(super) fn collect_cargo_metadata_files(
             }
             continue;
         }
-        let fname = entry.file_name().to_string_lossy().to_string();
+        let fname = path_lossy(entry.file_name());
         // Only the root's sidecar is metadata; a nested file of that name is an output.
         if fname == CACHE_META_FILE && state == CargoDirState::Root {
             continue;

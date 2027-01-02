@@ -10,10 +10,8 @@
 //! - Deterministic `MtimePolicy` (`lower <= baseline`, `dirty upper > baseline`)
 //! - `OverlapRegistry` dirty events + built-in `git fsmonitor` v2 (`FsMonitorLog`)
 
-use crate::epoch::{
-    EpochInfo, EpochManager, OverlaySnapshot, SnapshotEntry, SnapshotEntryKind, ensure_owner_dir, ensure_owner_rw_file,
-};
 use crate::{
+    epoch::{EpochInfo, EpochManager, OverlaySnapshot, SnapshotEntry, SnapshotEntryKind, ensure_owner_dir, ensure_owner_rw_file},
     fd_cache::{DEFAULT_FD_CACHE_CAPACITY, FdCache, pread_into, pwrite},
     inode::{DirState, Inode, InodeInit, InodeSlab, LowerDirBinding, LowerRef},
     journal::{JournalOp, MetadataJournal},
@@ -25,16 +23,18 @@ use crate::{
 };
 use layr_objects::{
     EntryKind::{self, Symlink as EntrySym},
-    ObjectPool, TreeEntry,
+    GitObjKind, ObjectPool, TreeEntry,
+    fsutil::{fsync_data, fsync_file, path_ancestors},
+    git_hash_with, reflink_file,
 };
 #[cfg(unix)]
 use std::io;
-use std::mem::take;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions, remove_file},
     io::Write,
     mem,
+    mem::take,
     path::{Path, PathBuf},
     ptr,
     sync::{
@@ -305,11 +305,11 @@ impl LineVfs {
         if let Some(p) = upper {
             let f = File::open(&p)?;
             if datasync {
-                layr_objects::fsutil::fsync_data(&f)?;
+                fsync_data(&f)?;
             } else {
-                layr_objects::fsutil::fsync_file(&f)?;
+                fsync_file(&f)?;
                 if let Some(parent) = p.parent() {
-                    layr_objects::fsutil::fsync_file(&File::open(parent)?)?;
+                    fsync_file(&File::open(parent)?)?;
                 }
             }
         }
@@ -400,6 +400,10 @@ impl LineVfs {
         let _eg = self.epoch_w();
         self.lifecycle.store(LIFECYCLE_CLOSED, Release);
         self.unmount();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.lifecycle.load(Acquire) == LIFECYCLE_CLOSED
     }
 
     /// Dynamically update the VFS-level [`WritePolicy`] for this line, for tests.
@@ -863,20 +867,38 @@ impl LineVfs {
 
         // Fast path: upper file served via bounded LRU FdCache (pread outside locks).
         if node.is_upper() {
-            let file_size = node.get_size();
-            let want = dst.len().min(file_size.saturating_sub(offset) as usize);
-            if want == 0 {
-                return Ok((0, self.attr(&node)));
-            }
-            let read_gen = self.fd_cache.inval_gen();
-            let upper_abs = {
+            let clamp = |sz: u64| usize::try_from(sz.saturating_sub(offset)).map_or(dst.len(), |rem| dst.len().min(rem));
+            let resolve = || {
                 let st = node.lock_state();
-                let rel = st.upper_rel_path.as_deref().ok_or_else(|| Io("upper inode missing backing path".into()))?;
-                self.epochs_r().resolve_upper_path(rel)
+                (st.upper_rel_path.as_deref().map(|rel| self.epochs_r().resolve_upper_path(rel)), node.get_size())
             };
-            let file = self.fd_cache.get_or_open_read_checked(ino, &upper_abs, read_gen)?;
-            let n = pread_into(&file, offset, &mut dst[..want])?;
-            return Ok((n, self.attr(&node)));
+            for _ in 0..4 {
+                let read_gen = self.fd_cache.inval_gen();
+                let (upper_abs, file_size) = resolve();
+                let upper_abs = upper_abs.ok_or_else(|| Io("upper inode missing backing path".into()))?;
+                if clamp(file_size) == 0 {
+                    return Ok((0, self.attr(&node)));
+                }
+                let file = self.fd_cache.get_or_open_read_checked(ino, &upper_abs, read_gen)?;
+                // Read committed size BEFORE checking `inval_gen`: any concurrent CoW replacement
+                // (`inval_gen.fetch_add(AcqRel)`) followed by an extending write (`size.store(Release)`)
+                // happens-before `cur_size` (Acquire), so `inval_gen` must then differ from `read_gen`.
+                let cur_size = node.get_size();
+                let want = if self.fd_cache.inval_gen() == read_gen {
+                    clamp(cur_size)
+                } else {
+                    let (cur_abs, locked_size) = resolve();
+                    if cur_abs.as_deref() != Some(upper_abs.as_path()) {
+                        continue;
+                    }
+                    clamp(locked_size)
+                };
+                if want == 0 {
+                    return Ok((0, self.attr(&node)));
+                }
+                return Ok((pread_into(&file, offset, &mut dst[..want])?, self.attr(&node)));
+            }
+            return Err(Io("concurrent upper-file replacement during read".into()));
         }
 
         // Lower read-only blob path (hits process-wide LRU ChunkCache on repeated reads).
@@ -1424,8 +1446,7 @@ impl LineVfs {
         self.ensure_open()?;
         #[cfg(unix)]
         {
-            use std::ffi::CString;
-            use std::os::unix::ffi::OsStrExt;
+            use std::{ffi::CString, os::unix::ffi::OsStrExt};
             if let Ok(cpath) = CString::new(self.state_dir.as_os_str().as_bytes()) {
                 let mut st: libc::statvfs = unsafe { mem::zeroed() };
                 // SAFETY: valid null-terminated path and initialized output struct.
@@ -1562,9 +1583,7 @@ impl LineVfs {
             let open = self.open_writer_paths();
             let d = self.dirty_r();
             let p = rel_path.trim_matches('/');
-            std::iter::once(p)
-                .chain(layr_objects::fsutil::path_ancestors(p))
-                .any(|p| d.contains(p) || open.iter().any(|o| o == p))
+            std::iter::once(p).chain(path_ancestors(p)).any(|p| d.contains(p) || open.iter().any(|o| o == p))
         };
         Some((self.lower_root_trees(), dirty))
     }
@@ -1691,7 +1710,7 @@ impl LineVfs {
         let src_journal = self.state_dir.join("journal.bin");
         let dst_journal = dst_state_dir.join("journal.bin");
         if src_journal.is_file() {
-            layr_objects::reflink_file(&src_journal, &dst_journal)?;
+            reflink_file(&src_journal, &dst_journal)?;
         }
 
         let (ts, _) = wall_clock_now();
@@ -3805,7 +3824,7 @@ impl LineVfs {
                 let mut cur_bytes = fs::read(self.epochs_r().resolve_upper_path(&urel)).ok()?;
                 cur_bytes.truncate(usize::try_from(cur_sz).ok()?);
                 if let GitBlob(oid) = &new_lref {
-                    return (layr_objects::git_hash_with(oid.algo(), layr_objects::GitObjKind::Blob, &cur_bytes) == *oid)
+                    return (git_hash_with(oid.algo(), GitObjKind::Blob, &cur_bytes) == *oid)
                         .then_some((new_lref, cur_bytes.len() as u64));
                 }
                 let new_bytes = self.read_lower_blob(Some(&new_lref)).ok()?;

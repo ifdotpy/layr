@@ -74,7 +74,11 @@ impl Channel {
     pub(crate) fn sender(&self) -> ChannelSender {
         // Since write/writev syscalls are threadsafe, we can simply create
         // a sender by using the same file and use it in other threads.
-        ChannelSender(self.device_ref().clone(), None)
+        ChannelSender {
+            dev: self.device_ref().clone(),
+            #[cfg(target_os = "linux")]
+            uring: None,
+        }
     }
 
     /// Clone the FUSE device fd using FUSE_DEV_IOC_CLONE ioctl.
@@ -100,29 +104,37 @@ impl Channel {
     }
 }
 
-/// Sends replies: to the device, or (layr patch: io_uring) into a buffer that the ring thread
-/// copies to its ring entry.
+/// Sends replies: to the device, or (layr patch: io_uring) directly into the registered ring entry
+/// buffer without an intermediate heap copy.
 #[derive(Clone, Debug)]
-pub(crate) struct ChannelSender(Arc<DevFuse>, Option<Arc<std::sync::Mutex<Vec<u8>>>>);
+pub(crate) struct ChannelSender {
+    dev: Arc<DevFuse>,
+    #[cfg(target_os = "linux")]
+    uring: Option<(Arc<std::sync::Mutex<crate::uring::UringEntryBuf>>, u64)>,
+}
 
 impl ChannelSender {
     #[cfg(target_os = "linux")]
-    pub(crate) fn capture(dev: Arc<DevFuse>, buf: Arc<std::sync::Mutex<Vec<u8>>>) -> Self {
-        ChannelSender(dev, Some(buf))
+    pub(crate) fn uring_entry(
+        dev: Arc<DevFuse>,
+        buf: Arc<std::sync::Mutex<crate::uring::UringEntryBuf>>,
+        generation: u64,
+    ) -> Self {
+        ChannelSender {
+            dev,
+            uring: Some((buf, generation)),
+        }
     }
 
     pub(crate) fn send(&self, bufs: &[io::IoSlice<'_>]) -> io::Result<()> {
-        if let Some(c) = &self.1 {
-            let mut c = c.lock().unwrap();
-            for b in bufs {
-                c.extend_from_slice(b);
-            }
-            return Ok(());
+        #[cfg(target_os = "linux")]
+        if let Some((entry, generation)) = &self.uring {
+            return entry.lock().unwrap().write_reply(*generation, bufs);
         }
         #[cfg(not(target_os = "netbsd"))]
-        let rc = nix::sys::uio::writev(&self.0, bufs)?;
+        let rc = nix::sys::uio::writev(&self.dev, bufs)?;
         #[cfg(target_os = "netbsd")]
-        let rc = retry_on_emsgsize(bufs, || nix::sys::uio::writev(&self.0, bufs))?;
+        let rc = retry_on_emsgsize(bufs, || nix::sys::uio::writev(&self.dev, bufs))?;
         // writev is atomic, so do not need to check how many bytes are written.
         // libfuse does not do it either
         // https://github.com/libfuse/libfuse/blob/6278995cca991978abd25ebb2c20ebd3fc9e8a13/lib/fuse_lowlevel.c#L267
@@ -131,17 +143,17 @@ impl ChannelSender {
     }
 
     pub(crate) fn open_backing(&self, fd: BorrowedFd<'_>) -> std::io::Result<BackingId> {
-        BackingId::create(&self.0, fd)
+        BackingId::create(&self.dev, fd)
     }
 
     pub(crate) unsafe fn wrap_backing(&self, id: u32) -> BackingId {
-        unsafe { BackingId::wrap_raw(&self.0, id) }
+        unsafe { BackingId::wrap_raw(&self.dev, id) }
     }
 
     /// Whether both send through the same device
     #[cfg(test)]
     pub(crate) fn same_device(&self, other: &ChannelSender) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.dev, &other.dev)
     }
 }
 

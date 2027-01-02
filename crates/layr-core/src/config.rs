@@ -4,7 +4,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use layr_objects::{
     decode_b64_array,
-    fsutil::{FileStatKey, lstat_opt, opt_io, write_file_atomic},
+    fsutil::{FileStatKey, LstatExt, lossy, lstat_opt, opt_io, write_file_atomic},
 };
 use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
@@ -33,10 +33,9 @@ pub struct GlobalConfig {
 
 /// `[author]` in `~/.layr/config.toml`: the person shown as author of new commits.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct AuthorConfig {
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub email: String,
 }
 
@@ -131,26 +130,23 @@ pub enum CacheSyncPolicy {
 
 /// Per-repository declarative configuration checked into `layr.toml`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RepoConfig {
-    #[serde(default)]
     pub layers: BTreeMap<String, LayerDecl>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub remotes: BTreeMap<String, RemotePolicyConfig>,
-    #[serde(default)]
     pub caches: BTreeMap<String, CacheDecl>,
-    #[serde(default)]
     pub checks: BTreeMap<String, CheckDecl>,
-    #[serde(default)]
     pub protect: BTreeMap<String, ProtectDecl>,
     /// Git settings for line folders. Read from the project-local `layr.toml` only.
-    #[serde(default, skip_serializing_if = "GitDecl::is_empty")]
+    #[serde(skip_serializing_if = "GitDecl::is_empty")]
     pub git: GitDecl,
-    #[serde(default, skip_serializing_if = "RebaseDecl::is_empty")]
+    #[serde(skip_serializing_if = "RebaseDecl::is_empty")]
     pub rebase: RebaseDecl,
-    #[serde(default, skip_serializing_if = "ActionCacheDecl::is_empty")]
+    #[serde(skip_serializing_if = "ActionCacheDecl::is_empty")]
     pub action_cache: ActionCacheDecl,
     /// Line lifecycle policy. Read from the project-local `layr.toml` only.
-    #[serde(default, skip_serializing_if = "LinesDecl::is_empty")]
+    #[serde(skip_serializing_if = "LinesDecl::is_empty")]
     pub lines: LinesDecl,
     /// Project-local `[caches.<name>]` tables without `path`. They set only the eviction
     /// limits of a cache that the tracked `layr.toml` declares.
@@ -160,11 +156,11 @@ pub struct RepoConfig {
 
 /// `history` and `limit_gb` for a cache declared elsewhere.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct CacheLimits {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub history: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub limit_gb: Option<u64>,
 }
 
@@ -185,15 +181,16 @@ pub fn take_cache_limits(tbl: &mut Table) -> Result<BTreeMap<String, CacheLimits
 
 /// `[action_cache]` in `layr.toml` (project-local or tracked).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ActionCacheDecl {
     /// Built-in Clang diagnostic plugins (without `-load`) that are read-only and safe to cache.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub clang_plugins: Vec<String>,
     /// Extra exact compiler flag tokens accepted by `layr-cc` and included in the cache key.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allow_flags: Vec<String>,
     /// Local byte cap for `layr-cc` action cache entries in MiB (default 4096; `0` = unlimited).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_mb: Option<u64>,
 }
 
@@ -251,25 +248,24 @@ impl GitDecl {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct LayerDecl {
     /// `"public"` (base `main` only), `"git"` (Git-backed stacked access layer, ADR-0009),
     /// `"private"` (client-side AEAD encrypted, ADR-0003), or `"asset"` (E2EE large-asset layer).
-    #[serde(default)]
     pub visibility: String,
     /// Glob patterns owned by this layer (e.g. `["internal/**"]` or `[".env*", "secrets/**"]`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     /// True when the `paths` key was explicitly written in TOML (distinguishes omitted `paths` from `paths = []`).
     #[serde(skip)]
     pub paths_set: bool,
     /// Dedicated Git remote URL for `visibility = "git"` layers (ADR-0009).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
     /// Optional local cache limit in GiB for `visibility = "asset"` layers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_cache_gb: Option<u64>,
     /// Enable automatic snapshotting on changes in this layer.
-    #[serde(default)]
     pub auto_snap: bool,
 }
 
@@ -302,34 +298,32 @@ fn default_adapter() -> String {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct CheckDecl {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub command: String,
-    #[serde(default)]
     pub save_caches: bool,
-    #[serde(default)]
     pub peer: Option<String>,
     /// Public output files to retain, even after a failed attempt.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics: Option<String>,
     /// Explicit execution dependencies for result reuse. An empty list means no tools.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<String>>,
     /// Restrict only metric comparisons. Reuse always keys on the complete environment.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub compare_env: Option<Vec<String>>,
     /// All tracked inputs. Both this list and an explicit tools declaration are needed for reuse.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ProtectDecl {
-    #[serde(default)]
     pub checks: Vec<String>,
-    #[serde(default)]
     pub require_approval: bool,
 }
 
@@ -519,7 +513,7 @@ impl RepoConfig {
             action_cache: ActionCacheDecl,
         }
         let read_one = |path: &Path| -> ActionCacheDecl {
-            if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            if !path.is_plain_file() {
                 return ActionCacheDecl::default();
             }
             let Ok(file) = fs::File::open(path) else {
@@ -634,7 +628,7 @@ fn git_global_identity() -> BTreeMap<String, String> {
     }
     // `-z` prints `<key>\n<value>\0` per entry, in file order: a later entry wins.
     for entry in out.stdout.split(|&b| b == 0) {
-        let entry = String::from_utf8_lossy(entry);
+        let entry = lossy(entry);
         if entry.is_empty() {
             continue;
         }

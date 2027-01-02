@@ -7,7 +7,7 @@
 use ErrorKind::*;
 use GitHashAlgo::*;
 use GitPushOutcome::*;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Error, Result, anyhow, bail};
 use layr_objects::{
     GitHashAlgo, GitObjKind, GitOid, ObjectPool,
     cost::{self, Cost, NetOp},
@@ -16,12 +16,21 @@ use layr_objects::{
 use rayon::prelude::*;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    env,
     fs::{self, File, create_dir_all, read_dir, read_to_string, remove_dir_all, remove_file, rename},
-    io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write},
+    io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write},
     mem::DropGuard,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    str::from_utf8,
+    sync::{Barrier, OnceLock},
+    thread,
 };
+
+/// Strip a leading `"refs/heads/"` prefix from a branch ref name if present.
+pub fn short_branch(r: &str) -> &str {
+    r.strip_prefix("refs/heads/").unwrap_or(r)
+}
 
 pub(crate) fn parse_oid(hex: &str) -> Result<GitOid> {
     GitOid::from_hex(hex)
@@ -68,7 +77,7 @@ fn git_cmd() -> Command {
 pub(crate) fn clean_git_cmd() -> Command {
     let mut cmd = git_cmd();
     cmd.args(["-c", "core.fsmonitor=false"]);
-    for (k, _) in std::env::vars_os() {
+    for (k, _) in env::vars_os() {
         if k.to_string_lossy().starts_with("GIT_") {
             cmd.env_remove(k);
         }
@@ -115,7 +124,7 @@ pub(crate) const INDEX_VERIFIED_MARKER: &str = "layr-index-verified";
 pub const FSMONITOR_OFFLINE_NOTICE: &str =
     "layr: the LayrFS host did not answer or does not track files open for writing; Git checks every file";
 
-static LAYR_EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static LAYR_EXE: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn set_layr_exe(exe: PathBuf) {
     let _ = LAYR_EXE.set(exe);
@@ -184,7 +193,7 @@ pub fn mark_index_fsmonitor_valid(
             .with_context(|| format!("spawn git {}", args.join(" ")))?;
         // Feed stdin from another thread: Git may fill its stderr pipe before reading all input.
         let mut input = child.stdin.take().context("git stdin")?;
-        let out = std::thread::scope(|sc| {
+        let out = thread::scope(|sc| {
             let writer = sc.spawn(move || input.write_all(stdin));
             let out = child.wait_with_output();
             (writer.join(), out)
@@ -208,7 +217,7 @@ pub fn mark_index_fsmonitor_valid(
     if let Err(e) = run(&["update-index", "-z", "--fsmonitor-valid", "--stdin"], &entries) {
         return Ok(Some(format!("{e:#}")));
     }
-    let rollback = |e: anyhow::Error| -> Result<Option<String>> {
+    let rollback = |e: Error| -> Result<Option<String>> {
         unmark(&entries).with_context(|| format!("{e:#}; taking back the fsmonitor marks also failed"))?;
         Ok(Some(format!("{e:#}")))
     };
@@ -1062,7 +1071,7 @@ pub(crate) fn push_ref(
     remote_ref: &str,
     mode: PushMode<'_>,
     lock: Option<&File>,
-    after_precheck: Option<&std::sync::Barrier>,
+    after_precheck: Option<&Barrier>,
 ) -> Result<GitPushOutcome> {
     let count_commits = lock.is_some();
     validate_git_remote_url(remote_url)?;
@@ -1243,7 +1252,7 @@ pub fn git_fetch_public_with_have(
         &format!("git fetch from {remote_url}"),
     )?;
 
-    let tip = parse_oid(std::str::from_utf8(&git_output_checked(
+    let tip = parse_oid(from_utf8(&git_output_checked(
         git_in(&tmp).args(["rev-parse", "--verify", "refs/tmp/fetched"]),
         "git rev-parse refs/tmp/fetched",
     )?)?)?;
@@ -1372,7 +1381,7 @@ const PACK_IMPORT_MIN_OBJECTS: usize = 100;
 fn git_objects_dir(git_dir: &Path) -> Result<PathBuf> {
     let stdout =
         git_output_checked(git_in(git_dir).args(["rev-parse", "--git-path", "objects"]), "git rev-parse --git-path objects")?;
-    Ok(std::env::current_dir()?.join(std::str::from_utf8(&stdout)?.trim_end_matches(['\r', '\n'])))
+    Ok(env::current_dir()?.join(from_utf8(&stdout)?.trim_end_matches(['\r', '\n'])))
 }
 
 /// Import a batch of canonical Git objects from `git_dir` into `pool` using a single
@@ -1398,14 +1407,14 @@ pub fn import_git_objects_batch(git_dir: &Path, pool: &ObjectPool, oids: &[GitOi
         child.stdout.take().context("take git cat-file stdout")?,
         child.stderr.take().context("take git cat-file stderr")?,
     );
-    let writer_handle = std::thread::spawn(move || -> std::io::Result<()> {
+    let writer_handle = thread::spawn(move || -> io::Result<()> {
         let mut w = BufWriter::new(&mut stdin);
         for oid in unique.into_iter().filter(|oid| missing.contains(oid)) {
             writeln!(w, "{oid}")?;
         }
         w.flush()
     });
-    let stderr_handle = std::thread::spawn(move || {
+    let stderr_handle = thread::spawn(move || {
         let mut b = vec![];
         let _ = stderr.read_to_end(&mut b);
         b
@@ -1741,8 +1750,7 @@ mod pack_progress_tests {
 #[cfg(test)]
 mod fsmonitor_valid_tests {
     use super::mark_index_fsmonitor_valid;
-    use std::path::Path;
-    use std::process::Command;
+    use std::{path::Path, process::Command};
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")

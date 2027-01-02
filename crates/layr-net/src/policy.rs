@@ -6,48 +6,37 @@ use crate::{
     protocol::{CacheEntryRecord, PeerClient},
     util::{project_db_path, run_blocking},
 };
-use anyhow::{Context, Result, anyhow, bail};
+use NetOp::*;
+use anyhow::{Context, Error, Result, anyhow, bail};
 use http::{Method, StatusCode};
 use layr_core::{ProjectDb, Repo};
 use layr_objects::{ObjectPool, cost::NetOp, fsutil::unpoison};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, json, to_vec};
-use std::result::Result as StdResult;
 use std::{
+    cmp::Reverse,
+    fs,
     path::{Path, PathBuf},
+    result::Result as StdResult,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::sync::Notify;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StorePolicy {
-    #[serde(default)]
     pub keep_cache_entries: usize,
-    #[serde(default)]
     pub max_action_cache_bytes: u64,
-    #[serde(default)]
     pub max_pool_bytes: u64,
     /// Reject single cache entries larger than this limit on `POST /v2/projects/{p}/push` (0 = unlimited).
-    #[serde(default)]
     pub max_entry_bytes: u64,
     /// Per-project cache quota enforced during GC so one repo cannot evict others (0 = unlimited).
-    #[serde(default)]
     pub max_project_bytes: u64,
-    #[serde(default)]
     pub gc_interval_secs: u64,
-    #[serde(default = "default_gc_grace_secs")]
     pub gc_grace_secs: u64,
     /// Trigger an immediate GC cycle when pool usage reaches this percentage of `max_pool_bytes` (0 = off).
-    #[serde(default = "default_gc_watermark_percent")]
     pub gc_watermark_percent: u8,
-}
-
-fn default_gc_grace_secs() -> u64 {
-    600
-}
-fn default_gc_watermark_percent() -> u8 {
-    85
 }
 
 impl Default for StorePolicy {
@@ -59,8 +48,8 @@ impl Default for StorePolicy {
             max_entry_bytes: 0,
             max_project_bytes: 0,
             gc_interval_secs: 0,
-            gc_grace_secs: default_gc_grace_secs(),
-            gc_watermark_percent: default_gc_watermark_percent(),
+            gc_grace_secs: 600,
+            gc_watermark_percent: 85,
         }
     }
 }
@@ -184,11 +173,7 @@ impl StorePolicy {
             let Ok(conn) = ProjectDb::open_layr_probe(&db_path) else {
                 continue;
             };
-            let cache_bytes: i64 =
-                conn.query_row("SELECT COALESCE(SUM(bytes), 0) FROM cache_entries", [], |r| r.get(0)).unwrap_or(0);
-            let action_bytes: i64 =
-                conn.query_row("SELECT COALESCE(SUM(bytes), 0) FROM action_cache", [], |r| r.get(0)).unwrap_or(0);
-            let total_cache_bytes = cache_bytes.max(0) as u64 + action_bytes.max(0) as u64;
+            let total_cache_bytes = ProjectDb::total_cache_bytes_conn(&conn).unwrap_or(0);
             let caches = ProjectDb::cache_entries_summary_conn(&conn)
                 .unwrap_or_default()
                 .into_iter()
@@ -279,7 +264,7 @@ pub fn delete_project_dir(home: &Path, project: &str) -> Result<usize> {
     } else {
         0
     };
-    std::fs::remove_dir_all(&proj_dir)?;
+    fs::remove_dir_all(&proj_dir)?;
     Ok(pruned)
 }
 
@@ -289,7 +274,7 @@ pub fn prune_project_caches(home: &Path, project: &str, cache_name: Option<&str>
     if !db_path.is_file() {
         bail!("project '{project}' not found");
     }
-    let map_newer = |e: anyhow::Error| {
+    let map_newer = |e: Error| {
         if ProjectDb::is_newer_schema_err(&e) {
             anyhow!("{} was written by a newer Layr; upgrade Layr before running cache prune", db_path.display())
         } else {
@@ -377,7 +362,7 @@ fn prune_oldest_home_cache_entry_keeping_one(home: &Path) -> Result<bool> {
         }
     }
     // Evict from the largest project first so one bloated repo bears eviction pressure first.
-    projects_by_size.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+    projects_by_size.sort_by_key(|(bytes, _)| Reverse(*bytes));
     for (_, db_path) in projects_by_size {
         if let Some(db) = open_for_sweep(&db_path, "pool size prune")? {
             match db.prune_oldest_cache_entry_keeping_one() {
@@ -393,7 +378,7 @@ fn prune_oldest_home_cache_entry_keeping_one(home: &Path) -> Result<bool> {
 
 impl PeerClient {
     pub async fn admin_status(&self) -> Result<AdminStatusResponse> {
-        self.send_signed(NetOp::PeerAdminStatus, Method::GET, "/v2/admin/status", vec![], None)
+        self.send_signed(PeerAdminStatus, Method::GET, "/v2/admin/status", vec![], None)
             .await?
             .ensure_ok("GET /v2/admin/status")
             .await?
@@ -402,10 +387,10 @@ impl PeerClient {
             .context("decode AdminStatusResponse")
     }
     pub async fn admin_gc(&self) -> Result<AdminGcResponse> {
-        self.post_signed_json(NetOp::PeerAdminGc, "/v2/admin/gc", &json!({}), "decode AdminGcResponse").await
+        self.post_signed_json(PeerAdminGc, "/v2/admin/gc", &json!({}), "decode AdminGcResponse").await
     }
     pub async fn admin_prune(&self, req: &AdminPruneRequest) -> Result<AdminPruneResponse> {
-        self.post_signed_json(NetOp::PeerAdminPrune, "/v2/admin/prune", req, "decode AdminPruneResponse").await
+        self.post_signed_json(PeerAdminPrune, "/v2/admin/prune", req, "decode AdminPruneResponse").await
     }
     pub fn admin_status_blocking(&self) -> Result<AdminStatusResponse> {
         let me = self.clone();
@@ -423,7 +408,7 @@ impl PeerClient {
 
 type AdminError = (StatusCode, String);
 
-fn admin_internal(err: anyhow::Error) -> AdminError {
+fn admin_internal(err: Error) -> AdminError {
     (StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}"))
 }
 

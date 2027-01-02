@@ -5,8 +5,11 @@
 
 use super::bin_stem_lower;
 use crate::cache_common::resolve_under;
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use layr_objects::fsutil::lossy;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 pub(super) const PIN_WSR: u8 = 1;
 pub(super) const PIN_VCT: u8 = 2;
@@ -99,7 +102,7 @@ pub(super) fn direct_pinned(p: u8, env: &BTreeMap<String, String>) -> bool {
 }
 
 pub(super) fn extract_show_includes(stderr: &[u8]) -> String {
-    String::from_utf8_lossy(stderr).split_inclusive('\n').filter(|l| l.starts_with("Note: including file:")).collect()
+    lossy(stderr).split_inclusive('\n').filter(|l| l.starts_with("Note: including file:")).collect()
 }
 
 const HAZARD_EXACT: &[&str] =
@@ -343,12 +346,13 @@ pub(super) fn hazard_msg(flag: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{compute_direct_key, parse_cacheable_compile};
-    use super::*;
+    use super::{
+        super::{compute_direct_key, parse_cacheable_compile},
+        *,
+    };
     use crate::{ActionCache, ActionExecCtx, ActionLookupOutcome};
     use layr_core::Repo;
-    use std::fs;
-    use std::process::Command;
+    use std::{fs, process::Command};
 
     fn sv(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|s| s.to_string()).collect()

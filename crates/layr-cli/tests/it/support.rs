@@ -197,7 +197,7 @@ pub fn unmount_layr_mounts(home: &Path) {
     let rows = layr_objects::mountinfo::read().unwrap_or_default();
     let top: std::collections::BTreeMap<_, _> =
         rows.iter().filter(|r| r.mount_point.starts_with(&home)).map(|r| (&r.mount_point, r)).collect();
-    for row in top.values().filter(|r| r.source.starts_with("layr:")) {
+    for row in top.values().filter(|r| r.source.starts_with("layr:") || r.source.starts_with("layr@")) {
         let _ = Command::new("fusermount3").arg("-uz").arg(&row.mount_point).status();
     }
 }

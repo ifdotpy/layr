@@ -12,12 +12,12 @@ use LayerVisibility::*;
 use anyhow::{Result, anyhow, bail};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use layr_objects::{
-    GitObjKind, GitOid, LayerKey, ObjectId, Tree, WrappedLayerKey,
-    fsutil::{lstat_opt, write_file_atomic},
+    GitObjKind, GitOid, LayerKey, ObjectId, Tree, WrappedLayerKey, decode_git_commit, find_git_tree_entry_with,
+    fsutil::{has_ctrl_byte, lstat_opt, write_file_atomic},
     unwrap_layer_key, wrap_layer_key,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde_json::{from_str, to_string};
+use serde_json::{Value, from_str, from_value, to_string, to_vec_pretty};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     fs::{self, canonicalize, read_to_string},
@@ -40,7 +40,7 @@ pub fn validate_non_main_layer_name(name: &str) -> Result<()> {
         || matches!(name, MAIN_LAYER | ".")
         || name.contains(['/', '\\', ':'])
         || name.contains("..")
-        || layr_objects::fsutil::has_ctrl_byte(name)
+        || has_ctrl_byte(name)
     {
         bail!("invalid layer name '{name}'");
     }
@@ -142,10 +142,7 @@ impl Repo {
         layer.wrapped_keys.retain(|w| w.peer_id != peer_id);
         layer.wrapped_keys.push(wrapped);
         self.db.write(|tx| {
-            tx.execute(
-                "UPDATE layers SET key_id = ?1, wrapped_keys_json = ?2 WHERE name = ?3",
-                params![kid, to_string(&layer.wrapped_keys)?, layer_name],
-            )?;
+            crate::db::set_layer_keys_tx(tx, layer_name, &kid, &to_string(&layer.wrapped_keys)?)?;
             Ok(())
         })
     }
@@ -197,7 +194,7 @@ impl Repo {
         if !history.iter().any(|k| k == &key_b64) {
             history.push(key_b64);
         }
-        write_file_atomic(&history_path, &serde_json::to_vec_pretty(&history)?, "keyhist", Some(0o600), false)?;
+        write_file_atomic(&history_path, &to_vec_pretty(&history)?, "keyhist", Some(0o600), false)?;
         Ok((history_path, history.len()))
     }
 
@@ -353,14 +350,18 @@ impl Repo {
         self.get_commit(oid).ok().flatten().is_some_and(|c| self.read_commit_files(&c).is_ok())
     }
 
+    fn resolve_decl_for(name: &str, decl: &crate::LayerDecl, existing: &[LayerRecord]) -> Option<LayerVisibility> {
+        if name == MAIN_LAYER || decl.paths.is_empty() {
+            return None;
+        }
+        let ex_vis = existing.iter().find(|l| l.name == name).map(|l| &l.visibility);
+        resolve_decl_vis(&decl.visibility, ex_vis)
+    }
+
     pub(crate) fn overlay_config_layers(&self, db_layers: &[LayerRecord], cfg: &RepoConfig) -> Vec<LayerRecord> {
         let mut layers = db_layers.to_vec();
         for (name, decl) in &cfg.layers {
-            if name == MAIN_LAYER || decl.paths.is_empty() {
-                continue;
-            }
-            let ex_vis = layers.iter().find(|l| l.name == *name).map(|l| l.visibility.clone());
-            let Some(vis) = resolve_decl_vis(&decl.visibility, ex_vis.as_ref()) else {
+            let Some(vis) = Self::resolve_decl_for(name, decl, &layers) else {
                 continue;
             };
             // Only skip a non-encrypted declaration that would shadow an existing DB encrypted layer;
@@ -438,7 +439,7 @@ impl Repo {
             if kind != GitObjKind::Tree {
                 bail!("expected git tree at {}, got {kind:?}", cur_tree.to_hex());
             }
-            let Some((oid, mode)) = layr_objects::find_git_tree_entry_with(cur_tree.algo(), &raw, &comp)? else {
+            let Some((oid, mode)) = find_git_tree_entry_with(cur_tree.algo(), &raw, &comp)? else {
                 return Ok(if !followed_link {
                     Absent
                 } else {
@@ -497,7 +498,7 @@ impl Repo {
         {
             Some(tid) => GitOid::from_hex(&tid)?,
             None => match self.pool.get_git_object(&GitOid::from_hex(commit_oid)?) {
-                Ok((GitObjKind::Commit, raw)) => layr_objects::decode_git_commit(&raw)?.tree,
+                Ok((GitObjKind::Commit, raw)) => decode_git_commit(&raw)?.tree,
                 _ => bail!("commit '{short}' not found while loading layr.toml"),
             },
         };
@@ -546,11 +547,9 @@ impl Repo {
         };
         let mut cfg = match oid {
             Some(ref o) => {
-                let is_lazy = conn
-                    .query_row("SELECT mount_kind = 'lazy' FROM lines WHERE name = 'main'", [], |r| r.get(0))
-                    .optional()?
-                    .unwrap_or(false);
-                if is_lazy && GitOid::from_hex(o).ok().is_some_and(|go| !self.pool.has_git(&go)) {
+                if crate::ProjectDb::is_lazy_main_conn(conn)?
+                    && GitOid::from_hex(o).ok().is_some_and(|go| !self.pool.has_git(&go))
+                {
                     return Ok(db_layers);
                 }
                 self.load_committed_tracked_config_opt(conn, o, tolerate_parse_err)?.unwrap_or_default()
@@ -593,11 +592,7 @@ impl Repo {
         fallback_vis: &[LayerRecord],
     ) -> Result<()> {
         for (tname, tdecl) in &old_cfg.layers {
-            if tname == MAIN_LAYER || tdecl.paths.is_empty() {
-                continue;
-            }
-            let ex_vis = fallback_vis.iter().find(|l| l.name == *tname).map(|l| l.visibility.clone());
-            let Some(tvis) = resolve_decl_vis(&tdecl.visibility, ex_vis.as_ref()) else {
+            let Some(tvis) = Self::resolve_decl_for(tname, tdecl, fallback_vis) else {
                 continue;
             };
             if !tvis.is_encrypted() {
@@ -725,7 +720,7 @@ impl Repo {
                 if kind != GitObjKind::Commit {
                     bail!("refusing merge: expected Git commit for '{cur}', found {kind:?}");
                 }
-                let gc = layr_objects::decode_git_commit(&raw)?;
+                let gc = decode_git_commit(&raw)?;
                 if seen_trees.insert(gc.tree) {
                     for p in self.read_git_tree_entries(&gc.tree)?.into_keys() {
                         let owner = old_router.layer_for_path(&p);
@@ -912,10 +907,7 @@ impl Repo {
     }
 
     pub(crate) fn parse_op_layer_paths(s: &str) -> BTreeMap<String, Vec<String>> {
-        from_str::<serde_json::Value>(s)
-            .ok()
-            .and_then(|v| serde_json::from_value(v.get("layer_paths")?.clone()).ok())
-            .unwrap_or_default()
+        from_str::<Value>(s).ok().and_then(|v| from_value(v.get("layer_paths")?.clone()).ok()).unwrap_or_default()
     }
 
     /// Pre-flight check for `undo`: refuse if any active line holds uncommitted files (not

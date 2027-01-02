@@ -13,16 +13,20 @@ use layr_cache::{
     action_cache::{MAX_REMOTE_ERROR_BYTES, truncate_diagnostic},
 };
 use layr_core::{CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo, now_unix};
-use layr_objects::{GitOid, ObjectId, ObjectPool, ReadThroughFetcher, fsutil::unpoison, fsutil::write_file_atomic};
-use std::mem::DropGuard;
+use layr_objects::{
+    GitOid, ObjectId, ObjectPool, ReadThroughFetcher,
+    fsutil::{ensure_parent_dir, unpoison, write_file_atomic},
+};
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
     fs::{self, OpenOptions},
+    mem::DropGuard,
     path::{Path, PathBuf},
-    sync::atomic::AtomicU64,
-    sync::atomic::Ordering::Relaxed,
-    sync::{Arc, Condvar, Mutex, OnceLock},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
@@ -399,9 +403,7 @@ impl PeerActionCache {
             }
             let strikes = prev_strikes.saturating_add(1);
             let secs = base.saturating_mul(1u64 << (strikes - 1).min(4)).min(max);
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
+            let _ = ensure_parent_dir(path);
             let seq = SEQ.fetch_add(1, Relaxed);
             let state = format!("{} {strikes} {}-{seq}", now + secs as i64, std::process::id());
             if write_file_atomic(path, state.as_bytes(), "backoff", None, false).is_err() {

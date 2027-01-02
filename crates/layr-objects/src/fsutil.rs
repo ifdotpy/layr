@@ -1,7 +1,9 @@
 //! Single source of truth for local filesystem magic constants and `ctime` trust probes.
 
 use crate::cost::{Cost, inc};
+use Cost::*;
 use ErrorKind::*;
+use StatAt::*;
 use anyhow::{Context, Result};
 #[cfg(unix)]
 use libc::{c_int, statfs};
@@ -23,14 +25,17 @@ use std::os::{
 use std::{
     borrow::Cow,
     collections::BTreeMap,
+    env,
     ffi::OsStr,
     fs::{self, File, Metadata, OpenOptions},
     io::{Error as IoError, ErrorKind, Read, Result as IoResult, Write},
+    iter,
     path::{Component, Path, PathBuf},
     process::{self, Command},
+    str,
     sync::{LockResult, PoisonError},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 #[cfg(target_os = "linux")]
 use std::{
@@ -78,28 +83,28 @@ impl LocalTool {
 
 /// Spawn a fixed, non-network local system tool (cannot launch `env`, `sh`, `curl`, `aws`, `git`).
 pub fn local_tool_cmd(tool: LocalTool) -> Command {
-    inc(Cost::ExecTools);
+    inc(ExecTools);
     #[expect(clippy::disallowed_methods)]
     Command::new(tool.program())
 }
 
 /// Spawn an explicit user-configured command (`layr run`, `layr memo`, compiler wrapper, editor).
 pub fn user_exec_cmd(program: impl AsRef<OsStr>) -> Command {
-    inc(Cost::ExecTools);
+    inc(ExecTools);
     #[expect(clippy::disallowed_methods)]
     Command::new(program)
 }
 
 /// Metered `File::sync_all` wrapper (production code uses this instead of raw `sync_all`).
 pub fn fsync_file(file: &File) -> IoResult<()> {
-    inc(Cost::Fsyncs);
+    inc(Fsyncs);
     #[expect(clippy::disallowed_methods)]
     file.sync_all()
 }
 
 /// Metered `File::sync_data` wrapper (production code uses this instead of raw `sync_data`).
 pub fn fsync_data(file: &File) -> IoResult<()> {
-    inc(Cost::Fsyncs);
+    inc(Fsyncs);
     #[expect(clippy::disallowed_methods)]
     file.sync_data()
 }
@@ -108,7 +113,7 @@ pub fn fsync_data(file: &File) -> IoResult<()> {
 /// Takes no program path so it cannot be misused to launch arbitrary tools, and clears
 /// `LAYR_COST_HANDOFF` by default so nested spawns never double-decrement `in_flight`.
 pub fn layr_self_cmd() -> IoResult<Command> {
-    let exe = std::env::current_exe()?;
+    let exe = env::current_exe()?;
     #[expect(clippy::disallowed_methods)]
     let mut cmd = Command::new(exe);
     cmd.env_remove("LAYR_COST_HANDOFF");
@@ -124,7 +129,7 @@ pub fn short_uds_path(home: &Path, filename: &str, tmp_prefix: &str) -> PathBuf 
     }
     let tag = &sha256_hex(direct.as_os_str().as_encoded_bytes())[..16];
     let short_name = format!("{tmp_prefix}-{tag}.sock");
-    let td = std::env::temp_dir().join(&short_name);
+    let td = env::temp_dir().join(&short_name);
     if td.is_absolute() && td.as_os_str().len() <= 96 {
         return td;
     }
@@ -329,8 +334,8 @@ fn statfs_of(at: StatAt<'_>) -> Option<statfs> {
     let mut st: statfs = unsafe { zeroed() };
     // SAFETY: open fd or NUL-terminated path, `st` is writable POD memory.
     let rc = match at {
-        StatAt::File(file) => unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) },
-        StatAt::Path(path) => {
+        File(file) => unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) },
+        Path(path) => {
             let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
             unsafe { libc::statfs(cpath.as_ptr(), &mut st) }
         }
@@ -349,7 +354,7 @@ pub fn has_trusted_ctime(_at: StatAt<'_>) -> bool {
 }
 
 pub fn path_has_trusted_ctime(path: &Path) -> bool {
-    has_trusted_ctime(StatAt::Path(path))
+    has_trusted_ctime(Path(path))
 }
 
 /// Whether `file` currently has NO open write descriptors and NO live writable `MAP_SHARED`
@@ -448,7 +453,7 @@ pub fn dir_tracks_mapped_writes(dir: &Path) -> bool {
     if !meta.is_dir() {
         return false;
     }
-    let Some(st) = statfs_of(StatAt::Path(dir)) else { return false };
+    let Some(st) = statfs_of(Path(dir)) else { return false };
     if statfs_trusted_ctime(&st) {
         return true;
     }
@@ -512,7 +517,7 @@ fn probe_read_first_mmap_ctime(dir: &Path) -> Option<bool> {
 
 #[cfg(target_os = "macos")]
 pub fn dir_tracks_mapped_writes(dir: &Path) -> bool {
-    statfs_of(StatAt::Path(dir)).is_some_and(|st| matches!(statfs_fstype(&st).as_str(), "apfs" | "hfs" | "layrfs"))
+    statfs_of(Path(dir)).is_some_and(|st| matches!(statfs_fstype(&st).as_str(), "apfs" | "hfs" | "layrfs"))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -538,7 +543,7 @@ fn touch_atime_marker(file: &File) -> Option<FileStatKey> {
 /// advances its `ctime` to the clock. Touched twice to defeat Linux multigrain timestamps. `None`
 /// when the filesystem does not keep durable `ctime`, or the object cannot be touched.
 pub fn ctime_marker(file: &File) -> Option<FileStatKey> {
-    if !has_trusted_ctime(StatAt::File(file)) {
+    if !has_trusted_ctime(File(file)) {
         return None;
     }
     touch_atime_marker(file)
@@ -673,7 +678,7 @@ impl FileStatKey {
     /// racy window ([`Self::settled`]) and no active writer/writable shared mapping
     /// ([`file_has_no_live_writer`]).
     pub fn trusted(&self, file: &File, now: i64) -> bool {
-        self.settled(now) && has_trusted_ctime(StatAt::File(file)) && file_has_no_live_writer(file, true)
+        self.settled(now) && has_trusted_ctime(File(file)) && file_has_no_live_writer(file, true)
     }
 
     /// Both times are outside the one-second racy window before `now`, so a later write in the
@@ -739,12 +744,35 @@ impl DirCursor {
 
 /// Iterate parent directory prefixes of a slash-separated relative path (`"a/b/c"` -> `"a/b"`, `"a"`).
 pub fn path_ancestors(p: &str) -> impl Iterator<Item = &str> {
-    std::iter::successors(p.rsplit_once('/').map(|(d, _)| d), |d| d.rsplit_once('/').map(|(x, _)| x))
+    iter::successors(p.rsplit_once('/').map(|(d, _)| d), |d| d.rsplit_once('/').map(|(x, _)| x))
 }
 
 /// Decode raw bytes as UTF-8, replacing invalid sequences with U+FFFD.
 pub fn lossy(b: &[u8]) -> Cow<'_, str> {
     String::from_utf8_lossy(b)
+}
+
+/// Convert a path or `OsStr` into an owned UTF-8 `String`, replacing invalid bytes with U+FFFD.
+pub fn path_lossy(p: impl AsRef<OsStr>) -> String {
+    p.as_ref().to_string_lossy().into_owned()
+}
+
+/// Create the parent directory of `path` (if non-empty) recursively.
+pub fn ensure_parent_dir(path: &Path) -> IoResult<()> {
+    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(p)?;
+    }
+    Ok(())
+}
+
+/// Milliseconds elapsed since `t0`.
+pub fn elapsed_ms(t0: Instant) -> u64 {
+    t0.elapsed().as_millis() as u64
+}
+
+/// Current Unix timestamp in nanoseconds (0 if clock is before epoch).
+pub fn now_unix_nanos() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
 }
 
 /// Atomically write `bytes` to `path` via a short, destination-length-independent sibling temp
@@ -830,7 +858,7 @@ fn percent_decode_with(s: &str, plus_as_space: bool) -> String {
             && i + 2 < bytes.len()
             && bytes[i + 1].is_ascii_hexdigit()
             && bytes[i + 2].is_ascii_hexdigit()
-            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(hex) = str::from_utf8(&bytes[i + 1..i + 3])
             && let Ok(v) = u8::from_str_radix(hex, 16)
         {
             out.push(v);
@@ -849,6 +877,29 @@ fn parse_query_with(query: &str, form: bool) -> BTreeMap<String, String> {
         .filter_map(|p| if form { (!p.is_empty()).then(|| p.split_once('=').unwrap_or((p, ""))) } else { p.split_once('=') })
         .map(|(k, v)| (percent_decode_with(k, form), percent_decode_with(v, form)))
         .collect()
+}
+
+/// Create a filesystem symlink `link -> target` across Unix and Windows.
+pub fn create_symlink(target: &Path, link: &Path) -> IoResult<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        let probe =
+            if target.is_absolute() { target.to_path_buf() } else { link.parent().unwrap_or(Path::new(".")).join(target) };
+        if probe.is_dir() {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        Err(IoError::new(Unsupported, "symlinks unsupported on this OS"))
+    }
 }
 
 pub fn parse_query(query: &str) -> BTreeMap<String, String> {
@@ -927,8 +978,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn http1_exchange_returns_an_answer_sent_before_the_body_was_read() {
-        use std::io::{Read, Write};
-        use std::os::unix::net::UnixStream;
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixStream,
+        };
         let (mut client, mut server) = UnixStream::pair().unwrap();
         let server = std::thread::spawn(move || {
             let mut head = Vec::new();

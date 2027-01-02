@@ -47,7 +47,7 @@ pub use remote::{
     effective_remotes, lazy_clone_project, push_snapshot_digest, resolve_remote_policy, run_aws, sync_fetch, sync_pull,
     sync_pull_git_layers, sync_pull_if_changed, sync_push_git_layers_with_expect, sync_push_tags, sync_push_with_options,
 };
-pub use transfer::push_tree_closure_to_peer;
+pub use transfer::{fetch_peer_blob_frames, push_tree_closure_to_peer};
 
 #[cfg(test)]
 mod tests {
@@ -58,11 +58,13 @@ mod tests {
         verify_peer_signature,
     };
     use layr_objects::{GitObjKind, ObjectPool};
-    use std::collections::BTreeMap;
-    use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::process::Command;
-    use std::sync::Arc;
+    use std::{
+        collections::BTreeMap,
+        fs,
+        path::{Path, PathBuf},
+        process::Command,
+        sync::Arc,
+    };
 
     struct TempDir(std::path::PathBuf);
     impl std::ops::Deref for TempDir {
@@ -1789,8 +1791,10 @@ mod tests {
     async fn peer_action_cache_multi_peer_error_accounting_and_bounds() {
         use layr_cache::{ActionCache, ActionCacheRemote, ActionExecOutcome};
         use layr_objects::ObjectId;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
 
         let cc_path = std::path::Path::new("/usr/bin/cc");
         if !cc_path.is_file() {
@@ -7252,8 +7256,10 @@ mod tests {
     #[test]
     fn s3_push_reuses_preflight_meta_and_retries_on_concurrent_update() {
         use layr_core::RefRecord;
-        use std::collections::HashMap;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::{
+            collections::HashMap,
+            sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
         let rt = tokio::runtime::Runtime::new().unwrap();
         let gets = Arc::new(AtomicUsize::new(0));
         let puts = Arc::new(AtomicUsize::new(0));

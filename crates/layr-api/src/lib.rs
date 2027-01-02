@@ -70,6 +70,7 @@ pub struct ConflictHunk {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct StatusReport {
     pub line: String,
     pub layer_heads: BTreeMap<String, String>,
@@ -77,46 +78,46 @@ pub struct StatusReport {
     /// Local lines touching each dirty path. Includes work committed ahead of main.
     pub overlaps: BTreeMap<String, Vec<String>>,
     /// Subset of overlaps with only committed changes, without confirmed working edits.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub unlanded_overlaps: BTreeMap<String, Vec<String>>,
     /// Sibling lines inactive >7d that also touch dirty paths (folded unless `--all-overlaps`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stale_overlap_lines: Vec<String>,
     /// Overlapping native lines shown only because they have no recorded write activity (run
     /// `layr sys sweep` to record it). Every other signal says they are inactive >7d.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unrecorded_overlap_lines: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub uncovered_lines: Vec<String>,
-    #[serde(default, skip_serializing_if = "Not::not")]
+    #[serde(skip_serializing_if = "Not::not")]
     pub head_has_conflicts: bool,
     /// Public paths committed on this line ahead of `main` (not yet landed).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unlanded_paths: Vec<String>,
     /// Number of commits on this line ahead of `merge_base(main, @)`.
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    #[serde(skip_serializing_if = "is_zero_usize")]
     pub base_ahead: usize,
     /// Up to 3 newest commits on this line ahead of `merge_base(main, @)`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ahead_commits: Vec<CompactCommit>,
     /// Number of commits `main` has advanced since this line's merge base.
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    #[serde(skip_serializing_if = "is_zero_usize")]
     pub base_behind: usize,
     /// Most recent 1ms working-copy checkpoint saved on this line, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_checkpoint: Option<CheckpointBrief>,
     /// Latest check results recorded directly on this line's HEAD commit.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub checks_at_head: Vec<CheckBrief>,
     /// Computed 0-2 suggested next actions based on exact line state.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub next: Vec<String>,
     /// Warning when native Git `HEAD` in this line drifted from Layr's recorded `main` head.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub git_head_warning: Option<String>,
     /// Why `status` of a live LayrFS line read every file instead of the host's dirty set.
     /// The result is still exact; only its cost grew with the tree size.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub full_scan_reason: Option<String>,
 }
 
@@ -298,8 +299,9 @@ pub struct WhyCheckEvidence {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct WhyOrigin {
-    #[serde(default, skip_serializing_if = "Not::not")]
+    #[serde(skip_serializing_if = "Not::not")]
     pub merge: bool,
     pub oid: String,
     pub change_id: String,
@@ -308,19 +310,19 @@ pub struct WhyOrigin {
     pub timestamp: i64,
     pub spans: Vec<WhySpan>,
     /// True if blame history stopped early and these spans could not be attributed.
-    #[serde(default, skip_serializing_if = "Not::not")]
+    #[serde(skip_serializing_if = "Not::not")]
     pub unresolved: bool,
     /// True if a merged change landed on this commit and its original pre-landing source head
     /// is not separately recorded (`basis: unrecorded`).
-    #[serde(default, skip_serializing_if = "Not::not")]
+    #[serde(skip_serializing_if = "Not::not")]
     pub source_head_unrecorded: bool,
     pub changes: Vec<WhyChangeLink>,
     /// Sibling commits sharing the same `change_id` (e.g. earlier pre-rebase revisions).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub related_commits: Vec<String>,
     pub reviews: Vec<WhyReviewEvidence>,
     pub checks: Vec<WhyCheckEvidence>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<WhyNoteEvidence>,
 }
 

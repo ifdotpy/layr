@@ -2,22 +2,23 @@
 
 use crate::{
     action_cache::truncate_diagnostic,
-    adapters::node::{InstallChecks, installed, installed_at},
-    adapters::*,
+    adapters::{
+        node::{InstallChecks, installed, installed_at},
+        *,
+    },
     inputs::{InputFloor, capture_obligations, stamp_of},
     store::*,
 };
 use Component::*;
 use History::*;
 use anyhow::{Context, Result, bail};
-use layr_core::{CacheDecl, LineRecord, MAIN_LAYER, Repo, now_unix};
-use rusqlite::OptionalExtension;
+use layr_core::{CacheDecl, LineRecord, MAIN_LAYER, Repo, db::commit_parents_json_conn, now_unix};
+use layr_objects::fsutil::{lstat_opt, path_lossy};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ffi::OsString,
     fs,
-    io::ErrorKind,
     path::{Component, Path, PathBuf},
 };
 
@@ -110,10 +111,8 @@ fn verify_symlink_contained(root: &Path, rel_link: &Path) -> Result<()> {
         }
         let cur_rel: PathBuf = resolved.iter().collect();
         let cur_abs = root.join(&cur_rel);
-        let m = match cur_abs.symlink_metadata() {
-            Ok(m) => m,
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).with_context(|| format!("symlink_metadata {}", cur_rel.display())),
+        let Some(m) = lstat_opt(&cur_abs).with_context(|| format!("symlink_metadata {}", cur_rel.display()))? else {
+            continue;
         };
         if !m.is_symlink() {
             continue;
@@ -349,7 +348,7 @@ fn transfer_live_cache(
                 meta.source_commit = Some(commit.clone());
             }
         }
-        meta.origin_root = Some(donor_root.to_string_lossy().into_owned());
+        meta.origin_root = Some(path_lossy(donor_root));
         let commit_ref = meta.source_commit.clone().or_else(|| donor_head.clone());
         let baseline = meta.baseline_mtime;
 
@@ -439,7 +438,6 @@ fn transfer_live_cache(
 /// stopping as soon as every OID in `targets` has been reached.
 fn ancestor_distances(repo: &Repo, start: &str, targets: &HashSet<&str>, limit: usize) -> Result<HashMap<String, usize>> {
     repo.db.read(|conn| {
-        let mut parents = conn.prepare_cached("SELECT parents_json FROM commits WHERE oid = ?1")?;
         let mut dists = HashMap::new();
         let mut remaining = targets.len();
         let mut queue = VecDeque::from([(start.to_owned(), 0usize)]);
@@ -455,7 +453,7 @@ fn ancestor_distances(repo: &Repo, start: &str, targets: &HashSet<&str>, limit: 
                     break;
                 }
             }
-            if let Some(raw) = parents.query_row([&oid], |r| r.get::<_, String>(0)).optional()?
+            if let Some(raw) = commit_parents_json_conn(conn, &oid)?
                 && let Ok(ps) = serde_json::from_str::<Vec<String>>(&raw)
             {
                 for p in ps {
@@ -478,7 +476,7 @@ fn candidate_donor_lines(
     let Some(dst_head) = dst.layer_heads.get("main").map(String::as_str) else {
         return Ok(vec![]);
     };
-    let hint_name = from_hint.map(|r| r.strip_prefix("refs/heads/").unwrap_or(r));
+    let hint_name = from_hint.map(layr_core::git::short_branch);
     // Filter to lines that actually have a non-empty cache directory before walking commit ancestry.
     let eligible: Vec<_> = repo
         .list_lines()?

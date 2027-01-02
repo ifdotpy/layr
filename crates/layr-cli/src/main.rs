@@ -48,6 +48,7 @@ mod jobs;
 mod mcp;
 mod sync_loop;
 
+use Bank::*;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use cmd_surface::*;
@@ -61,8 +62,10 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::OnceLock,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[derive(Parser, Debug)]
@@ -972,7 +975,7 @@ fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
     if !matches!(stem.strip_suffix(".exe").unwrap_or(&stem), "layr-cc" | "layr2-cc") {
         return None;
     }
-    cost::attach(&layr_home(), Bank::Cc);
+    cost::attach(&layr_home(), Cc);
     cost::record_leaf("layr-cc");
     let raw_args: Vec<_> = args.collect();
     let Some(compiler_args) = raw_args.iter().map(|a| a.to_str().map(str::to_owned)).collect::<Option<Vec<String>>>() else {
@@ -1014,7 +1017,7 @@ layr sys stats      shows the top passthrough reasons of the project"
             Err(_) => (layr_home(), None),
         }
     };
-    cost::attach(&home, Bank::Cc);
+    cost::attach(&home, Cc);
     cost::record_leaf("layr-cc");
 
     if let Some(project) = &project_opt
@@ -1186,10 +1189,10 @@ fn normalize_legacy_argv(mut argv: Vec<String>) -> Vec<String> {
 
 fn bank_for_cmd(cmd: &Cmd) -> Bank {
     match cmd {
-        Cmd::Daemon { sub: DaemonCmd::Start(opts) } if opts.role.eq_ignore_ascii_case("node") => Bank::Node,
-        Cmd::Daemon { sub: DaemonCmd::Start(_) } | Cmd::Trust { sub: TrustCmd::Pair(_) | TrustCmd::Invite { .. } } => Bank::Host,
-        Cmd::Snapshotter { .. } => Bank::Node,
-        _ => Bank::Cli,
+        Cmd::Daemon { sub: DaemonCmd::Start(opts) } if opts.role.eq_ignore_ascii_case("node") => Node,
+        Cmd::Daemon { sub: DaemonCmd::Start(_) } | Cmd::Trust { sub: TrustCmd::Pair(_) | TrustCmd::Invite { .. } } => Host,
+        Cmd::Snapshotter { .. } => Node,
+        _ => Cli,
     }
 }
 
@@ -1272,13 +1275,15 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
         }
     }
     let code = (|| -> Result<i32> {
-        use crate::cmd_cache_seed::cmd_cache_seed_cc;
-        use crate::cmd_cache_vol::{cmd_cache_mount, cmd_cache_publish, cmd_cache_status};
-        use crate::cmd_collab::*;
-        use crate::cmd_net::*;
-        use crate::cmd_node::*;
-        use crate::cmd_release::{cmd_release_publish, self_update_install};
-        use crate::cmd_vcs::*;
+        use crate::{
+            cmd_cache_seed::cmd_cache_seed_cc,
+            cmd_cache_vol::{cmd_cache_mount, cmd_cache_publish, cmd_cache_status},
+            cmd_collab::*,
+            cmd_net::*,
+            cmd_node::*,
+            cmd_release::{cmd_release_publish, self_update_install},
+            cmd_vcs::*,
+        };
         let ctx = &ctx;
         match cli.cmd {
             // Primary v2.3 Surface

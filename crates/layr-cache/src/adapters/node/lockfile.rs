@@ -6,20 +6,22 @@ use Cow::*;
 use GitHashAlgo::*;
 use NotContained::*;
 use anyhow::{Context, Result, bail};
-use layr_objects::{GitHashAlgo, GitObjKind, GitOid, fsutil::lstat_opt, git_hash_with};
-use serde_json::{Map, Value};
+use layr_objects::{
+    GitHashAlgo, GitObjKind, GitOid,
+    fsutil::{LstatExt, lstat_opt, normalize_rel_path},
+    git_hash_with,
+};
+use serde_json::{Map, Value, from_slice, from_str};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::ErrorKind,
     path::{Component, Path, PathBuf},
+    str::from_utf8,
 };
 
-use crate::{
-    adapters::registry::cache_ancestor_dirs,
-    adapters::{ORIGIN_VERSION, RelocateContext, legacy_rows_enabled},
-};
+use crate::adapters::{ORIGIN_VERSION, RelocateContext, legacy_rows_enabled, registry::cache_ancestor_dirs};
 
 /// Prefix of the identity of an install without a lockfile.
 pub(crate) const NO_LOCKFILE_SENTINEL: &str = "none";
@@ -86,15 +88,14 @@ fn inputs(alias: &str, root: &Path, rel: Option<&Path>, algo: GitHashAlgo) -> Re
     let mut input_oids = BTreeMap::new();
     let mut feed = |dir: &Path, prefix: &str, name: &str| {
         let (path, key) = (dir.join(name), format!("{prefix}{name}"));
-        let bytes = match path.symlink_metadata() {
-            Ok(m) if m.is_file() => fs::read(&path).with_context(|| format!("read {}", path.display()))?,
-            Ok(_) => bail!("{} is not a regular file", path.display()),
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                input_oids.insert(key, None);
-                return Ok(None);
-            }
-            Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+        let Some(m) = lstat_opt(&path).with_context(|| format!("stat {}", path.display()))? else {
+            input_oids.insert(key, None);
+            return Ok(None);
         };
+        if !m.is_file() {
+            bail!("{} is not a regular file", path.display());
+        }
+        let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
         hasher.update(key.as_bytes()).update(&[0]).update(&(bytes.len() as u64).to_le_bytes()).update(&bytes);
         input_oids.insert(key, Some(git_hash_with(algo, GitObjKind::Blob, &bytes)));
         Ok(Some((path, bytes)))
@@ -170,7 +171,7 @@ pub(crate) fn installed_at_with(
     let lock_dir = lock.path.parent().unwrap_or(Path::new(""));
     let cache_abs = root.join(rel);
     let under_lock = cache_abs.strip_prefix(lock_dir).ok()?;
-    let cache_prefix = layr_objects::fsutil::normalize_rel_path(under_lock, false)?;
+    let cache_prefix = normalize_rel_path(under_lock, false)?;
     let self_verified = lock.recorded_in(Some((&cache_prefix, modules_dir)))?;
     Some(StagedInstall { inputs, self_verified })
 }
@@ -226,7 +227,7 @@ impl Lock {
 }
 
 fn json(bytes: &[u8]) -> Option<Value> {
-    serde_json::from_slice(bytes).ok()
+    from_slice(bytes).ok()
 }
 
 /// pnpm records the lockfile it installed in `.pnpm/lock.yaml`. A lockfile that also locks pnpm
@@ -234,7 +235,7 @@ fn json(bytes: &[u8]) -> Option<Value> {
 /// those, followed by the main document; the record is the main one. Any other document boundary
 /// is refused. Line endings aside, the record must equal the main document.
 fn pnpm_installed(lock: &[u8], record: &[u8]) -> bool {
-    let (Ok(lock), Ok(record)) = (std::str::from_utf8(lock), std::str::from_utf8(record)) else { return false };
+    let (Ok(lock), Ok(record)) = (from_utf8(lock), from_utf8(record)) else { return false };
     let (lock, record) = (lf(lock), lf(record));
     let boundaries =
         lock.lines().filter(|l| l.strip_prefix("---").is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t']))).count();
@@ -341,7 +342,7 @@ fn npm_package_installed(
     let logical = dir.join(path);
     let Ok(at) = npm_package_path(dir, staged_leaf, path) else { return false };
     if got.get("link") != Some(&true.into()) {
-        return at.symlink_metadata().is_ok_and(|m| m.is_dir()) && version(&at) == Some(got.get("version").cloned());
+        return at.is_plain_dir() && version(&at) == Some(got.get("version").cloned());
     }
     let (Some(target), Ok(link), Ok(canon_dir)) =
         (got.get("resolved").and_then(Value::as_str), fs::read_link(&at), fs::canonicalize(dir))
@@ -364,7 +365,7 @@ fn npm_package_installed(
 /// Returns `Some(true)` for Yarn 1 verified against `.yarn-integrity`, `Some(false)` for Yarn
 /// Berry (which keeps no comparable record), and `None` for invalid or mismatched lockfiles.
 fn yarn_installed(lock: &[u8], record: impl FnOnce() -> Option<Vec<u8>>) -> Option<bool> {
-    let Ok(lock) = std::str::from_utf8(lock) else { return None };
+    let Ok(lock) = from_utf8(lock) else { return None };
     let comment = |l: &&str| l.starts_with('#') || l.trim().is_empty();
     let classic = lock.lines().take_while(comment).any(|l| l == "# yarn lockfile v1");
     let mut body = lock.lines().skip_while(comment);
@@ -440,7 +441,7 @@ fn yarn_string(s: &str) -> Option<Cow<'_, str>> {
     let Some(quoted) = s.strip_prefix('"') else { return Some(Borrowed(s)) };
     match quoted.strip_suffix('"') {
         Some(inner) if !inner.contains(['"', '\\']) => Some(Borrowed(inner)),
-        _ => serde_json::from_str(s).ok().map(Owned),
+        _ => from_str(s).ok().map(Owned),
     }
 }
 

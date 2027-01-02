@@ -4,7 +4,10 @@ use crate::{
     cost::{Cost, add, inc},
     crypto::LayerKey,
     decode_git_commit, decode_git_tag,
-    fsutil::{FileStatKey, StatAt, ctime_marker, has_trusted_ctime, time_parts},
+    fsutil::{
+        FileStatKey, LstatExt, StatAt, ctime_marker, ensure_parent_dir, has_trusted_ctime, lstat_opt, now_unix_nanos, opt_io,
+        path_lossy, time_parts, unpoison,
+    },
     git_codec::{GitObjKind, decode_loose_git_with, encode_loose_git_with, git_hash_with},
     git_pack::{
         GitPackSet, GitPackWriter, MAX_PACKED_OBJECT, ObjectTooLarge, PackWrite, SourceGitObjects, encode_pack_entry,
@@ -13,7 +16,9 @@ use crate::{
     id::{GitHashAlgo, GitOid, ObjectId},
     pack::{PackCompactReport, PackGcCandidate, PackGcReport, PackStore},
 };
+use Cost::*;
 use DecodedBlobFrame::*;
+use EntryKind::*;
 use GitHashAlgo::*;
 use GitObjKind::*;
 use anyhow::{Context, Result, anyhow, bail};
@@ -22,7 +27,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, to_vec};
 #[cfg(unix)]
 use std::fs::Permissions;
-use std::str::from_utf8;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
@@ -30,11 +34,13 @@ use std::{
     fs::{
         self, File, OpenOptions, TryLockError, create_dir_all, metadata, read_dir, remove_file, rename, symlink_metadata, write,
     },
+    hash::Hash,
     io::{Cursor, ErrorKind::*, Read, Write},
     marker::PhantomData,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     process, str,
+    str::from_utf8,
     sync::{Arc, MutexGuard, OnceLock, atomic::Ordering::Relaxed},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -75,7 +81,7 @@ fn touch_existing_file(path: &Path, min_len: u64) -> bool {
 /// Count a write that an already stored copy replaced.
 fn deduped(reused: bool) -> bool {
     if reused {
-        inc(Cost::ObjectsDeduped);
+        inc(ObjectsDeduped);
     }
     reused
 }
@@ -339,6 +345,14 @@ impl fmt::Debug for ObjectPool {
     }
 }
 
+fn check_plain_dir_opt(path: &Path) -> Result<bool> {
+    let Some(m) = lstat_opt(path)? else { return Ok(false) };
+    if !m.is_dir() {
+        bail!("{} is a symlink or not a directory", path.display());
+    }
+    Ok(true)
+}
+
 impl ObjectPool {
     fn from_parts(root: PathBuf, packs: PackStore) -> Self {
         let git_packs = Arc::new(GitPackSet::new_with(root.join("git").join("pack"), Sha1));
@@ -560,14 +574,11 @@ impl ObjectPool {
         let algo = oid.algo();
         let git_dir = self.git_objects_dir_for(algo);
         // A linked git directory would redirect the loose fallback too.
-        match symlink_metadata(&git_dir) {
-            Ok(m) if m.is_dir() => {}
-            Ok(_) => bail!("{} is a symlink or not a directory", git_dir.display()),
-            Err(e) if e.kind() == NotFound => return Ok(false),
-            Err(e) => return Err(e.into()),
+        if !check_plain_dir_opt(&git_dir)? {
+            return Ok(false);
         }
         let packs = self.git_packs_for(algo);
-        if !symlink_metadata(packs.dir()).is_ok_and(|m| m.is_dir()) {
+        if !packs.dir().is_plain_dir() {
             return Ok(false);
         }
         let Ok(_pin) = self.import_pin() else { return Ok(false) };
@@ -652,8 +663,8 @@ impl ObjectPool {
         let packs = self.git_packs_for(writer.algo());
         let written = matches!(writer.finish(packs.dir())?, PackWrite::Written(_));
         if written {
-            inc(Cost::GitPacksWritten);
-            add(Cost::GitObjectsPacked, count as u64);
+            inc(GitPacksWritten);
+            add(GitObjectsPacked, count as u64);
         }
         packs.reload();
         Ok(written)
@@ -726,7 +737,7 @@ impl ObjectPool {
                 match item {
                     Packed(entry, keep) => {
                         writer.append(*oid, &entry)?;
-                        add(Cost::ObjectBytesWritten, entry.len() as u64);
+                        add(ObjectBytesWritten, entry.len() as u64);
                         if keep {
                             out.kept.push(*oid);
                         }
@@ -796,8 +807,7 @@ impl ObjectPool {
 
     /// A unique path in `objects/tmp/`.
     fn tmp_path(&self, tag: &str) -> PathBuf {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        self.root.join("tmp").join(format!("{tag}-{}-{nanos}-{}", process::id(), rand::random::<u32>()))
+        self.root.join("tmp").join(format!("{tag}-{}-{}-{}", process::id(), now_unix_nanos(), rand::random::<u32>()))
     }
 
     /// Lock-free atomic write (temp file + rename, born mode 0600 for private blobs).
@@ -806,9 +816,7 @@ impl ObjectPool {
         if Self::freshen_existing(dst, private, min_len)? {
             return Ok(());
         }
-        if let Some(parent) = dst.parent() {
-            create_dir_all(parent)?;
-        }
+        ensure_parent_dir(dst)?;
         let tmp = self.tmp_path("tmp");
         {
             let mut opts = OpenOptions::new();
@@ -833,8 +841,8 @@ impl ObjectPool {
             }
             return Err(e.into());
         }
-        inc(Cost::ObjectsWritten);
-        add(Cost::ObjectBytesWritten, bytes.len() as u64);
+        inc(ObjectsWritten);
+        add(ObjectBytesWritten, bytes.len() as u64);
         Ok(())
     }
 
@@ -976,15 +984,11 @@ impl ObjectPool {
             if !is_valid_existing_file(&path, MIN_BLOB_FRAME_LEN) {
                 return None;
             }
-            match fs::read(&path) {
-                Ok(b) => Some(Ok(b)),
-                Err(e) if e.kind() == NotFound => None,
-                Err(e) => Some(Err(e.into())),
-            }
+            opt_io(fs::read(&path)).map_err(Into::into).transpose()
         };
         let new_pack = || self.packs.refresh_if_changed().then(|| self.packs.read_frame(id)).flatten();
         if let Some(frame) = self.packs.read_frame(id).or_else(loose).or_else(new_pack) {
-            inc(Cost::ObjectReads);
+            inc(ObjectReads);
             return frame;
         }
         let path = self.blob_path(id);
@@ -993,7 +997,7 @@ impl ObjectPool {
         {
             decode_and_verify_blob_frame(id, &bytes)?;
             self.atomic_write(&path, &bytes, private, MIN_BLOB_FRAME_LEN)?;
-            inc(Cost::ObjectReads);
+            inc(ObjectReads);
             return Ok(bytes);
         }
         if path.is_file() {
@@ -1134,7 +1138,7 @@ impl ObjectPool {
                 let encoded: Vec<_> = subset
                     .par_iter()
                     .map(|(o, k, b)| {
-                        add(Cost::ObjectBytesTranscoded, b.len() as u64);
+                        add(ObjectBytesTranscoded, b.len() as u64);
                         Ok((*o, encode_pack_entry(*k, b)?))
                     })
                     .collect::<Result<_>>()?;
@@ -1145,8 +1149,8 @@ impl ObjectPool {
                     bytes += e.len() as u64;
                 }
                 if self.finish_git_pack(w, encoded.len())? {
-                    add(Cost::ObjectsWritten, encoded.len() as u64);
-                    add(Cost::ObjectBytesWritten, bytes);
+                    add(ObjectsWritten, encoded.len() as u64);
+                    add(ObjectBytesWritten, bytes);
                 }
             }
         }
@@ -1159,7 +1163,7 @@ impl ObjectPool {
         if let Ok(bytes) = fs::read(&path)
             && bytes.len() as u64 >= MIN_GIT_OBJECT_LEN
         {
-            inc(Cost::ObjectReads);
+            inc(ObjectReads);
             return Ok(bytes);
         }
         let (kind, body) = self.get_git_object_inner(oid, false)?;
@@ -1259,7 +1263,7 @@ impl ObjectPool {
         let mut pack_err = None;
         match packs.read_if_loaded(oid, pinned) {
             Ok(Some(packed)) => {
-                inc(Cost::ObjectReads);
+                inc(ObjectReads);
                 return Ok(packed);
             }
             Ok(None) => {}
@@ -1268,7 +1272,7 @@ impl ObjectPool {
         let path = self.git_path(oid);
         let raw = match fs::read(&path) {
             Ok(bytes) if bytes.len() as u64 >= MIN_GIT_OBJECT_LEN => {
-                inc(Cost::ObjectReads);
+                inc(ObjectReads);
                 bytes
             }
             other => {
@@ -1282,7 +1286,7 @@ impl ObjectPool {
                     return Err(err);
                 }
                 if let Some(packed) = packs.read(oid)? {
-                    inc(Cost::ObjectReads);
+                    inc(ObjectReads);
                     return Ok(packed);
                 }
                 if let Some(f) = &self.fetcher
@@ -1418,9 +1422,7 @@ impl ObjectPool {
         }
 
         fn save_stat_index(path: &Path, all_files: &[PendingFile], results: &[(ObjectId, u64)]) {
-            if let Some(parent) = path.parent()
-                && create_dir_all(parent).is_err()
-            {
+            if ensure_parent_dir(path).is_err() {
                 return;
             }
             let mut buf = String::with_capacity(all_files.len().saturating_mul(112) + 32);
@@ -1465,7 +1467,7 @@ impl ObjectPool {
             let mut node = PendingDir { name, mode, mtime, newest: None, symlinks: vec![], files: vec![], subdirs: vec![] };
             for entry in read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
                 let entry = entry?;
-                let ename = entry.file_name().to_string_lossy().to_string();
+                let ename = path_lossy(entry.file_name());
                 let path = entry.path();
                 let meta = symlink_metadata(&path)?;
                 if skip(&path, meta.is_dir()) {
@@ -1480,10 +1482,10 @@ impl ObjectPool {
                 let emode = 0o644u32;
                 let rel = if rel_prefix.is_empty() { ename.clone() } else { format!("{rel_prefix}/{ename}") };
                 if meta.file_type().is_symlink() {
-                    let target = fs::read_link(&path)?.to_string_lossy().to_string();
+                    let target = path_lossy(fs::read_link(&path)?);
                     node.symlinks.push(cache_entry(
                         ename,
-                        EntryKind::Symlink,
+                        Symlink,
                         0o120000,
                         target.len() as u64,
                         emtime_opt,
@@ -1603,7 +1605,7 @@ impl ObjectPool {
             for &idx in &node.files {
                 let (pf, &(oid, len)) = (&all_files[idx], &file_results[idx]);
                 total_bytes += len;
-                let kind = if pf.mode & 0o111 != 0 { EntryKind::Executable } else { EntryKind::File };
+                let kind = if pf.mode & 0o111 != 0 { Executable } else { File };
                 let time = Some((pf.stat.mtime_secs, pf.stat.mtime_nanos));
                 tree.entries.insert(pf.name.clone(), cache_entry(pf.name.clone(), kind, pf.mode, len, time, Some(oid), None));
             }
@@ -1612,7 +1614,7 @@ impl ObjectPool {
                 .par_iter()
                 .map(|sub| -> Result<_> {
                     let (sub_id, sub_bytes) = build_tree(pool, sub, all_files, file_results)?;
-                    Ok((cache_entry(sub.name.clone(), EntryKind::Dir, sub.mode, 0, sub.mtime, Some(sub_id), None), sub_bytes))
+                    Ok((cache_entry(sub.name.clone(), Dir, sub.mode, 0, sub.mtime, Some(sub_id), None), sub_bytes))
                 })
                 .collect::<Result<_>>()?;
             for (entry, sub_bytes) in sub_results {
@@ -1813,7 +1815,7 @@ impl ObjectPool {
         Some((all, newly_raw))
     }
 
-    fn scan_bucket_dir<K: Send + Eq + std::hash::Hash + Copy>(
+    fn scan_bucket_dir<K: Send + Eq + Hash + Copy>(
         &self,
         subdir: &str,
         require_prefix2: bool,
@@ -1823,7 +1825,7 @@ impl ObjectPool {
         is_live: &(dyn Fn(&K) -> bool + Sync),
     ) -> Option<(u64, u64, Vec<K>, Vec<(K, PathBuf, u64)>)> {
         let dir = self.root.join(subdir);
-        if !symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        if !dir.is_plain_dir() {
             return None;
         }
         let mut buckets = vec![];
@@ -1840,7 +1842,7 @@ impl ObjectPool {
         let parts: Vec<_> = buckets
             .par_iter()
             .map(|b| {
-                let prefix = b.file_name().to_string_lossy().into_owned();
+                let prefix = path_lossy(b.file_name());
                 if require_prefix2 && prefix.len() != 2 {
                     return (0u64, 0u64, vec![], vec![]);
                 }
@@ -1854,7 +1856,7 @@ impl ObjectPool {
                     if !meta.is_file() {
                         continue;
                     }
-                    let fname = f.file_name().to_string_lossy().into_owned();
+                    let fname = path_lossy(f.file_name());
                     let Some(key) = parse_key(&prefix, &fname) else { continue };
                     let len = meta.len();
                     if min_valid_len > 0 && len >= min_valid_len {
@@ -1963,11 +1965,8 @@ impl ObjectPool {
         let dir = self.git_packs_for(algo).dir();
         let hex_len = algo.hex_len();
         for path in [self.git_objects_dir_for(algo), dir.to_owned()] {
-            match symlink_metadata(&path) {
-                Ok(m) if m.is_dir() => {}
-                Ok(_) => bail!("{} is a symlink or not a directory", path.display()),
-                Err(e) if e.kind() == NotFound => return Ok(vec![]),
-                Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+            if !check_plain_dir_opt(&path).with_context(|| format!("stat {}", path.display()))? {
+                return Ok(vec![]);
             }
         }
         let mut names = vec![];
@@ -2159,7 +2158,7 @@ impl ObjectPool {
 
     /// Unlink candidate dead objects in batches under brief exclusive `snapshot_barrier` locks,
     /// re-checking each file's `mtime < threshold` so no post-mark object is ever deleted.
-    pub fn unlink_dead_batched<K: Eq + std::hash::Hash>(
+    pub fn unlink_dead_batched<K: Eq + Hash>(
         &self,
         dead: Vec<(K, PathBuf, u64)>,
         threshold: Option<SystemTime>,
@@ -2227,7 +2226,7 @@ impl ObjectPool {
             }
         }
         let dir = root.join(sub);
-        if !symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        if !dir.is_plain_dir() {
             return (0, 0);
         }
         children(&dir).collect::<Vec<_>>().par_iter().map(|p| walk(p)).reduce(|| (0, 0), sum)
@@ -2311,14 +2310,14 @@ pub struct KeptGitPack {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GcReport {
     pub scanned_objects: u64,
     pub deleted_objects: u64,
     pub freed_bytes: u64,
     pub kept_bytes: u64,
-    #[serde(default)]
     pub git_packs_removed: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub git_packs_kept: Vec<KeptGitPack>,
 }
 
@@ -2329,7 +2328,10 @@ pub fn materialize_cache_tree(
     dst: &Path,
     mut load_frames: impl FnMut(&[ObjectId]) -> Result<HashMap<ObjectId, Vec<u8>>>,
 ) -> Result<u64> {
-    use std::sync::{Condvar, Mutex, atomic::AtomicU64};
+    use std::{
+        mem::{DropGuard, take},
+        sync::{Condvar, Mutex, atomic::AtomicU64},
+    };
     type Dest = (PathBuf, u32, Option<SystemTime>);
     const CHUNK_WAVE_MAX: usize = 256;
     const MAX_GLOBAL_FDS: usize = 64;
@@ -2338,13 +2340,13 @@ pub fn materialize_cache_tree(
     impl FdBudget {
         fn acquire(&self, n: usize) -> impl Drop + '_ {
             let need = n.min(MAX_GLOBAL_FDS);
-            let mut avail = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut avail = unpoison(self.0.lock());
             while *avail < need {
-                avail = self.1.wait(avail).unwrap_or_else(|e| e.into_inner());
+                avail = unpoison(self.1.wait(avail));
             }
             *avail -= need;
-            std::mem::DropGuard::new(need, |k| {
-                *self.0.lock().unwrap_or_else(|e| e.into_inner()) += k;
+            DropGuard::new(need, |k| {
+                *unpoison(self.0.lock()) += k;
                 self.1.notify_all();
             })
         }
@@ -2414,7 +2416,7 @@ pub fn materialize_cache_tree(
         (vec![], vec![], HashMap::<ObjectId, Vec<Dest>>::new(), vec![(*tree_id, dst.to_path_buf())]);
     while !wave.is_empty() {
         let frames = load_frames(&wave.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
-        for (tid, dir) in std::mem::take(&mut wave) {
+        for (tid, dir) in take(&mut wave) {
             create_dir_all(&dir)?;
             let raw = match decode_and_verify_blob_frame(&tid, frames.get(&tid).ok_or_else(|| anyhow!("missing {tid}"))?)? {
                 Raw(b) => b,
@@ -2519,7 +2521,7 @@ pub fn materialize_cache_tree(
     }
     #[cfg(unix)]
     for (p, target, time) in symlinks {
-        if p.symlink_metadata().is_ok() {
+        if p.lstat_exists() {
             bail!("destination collision creating symlink {}", p.display());
         }
         std::os::unix::fs::symlink(&target, &p)?;

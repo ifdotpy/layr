@@ -10,6 +10,7 @@ use crate::{
     block_store::{peer_client_from_url, push_tree_closure_to_peer},
     erofs::{DEFAULT_IMAGE_CHUNK_SIZE, build_erofs_tree_to_pool},
 };
+use NetOp::*;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use http::Method;
@@ -18,7 +19,7 @@ use layr_net::{MeteredHttpClient, run_aws};
 use layr_objects::{
     ObjectPool,
     cost::NetOp,
-    fsutil::{LocalTool, local_tool_cmd, sha256_hex},
+    fsutil::{LocalTool, elapsed_ms, local_tool_cmd, lossy, sha256_hex},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, to_vec};
@@ -115,7 +116,7 @@ pub fn compose_and_publish_image(layr_home: &Path, pool: &ObjectPool, spec: &Ima
         let _ = fs::remove_dir_all(st);
     }
     let rep = build_res?;
-    let compose_ms = t0.elapsed().as_millis() as u64;
+    let compose_ms = elapsed_ms(t0);
 
     let t_push = Instant::now();
     let mut chunks_pushed = 0usize;
@@ -129,7 +130,7 @@ pub fn compose_and_publish_image(layr_home: &Path, pool: &ObjectPool, spec: &Ima
         .as_deref()
         .map(|oci_ref| push_layr_oci_manifest(oci_ref, spec, &rep.tree_id.to_hex(), rep.manifest.total_bytes))
         .transpose()?;
-    let push_ms = t_push.elapsed().as_millis() as u64;
+    let push_ms = elapsed_ms(t_push);
 
     Ok(ImageComposeReport {
         tree_id: rep.tree_id.to_hex(),
@@ -175,14 +176,7 @@ fn sha256_digest(bytes: &[u8]) -> String {
 }
 
 fn oci_headers<'a>(ct: Option<&'a str>, auth: Option<&'a str>) -> Vec<(&'a str, &'a str)> {
-    let mut h = Vec::with_capacity(2);
-    if let Some(c) = ct {
-        h.push(("Content-Type", c));
-    }
-    if let Some(a) = auth {
-        h.push(("Authorization", a));
-    }
-    h
+    [ct.map(|c| ("Content-Type", c)), auth.map(|a| ("Authorization", a))].into_iter().flatten().collect()
 }
 
 /// Build a tiny valid empty gzipped tar layer (~120 bytes) + OCI config + 2 KiB OCI v1.1 manifest
@@ -259,7 +253,7 @@ fn push_layr_oci_manifest(oci_ref: &str, spec: &ImageComposeSpec, tree_id: &str,
     let manifest_url = format!("{base}/v2/{repo}/manifests/{tag}");
     let hdrs = oci_headers(Some("application/vnd.oci.image.manifest.v1+json"), auth.as_deref());
     client
-        .send_blocking(NetOp::OciManifestPut, Method::PUT, &manifest_url, &hdrs, manifest_bytes)?
+        .send_blocking(OciManifestPut, Method::PUT, &manifest_url, &hdrs, manifest_bytes)?
         .ensure_ok("OCI manifest push failed")?;
     Ok(manifest_digest)
 }
@@ -272,18 +266,15 @@ fn upload_oci_blob(
     data: &[u8],
     auth: Option<&str>,
 ) -> Result<()> {
-    let head_url = format!("{base}/v2/{repo}/blobs/{digest}");
     let auth_hdrs = oci_headers(None, auth);
     if client
-        .send_blocking(NetOp::OciBlobHead, Method::HEAD, &head_url, &auth_hdrs, vec![])
+        .send_blocking(OciBlobHead, Method::HEAD, &format!("{base}/v2/{repo}/blobs/{digest}"), &auth_hdrs, vec![])
         .is_ok_and(|r| r.status().is_success())
     {
         return Ok(());
     }
-
-    let start_url = format!("{base}/v2/{repo}/blobs/uploads/");
     let sresp = client
-        .send_blocking(NetOp::OciBlobUpload, Method::POST, &start_url, &auth_hdrs, vec![])?
+        .send_blocking(OciBlobUpload, Method::POST, &format!("{base}/v2/{repo}/blobs/uploads/"), &auth_hdrs, vec![])?
         .ensure_ok("OCI upload init failed")?;
     let loc = sresp.header("location").context("OCI upload init response missing Location header")?;
     let sep = if loc.contains('?') { '&' } else { '?' };
@@ -294,9 +285,7 @@ fn upload_oci_blob(
         (format!("{base}{loc}{sep}digest={digest}"), true)
     };
     let put_hdrs = oci_headers(Some("application/octet-stream"), send_auth.then_some(auth).flatten());
-    client
-        .send_blocking(NetOp::OciBlobUpload, Method::PUT, &put_url, &put_hdrs, data.to_vec())?
-        .ensure_ok("OCI blob PUT failed")?;
+    client.send_blocking(OciBlobUpload, Method::PUT, &put_url, &put_hdrs, data.to_vec())?.ensure_ok("OCI blob PUT failed")?;
     Ok(())
 }
 
@@ -319,7 +308,7 @@ fn resolve_oci_auth_header(host: &str, explicit_token: Option<&str>) -> Result<O
             if let Ok(o) = out
                 && o.status.success()
             {
-                let pw = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                let pw = lossy(&o.stdout).trim().to_string();
                 if !pw.is_empty() {
                     return Ok(Some(basic(&pw)));
                 }

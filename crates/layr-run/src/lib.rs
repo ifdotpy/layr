@@ -9,11 +9,11 @@ pub mod sandbox;
 pub use lease::{LEASE_TICKET_ENV, LeaseMode, MachineLease, RUN_SLOTS_ENV, resolve_lease_mode};
 pub use sandbox::{SandboxPolicy, build_sandboxed_command};
 
-use std::mem::DropGuard;
-
+use Checks::*;
 use LeaseMode::*;
 use anyhow::{Context, Result, anyhow, bail};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use layr_api::RunInfo;
 use layr_cache::{adapters::check_tools, store::RestoreBatch, *};
 use layr_collab::*;
 use layr_core::{
@@ -24,7 +24,7 @@ use layr_net::{
     AttachmentRecord as NetAttachmentRecord, PeerClient, PushOptions, RemoteRunHandler, RemoteRunRequest, RemoteRunResponse,
     RemoteTransport, compute_allowed_layers, resolve_remote_policy, sync_push_with_options,
 };
-use layr_objects::fsutil::lossy;
+use layr_objects::fsutil::{elapsed_ms, fs_clock_marker, lossy, path_lossy, strip_win_verbatim, user_exec_cmd};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, to_vec};
@@ -36,7 +36,8 @@ use std::{
     env,
     env::consts::{ARCH, OS},
     ffi::{OsStr, OsString},
-    fs,
+    fs::{self, create_dir_all, remove_dir_all, remove_file},
+    mem::DropGuard,
     path::{Path, PathBuf},
     process,
     sync::Arc,
@@ -68,9 +69,9 @@ pub struct RunSpec {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RunResult {
-    #[serde(default)]
-    pub run: Option<layr_api::RunInfo>,
+    pub run: Option<RunInfo>,
     pub commit_oid: String,
     pub exit_code: i32,
     pub stdout: String,
@@ -81,13 +82,11 @@ pub struct RunResult {
     pub check_attachment_id: Option<String>,
     pub saved_caches: Vec<CacheEntryRecord>,
     /// Caches this run asked to save but did not publish, with why.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skipped_caches: Vec<SkippedSave>,
-    #[serde(default)]
     pub work_slots_saved: usize,
-    #[serde(default)]
     pub skipped_unchanged: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reused_from_commit: Option<String>,
 }
 
@@ -583,7 +582,7 @@ fn run_local(
             (_, Exclusive) => "exclusive",
             _ => "shared",
         };
-        result.run = Some(layr_api::RunInfo {
+        result.run = Some(RunInfo {
             id: run_id.clone(),
             tree: tree.clone(),
             kind: if spec.work {
@@ -617,7 +616,7 @@ fn run_local(
                 return None;
             }
             #[expect(clippy::disallowed_methods)]
-            let mut probe = layr_objects::fsutil::user_exec_cmd(bin);
+            let mut probe = user_exec_cmd(bin);
             probe.current_dir(repo.get_line(name).ok()??.path);
             Some(probe)
         });
@@ -630,10 +629,10 @@ fn run_local(
     // Keep every ephemeral path (including managed links) under the same
     // physical root. The failure snapshot verifies exact link targets.
     let mut canon_repo = repo.clone();
-    canon_repo.project_dir = layr_objects::fsutil::strip_win_verbatim(&repo.project_dir.canonicalize()?).into_owned();
+    canon_repo.project_dir = strip_win_verbatim(&repo.project_dir.canonicalize()?).into_owned();
     let repo = &canon_repo;
     let runs_dir = repo.project_dir.join("runs");
-    fs::create_dir_all(&runs_dir)?;
+    create_dir_all(&runs_dir)?;
     let run_lock_path = runs_dir.join(format!(".{run_id}.lock"));
     let run_lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&run_lock_path)?;
     run_lock.try_lock().with_context(|| format!("acquire per-run lock {}", run_lock_path.display()))?;
@@ -641,18 +640,18 @@ fn run_local(
     fs::create_dir(&run_root)?;
     let mut guard = DropGuard::new((None::<&dyn RunHost>, false), |(mounted, keep)| {
         if !keep && mounted.is_none_or(|host| host.unmount(repo, &run_id)) {
-            let _ = fs::remove_dir_all(&run_root);
+            let _ = remove_dir_all(&run_root);
             for dir in ["caches", "vfs-state"] {
-                let _ = fs::remove_dir_all(repo.project_dir.join(dir).join(&run_id));
+                let _ = remove_dir_all(repo.project_dir.join(dir).join(&run_id));
             }
-            let _ = fs::remove_dir_all(repo.project_dir.join("git").join(format!("{run_id}.git")));
+            let _ = remove_dir_all(repo.project_dir.join("git").join(format!("{run_id}.git")));
         }
-        let _ = fs::remove_file(&run_lock_path);
+        let _ = remove_file(&run_lock_path);
     });
 
     let ephemeral_line = LineRecord {
         name: run_id.clone(),
-        path: run_root.to_string_lossy().to_string(),
+        path: path_lossy(&run_root),
         mount_kind: "ephemeral".to_string(),
         layer_heads: layer_heads.clone(),
         change_id: new_change_id(),
@@ -663,9 +662,13 @@ fn run_local(
     let mut effective_sandbox = spec.sandbox.clone();
     #[cfg(unix)]
     let mut mount_dev = None;
-    let warn_restore = |report: &MaterializeReport| {
+    let mut cold_caches = BTreeSet::new();
+    let mut warn_restore = |report: &MaterializeReport| {
         if let Some(reason) = &report.diagnostic {
             cache_warning(job, format!("cache '{}': {reason}", report.cache_name));
+        }
+        if !report.warm_hit && !report.preserved {
+            cold_caches.insert(report.cache_name.clone());
         }
     };
     // Slots belong to the line instance the input was captured from, even after a queue wait.
@@ -682,12 +685,12 @@ fn run_local(
         let git = repo.project_dir.join("git").join(format!("{run_id}.git"));
         let state = repo.project_dir.join("vfs-state").join(&run_id);
         for dir in [&git, &state] {
-            fs::create_dir_all(dir.parent().unwrap())?;
+            create_dir_all(dir.parent().unwrap())?;
             fs::create_dir(dir)?;
         }
         repo.sync_workspace_git(&git, &git, "main", Some(commit_oid))?;
         let mut warm = prepare_fuse_caches(repo, &run_id, &run_root, Some(commit_oid), now_unix(), &[], None)?;
-        warm.managed_links.insert(".git".into(), git.to_string_lossy().into_owned());
+        warm.managed_links.insert(".git".into(), path_lossy(&git));
         effective_sandbox.extra_rw_paths.push(git);
         effective_sandbox.extra_ro_paths.extend([repo.git_objects_dir(), repo.git_packs_dir()]);
         guard.0 = Some(host);
@@ -713,7 +716,9 @@ fn run_local(
             warm.bump_paths.extend(input.dirty_paths.iter().cloned());
         }
         warm.finish_mount(repo, &run_id, &run_root, Some(commit_oid), slots.as_mut())?;
-        warm.reports.iter().for_each(warn_restore);
+        for report in &warm.reports {
+            warn_restore(report);
+        }
         let origin = |name: &str| warm.reports.iter().find(|r| r.cache_name == name).and_then(|r| r.origin.clone());
         warm.cache_dirs.iter().map(|(name, decl, dir)| (name.clone(), decl.clone(), dir.clone(), origin(name))).collect()
     } else {
@@ -815,14 +820,14 @@ fn run_local(
         job.prepare_outputs(&run_root, decl);
     }
     let cutoff = now_unix().saturating_sub(1);
-    let run_start = layr_objects::fsutil::fs_clock_marker(&run_root).or(Some((cutoff, 0)));
+    let run_start = fs_clock_marker(&run_root).or(Some((cutoff, 0)));
     let (exit_code, stdout, stderr) = if let Some(job) = job {
         (job.execute(&mut cmd)?, String::new(), String::new())
     } else {
         let output = cmd.output().with_context(|| format!("execute {:?}", spec.command))?;
         (exit_code(output.status), lossy(&output.stdout).into_owned(), lossy(&output.stderr).into_owned())
     };
-    let duration_ms = started.elapsed().as_millis() as u64;
+    let duration_ms = elapsed_ms(started);
     // Refuse to publish results from a detached or replaced mount.
     if let Some(host) = host {
         #[cfg(unix)]
@@ -885,9 +890,7 @@ fn run_local(
                     if !dir.try_exists()? {
                         return Ok(None);
                     }
-                    if layr_cache::adapter_evidence(&decl.adapter) == layr_cache::Evidence::None
-                        && dir_is_empty(&decl.adapter, &dir)
-                    {
+                    if adapter_evidence(&decl.adapter) == Evidence::None && dir_is_empty(&decl.adapter, &dir) {
                         return Ok(Some((dir, None)));
                     }
                     CacheManager::stage_cache(
@@ -949,6 +952,31 @@ fn run_local(
             cache_failed = true;
             cache_warning(job, format!("cache save failed: {err:#}"));
         }
+    } else if exit_code == 0
+        && !spec.save_caches
+        && publish
+        && let Some(check_name) = &spec.check_name
+        && declared_check.is_some()
+    {
+        let discarded: Vec<_> = materialized_caches
+            .iter()
+            .filter_map(|(name, decl, _, _)| {
+                (cold_caches.contains(name)
+                    && adapter_evidence(&decl.adapter) != Evidence::None
+                    && CacheManager::declared_dir(repo, &run_root, Some(&run_id), name, decl)
+                        .is_ok_and(|dir| dir.exists() && !dir_is_empty(&decl.adapter, &dir)))
+                .then_some(name.as_str())
+            })
+            .collect();
+        if !discarded.is_empty() {
+            cache_warning(
+                job,
+                format!(
+                    "cold cache(s) [{}] populated during check '{check_name}' but not saved (save_caches = false); seed once with --save-caches",
+                    discarded.join(", ")
+                ),
+            );
+        }
     }
 
     // Record signed `Attachment(kind="check")` if this was a named check
@@ -985,7 +1013,7 @@ fn run_local(
     let workspace_path = if spec.keep_workspace {
         fs::write(runs_dir.join(format!(".{run_id}.keep")), b"1")?;
         guard.1 = true;
-        Some(run_root.to_string_lossy().into_owned())
+        Some(path_lossy(&run_root))
     } else {
         None
     };
@@ -1264,23 +1292,23 @@ pub fn bisect_with_host(
 
 fn create_queue_temp_line<'a>(repo: &'a Repo, name: String, rev: &str) -> Result<DropGuard<String, impl FnOnce(String) + 'a>> {
     let locks_dir = repo.project_dir.join("locks");
-    fs::create_dir_all(&locks_dir)?;
+    create_dir_all(&locks_dir)?;
     let marker = locks_dir.join(format!(".owned-line-{name}"));
     fs::write(&marker, b"")?;
     if let Err(e) = repo.line_new(&name, Some(rev), None) {
-        let _ = fs::remove_file(&marker);
+        let _ = remove_file(&marker);
         return Err(e);
     }
     Ok(DropGuard::new(name, move |name| {
         let _ = repo.line_delete(&name, true);
         let _ = repo.sweep_trash();
-        let _ = fs::remove_file(&marker);
+        let _ = remove_file(&marker);
     }))
 }
 
 fn acquire_queue_drain_lock_and_sweep(repo: &Repo) -> Result<fs::File> {
     let lock_dir = repo.project_dir.join("locks");
-    fs::create_dir_all(&lock_dir)?;
+    create_dir_all(&lock_dir)?;
     let lock_file =
         fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(lock_dir.join("queue-drain.lock"))?;
     lock_file.lock()?;
@@ -1292,7 +1320,7 @@ fn acquire_queue_drain_lock_and_sweep(repo: &Repo) -> Result<fs::File> {
             let s = fname.to_string_lossy();
             if let Some(line_name) = s.strip_prefix(".owned-line-") {
                 let _ = repo.line_delete(line_name, true);
-                let _ = fs::remove_file(entry.path());
+                let _ = remove_file(entry.path());
                 cleaned = true;
             }
         }
@@ -1328,7 +1356,7 @@ pub fn drain_merge_queue_speculative(repo: &Repo, opts: SpeculativeQueueOptions)
     drain_queue(repo, Some(opts))
 }
 
-fn blocked(ch: &layr_collab::ChangeRecord, oid: Option<&str>, reason: String) -> QueueDrainOutcome {
+fn blocked(ch: &ChangeRecord, oid: Option<&str>, reason: String) -> QueueDrainOutcome {
     QueueDrainOutcome {
         change_id: ch.id.clone(),
         result_oid: oid.map(str::to_owned),
@@ -1340,7 +1368,7 @@ fn blocked(ch: &layr_collab::ChangeRecord, oid: Option<&str>, reason: String) ->
 }
 
 struct QueueCandidate {
-    change: layr_collab::ChangeRecord,
+    change: ChangeRecord,
     base: Option<String>,
     oid: String,
     union_merged: Vec<UnionMerge>,
@@ -1367,7 +1395,7 @@ impl QueueCandidate {
             )?;
             let code = result.exit_code;
             if code != 0 {
-                return Ok(Checks::Failed(if speculative {
+                return Ok(Failed(if speculative {
                     format!("speculative check '{name}' failed (exit {code})")
                 } else {
                     format!("check '{name}' exited {code}")
@@ -1378,10 +1406,10 @@ impl QueueCandidate {
         if speculative {
             let missing = self.missing(repo)?;
             if !missing.is_empty() {
-                return Ok(Checks::Failed(format!("gate unsatisfied: {}", missing.join(", "))));
+                return Ok(Failed(format!("gate unsatisfied: {}", missing.join(", "))));
             }
         }
-        Ok(Checks::Passed(caches))
+        Ok(Passed(caches))
     }
 
     fn missing(&self, repo: &Repo) -> Result<Vec<String>> {
@@ -1518,15 +1546,15 @@ fn drain_queue(repo: &Repo, options: Option<SpeculativeQueueOptions>) -> Result<
         for (candidate, result) in wave.iter().zip(results) {
             let ch = &candidate.change;
             let checked = match result {
-                Err(e) if speculative => Checks::Failed(format!("speculative runner error: {e}")),
+                Err(e) if speculative => Failed(format!("speculative runner error: {e}")),
                 other => other?,
             };
             let outcome = match checked {
-                Checks::Failed(reason) => {
+                Failed(reason) => {
                     reopen_if_queued(repo, ch)?;
                     blocked(ch, Some(&candidate.oid), reason)
                 }
-                Checks::Passed(caches) => {
+                Passed(caches) => {
                     // A previous landing can change the trusted policy. Retest the affected suffix.
                     let missing = candidate.missing(repo)?;
                     if missing.is_empty() {
@@ -1561,8 +1589,7 @@ fn drain_queue(repo: &Repo, options: Option<SpeculativeQueueOptions>) -> Result<
 mod tests {
     use super::*;
     use layr_collab::{open_change, queue_change};
-    use layr_core::RepoConfig;
-    use layr_core::{CacheDecl, CheckDecl, CommitOptions};
+    use layr_core::{CacheDecl, CheckDecl, CommitOptions, RepoConfig};
     use layr_net::{PeerPairState, PeerServer, pair_with_peer};
     use std::path::Path;
 
@@ -1775,6 +1802,63 @@ mod tests {
             .unwrap();
             assert_eq!(res.exit_code, 0, "no-net probe failed: stdout={} stderr={}", res.stdout, res.stderr);
             assert_eq!(res.stdout.trim(), "blocked-ok");
+        }
+
+        // 5. On Linux with Landlock ABI >= 6, --no-net scopes abstract AF_UNIX sockets (both
+        //    STREAM and DGRAM) for standalone `--no-net` and combined `--sandbox --no-net`, while
+        //    leaving SCOPE_SIGNAL off so job-control signaling still works.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::{
+                linux::net::SocketAddrExt,
+                unix::net::{SocketAddr, UnixDatagram, UnixListener},
+            };
+            let abi = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0usize, 1u32) };
+            if abi >= 6 {
+                let tag = format!("{}-{}", std::process::id(), uuid::Uuid::now_v7().simple());
+                let stream_name = format!("layr-test-abs-stream-{tag}");
+                let dgram_name = format!("layr-test-abs-dgram-{tag}");
+                let _listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(&stream_name).unwrap()).unwrap();
+                let _dgram = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(&dgram_name).unwrap()).unwrap();
+                let abs_probe = [
+                    "import errno, os, socket, sys",
+                    "for kind, name, fn in [",
+                    &format!("    (socket.SOCK_STREAM, b'\\x00{stream_name}', lambda s, a: s.connect(a)),"),
+                    &format!("    (socket.SOCK_DGRAM, b'\\x00{dgram_name}', lambda s, a: s.sendto(b'x', a)),"),
+                    "]:",
+                    "    s = socket.socket(socket.AF_UNIX, kind)",
+                    "    try:",
+                    "        fn(s, name)",
+                    "        sys.exit(2)",
+                    "    except OSError as e:",
+                    "        assert e.errno in (errno.EPERM, errno.EACCES), (kind, e)",
+                    "    finally:",
+                    "        s.close()",
+                    "os.kill(os.getppid(), 0)",
+                    "print('abs-blocked-ok')",
+                ]
+                .join("\n");
+                for enabled in [false, true] {
+                    let res = run_workspace(
+                        &repo,
+                        RunSpec {
+                            rev: pub_c[0].oid.clone(),
+                            command: vec!["python3".into(), "-c".into(), abs_probe.clone()],
+                            sandbox: SandboxPolicy { enabled, no_network: true, ..Default::default() },
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        res.exit_code, 0,
+                        "abstract unix probe (enabled={enabled}) failed: stdout={} stderr={}",
+                        res.stdout, res.stderr
+                    );
+                    assert_eq!(res.stdout.trim(), "abs-blocked-ok");
+                }
+            } else {
+                eprintln!("skipping Landlock ABI v6 abstract-socket probe (kernel ABI={abi})");
+            }
         }
 
         let _ = fs::remove_dir_all(&home);
@@ -2286,5 +2370,39 @@ mod tests {
         assert!(err.to_string().contains("sentinel-host-invoked"), "{err:#}");
         assert!(host.0.load(std::sync::atomic::Ordering::Relaxed) >= 1, "bisect_with_host must call RunHost::mount");
         let _ = fs::remove_dir_all(&hb_dir);
+    }
+
+    #[test]
+    fn cold_build_cache_populated_under_save_caches_false_emits_diagnostic() {
+        let dir = env::temp_dir().join(format!("layr2-run-cold-warn-{}-{}", std::process::id(), uuid::Uuid::now_v7()));
+        let repo = Repo::init(&dir, "demo").unwrap();
+        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        fs::write(
+            main_dir.join("layr.toml"),
+            "[caches.cargo]\npath = \"target\"\nadapter = \"cargo\"\n\
+             [caches.unused]\npath = \"unused_target\"\nadapter = \"cargo\"\n\
+             [caches.raw]\npath = \"raw_out\"\nadapter = \"none\"\n\
+             [checks.fast]\ncommand = \"mkdir -p target/debug raw_out && printf x > target/debug/a.rlib && printf y > raw_out/z\"\nsave_caches = false\n",
+        )
+        .unwrap();
+        repo.commit("main", CommitOptions { message: "seed".into(), ..Default::default() }).unwrap();
+
+        let job = Arc::new(Job::new(&repo, None).unwrap());
+        let res = run_workspace(
+            &repo,
+            RunSpec { job: Some(job.clone()), rev: "main".into(), check_name: Some("fast".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(res.exit_code, 0);
+        let warnings = job.cache_warnings.lock().unwrap().clone();
+        assert!(
+            warnings.iter().any(|w| w.contains("cold cache(s) [cargo]") && w.contains("save_caches = false")),
+            "expected cold cargo cache diagnostic (without empty unused or raw adapter): {warnings:?}"
+        );
+        assert!(
+            !warnings.iter().any(|w| w.contains("unused") || w.contains("raw")),
+            "must not warn on untouched or adapter=none caches: {warnings:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

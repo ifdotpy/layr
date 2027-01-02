@@ -4,9 +4,9 @@
 //!   (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/layr-secrets`, `~/.layr/config.toml`, sibling lines),
 //!   and optionally denying all network access (`--no-net`).
 //! - **Linux**: Native unprivileged **Landlock LSM** (`landlock_create_ruleset` / `landlock_add_rule` /
-//!   `landlock_restrict_self`) plus a minimal **seccomp-BPF** filter (`--no-net`, paired with
-//!   Landlock ABI v4 TCP bind/connect deny) applied via `CommandExt::pre_exec` with zero root and
-//!   zero external dependencies.
+//!   `landlock_restrict_self`, including ABI v4 TCP deny and ABI v6 abstract `AF_UNIX` scoping
+//!   when supported; kernels below ABI v6 skip abstract-socket scoping) plus a minimal **seccomp-BPF**
+//!   filter (`--no-net`) applied via `CommandExt::pre_exec` with zero root and zero external crates.
 
 use anyhow::{Result, bail};
 use layr_objects::fsutil::user_exec_cmd;
@@ -29,8 +29,9 @@ pub struct SandboxPolicy {
     /// Hide private/encrypted layers from the ephemeral workspace (VFS isolation).
     pub no_private: bool,
     /// Block direct network sockets (macOS Seatbelt `(deny network*)`; Linux Landlock ABI v4 TCP +
-    /// seccomp-BPF denying non-`AF_UNIX` sockets and `io_uring_setup`, while permitting local
-    /// `AF_UNIX` IPC—so host Unix-socket brokers reachable in the filesystem remain accessible).
+    /// ABI v6 abstract `AF_UNIX` socket scoping on kernels >= ABI v6 + seccomp-BPF denying
+    /// non-`AF_UNIX` sockets and `io_uring_setup`, while permitting local unnamed and any host
+    /// path-bound `AF_UNIX` sockets).
     pub no_network: bool,
     /// Additional writable host paths (e.g. native cache directories linked into the workspace).
     pub extra_rw_paths: Vec<PathBuf>,
@@ -145,46 +146,34 @@ fn build_macos_seatbelt_command(
 
 #[cfg(target_os = "linux")]
 fn install_no_net_seccomp() -> std::io::Result<()> {
+    use std::io;
     #[cfg(not(all(target_endian = "little", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
             "--no-net seccomp filter is only implemented on x86_64 and aarch64 Linux",
         ));
     }
     #[cfg(all(target_endian = "little", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         use libc::*;
-        #[repr(C)]
-        struct SockFilter {
-            code: u16,
-            jt: u8,
-            jf: u8,
-            k: u32,
-        }
-        #[repr(C)]
-        struct SockFprog {
-            len: u16,
-            filter: *const SockFilter,
-        }
 
-        const LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
-        const JMP_JEQ_K: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
-        const JMP_JGE_K: u16 = 0x35; // BPF_JMP | BPF_JGE | BPF_K
-        const RET_K: u16 = 0x06; // BPF_RET | BPF_K
-        const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
-        const DENY_EACCES: u32 = 0x0005_0000 | (EACCES as u32);
+        const LD_W_ABS: u16 = (BPF_LD | BPF_W | BPF_ABS) as u16;
+        const JMP_JEQ_K: u16 = (BPF_JMP | BPF_JEQ | BPF_K) as u16;
+        const JMP_JGE_K: u16 = (BPF_JMP | BPF_JGE | BPF_K) as u16;
+        const RET_K: u16 = (BPF_RET | BPF_K) as u16;
+        const DENY_EACCES: u32 = SECCOMP_RET_ERRNO | (EACCES as u32);
         #[cfg(target_arch = "x86_64")]
         const AUDIT_ARCH: u32 = 0xC000_003E;
         #[cfg(target_arch = "aarch64")]
         const AUDIT_ARCH: u32 = 0xC000_00B7;
 
-        const fn bpf(code: u16, jt: u8, jf: u8, k: u32) -> SockFilter {
-            SockFilter { code, jt, jf, k }
+        const fn bpf(code: u16, jt: u8, jf: u8, k: u32) -> sock_filter {
+            sock_filter { code, jt, jf, k }
         }
         // Async-signal-safe filter: fail closed on foreign/compat ABI, x32 syscalls, io_uring_setup
         // (prevents IORING_OP_SOCKET bypass), and any socket/socketpair domain other than AF_UNIX.
-        const FILTER: [SockFilter; 11] = [
+        const FILTER: [sock_filter; 11] = [
             bpf(LD_W_ABS, 0, 0, 4), // seccomp_data.arch
             bpf(JMP_JEQ_K, 0, 8, AUDIT_ARCH),
             bpf(LD_W_ABS, 0, 0, 0),            // seccomp_data.nr
@@ -197,10 +186,10 @@ fn install_no_net_seccomp() -> std::io::Result<()> {
             bpf(RET_K, 0, 0, SECCOMP_RET_ALLOW),
             bpf(RET_K, 0, 0, DENY_EACCES),
         ];
-        let prog = SockFprog { len: FILTER.len() as u16, filter: FILTER.as_ptr() };
+        let prog = sock_fprog { len: FILTER.len() as u16, filter: FILTER.as_ptr().cast_mut() };
         // SAFETY: PR_SET_NO_NEW_PRIVS is already set by caller; `prog` points to static valid BPF.
-        if unsafe { prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog as *const SockFprog, 0, 0) } != 0 {
-            return Err(std::io::Error::last_os_error());
+        if unsafe { prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog as *const sock_fprog, 0, 0) } != 0 {
+            return Err(io::Error::last_os_error());
         }
         Ok(())
     }
@@ -215,12 +204,14 @@ fn build_linux_sandbox_command(
     policy: &SandboxPolicy,
 ) -> Result<Command> {
     use libc::*;
-    use std::ffi::CString;
-    use std::io::Error;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::process::CommandExt;
+    use std::{
+        ffi::CString,
+        io::Error,
+        os::unix::{ffi::OsStrExt, process::CommandExt},
+    };
 
-    // Landlock ABI constants (linux/landlock.h): v1 bits 0..=12, v2 REFER (13), v3 TRUNCATE (14).
+    // Landlock ABI constants (linux/landlock.h): v1 bits 0..=12, v2 REFER (13), v3 TRUNCATE (14),
+    // v4 TCP BIND/CONNECT, v6 SCOPE_ABSTRACT_UNIX_SOCKET (bit 0; SCOPE_SIGNAL stays off for job control).
     const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
     const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
     const ACCESS_EXECUTE: u64 = 1 << 0;
@@ -231,11 +222,13 @@ fn build_linux_sandbox_command(
     const ACCESS_REFER: u64 = 1 << 13;
     const ACCESS_TRUNCATE: u64 = 1 << 14;
     const ACCESS_NET_TCP: u64 = (1 << 0) | (1 << 1); // BIND_TCP | CONNECT_TCP
+    const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
 
     #[repr(C)]
     struct LandlockRulesetAttr {
         handled_access_fs: u64,
         handled_access_net: u64,
+        scoped: u64,
     }
     #[repr(C, packed)]
     struct LandlockPathBeneathAttr {
@@ -262,7 +255,14 @@ fn build_linux_sandbox_command(
         0
     };
     let handled_net: u64 = if policy.no_network && abi >= 4 { ACCESS_NET_TCP } else { 0 };
-    let attr_size = if abi >= 4 { size_of::<LandlockRulesetAttr>() } else { size_of::<u64>() };
+    let scoped: u64 = if policy.no_network && abi >= 6 { SCOPE_ABSTRACT_UNIX_SOCKET } else { 0 };
+    let attr_size = if abi >= 6 {
+        size_of::<LandlockRulesetAttr>()
+    } else if abi >= 4 {
+        2 * size_of::<u64>()
+    } else {
+        size_of::<u64>()
+    };
     let no_network = policy.no_network;
 
     let ro_access: u64 = ACCESS_EXECUTE | ACCESS_READ_FILE | ACCESS_READ_DIR;
@@ -273,15 +273,15 @@ fn build_linux_sandbox_command(
         paths.into_iter().filter_map(|p| CString::new(fs::canonicalize(p).ok()?.as_os_str().as_bytes()).ok()).collect()
     }
     let (rw_cpaths, ro_cpaths, dev_ro_files, dev_rw_files) = if policy.enabled {
-        let system_dirs = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/proc"].map(Path::new);
+        let sys = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/proc"].map(Path::new);
         (
             canonical_cpaths(std::iter::once(workspace_dir).chain(policy.extra_rw_paths.iter().map(PathBuf::as_path))),
-            canonical_cpaths(system_dirs.into_iter().chain(policy.extra_ro_paths.iter().map(PathBuf::as_path))),
+            canonical_cpaths(sys.into_iter().chain(policy.extra_ro_paths.iter().map(PathBuf::as_path))),
             canonical_cpaths(["/dev/urandom", "/dev/random", "/dev/zero"].map(Path::new)),
             canonical_cpaths(["/dev/null", "/dev/tty"].map(Path::new)),
         )
     } else {
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        Default::default()
     };
     let dev_ro_access = ACCESS_READ_FILE & handled_fs;
     let dev_file_access = (ACCESS_READ_FILE | ACCESS_WRITE_FILE | ACCESS_TRUNCATE) & handled_fs;
@@ -297,7 +297,7 @@ fn build_linux_sandbox_command(
                 return Err(Error::last_os_error());
             }
             if handled_fs != 0 || handled_net != 0 {
-                let attr = LandlockRulesetAttr { handled_access_fs: handled_fs, handled_access_net: handled_net };
+                let attr = LandlockRulesetAttr { handled_access_fs: handled_fs, handled_access_net: handled_net, scoped };
                 let ruleset_fd =
                     syscall(SYS_landlock_create_ruleset, &attr as *const LandlockRulesetAttr, attr_size, 0u32) as i32;
                 if ruleset_fd < 0 {

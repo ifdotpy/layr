@@ -10,20 +10,20 @@ use crate::{
 };
 use Detach::*;
 use Ordering::*;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Error, Result, anyhow, bail};
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
-use layr_core::Repo;
-use layr_core::now_unix;
+use layr_core::{CommitRecord, Repo, now_unix};
+use layr_net::LocalLoopbackClient;
 #[cfg(unix)]
-use layr_objects::fsutil::http1_exchange;
+use layr_objects::fsutil::{http1_exchange, short_uds_path, unix_peer_uid_matches};
 use layr_objects::{
     GitOid, ObjectId, ObjectPool,
-    cost::{Cost, inc},
-    fsutil::{parse_query, percent_encode},
+    cost::{Cost, enter_in_flight, handoff_in_flight, inc},
+    fsutil::{layr_self_cmd, lossy, parse_query, path_lossy, percent_encode, write_file_atomic as write_atomic},
 };
 use layr_vfs_core::{
     LayerSpec, LineConfig, LineVfs, OverlapRegistry, TreeCache, WritePolicy,
@@ -32,24 +32,32 @@ use layr_vfs_core::{
 use layr_vfs_fuse::{FuseHub, FuseMountConfig, UnmountStatus, fuse_uring_available};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, from_slice, from_str, from_value, json, to_string, to_vec, to_vec_pretty};
-use std::fs::File;
-use std::fs::create_dir_all;
-use std::net::SocketAddr;
-use std::process::id;
-use std::result::Result as StdResult;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    env, fmt, fs, io,
+    env, fmt, fs,
+    fs::{File, create_dir_all},
+    future::Future,
+    io,
+    mem::DropGuard,
+    net::SocketAddr,
     path::{Path, PathBuf},
-    process::Stdio,
-    sync::atomic::{AtomicBool, Ordering},
-    sync::{Arc, Condvar, Mutex},
+    process::{Child, Command, Stdio, id},
+    result::Result as StdResult,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Duration,
 };
 #[cfg(not(unix))]
 use tokio::net::TcpListener;
-use tokio::{sync::oneshot, task::spawn_blocking};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::oneshot,
+    task::spawn_blocking,
+    time::sleep,
+};
 
 macro_rules! dto {
     ($($(#[$meta:meta])* $vis:vis struct $name:ident { $($body:tt)* })*) => {
@@ -267,7 +275,7 @@ fn project_dir(home: &Path, project: &str) -> PathBuf {
 pub fn resolve_layer_specs(home: &Path, project: &str, layer_heads: &BTreeMap<String, String>) -> Result<Vec<LayerSpec>> {
     let repo = Repo::open(home, project)?;
     let keys = repo.all_layer_keys().unwrap_or_default();
-    let git_spec = |name: String, c: &layr_core::CommitRecord| -> Result<LayerSpec> {
+    let git_spec = |name: String, c: &CommitRecord| -> Result<LayerSpec> {
         Ok(LayerSpec::git(name, GitOid::from_hex(&c.tree_id)?, c.timestamp))
     };
     let mut specs = vec![];
@@ -393,7 +401,7 @@ fn trash_reaper_interval() -> Option<Duration> {
 
 #[cfg(unix)]
 pub fn host_control_socket_path(home: &Path, pid: u32) -> PathBuf {
-    layr_objects::fsutil::short_uds_path(home, &format!("host-{pid}.sock"), "layr-host")
+    short_uds_path(home, &format!("host-{pid}.sock"), "layr-host")
 }
 
 /// Bind and run the local-only VFS host control server:
@@ -411,7 +419,7 @@ pub async fn bind_host_control_server(state: Arc<VfsHostState>) -> Result<(Strin
     if thread::Builder::new()
         .name("trash-reaper".into())
         .spawn(move || {
-            let _guard = std::mem::DropGuard::new(r_sig.clone(), |s| s.active.store(false, Release));
+            let _guard = DropGuard::new(r_sig.clone(), |s| s.active.store(false, Release));
             lower_reaper_thread_priority();
             let mut failed = HashSet::new();
             loop {
@@ -431,9 +439,9 @@ pub async fn bind_host_control_server(state: Arc<VfsHostState>) -> Result<(Strin
                     failed.clear();
                 }
                 drop(woken);
-                let _in_flight = was_woken.then(layr_objects::cost::enter_in_flight);
+                let _in_flight = was_woken.then(enter_in_flight);
                 let _ = Repo::sweep_all_projects_trash(&r_home, Some(&r_sig.stop), Some(&mut failed));
-                if was_woken && !r_sig.stop.load(Ordering::Acquire) {
+                if was_woken && !r_sig.stop.load(Acquire) {
                     reap_unreachable_caches(&r_home, &r_sig.stop);
                 }
             }
@@ -449,7 +457,7 @@ pub async fn bind_host_control_server(state: Arc<VfsHostState>) -> Result<(Strin
         let sock = host_control_socket_path(&state.home, id());
         let listener = crate::cc_daemon::uds::bind_uds_0600(&sock, "layr host control UDS", 128)?;
         let uid = unsafe { libc::geteuid() };
-        let addr_str = sock.to_string_lossy().into_owned();
+        let addr_str = path_lossy(&sock);
         struct UnlinkSockOnDrop(PathBuf);
         impl Drop for UnlinkSockOnDrop {
             fn drop(&mut self) {
@@ -460,7 +468,7 @@ pub async fn bind_host_control_server(state: Arc<VfsHostState>) -> Result<(Strin
             let _sock_guard = UnlinkSockOnDrop(sock);
             serve_control_loop(state, rx, || async {
                 let (s, _) = listener.accept().await?;
-                if !layr_objects::fsutil::unix_peer_uid_matches(s.as_raw_fd(), uid) {
+                if !unix_peer_uid_matches(s.as_raw_fd(), uid) {
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, "peer UID mismatch"));
                 }
                 Ok(s)
@@ -485,8 +493,8 @@ pub async fn bind_host_control_server(state: Arc<VfsHostState>) -> Result<(Strin
 
 async fn serve_control_loop<S, F>(state: Arc<VfsHostState>, mut rx: oneshot::Receiver<()>, mut accept: impl FnMut() -> F)
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-    F: std::future::Future<Output = io::Result<S>>,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Future<Output = io::Result<S>>,
 {
     loop {
         tokio::select! {
@@ -500,7 +508,7 @@ where
                     Ok(s) => s,
                     Err(e) => {
                         if e.kind() != io::ErrorKind::PermissionDenied {
-                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            sleep(Duration::from_millis(20)).await;
                         }
                         continue;
                     }
@@ -539,7 +547,7 @@ fn ok_or_500<T: Serialize, E: fmt::Display>(res: StdResult<T, E>) -> Response<Fu
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    spawn_blocking(f).await.map_err(anyhow::Error::from)?
+    spawn_blocking(f).await.map_err(Error::from)?
 }
 
 async fn blocking_ok(f: impl FnOnce() -> Result<()> + Send + 'static) -> Response<Full<Bytes>> {
@@ -764,6 +772,7 @@ fn mount_line_blocking(state: &VfsHostState, req: MountLineRequest, recovery_ino
         bail!("missing layer heads for '{key}'");
     }
     let (state_dir, mount_point) = (PathBuf::from(&req.state_dir), PathBuf::from(&req.mount_point));
+    state.hub.drain_stale();
     create_dir_all(&state_dir)?;
     create_dir_all(&mount_point)?;
 
@@ -779,6 +788,7 @@ fn fork_line_blocking(state: &VfsHostState, req: ForkLineRequest) -> Result<()> 
     let (src_key, dst_key) = (hub_key(&req.project, &req.src_line), hub_key(&req.project, &req.dst_line));
     let src_vfs = state.hub.get_line(&src_key).ok_or_else(|| anyhow!("source line '{src_key}' is not live-mounted"))?;
     let (dst_state_dir, dst_mount) = (PathBuf::from(&req.dst_state_dir), PathBuf::from(&req.dst_mount_point));
+    state.hub.drain_stale();
     create_dir_all(&dst_state_dir)?;
     create_dir_all(&dst_mount)?;
 
@@ -857,6 +867,16 @@ fn is_host_unreachable(e: &io::Error) -> bool {
 }
 
 fn host_control_exchange(addr: &str, method: &str, path_and_query: &str, payload: &[u8]) -> io::Result<(StatusCode, Vec<u8>)> {
+    let loopback = || {
+        LocalLoopbackClient::new(Duration::from_millis(500), Duration::from_secs(10)).map_err(io::Error::other)?.exchange_raw(
+            method,
+            addr,
+            path_and_query,
+            None,
+            payload,
+            false,
+        )
+    };
     #[cfg(unix)]
     let (code, body) = {
         let sock = Path::new(addr);
@@ -865,17 +885,13 @@ fn host_control_exchange(addr: &str, method: &str, path_and_query: &str, payload
         } else if is_loopback_addr(addr) {
             // Client-only upgrade fallback so `daemon stop`/`restart`/`close` can cleanly drain a
             // running pre-UDS daemon (v2.25.0) while the new server binds strictly a `0600` UDS.
-            layr_net::LocalLoopbackClient::new(Duration::from_millis(500), Duration::from_secs(10))
-                .map_err(io::Error::other)?
-                .exchange_raw(method, addr, path_and_query, None, payload, false)?
+            loopback()?
         } else {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("invalid control endpoint '{addr}'")));
         }
     };
     #[cfg(not(unix))]
-    let (code, body) = layr_net::LocalLoopbackClient::new(Duration::from_millis(500), Duration::from_secs(10))
-        .map_err(io::Error::other)?
-        .exchange_raw(method, addr, path_and_query, None, payload, false)?;
+    let (code, body) = loopback()?;
     Ok((StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), body))
 }
 
@@ -936,7 +952,7 @@ fn unix_http_raw(sock: &Path, method: &str, path_and_query: &str, payload: &[u8]
         unix_uds_http(sock, false, timeout, method, path_and_query, payload, true).ok()
     } else {
         let info: Value = from_slice(&fs::read(sock.with_extension("ctl")).ok()?).ok()?;
-        let client = layr_net::http_client::LocalLoopbackClient::new(timeout, timeout).ok()?;
+        let client = LocalLoopbackClient::new(timeout, timeout).ok()?;
         client.exchange_raw(method, info["addr"].as_str()?, path_and_query, info["token"].as_str(), payload, true).ok()
     }
 }
@@ -992,7 +1008,7 @@ fn mounted_fskit_root(project_dir: &Path) -> Result<Option<PathBuf>> {
         for m in mounts {
             let from = bytes(&m.f_mntfromname);
             let source = if from.starts_with(b"file://") {
-                let Some(path) = layr_net::http_client::file_url_to_path(&String::from_utf8_lossy(&from)) else {
+                let Some(path) = layr_net::http_client::file_url_to_path(&lossy(&from)) else {
                     continue;
                 };
                 path
@@ -1045,7 +1061,7 @@ fn host_post_fuse_ok(st: Option<HostStateFile>, path: &str, body: &impl Serializ
     };
     let (status, raw) = host_control_post_json(&st.control_addr, path, body)?;
     if !status.is_success() {
-        bail!("{what} ({status}): {}", String::from_utf8_lossy(&raw));
+        bail!("{what} ({status}): {}", lossy(&raw));
     }
     Ok(true)
 }
@@ -1179,13 +1195,28 @@ pub fn host_notify_reap(home: &Path) -> bool {
         && host_control_exchange(&st.control_addr, "POST", "/_host/reap", &[]).is_ok_and(|(s, _)| s.is_success())
 }
 
+/// Spawn a detached background Layr helper in its own process group with cost-ledger handoff.
+pub(crate) fn spawn_detached_handoff(cmd: &mut Command) -> io::Result<Child> {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    let handoff = handoff_in_flight(true);
+    if handoff {
+        cmd.env("LAYR_COST_HANDOFF", "1");
+    }
+    let res = cmd.spawn();
+    if res.is_err() && handoff {
+        handoff_in_flight(false);
+    }
+    res
+}
+
 /// Drain `<project>/.layr-trash` asynchronously via the live host reaper, or a detached
 /// `layr sys sweep --trash-only` worker when no reaper-capable host is running.
 pub fn trigger_trash_reap(home: &Path) {
     if host_notify_reap(home) {
         return;
     }
-    let Ok(mut cmd) = layr_objects::fsutil::layr_self_cmd() else {
+    let Ok(mut cmd) = layr_self_cmd() else {
         return;
     };
     cmd.arg("--home")
@@ -1197,20 +1228,12 @@ pub fn trigger_trash_reap(home: &Path) {
     if home.is_dir() {
         cmd.current_dir(home);
     }
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let handoff = layr_objects::cost::handoff_in_flight(true);
-    if handoff {
-        cmd.env("LAYR_COST_HANDOFF", "1");
-    }
     // Reap asynchronously so long-lived callers (e.g. `layr mcp serve`) never accumulate zombies,
     // while short-lived CLI processes exit immediately and let init/subreaper reap the worker.
-    if let Ok(mut child) = cmd.spawn() {
+    if let Ok(mut child) = spawn_detached_handoff(&mut cmd) {
         let _ = thread::Builder::new().name("layr-trash-reap".into()).spawn(move || {
             let _ = child.wait();
         });
-    } else if handoff {
-        layr_objects::cost::handoff_in_flight(false);
     }
 }
 
@@ -1292,7 +1315,7 @@ fn lock_fskit_manifest(home: &Path, project: &str) -> Result<(PathBuf, File)> {
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    layr_objects::fsutil::write_file_atomic(path, bytes, "fskit", Some(0o600), true)
+    write_atomic(path, bytes, "fskit", Some(0o600), true)
 }
 
 fn edit_fskit_lines<T>(

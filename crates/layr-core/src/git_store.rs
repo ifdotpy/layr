@@ -5,8 +5,10 @@ use crate::{
     repo_merge::GitTreeLeaf, stat_cache::StatEntry,
 };
 use anyhow::{Context, Result, bail};
-use layr_objects::fsutil::LstatExt;
-use layr_objects::{GitHashAlgo, GitOid, fsutil};
+use layr_objects::{
+    GitHashAlgo, GitOid,
+    fsutil::{self, LstatExt, opt_io},
+};
 use rusqlite::{Connection, OptionalExtension, Result as SqlResult, params};
 use serde::Deserialize;
 use serde_json::from_str;
@@ -531,12 +533,17 @@ impl Repo {
         }
     }
 
-    /// Publish only once preparation, copy verification and SQLite constraints
-    /// have succeeded. A failed fork must never claim a branch on a retry.
-    pub(crate) fn publish_new_branch(&self, line: &LineRecord) -> Result<bool> {
+    fn owned_attached_ref(&self, line: &LineRecord) -> Result<(PathBuf, String)> {
         let dir = self.registration_path(line)?;
         let name = Self::line_attached_ref(line);
         self.check_branch_owner(&name, Some(&dir))?;
+        Ok((dir, name))
+    }
+
+    /// Publish only once preparation, copy verification and SQLite constraints
+    /// have succeeded. A failed fork must never claim a branch on a retry.
+    pub(crate) fn publish_new_branch(&self, line: &LineRecord) -> Result<bool> {
+        let (dir, name) = self.owned_attached_ref(line)?;
         let head = read_to_string(dir.join("HEAD"))?;
         if is_expected_detached_branch(&dir, &name) {
             if Some(head.trim()) != line.layer_heads.get("main").map(String::as_str) {
@@ -560,9 +567,7 @@ impl Repo {
         if force && line.storage_id.is_none() {
             return Ok(());
         }
-        let dir = self.registration_path(line)?;
-        let name = Self::line_attached_ref(line);
-        self.check_branch_owner(&name, Some(&dir))?;
+        let (dir, name) = self.owned_attached_ref(line)?;
         let missing = force && !dir.try_exists()?;
         let attached = if missing {
             false
@@ -584,12 +589,8 @@ impl Repo {
             if validate_strict_git_ref_name(&name).is_err() {
                 return Ok(());
             }
-            let refs = Self::run_git_stdout(
-                "--git-dir",
-                &self.common_git(),
-                &["for-each-ref", "--format=%(refname) %(objectname)", &name],
-            )?;
-            let actual = refs.lines().filter_map(|s| s.split_once(' ')).find(|(n, _)| *n == name).map(|(_, o)| o);
+            let refs = Self::read_git_refs(&self.common_git(), &[&name])?;
+            let actual = refs.get(&name).map(String::as_str);
             if actual != oid {
                 // Leave a native branch untouched, even on an originally unborn line.
                 if attached && let Some(tip) = actual.or(oid) {
@@ -644,13 +645,19 @@ impl Repo {
         reattach_head(&dir, line.storage_key(), &name, line.layer_heads.get("main").map(String::as_str))
     }
 
+    fn read_git_refs(dg: &Path, extra: &[&str]) -> Result<BTreeMap<String, String>> {
+        let mut args = vec!["for-each-ref", "--format=%(refname) %(objectname)"];
+        args.extend_from_slice(extra);
+        let raw = Self::run_git_stdout("--git-dir", dg, &args)?;
+        Ok(raw.lines().filter_map(|s| s.split_once(' ')).map(|(n, o)| (n.to_owned(), o.to_owned())).collect())
+    }
+
     pub fn common_git_refs(&self) -> Result<HashMap<String, String>> {
         let dg = self.common_git();
         if !dg.is_dir() {
             return Ok(HashMap::new());
         }
-        let raw = Self::run_git_stdout("--git-dir", &dg, &["for-each-ref", "--format=%(refname) %(objectname)"])?;
-        Ok(raw.lines().filter_map(|s| s.split_once(' ')).map(|(n, o)| (n.to_owned(), o.to_owned())).collect())
+        Ok(Self::read_git_refs(&dg, &[])?.into_iter().collect())
     }
 
     /// Exclusive per-project lock serializing cursor load -> metadata/Git sync -> cursor save.
@@ -983,22 +990,17 @@ impl Repo {
         if refs.is_empty() && prune.is_empty() {
             return Ok(out);
         }
-        let mut args = vec!["for-each-ref", "--format=%(refname) %(objectname)"];
-        if dg != self.common_git() {
-            args.extend_from_slice(scopes);
-        }
-        let raw = Self::run_git_stdout("--git-dir", dg, &args)?;
-        let current: BTreeMap<_, _> = raw.lines().filter_map(|s| s.split_once(' ')).collect();
+        let current = Self::read_git_refs(dg, if dg != self.common_git() { scopes } else { &[] })?;
         let mut edits = vec![];
         for (name, allowed) in prune {
-            match current.get(name.as_str()) {
-                Some(&cur) if allowed.contains(cur) => edits.push((name.as_str(), None, cur)),
+            match current.get(name.as_str()).map(String::as_str) {
+                Some(cur) if allowed.contains(cur) => edits.push((name.as_str(), None, cur)),
                 Some(_) => Self::preserve_ref(dg, name, &mut out.mismatched),
                 None => out.deleted_in_git.push(name.clone()),
             }
         }
         for r in refs {
-            let old = current.get(r.name.as_str()).copied().unwrap_or("");
+            let old = current.get(r.name.as_str()).map_or("", String::as_str);
             if validate_strict_git_ref_name(&r.name).is_err() {
                 continue;
             }
@@ -1022,7 +1024,7 @@ impl Repo {
             }
         }
         if dg == self.common_git() {
-            let mut names: HashSet<_> = current.keys().copied().collect();
+            let mut names: HashSet<_> = current.keys().map(String::as_str).collect();
             let (mut del_names, mut df_split, mut kept_edits) = (vec![], false, vec![]);
             for &(name, new, old) in &edits {
                 if new.is_none() {
@@ -1090,8 +1092,7 @@ impl Repo {
             return Ok(true);
         }
         Ok(layer == MAIN_LAYER
-            && tx
-                .query_row("SELECT EXISTS(SELECT 1 FROM protections WHERE ref_name = ?1)", [name], |row| row.get::<_, bool>(0))?)
+            && tx.query_row("SELECT EXISTS(SELECT 1 FROM protections WHERE ref_name = ?1)", [name], |r| r.get::<_, bool>(0))?)
     }
 
     /// Reconcile untouched, unowned mirror refs previously pulled from one remote inside an active
@@ -1197,11 +1198,7 @@ pub(crate) fn parse_worktree_head(raw: &str) -> Result<Option<&str>> {
 fn worktree_heads(common: &Path, owner: Option<&Path>) -> Result<Vec<(PathBuf, String)>> {
     let root = common.join("worktrees");
     let mut heads = vec![];
-    let entries = match read_dir(&root) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(heads),
-        Err(e) => return Err(e.into()),
-    };
+    let Some(entries) = opt_io(read_dir(&root))? else { return Ok(heads) };
     visit_worktrees(entries, owner, |dir| {
         let path = dir.join("HEAD");
         if !path.symlink_metadata()?.is_file() {

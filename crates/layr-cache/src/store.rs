@@ -3,8 +3,10 @@
 
 use crate::{
     action_cache::truncate_diagnostic,
-    adapters::node::{InstallChecks, StagedInstall, installed, installed_at, installed_at_with, legacy_lockfile_sidecar},
-    adapters::*,
+    adapters::{
+        node::{InstallChecks, StagedInstall, installed, installed_at, installed_at_with, legacy_lockfile_sidecar},
+        *,
+    },
     gc::unpacked_trees,
     inputs::{InputFloor, capture_obligations, lower_to, stamp_of},
 };
@@ -13,12 +15,14 @@ use Component::{CurDir, Normal, ParentDir};
 use DiffState::*;
 use Evidence::Install;
 use History::*;
+use LocalGitSubcmd::*;
 use SetMtime::Updated;
+use SetMtime::*;
 use SkipReason::*;
 use anyhow::{Context, Result, anyhow, bail};
 use layr_core::{
     CacheDecl, LineRecord, ProjectDb, Repo, RepoConfig, WORK_SLOTS_DIR,
-    db::{CACHE_FORMAT_TREE, WarmCacheAttach, default_cache_format},
+    db::{CACHE_FORMAT_TREE, WarmCacheAttach, default_cache_format, delete_cache_entry_tx},
     git::{LocalGitSubcmd, local_git_cmd},
     normalize_repo_path, now_unix,
 };
@@ -27,13 +31,18 @@ use layr_objects::fsutil;
 use layr_objects::{
     GitHashAlgo, GitObjKind, GitOid, ObjectId, Tree, TreeEntry,
     cost::{Cost, inc},
-    fsutil::{FileStatKey, LstatExt, advance_clock_marker, open_nofollow, set_link_mtime, set_mtime},
+    fsutil::{
+        FileStatKey, LstatExt, advance_clock_marker, create_symlink, dir_tracks_mapped_writes, ensure_parent_dir, lstat_opt,
+        now_unix_nanos, open_nofollow, opt_io, path_ancestors, path_lossy, set_link_mtime, set_mtime,
+    },
     git_hash_with,
     reflink::{make_tree_removable, reflink_file_exact, reflink_workspace},
-    reflink_dir,
+    reflink_dir, reflink_dir_no_replace,
 };
 use rayon::prelude::*;
-use rusqlite::{Connection, OptionalExtension, Result as SqlResult, Row, Transaction, params};
+use rusqlite::{
+    Connection, Error as SqlError, OptionalExtension, Params, Result as SqlResult, Row, Transaction, params, types::Type,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
@@ -70,8 +79,8 @@ pub const ENTRY_COLUMNS: &str =
 
 pub fn cache_entry_from_row(r: &Row<'_>) -> SqlResult<CacheEntryRecord> {
     let tid_s: String = r.get(5)?;
-    let tree_id = ObjectId::from_hex(&tid_s)
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, e.into_boxed_dyn_error()))?;
+    let tree_id =
+        ObjectId::from_hex(&tid_s).map_err(|e| SqlError::FromSqlConversionFailure(5, Type::Text, e.into_boxed_dyn_error()))?;
     Ok(CacheEntryRecord {
         commit_oid: r.get(0)?,
         cache_name: r.get(1)?,
@@ -87,11 +96,7 @@ pub fn cache_entry_from_row(r: &Row<'_>) -> SqlResult<CacheEntryRecord> {
     })
 }
 
-pub(crate) fn query_cache_entries(
-    conn: &Connection,
-    sql_tail: &str,
-    p: impl rusqlite::Params,
-) -> SqlResult<Vec<CacheEntryRecord>> {
+pub(crate) fn query_cache_entries(conn: &Connection, sql_tail: &str, p: impl Params) -> SqlResult<Vec<CacheEntryRecord>> {
     conn.prepare(&format!("SELECT {ENTRY_COLUMNS} FROM cache_entries{sql_tail}"))?.query_map(p, cache_entry_from_row)?.collect()
 }
 
@@ -101,11 +106,8 @@ pub(crate) fn action_cache_totals(conn: &Connection) -> SqlResult<(usize, u64)> 
     Ok((count.max(0) as usize, bytes.max(0) as u64))
 }
 
-pub(crate) fn delete_cache_key_tx(tx: &Transaction<'_>, c: &CacheEntryRecord, toolchain: &str) -> rusqlite::Result<usize> {
-    tx.execute(
-        "DELETE FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain=?5",
-        params![c.commit_oid, c.cache_name, c.os, c.arch, toolchain],
-    )
+pub(crate) fn delete_cache_key_tx(tx: &Transaction<'_>, c: &CacheEntryRecord, toolchain: &str) -> SqlResult<usize> {
+    delete_cache_entry_tx(tx, &c.commit_oid, &c.cache_name, &c.os, &c.arch, toolchain)
 }
 
 pub(crate) fn delete_cache_key_if_stale_tx(
@@ -221,7 +223,7 @@ pub(crate) fn relocate_dir(
     let eff_baseline = rep.baseline_mtime.unwrap_or_else(|| clamp_baseline_mtime(entry_baseline_mtime));
     let mut meta = origin.unwrap_or_default();
     (meta.origin_root, meta.adapter, meta.baseline_mtime) =
-        (Some(workspace_root.to_string_lossy().to_string()), adapter_name.to_string(), eff_baseline);
+        (Some(path_lossy(workspace_root)), adapter_name.to_string(), eff_baseline);
     if let Some(owed) = &mut meta.obligations {
         owed.retain(|_, s| *s == (0, 0) || s.0 >= eff_baseline);
     }
@@ -442,7 +444,7 @@ pub fn prepare_fuse_caches(
         if !selected && from.is_none() {
             continue;
         }
-        out.managed_links.insert(decl.path.clone(), dir.to_string_lossy().to_string());
+        out.managed_links.insert(decl.path.clone(), path_lossy(&dir));
         out.cache_dirs.push((cname.clone(), decl.clone(), dir.clone()));
         if adapter.needs_workspace() || adapter.uses_mtime() {
             create_dir_all(&dir)?;
@@ -855,7 +857,7 @@ impl CacheManager {
             // outputs were built. On filesystems where read-then-write `MAP_SHARED` stores stay
             // invisible to `ctime` (e.g. Linux `tmpfs`), a build can look clean after a mapped
             // source edit, so fail closed and skip publishing.
-            if !layr_objects::fsutil::dir_tracks_mapped_writes(root) {
+            if !dir_tracks_mapped_writes(root) {
                 return skip(Unknown, "workspace filesystem does not advance ctime on mapped writes");
             }
             let Ok(listing) = history.listing(head) else {
@@ -896,7 +898,7 @@ impl CacheManager {
 /// a directory that already exists. The probe is a new file with a unique name, removed only
 /// because this call created it. A missing directory and other failures are errors.
 fn writable(dir: &Path) -> IoResult<bool> {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let nanos = now_unix_nanos();
     let probe = dir.join(format!(".layr-write-probe.{}.{nanos}", process::id()));
     match File::options().write(true).create_new(true).open(&probe) {
         Ok(_) => remove_file(probe).map(|()| true),
@@ -1154,7 +1156,7 @@ impl CacheManager {
             bail!("cache source path is not a directory: {}", src_dir.display());
         }
         let origin_root = match explicit_origin_root {
-            Some(root) => Some(canonicalize(root).unwrap_or_else(|_| root.to_path_buf()).to_string_lossy().to_string()),
+            Some(root) => Some(path_lossy(canonicalize(root).unwrap_or_else(|_| root.to_path_buf()))),
             None => infer_origin_root(repo, src_dir, &real_src)?,
         };
         let effective_rel = rel.map(Path::to_path_buf).or_else(|| {
@@ -1358,9 +1360,7 @@ impl CacheManager {
         } else {
             validated_backing_dir(repo, scope, name, &decl.path)?
         };
-        if !matches!(work_path.symlink_metadata(), Err(e) if e.kind() == NotFound)
-            || !matches!(native_dir.symlink_metadata(), Err(e) if e.kind() == NotFound)
-        {
+        if !matches!(lstat_opt(&work_path), Ok(None)) || !matches!(lstat_opt(&native_dir), Ok(None)) {
             return Ok(false);
         }
         create_dir_all(&native_dir)?;
@@ -1474,7 +1474,7 @@ impl CacheManager {
         run_root: &Path,
         batch: &mut RestoreBatch,
     ) -> Result<std::result::Result<Option<MaterializeReport>, String>> {
-        if !work_slot_eligible(&decl.adapter) || !layr_objects::fsutil::dir_tracks_mapped_writes(run_root) {
+        if !work_slot_eligible(&decl.adapter) || !dir_tracks_mapped_writes(run_root) {
             return Ok(Ok(None));
         }
         validate_rel(run_root, &decl.path)?;
@@ -1516,9 +1516,7 @@ impl CacheManager {
             let link = run_root.join(&decl.path);
             // A FUSE mount already serves this managed link.
             if read_link(&link).ok().as_ref() != Some(&backing) {
-                if let Some(p) = link.parent() {
-                    create_dir_all(p)?;
-                }
+                ensure_parent_dir(&link)?;
                 create_symlink(&backing, &link)?;
             }
             Ok(MaterializeReport {
@@ -1559,7 +1557,7 @@ impl CacheManager {
     ) -> Result<bool> {
         let handler = adapter_for_name(&decl.adapter);
         if !work_slot_eligible(&decl.adapter)
-            || !layr_objects::fsutil::dir_tracks_mapped_writes(run_root)
+            || !dir_tracks_mapped_writes(run_root)
             || (exit_code != 0 && !(exit_code > 0 && exit_code < 128 && handler.allows_partial_work_cache()))
         {
             return Ok(false);
@@ -1601,7 +1599,7 @@ impl CacheManager {
         let res = (|| -> Result<bool> {
             let baseline_mtime = copy_slot_dir_contained(run_cache, &tmp, &[CACHE_META_FILE])?.unwrap_or_else(now_unix);
             CacheOriginMeta {
-                origin_root: Some(run_root.to_string_lossy().into_owned()),
+                origin_root: Some(path_lossy(run_root)),
                 baseline_mtime,
                 obligations: Some(owed),
                 ..CacheOriginMeta::verified(commit_oid, &decl.adapter, &platform, rel)
@@ -1677,7 +1675,7 @@ impl CacheManager {
                 meta.source_commit.get_or_insert(commit);
                 meta.obligations.get_or_insert_default().extend(captured);
             }
-            meta.origin_root = Some(from.to_string_lossy().into_owned());
+            meta.origin_root = Some(path_lossy(from));
             meta.baseline_mtime = floor.as_ref().map(|f| f.min_output.0.min(clamp_baseline_mtime(0))).unwrap_or_else(now_unix);
             let (commit, baseline) = (meta.source_commit.clone(), meta.baseline_mtime);
             if uses_mtime {
@@ -1710,7 +1708,7 @@ impl CacheManager {
                     if e.kind() != CrossesDevices {
                         return Err(e.into());
                     }
-                    layr_objects::reflink_dir_no_replace(dir, &kept)?;
+                    reflink_dir_no_replace(dir, &kept)?;
                     remove_path_any(dir)?;
                 }
                 if !handler.in_workspace() {
@@ -2056,7 +2054,7 @@ impl CacheManager {
             if !e.path().is_dir() {
                 continue;
             }
-            let name = e.file_name().to_string_lossy().to_string();
+            let name = path_lossy(e.file_name());
             if name == "_unpacked" {
                 st.unpacked_dir_count = read_dir(e.path())
                     .into_iter()
@@ -2172,7 +2170,7 @@ pub(crate) fn tmp_sibling(dir: &Path, tag: &str) -> Result<PathBuf> {
     let parent = dir.parent().ok_or_else(|| anyhow!("cache dir has no parent: {}", dir.display()))?;
     create_dir_all(parent)?;
     let leaf = dir.file_name().map(|s| s.to_string_lossy()).unwrap_or_default();
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let nanos = now_unix_nanos();
     Ok(parent.join(format!(".tmp-{tag}-{leaf}-{}-{nanos}", process::id())))
 }
 
@@ -2290,9 +2288,22 @@ fn check_row(
         || !legacy_rows_enabled()
         || (meta.as_ref().is_some_and(|m| m.version == ORIGIN_VERSION) && !upgrade_v223_node);
     if strict {
-        if !meta.as_ref().is_some_and(|m| {
-            m.origin().is_some_and(|(c, _)| c == commit) && platform.known() && m.selected_for(&decl.adapter, platform, rel)
-        }) {
+        let valid = meta.as_ref().filter(|m| m.origin().is_some_and(|(c, _)| c == commit) && platform.known());
+        if !valid.is_some_and(|m| m.selected_for(&decl.adapter, platform, rel)) {
+            if evidence == Install
+                && valid.is_some_and(|m| {
+                    m.graph_path.is_none() && {
+                        let mut with_path = m.clone();
+                        with_path.graph_path = Some(rel.to_path_buf());
+                        with_path.selected_for(&decl.adapter, platform, rel)
+                    }
+                })
+            {
+                bail!(
+                    "row_mismatch: saved install tree for '{}' has no graph_path; re-save it, or remove the unused `[caches.*]` declaration from layr.toml",
+                    decl.path
+                );
+            }
             bail!("row_mismatch: the saved tree is not the build its row names");
         }
     } else {
@@ -2421,11 +2432,7 @@ pub fn install_git_cache(
 /// Passes the displaced old directory's temporary path (when `dst` existed) to `validate`.
 pub(crate) fn replace_dir<T>(staged: &Path, dst: &Path, validate: impl FnOnce(Option<&Path>) -> Result<T>) -> Result<T> {
     let old = tmp_sibling(staged, "old")?;
-    let had_old = match rename(dst, &old) {
-        Ok(()) => true,
-        Err(e) if e.kind() == NotFound => false,
-        Err(e) => return Err(e).with_context(|| format!("move aside {}", dst.display())),
-    };
+    let had_old = opt_io(rename(dst, &old)).with_context(|| format!("move aside {}", dst.display()))?.is_some();
     if let Err(err) = rename(staged, dst) {
         if had_old {
             let _ = rename(&old, dst);
@@ -2792,7 +2799,7 @@ fn infer_origin_root(repo: &Repo, src_dir: &Path, real_src: &Path) -> Result<Opt
         return Ok(None);
     }
     // 3. Fallback to parent directory of `src_dir`
-    Ok(abs_src.parent().map(|p| p.to_string_lossy().to_string()))
+    Ok(abs_src.parent().map(path_lossy))
 }
 
 /// Directory times under `dir`, children first, as the restore copied them from the tree.
@@ -2819,10 +2826,8 @@ fn settle_restored_outputs(
 ) -> IoResult<(Option<i64>, Vec<String>)> {
     for (d, time) in times {
         // Relocation removes the directories of units it invalidates.
-        match File::open(&d) {
-            Ok(dir) => set_mtime(&dir, time)?,
-            Err(e) if e.kind() == NotFound => {}
-            Err(e) => return Err(e),
+        if let Some(dir) = opt_io(File::open(&d))? {
+            set_mtime(&dir, time)?;
         }
     }
     let root = dir.canonicalize()?;
@@ -2840,13 +2845,12 @@ fn settle_restored_outputs(
                 stack.push(path.clone());
             }
             let meta = if lmeta.is_symlink() {
-                match path.metadata() {
-                    // The walk reaches a directory inside the cache on its own.
-                    Ok(m) if m.is_dir() && path.canonicalize()?.starts_with(&root) => continue,
-                    Ok(m) => m,
-                    Err(e) if e.kind() == NotFound => continue,
-                    Err(e) => return Err(e),
+                let Some(m) = opt_io(path.metadata())? else { continue };
+                // The walk reaches a directory inside the cache on its own.
+                if m.is_dir() && path.canonicalize()?.starts_with(&root) {
+                    continue;
                 }
+                m
             } else {
                 lmeta
             };
@@ -2945,7 +2949,7 @@ fn git_tree(root: &Path, rev: &str) -> Option<Listing> {
     if !safe_git_rev(rev) {
         return None;
     }
-    let tree = git_stdout(root, LocalGitSubcmd::LsTree, &["-r", "-z", "--end-of-options", rev])?;
+    let tree = git_stdout(root, LsTree, &["-r", "-z", "--end-of-options", rev])?;
     tree.split_terminator('\0')
         .filter_map(|row| {
             let (header, path) = row.split_once('\t')?;
@@ -2972,40 +2976,17 @@ fn remove_non_dir(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
 }
 
 pub(crate) fn remove_path_any(path: &Path) -> Result<()> {
-    match path.symlink_metadata() {
-        Ok(m) if m.is_dir() => match remove_dir_all(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == PermissionDenied => {
-                make_tree_removable(path);
-                Ok(remove_dir_all(path)?)
-            }
-            Err(e) => Err(e.into()),
-        },
-        Ok(m) => Ok(remove_non_dir(path, &m)?),
-        Err(e) if e.kind() == NotFound => Ok(()),
-        Err(e) => Err(e.into()),
+    let Some(m) = lstat_opt(path)? else { return Ok(()) };
+    if !m.is_dir() {
+        return Ok(remove_non_dir(path, &m)?);
     }
-}
-
-fn create_symlink(target: &Path, link: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link)
-    }
-    #[cfg(windows)]
-    {
-        let probe =
-            if target.is_absolute() { target.to_path_buf() } else { link.parent().unwrap_or(Path::new(".")).join(target) };
-        if probe.is_dir() {
-            std::os::windows::fs::symlink_dir(target, link)
-        } else {
-            std::os::windows::fs::symlink_file(target, link)
+    match remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == PermissionDenied => {
+            make_tree_removable(path);
+            Ok(remove_dir_all(path)?)
         }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (target, link);
-        Err(io::Error::new(io::ErrorKind::Unsupported, "symlinks unsupported on this OS"))
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -3056,12 +3037,8 @@ fn unlink_managed_symlinks_in(dir: &Path, line_caches_dir: &Path, depth: usize, 
         let path = entry.path();
         let Ok(meta) = path.symlink_metadata() else { continue };
         if meta.is_symlink() {
-            if Repo::is_symlink_into_dir(&path, line_caches_dir) {
-                match remove_non_dir(&path, &meta) {
-                    Ok(()) => *removed += 1,
-                    Err(e) if e.kind() == NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
+            if Repo::is_symlink_into_dir(&path, line_caches_dir) && opt_io(remove_non_dir(&path, &meta))?.is_some() {
+                *removed += 1;
             }
         } else if meta.is_dir() {
             unlink_managed_symlinks_in(&path, line_caches_dir, depth + 1, removed)?;
@@ -3098,12 +3075,8 @@ impl History<'_> {
                 if !safe_git_rev(from) || !safe_git_rev(to) {
                     None
                 } else {
-                    git_stdout(
-                        root,
-                        LocalGitSubcmd::Diff,
-                        &["--name-only", "--no-renames", "-z", "--end-of-options", from, to, "--"],
-                    )
-                    .map(|d| d.split_terminator('\0').map(str::to_owned).collect())
+                    git_stdout(root, Diff, &["--name-only", "--no-renames", "-z", "--end-of-options", from, to, "--"])
+                        .map(|d| d.split_terminator('\0').map(str::to_owned).collect())
                 }
             }
         };
@@ -3485,10 +3458,9 @@ impl RestoreBatch {
     /// non-mtime is exempt; unknown, conflicting, pending-obligation, or unreadable siblings
     /// suppress lowering conservatively. Never trust sidecar `baseline_mtime` as a lower bound.
     pub fn preserve(&mut self, adapter: Option<&str>, dir: &Path, baseline: Option<i64>) {
-        match metadata(dir) {
-            Ok(m) if m.is_dir() => {}
+        match opt_io(metadata(dir)) {
+            Ok(Some(m)) if m.is_dir() => {}
             Ok(_) => return,
-            Err(e) if e.kind() == NotFound => return,
             Err(_) => {
                 self.live_floor = Some(0);
                 return;
@@ -3672,8 +3644,7 @@ impl RestoreBatch {
 }
 
 fn lock_git_cache(root: &Path) -> Result<File> {
-    let git_path = git_stdout(root, LocalGitSubcmd::RevParse, &["--git-path", "layr-git-caches.lock"])
-        .ok_or_else(|| anyhow!(no_history()))?;
+    let git_path = git_stdout(root, RevParse, &["--git-path", "layr-git-caches.lock"]).ok_or_else(|| anyhow!(no_history()))?;
     let lock_path = root.join(git_path.trim());
     let lock = open_lock_rw(&lock_path)?;
     lock.lock().with_context(|| format!("lock {}", lock_path.display()))?;
@@ -3703,12 +3674,12 @@ fn discover_git_siblings(
             return;
         }
         let abs = root.join(rel);
-        match abs.join(CACHE_META_FILE).symlink_metadata() {
-            Ok(m) if m.is_file() => {
+        match lstat_opt(&abs.join(CACHE_META_FILE)) {
+            Ok(Some(m)) if m.is_file() => {
                 siblings.entry(rel.to_owned()).or_insert(None);
                 return;
             }
-            Err(e) if e.kind() == NotFound => {}
+            Ok(None) => {}
             _ => {
                 *unreadable = true;
                 return;
@@ -3759,7 +3730,7 @@ fn discover_git_siblings(
     }
     let displaced = displaced.map(|d| d.trim_end_matches('/'));
     let mut unreadable = false;
-    match git_stdout(root, LocalGitSubcmd::LsFiles, &["--others", "--directory", "-z"]) {
+    match git_stdout(root, LsFiles, &["--others", "--directory", "-z"]) {
         None => unreadable = true,
         Some(text) => {
             let sidecar_suffix = format!("/{CACHE_META_FILE}");
@@ -3777,11 +3748,11 @@ fn discover_git_siblings(
                         continue;
                     };
                     if norm != cache_norm && displaced.is_none_or(|d| d != norm) {
-                        match root.join(entry).symlink_metadata() {
-                            Ok(m) if m.is_file() => {
+                        match lstat_opt(&root.join(entry)) {
+                            Ok(Some(m)) if m.is_file() => {
                                 siblings.entry(norm).or_insert(None);
                             }
-                            Err(e) if e.kind() == NotFound => {}
+                            Ok(None) => {}
                             _ => {
                                 unreadable = true;
                             }
@@ -3812,7 +3783,7 @@ fn plan_git_workspace_mtimes(
     let git = |sub, args: &[&str]| git_stdout(root, sub, args).ok_or_else(|| anyhow!(no_history()));
     let cache_norm = normalize_repo_path(cache.trim_end_matches('/'))?;
     let (siblings, unreadable) = discover_git_siblings(root, &cache_norm, displaced)?;
-    let status = git(LocalGitSubcmd::Status, &["--porcelain", "--no-renames", "--untracked-files=no", "-z"])?;
+    let status = git(Status, &["--porcelain", "--no-renames", "--untracked-files=no", "-z"])?;
     let dirty = status
         .split_terminator('\0')
         .map(|e| e.get(3..).map(str::to_owned))
@@ -3826,7 +3797,7 @@ fn plan_git_workspace_mtimes(
         .collect();
     let args: Vec<_> =
         ["--others", "--exclude-standard", "-z", "--"].into_iter().chain(excludes.iter().map(String::as_str)).collect();
-    let untracked = git(LocalGitSubcmd::LsFiles, &args)?.split_terminator('\0').map(str::to_owned).collect();
+    let untracked = git(LsFiles, &args)?.split_terminator('\0').map(str::to_owned).collect();
     let mut batch = RestoreBatch { head: Some(head.to_owned()), dirty, untracked, ..Default::default() };
     if unreadable {
         batch.live_floor = Some(0);
@@ -3879,7 +3850,7 @@ fn raise_time(times: &mut BTreeMap<String, SystemTime>, path: &str, time: System
 }
 
 fn ancestors(rel: &str) -> impl Iterator<Item = &str> {
-    layr_objects::fsutil::path_ancestors(rel).chain(std::iter::once("").filter(|_| !rel.is_empty()))
+    path_ancestors(rel).chain(once("").filter(|_| !rel.is_empty()))
 }
 
 /// The directories whose entries changed between `old` and `new` for the changed `paths`: the
@@ -4051,8 +4022,8 @@ fn bump_changed(
             return Ok(());
         }
         match set_regular_file_mtime(root_dir, Path::new(rel), time, None, None) {
-            Ok(Updated(_) | SetMtime::Skipped) => Ok(()),
-            Ok(SetMtime::Symlink) => {
+            Ok(Updated(_) | Skipped) => Ok(()),
+            Ok(Symlink) => {
                 links.lock().unwrap().push(rel.as_str());
                 Ok(())
             }
@@ -4151,14 +4122,7 @@ struct RootDir(OwnedFd);
 #[cfg(unix)]
 impl RootDir {
     fn open(root: &Path) -> IoResult<Self> {
-        let root_c =
-            CString::new(root.as_os_str().as_bytes()).map_err(|_| IoError::new(InvalidInput, "root path contains NUL byte"))?;
-        // SAFETY: `root_c` is NUL-terminated; returned descriptor is immediately wrapped in `OwnedFd`.
-        let fd = unsafe { libc::open(root_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(IoError::last_os_error());
-        }
-        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+        Ok(Self(open_nofollow(root, false, true)?.into()))
     }
 
     fn file(&self) -> IoResult<File> {
@@ -4174,6 +4138,7 @@ impl RootDir {
 /// returning `(parent_dir_fd_or_none_for_root, leaf_component)` or `None` if an ancestor is missing.
 #[cfg(unix)]
 fn open_parent_dir(root: &RootDir, rel: &Path) -> IoResult<Option<(Option<OwnedFd>, CString)>> {
+    use libc::*;
     let inv = |msg: &str| IoError::new(InvalidInput, msg);
     let mut parts = vec![];
     for c in rel.components() {
@@ -4189,20 +4154,18 @@ fn open_parent_dir(root: &RootDir, rel: &Path) -> IoResult<Option<(Option<OwnedF
     for parent in parts {
         let dir_fd = root.dir_fd(owned_dir.as_ref());
         // SAFETY: `dir_fd` is a valid directory fd and `parent` is a NUL-terminated single component.
-        let fd = unsafe {
-            libc::openat(dir_fd, parent.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        };
+        let fd = unsafe { openat(dir_fd, parent.as_ptr(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) };
         if fd < 0 {
             let err = IoError::last_os_error();
             return match err.raw_os_error() {
-                Some(libc::ENOENT) => Ok(None),
-                Some(libc::ELOOP) => Err(inv("ancestor component is a symbolic link")),
-                Some(libc::ENOTDIR) => {
-                    let mut st = mem::MaybeUninit::<libc::stat>::uninit();
+                Some(ENOENT) => Ok(None),
+                Some(ELOOP) => Err(inv("ancestor component is a symbolic link")),
+                Some(ENOTDIR) => {
+                    let mut st = mem::MaybeUninit::<stat>::uninit();
                     // SAFETY: `dir_fd` is valid, `parent` is NUL-terminated, `st` is writable.
                     let is_link = unsafe {
-                        libc::fstatat(dir_fd, parent.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) == 0
-                            && (st.assume_init().st_mode & libc::S_IFMT) == libc::S_IFLNK
+                        fstatat(dir_fd, parent.as_ptr(), st.as_mut_ptr(), AT_SYMLINK_NOFOLLOW) == 0
+                            && (st.assume_init().st_mode & S_IFMT) == S_IFLNK
                     };
                     if is_link { Err(inv("ancestor component is a symbolic link")) } else { Ok(None) }
                 }
@@ -4238,17 +4201,17 @@ fn read_link_nofollow(root: &RootDir, rel: &Path) -> IoResult<PathBuf> {
 /// leaf component cannot escape the workspace or race with the expected-mtime check.
 #[cfg(unix)]
 fn open_regular_nofollow(root: &RootDir, rel: &Path) -> IoResult<OpenRegular> {
+    use libc::*;
     let Some((owned_dir, leaf)) = open_parent_dir(root, rel)? else { return Ok(OpenRegular::Skipped) };
     let dir_fd = root.dir_fd(owned_dir.as_ref());
     // `O_NONBLOCK` prevents blocking if a FIFO sits at the leaf before `fstat` rejects it.
     // SAFETY: `dir_fd` is a valid directory fd and `leaf` is NUL-terminated.
-    let fd =
-        unsafe { libc::openat(dir_fd, leaf.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    let fd = unsafe { openat(dir_fd, leaf.as_ptr(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) };
     if fd < 0 {
         let err = IoError::last_os_error();
         return match err.raw_os_error() {
-            Some(libc::ELOOP) => Ok(OpenRegular::Symlink),
-            Some(libc::ENOENT | libc::ENOTDIR) => Ok(OpenRegular::Skipped),
+            Some(ELOOP) => Ok(OpenRegular::Symlink),
+            Some(ENOENT | ENOTDIR) => Ok(OpenRegular::Skipped),
             _ => Err(err),
         };
     }
@@ -4347,12 +4310,12 @@ fn set_regular_file_mtime(
 ) -> IoResult<SetMtime> {
     let file = match open_regular_nofollow(root, rel)? {
         OpenRegular::File(f) => f,
-        OpenRegular::Skipped => return Ok(SetMtime::Skipped),
-        OpenRegular::Symlink => return Ok(SetMtime::Symlink),
+        OpenRegular::Skipped => return Ok(Skipped),
+        OpenRegular::Symlink => return Ok(Symlink),
     };
     let meta = file.metadata()?;
     if !meta.is_file() || pin.is_some_and(|p| FileStatKey::of(&meta) != *p) {
-        return Ok(SetMtime::Skipped);
+        return Ok(Skipped);
     }
     let current = meta.modified()?;
     let Some(expected) = expected else {
@@ -4366,7 +4329,7 @@ fn set_regular_file_mtime(
         return Ok(Updated(None));
     };
     let Some(after) = try_lower_mtime(&file, current, target, expected)? else {
-        return Ok(SetMtime::Skipped);
+        return Ok(Skipped);
     };
     #[cfg(unix)]
     let mode = PermissionsExt::mode(&after.permissions()) & 0o777;

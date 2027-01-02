@@ -9,8 +9,10 @@ pub(crate) use lockfile::{StagedInstall, installed_at, installed_at_with, legacy
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
-use std::fs::{self, canonicalize, read_link};
-use std::path::{Component, Path, PathBuf};
+use std::{
+    fs::{self, canonicalize, read_link},
+    path::{Component, Path, PathBuf},
+};
 
 use super::{CacheAdapter, Evidence, RelocateContext, RelocateReport, normalize_prefix, workspace_version};
 use lockfile::verify_lockfile;

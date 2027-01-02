@@ -8,7 +8,7 @@ use layr_objects::{
     GitObjKind, GitOid, ObjectId,
     fsutil::{opt_io, write_file_atomic},
 };
-use rusqlite::{OptionalExtension, Result as SqlResult};
+use rusqlite::Result as SqlResult;
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, from_str, to_vec};
 use std::{
@@ -79,15 +79,13 @@ pub const MAX_HAVE_OIDS: usize = 96;
 pub const CURSOR_FULL_SYNC_SECS: i64 = 24 * 3600;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SyncCursor {
     pub etag: Option<String>,
     pub state_hash: String,
     pub full_at: i64,
-    #[serde(default)]
     pub fetch_only: bool,
-    #[serde(default)]
     pub synced_refs: BTreeMap<String, String>,
-    #[serde(default)]
     pub mirror_refs: BTreeMap<String, (String, i64, String)>,
 }
 
@@ -127,11 +125,7 @@ pub fn reset_cursor_hydration(repo: &Repo, remote: &str, url: &str, mut cur: Syn
 }
 
 pub fn is_lazy_repo(repo: &Repo) -> bool {
-    repo.db
-        .read(|c| Ok(c.query_row("SELECT mount_kind = 'lazy' FROM lines WHERE name = 'main'", [], |r| r.get(0)).optional()?))
-        .ok()
-        .flatten()
-        .unwrap_or(false)
+    repo.db.read(layr_core::ProjectDb::is_lazy_main_conn).unwrap_or(false)
 }
 
 /// Cryptographic digest of all local sync-scope state (`None` for lazy repos so they never skip full sync).

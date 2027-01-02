@@ -16,23 +16,29 @@ use GitObjKind::*;
 use WhoElseSource::*;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use layr_api::{BlameAtRev, BlameRow, FileAtRev, FileEncoding, WhoElseEntry, WhoElseReport, WhoElseSource};
+use layr_api::{
+    BlameAtRev, BlameRow, CompactCommit, FileAtRev, FileEncoding, StatusReport, WhoElseEntry, WhoElseReport, WhoElseSource,
+};
 use layr_objects::{
     EntryKind, GitHashAlgo, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, find_git_tree_entry_with, fsutil::lossy,
     git_hash_with, git_tree_entries_with,
 };
 use memchr::memmem::Finder;
 use rusqlite::{Connection, OptionalExtension, Statement, params};
-use serde_json::from_str;
 #[cfg(test)]
 use serde_json::to_string;
+use serde_json::{from_slice, from_str};
 use similar::{DiffTag, TextDiff};
 #[cfg(test)]
 use std::fs;
 use std::{
+    array,
+    borrow::Cow,
     cmp::Ordering,
     collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry},
+    iter,
     path::Path,
+    str::from_utf8,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -566,8 +572,7 @@ pub fn path_to_repo_rel(path: &Path) -> String {
 
 /// Normalize a user-supplied repo-relative path (strips leading `./` or `/`, converts `\` on Windows, rejects `..`).
 pub fn normalize_repo_path(raw: &str) -> Result<String> {
-    let replaced: std::borrow::Cow<'_, str> =
-        if cfg!(windows) && raw.contains('\\') { raw.replace('\\', "/").into() } else { raw.into() };
+    let replaced: Cow<'_, str> = if cfg!(windows) && raw.contains('\\') { raw.replace('\\', "/").into() } else { raw.into() };
     let mut parts = vec![];
     for seg in replaced.split('/') {
         match seg {
@@ -699,7 +704,7 @@ impl Repo {
         if !out.status.success() {
             bail!("cannot resolve Git ref {name}: {}", lossy(&out.stderr));
         }
-        let native = std::str::from_utf8(&out.stdout)?.trim();
+        let native = from_utf8(&out.stdout)?.trim();
         parse_oid(native)?;
         if native == layr_oid {
             return Ok(());
@@ -749,7 +754,7 @@ pub(crate) struct ShardedBlobCounts {
 
 impl Default for ShardedBlobCounts {
     fn default() -> Self {
-        Self { shards: std::array::from_fn(|_| Mutex::new(HashMap::new())) }
+        Self { shards: array::from_fn(|_| Mutex::new(HashMap::new())) }
     }
 }
 
@@ -1015,7 +1020,7 @@ impl Repo {
     fn read_private_tree(&self, layer: &str, tree_id: &str) -> Result<(Option<LayerKey>, Tree)> {
         let key = self.layer_keys()?.remove(layer);
         let plain = self.get_private_object_any_key(layer, "tree", &ObjectId::from_hex(tree_id)?, key.as_ref())?;
-        Ok((key, serde_json::from_slice(&plain)?))
+        Ok((key, from_slice(&plain)?))
     }
 
     fn read_private_file(&self, layer: &str, tree_id: &str, norm: &str) -> Result<Option<(Vec<u8>, u32)>> {
@@ -1345,7 +1350,7 @@ impl Repo {
 
     pub(crate) fn fill_line_status(
         &self,
-        st: &mut layr_api::StatusReport,
+        st: &mut StatusReport,
         all_overlaps: bool,
         live: impl Fn(&str) -> Option<HashSet<String>>,
     ) -> Result<()> {
@@ -1367,7 +1372,7 @@ impl Repo {
                     let mut msg_stmt = query.conn.prepare_cached("SELECT message_blob FROM commits WHERE oid = ?1")?;
                     for oid in top_oids {
                         let msg: Vec<u8> = msg_stmt.query_row([oid.as_ref()], |r| r.get(0)).optional()?.unwrap_or_default();
-                        st.ahead_commits.push(layr_api::CompactCommit {
+                        st.ahead_commits.push(CompactCommit {
                             oid: short_oid(&oid),
                             subject: lossy(&msg).lines().next().unwrap_or("").trim().to_owned(),
                         });
@@ -1388,7 +1393,7 @@ impl Repo {
                         let path = file.path.as_str();
                         // Check `path` and every non-empty ancestor directory so renamed directories match.
                         let live_hit = dirty.as_ref().map(|paths| {
-                            std::iter::successors(Some(path), |p| p.rfind('/').map(|i| &p[..i])).any(|p| paths.contains(p))
+                            iter::successors(Some(path), |p| p.rfind('/').map(|i| &p[..i])).any(|p| paths.contains(p))
                         });
                         if let Some(source) = query.source(line, layer, path, live_hit, &mut probe, &mut st.uncovered_lines) {
                             hits.push((path, source));

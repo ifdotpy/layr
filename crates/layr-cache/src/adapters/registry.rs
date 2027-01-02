@@ -306,8 +306,7 @@ fn fmt_ver(v: Semver) -> String {
 mod tests {
     use super::*;
     use crate::adapters::{RelocateContext, adapter_for_name};
-    use std::collections::BTreeSet;
-    use std::path::PathBuf;
+    use std::{collections::BTreeSet, path::PathBuf};
 
     /// Complete resolved record for one adapter directory (id derived from folder name).
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

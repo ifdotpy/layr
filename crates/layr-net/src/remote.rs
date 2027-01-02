@@ -13,22 +13,23 @@ use crate::{
     transfer::*,
     util::run_blocking,
 };
+use NetOp::*;
 use PullOutcome::*;
 use RemoteTransport::*;
 use anyhow::{Context, Result, anyhow, bail};
 use http::{Method, StatusCode};
 use layr_core::{
-    git::{GitPushOutcome, PushMode, git_push_public_outcome, push_tracked, validate_strict_git_ref_name},
+    db::{advance_line_heads_tx, line_heads_json_conn},
+    git::{GitPushOutcome, PushMode, git_push_public_outcome, push_tracked, short_branch, validate_strict_git_ref_name},
     *,
 };
 use layr_objects::{
     GitHashAlgo, GitObjKind, GitOid, ObjectId, Tree, WrappedLayerKey,
     cost::{self, Cost, NetOp},
-    fsutil::lossy,
-    fsutil::{opt_io, write_file_atomic},
+    fsutil::{ensure_parent_dir, lossy, opt_io, path_lossy, write_file_atomic},
     unwrap_layer_key,
 };
-use rusqlite::params;
+use rusqlite::{Result as SqlResult, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_slice, from_str, to_string, to_vec_pretty};
 use std::{
@@ -38,6 +39,7 @@ use std::{
     fs::{self, read},
     path::{Path, PathBuf},
     process::{self, Command, Output},
+    result::Result as StdResult,
     sync::Arc,
 };
 
@@ -88,7 +90,7 @@ impl RemoteTransport {
         }
         if let Some(rest) = url.strip_prefix("s3+file://") {
             let p = PathBuf::from(rest);
-            let bucket = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "local".to_string());
+            let bucket = p.file_name().map(path_lossy).unwrap_or_else(|| "local".to_string());
             return Ok(Self::S3 { bucket, prefix: String::new(), endpoint: None, local_dir: Some(p) });
         }
         if let Some(rest) = url.strip_prefix("s3://") {
@@ -163,6 +165,7 @@ impl RemoteTransport {
 
 /// Summary returned by `sync_push` / `sync_pull`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SyncReport {
     pub remote: String,
     pub transport: String,
@@ -174,13 +177,11 @@ pub struct SyncReport {
     pub synced_caches: usize,
     pub filtered_layers: Vec<String>,
     /// Git-backed upper layers (`visibility = "git"`, ADR-0009) synced with their dedicated remotes.
-    #[serde(default)]
     pub synced_git_layers: Vec<String>,
     /// Git-backed upper layers skipped gracefully due to missing credentials / access denial.
-    #[serde(default)]
     pub skipped_unauthorized_layers: Vec<(String, String)>,
     /// Ref -> installed OID pairs confirmed on the remote during push (e.g. `refs/heads/main`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub pushed_ref_oids: BTreeMap<String, String>,
 }
 
@@ -289,7 +290,7 @@ impl S3Store {
             return Ok(p.is_file());
         }
         if let Some((url, bearer)) = self.http_target(rel) {
-            let resp = self.http_send(&url, bearer.as_deref(), NetOp::S3Head, Method::HEAD, None, None, vec![]).await?;
+            let resp = self.http_send(&url, bearer.as_deref(), S3Head, Method::HEAD, None, None, vec![]).await?;
             let ok = resp.status().is_success();
             resp.drain_body().await;
             return Ok(ok);
@@ -316,7 +317,7 @@ impl S3Store {
             }));
         }
         if let Some((url, bearer)) = self.http_target(rel) {
-            let resp = self.http_send(&url, bearer.as_deref(), NetOp::S3Get, Method::GET, None, None, vec![]).await?;
+            let resp = self.http_send(&url, bearer.as_deref(), S3Get, Method::GET, None, None, vec![]).await?;
             let status = resp.status();
             if status == StatusCode::NOT_FOUND {
                 resp.drain_body().await;
@@ -358,9 +359,7 @@ impl S3Store {
     pub async fn put_bytes_if_match_async(&self, rel: &str, bytes: Vec<u8>, cond: Option<&str>) -> Result<bool> {
         if let Some(p) = self.local_path(rel) {
             let _lock = if let Some(expected) = cond {
-                if let Some(parent) = p.parent() {
-                    fs::create_dir_all(parent)?;
-                }
+                ensure_parent_dir(&p)?;
                 let lock_file =
                     fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(p.with_extension("lock"))?;
                 lock_file.lock()?;
@@ -382,7 +381,7 @@ impl S3Store {
         }
         if let Some((url, bearer)) = self.http_target(rel) {
             let resp = self
-                .http_send(&url, bearer.as_deref(), NetOp::S3Put, Method::PUT, Some("application/octet-stream"), cond, bytes)
+                .http_send(&url, bearer.as_deref(), S3Put, Method::PUT, Some("application/octet-stream"), cond, bytes)
                 .await?;
             let status = resp.status();
             resp.drain_body().await;
@@ -402,7 +401,7 @@ impl S3Store {
             with_aws_tmp_file(|tmp| {
                 fs::write(tmp, &bytes)?;
                 let mut args = vec!["s3api", "put-object", "--bucket", &bucket, "--key", &key, "--body"];
-                let tmp_s = tmp.to_string_lossy().into_owned();
+                let tmp_s = path_lossy(tmp);
                 args.push(&tmp_s);
                 if let Some(ref c) = cond_owned {
                     if c == "*" {
@@ -473,7 +472,7 @@ pub(crate) fn run_aws_local(cmd: AwsLocalConfig) -> Result<Output> {
 
 /// Single audited entry point for invoking remote `aws` CLI operations (S3 fallback, ECR auth).
 pub fn run_aws(args: &[&str], paths: &[&OsStr]) -> Result<Output> {
-    cost::record_net_op(NetOp::S3AwsCli);
+    cost::record_net_op(S3AwsCli);
     exec_aws(args, paths, args.get(..2).unwrap_or(args).join(" "))
 }
 
@@ -555,7 +554,7 @@ pub fn sync_push_git_layers_with_expect(
     };
     let git_layers = repo.sync_declared_layers_from_config(None)?;
     let mut report = GitLayerSyncReport::default();
-    let short_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+    let short_branch = short_branch(branch);
     for layer in git_layers {
         if explicit_layers.is_some_and(|ls| !ls.contains(&layer.name)) {
             continue;
@@ -595,7 +594,7 @@ pub fn sync_pull_git_layers(
     let line_path_buf =
         (line_name == MAIN_LAYER).then(|| repo.get_line(line_name)).transpose()?.flatten().map(|l| PathBuf::from(&l.path));
     let git_layers = repo.sync_declared_layers_with_remote_trust(line_path_buf.as_deref(), graceful_partial)?;
-    let short_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+    let short_branch = short_branch(branch);
     let mut report = GitLayerSyncReport::default();
 
     for layer in git_layers {
@@ -642,17 +641,13 @@ pub fn sync_pull_git_layers(
                     repo.check_tree_transition_safe(&line, &old_heads, &line.layer_heads)?;
                 }
                 let updated_heads_map = repo.db.write(|tx| {
-                    let cur_json: String = tx.query_row(
-                        "SELECT layer_heads_json FROM lines WHERE name = ?1",
-                        params![line.name],
-                        |r| r.get(0),
-                    )?;
+                    let cur_json = line_heads_json_conn(tx, &line.name)?
+                        .ok_or_else(|| anyhow!("line '{}' disappeared during sync", line.name))?;
                     let mut cur: BTreeMap<_, _> = from_str(&cur_json).unwrap_or_default();
-                    for (lname, oid) in &applied { cur.insert(lname.clone(), oid.clone()); }
-                    tx.execute(
-                        "UPDATE lines SET layer_heads_json = ?1, pending_from_heads_json = COALESCE(pending_from_heads_json, ?2), write_activity_gen = write_activity_gen + 1 WHERE name = ?3",
-                        params![to_string(&cur)?, cur_json, line.name],
-                    )?;
+                    for (lname, oid) in &applied {
+                        cur.insert(lname.clone(), oid.clone());
+                    }
+                    advance_line_heads_tx(tx, &line.name, &to_string(&cur)?, &cur_json)?;
                     Ok(cur)
                 })?;
                 line.layer_heads = updated_heads_map;
@@ -1393,12 +1388,12 @@ pub(crate) fn infer_and_validate_git_algo(
     commits: &[WireCommitRecord],
     refs: &[RefRecord],
     expected_main_oid: Option<&str>,
-) -> std::result::Result<Option<GitHashAlgo>, String> {
+) -> StdResult<Option<GitHashAlgo>, String> {
     let mut algo = match declared {
         Some(s) => Some(GitHashAlgo::from_str_opt(s).ok_or_else(|| format!("unsupported git_hash_algo '{s}'"))?),
         None => None,
     };
-    let mut note = |hex: &str, ctx: &str| -> std::result::Result<(), String> {
+    let mut note = |hex: &str, ctx: &str| -> StdResult<(), String> {
         let oid = parse_oid(hex).map_err(|_| format!("invalid Git OID '{hex}' in {ctx}"))?;
         if let Some(prev) = algo
             && prev != oid.algo()
@@ -1529,7 +1524,7 @@ fn apply_pulled_snapshot(
             .read(|c| {
                 Ok(c.prepare("SELECT oid, layer FROM commits")?
                     .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<rusqlite::Result<Vec<(String, String)>>>()?)
+                    .collect::<SqlResult<Vec<(String, String)>>>()?)
             })
             .unwrap_or_default()
             .into_iter()

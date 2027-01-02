@@ -4,13 +4,15 @@
 //! instead of re-implementing a C/C++ preprocessor lexer.
 
 use super::clang::normalize_lexical;
-use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
-use std::fs;
-use std::mem::take;
-use std::path::{Path, PathBuf};
-use std::str::from_utf8;
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    ffi::OsString,
+    fs,
+    mem::take,
+    path::{Path, PathBuf},
+    str::from_utf8,
+};
 
 #[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
 pub(crate) struct IncludeProbe {

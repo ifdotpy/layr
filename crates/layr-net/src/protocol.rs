@@ -3,11 +3,6 @@
 //! Serves both LAN peers (`peer://`) and hosted `layr-cloud` (`layr://`).
 //! See `docs/protocol.md` for the full wire specification.
 
-pub use crate::negotiate::meta_etag;
-pub use crate::wire::{
-    BATCH_KIND_BLOB, BATCH_KIND_GIT, BATCH_KIND_GIT_RAW, BATCH_MAGIC, BATCH_MEDIA_TYPE, BatchFrame, HEADER_PROTO, IDS_MAGIC,
-    IDS_MEDIA_TYPE, MAX_NETWORK_FRAME_RAW_LEN, PROTO_VERSION, decode_batch_frames, encode_batch_frames, validate_raw_blob_frame,
-};
 use crate::{
     gc_coord::GcCoordinator,
     http_client::{MeteredHttpClient, MeteredResponse},
@@ -22,6 +17,15 @@ use crate::{
     util::project_db_path,
     wire::*,
 };
+pub use crate::{
+    negotiate::meta_etag,
+    wire::{
+        BATCH_KIND_BLOB, BATCH_KIND_GIT, BATCH_KIND_GIT_RAW, BATCH_MAGIC, BATCH_MEDIA_TYPE, BatchFrame, HEADER_PROTO, IDS_MAGIC,
+        IDS_MEDIA_TYPE, MAX_NETWORK_FRAME_RAW_LEN, PROTO_VERSION, decode_batch_frames, encode_batch_frames,
+        validate_raw_blob_frame,
+    },
+};
+use NetOp::*;
 use anyhow::{Context, Error as AnyError, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use bytes::Bytes;
@@ -35,12 +39,13 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto::Builder as AutoConnBuilder,
 };
+use layr_cache::{ENTRY_COLUMNS, SkippedSave, cache_entry_from_row};
 use layr_core::{
     GlobalConfig, LayerRecord,
     LayerVisibility::*,
     LocalPeerConfig, MAIN_LAYER, MirrorReconcile, PeerRecord, ProjectDb, RefRecord, Repo,
     SyncRefOutcome::*,
-    db::{ATTACHMENT_SELECT_COLS, insert_attachment_ignore_tx},
+    db::{ATTACHMENT_SELECT_COLS, insert_attachment_ignore_tx, next_queue_seq_tx, upsert_action_cache_tx},
     git::validate_git_ref_name,
     layer::{strictly_widens_paths, validate_non_main_layer_name},
     now_unix, short_oid, verify_peer_signature,
@@ -50,9 +55,9 @@ use layr_objects::{
     cost::{Cost, NetOp, inc},
     decode_git_commit,
     fsutil::unpoison,
-    git_hash_with, unwrap_layer_key,
+    git_hash_with, is_encrypted_envelope, unwrap_layer_key,
 };
-use rusqlite::{OptionalExtension, Result as SqlResult, Row, Transaction, params};
+use rusqlite::{Connection, Error as SqlError, OptionalExtension, Result as SqlResult, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_slice, from_str, json, to_string, to_vec};
 use std::{
@@ -68,11 +73,13 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::{net::TcpListener, spawn, sync::oneshot, task::spawn_blocking};
 use tokio::{
+    net::TcpListener,
     runtime::{Builder as RtBuilder, Handle, Runtime, RuntimeFlavor},
-    select,
-    task::{JoinHandle, block_in_place},
+    select, spawn,
+    sync::oneshot,
+    task::{JoinHandle, block_in_place, spawn_blocking},
+    time::sleep,
 };
 fn parse_oid(h: &str) -> Result<GitOid> {
     GitOid::from_hex(h)
@@ -364,7 +371,7 @@ pub struct RemoteRunResponse {
     #[serde(default)]
     pub updated_caches: Vec<CacheEntryRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub skipped_caches: Vec<layr_cache::SkippedSave>,
+    pub skipped_caches: Vec<SkippedSave>,
 }
 
 /// Server-injected callback invoked on `POST /v2/projects/{project}/run`.
@@ -400,7 +407,7 @@ pub fn read_project_meta_snapshot(
         }
     }
 
-    fn query_rows<T>(conn: &rusqlite::Connection, sql: &str, f: impl FnMut(&Row<'_>) -> SqlResult<T>) -> Result<Vec<T>> {
+    fn query_rows<T>(conn: &Connection, sql: &str, f: impl FnMut(&Row<'_>) -> SqlResult<T>) -> Result<Vec<T>> {
         let mut stmt = conn.prepare(sql)?;
         Ok(stmt.query_map([], f)?.collect::<SqlResult<Vec<_>>>()?)
     }
@@ -436,8 +443,8 @@ pub fn read_project_meta_snapshot(
         let cache_entries = if include_caches {
             query_rows(
                 conn,
-                &format!("SELECT {} FROM cache_entries ORDER BY last_used_at DESC", layr_cache::ENTRY_COLUMNS),
-                layr_cache::cache_entry_from_row,
+                &format!("SELECT {ENTRY_COLUMNS} FROM cache_entries ORDER BY last_used_at DESC"),
+                cache_entry_from_row,
             )?
         } else {
             vec![]
@@ -621,7 +628,7 @@ impl HttpError {
     fn write_err(err: AnyError) -> Self {
         use io::ErrorKind as K;
         let is_io_storage = err.chain().any(|c| {
-            c.is::<rusqlite::Error>()
+            c.is::<SqlError>()
                 || c.downcast_ref::<io::Error>()
                     .is_some_and(|io| !matches!(io.kind(), K::InvalidData | K::InvalidInput | K::UnexpectedEof))
         });
@@ -651,7 +658,7 @@ fn storage_err(err: AnyError) -> HttpError {
     use io::ErrorKind as K;
     use rusqlite::{Error::SqliteFailure, ErrorCode as E};
     for c in err.chain() {
-        let m = match (c.downcast_ref::<rusqlite::Error>(), c.downcast_ref::<io::Error>().map(io::Error::kind)) {
+        let m = match (c.downcast_ref::<SqlError>(), c.downcast_ref::<io::Error>().map(io::Error::kind)) {
             (Some(SqliteFailure(f, _)), _) if f.code == E::ReadOnly => Some((StatusCode::SERVICE_UNAVAILABLE, "readonly_db")),
             (Some(SqliteFailure(f, _)), _) if f.code == E::DiskFull => Some((StatusCode::INSUFFICIENT_STORAGE, "storage_full")),
             (_, Some(K::PermissionDenied | K::ReadOnlyFilesystem)) => Some((StatusCode::SERVICE_UNAVAILABLE, "readonly_db")),
@@ -672,17 +679,11 @@ fn storage_err(err: AnyError) -> HttpError {
 
 /// Insert an action cache row, or point an existing key at the new object without moving `last_used_at` back.
 fn upsert_action_cache(tx: &Transaction<'_>, ac: &ActionCacheRecord) -> Result<()> {
-    tx.execute(
-        "INSERT INTO action_cache(key, object_id, bytes, created_at, last_used_at) VALUES(?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(key) DO UPDATE SET object_id = excluded.object_id, bytes = excluded.bytes,
-           last_used_at = MAX(action_cache.last_used_at, excluded.last_used_at)",
-        params![ac.key, ac.object_id, ac.bytes as i64, ac.created_at, ac.last_used_at],
-    )?;
-    Ok(())
+    upsert_action_cache_tx(tx, &ac.key, &ac.object_id, ac.bytes as i64, ac.created_at, ac.last_used_at)
 }
 
 fn next_queue_seq(tx: &Transaction<'_>) -> Result<i64> {
-    Ok(tx.query_row("SELECT COALESCE(MAX(queue_seq), 0) FROM changes", [], |r| r.get::<_, i64>(0))?.saturating_add(1))
+    next_queue_seq_tx(tx)
 }
 
 /// Apply a `ProjectPushRequest` to `repo.db`, enforcing capability checks (when `peer_opt` is
@@ -1019,7 +1020,7 @@ pub(crate) fn apply_project_meta_reconcile(
             if parse_obj(&c.oid).is_err() || parse_obj(&c.tree_id).is_err() {
                 return Err(bad_req(format!("private layer '{}' commit '{}' must use 64-char BLAKE3 ObjectIds", c.layer, c.oid)));
             }
-            if !layr_objects::is_encrypted_envelope(&msg_blob) {
+            if !is_encrypted_envelope(&msg_blob) {
                 return Err(bad_req(format!(
                     "zero-leak violation: private layer '{}' commit '{}' message_blob is not AEAD encrypted (missing LYRE2/LYRE1 header)",
                     c.layer, c.oid
@@ -1043,11 +1044,7 @@ pub(crate) fn apply_project_meta_reconcile(
         // Atomic CAS precondition for `layr push --expect` checked inside the write transaction.
         if let Some(ref exp_main) = req.expected_main_oid {
             let cur_main: Option<String> = tx
-                .query_row(
-                    "SELECT target_oid FROM refs WHERE layer = 'main' AND name = 'refs/heads/main'",
-                    [],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT target_oid FROM refs WHERE layer = 'main' AND name = 'refs/heads/main'", [], |r| r.get(0))
                 .ok();
             if cur_main.as_deref() != Some(exp_main.as_str()) {
                 bail!(
@@ -1170,7 +1167,7 @@ pub(crate) fn apply_project_meta_reconcile(
                 if r.layer != MAIN_LAYER { return Ok(()); }
                 if r.name == "refs/heads/main" && existing != Some(r.target_oid.as_str()) {
                     let has_obj = parse_oid(&r.target_oid).is_ok_and(|g| repo.pool.has_git(&g));
-                    let is_lazy: bool = tx.query_row("SELECT mount_kind = 'lazy' FROM lines WHERE name = 'main'", [], |row| row.get(0)).optional()?.unwrap_or(false);
+                    let is_lazy = ProjectDb::is_lazy_main_conn(tx)?;
                     if has_obj || (!allow_unhydrated && !is_lazy && repo.has_encrypted_layers_conn(tx, existing)) {
                         repo.verify_main_commit_routing_and_sync_tx(tx, existing, &r.target_oid, true, false)?;
                     }
@@ -1258,11 +1255,9 @@ pub(crate) fn apply_project_meta_reconcile(
         let msg = e.to_string();
         if msg.contains("immutable") || msg.contains("protected ref") {
             forbidden(msg)
-        } else if msg.contains("invalid Git ref name")
-            || msg.contains("refusing ")
-            || msg.contains("cannot switch project")
-            || msg.contains("encrypted layer")
-            || msg.contains("missing git object")
+        } else if ["invalid Git ref name", "refusing ", "cannot switch project", "encrypted layer", "missing git object"]
+            .iter()
+            .any(|s| msg.contains(s))
         {
             bad_req(msg)
         } else if msg.contains("push lease mismatch") {
@@ -2033,6 +2028,7 @@ pub struct PeerClient {
     bearer_token: Option<String>,
     /// Negotiated protocol version: `0` unknown, `1` v2.0, `2` v2.2, `3` sticky downgrade.
     proto: Arc<AtomicU8>,
+    retry_transient: bool,
 }
 
 fn resolve_bearer_token(explicit: Option<&str>) -> Option<String> {
@@ -2071,7 +2067,39 @@ impl PeerClient {
             client: MeteredHttpClient::new(timeout, Some(Duration::from_secs(2)))?,
             bearer_token: resolve_bearer_token(None),
             proto: Arc::new(AtomicU8::new(0)),
+            retry_transient: false,
         })
+    }
+
+    /// Enable bounded exponential-backoff retries on transient (non-400..405) blob-fetch errors.
+    pub fn with_transient_retries(mut self) -> Self {
+        self.retry_transient = true;
+        self
+    }
+
+    async fn with_retry<T, F, Fut>(&self, label: &str, mut op: F) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let mut backoff = Duration::from_millis(200);
+        for attempt in 1..=5 {
+            let err = match op().await {
+                Ok(v) => return Ok(v),
+                Err(e) => e,
+            };
+            let msg = format!("{err:#}");
+            if !self.retry_transient
+                || attempt == 5
+                || ["(400 ", "(401 ", "(403 ", "(404 ", "(405 "].iter().any(|s| msg.contains(s))
+            {
+                return Err(err);
+            }
+            eprintln!("layr-net: {label} retry {attempt}/5: {msg}");
+            sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(2));
+        }
+        unreachable!()
     }
 
     pub fn is_v22(&self) -> bool {
@@ -2192,7 +2220,7 @@ impl PeerClient {
     }
 
     pub async fn health(&self) -> Result<HealthResponse> {
-        let resp = self.client.send(NetOp::PeerHealth, Method::GET, &format!("{}/v2/health", self.base_url), &[], vec![]).await?;
+        let resp = self.client.send(PeerHealth, Method::GET, &format!("{}/v2/health", self.base_url), &[], vec![]).await?;
         self.note_proto(&resp);
         resp.ensure_ok("GET /v2/health").await?.json().await.context("decode HealthResponse")
     }
@@ -2212,13 +2240,12 @@ impl PeerClient {
         ObjectsHasRequest { blobs: blobs.iter().map(ObjectId::to_hex).collect(), git: git.iter().map(GitOid::to_hex).collect() }
     }
     pub async fn has_objects(&self, blobs: &[ObjectId], git: &[GitOid]) -> Result<ObjectsHasResponse> {
-        self.post_signed_json(NetOp::PeerHas, "/v2/objects/has", &Self::ids_req(blobs, git), "decode ObjectsHasResponse").await
+        self.post_signed_json(PeerHas, "/v2/objects/has", &Self::ids_req(blobs, git), "decode ObjectsHasResponse").await
     }
     pub async fn has_objects_missing(&self, blobs: &[ObjectId], git: &[GitOid]) -> Result<(Vec<ObjectId>, Vec<GitOid>, usize)> {
         let (miss_blobs, miss_git): (Vec<_>, Vec<_>) = if self.is_v22()
-            && let resp = self
-                .send_signed(NetOp::PeerHas, Method::POST, "/v2/objects/has", encode_lid1(blobs, git), Some(IDS_MEDIA_TYPE))
-                .await?
+            && let resp =
+                self.send_signed(PeerHas, Method::POST, "/v2/objects/has", encode_lid1(blobs, git), Some(IDS_MEDIA_TYPE)).await?
             && !self.rejected_v22(resp.status())
         {
             let bits = decode_bitmask(&Self::ok_bytes(resp, "POST /v2/objects/has").await?, blobs.len() + git.len())?;
@@ -2245,11 +2272,12 @@ impl PeerClient {
         }
     }
     pub async fn get_blob(&self, id: &ObjectId) -> Result<Option<Vec<u8>>> {
-        self.get_opt_bytes(NetOp::PeerBlobGet, &format!("/v2/objects/blob/{id}"), MAX_REQUEST_BODY_BYTES).await
+        let path = format!("/v2/objects/blob/{id}");
+        self.with_retry("get_blob", || self.get_opt_bytes(PeerBlobGet, &path, MAX_REQUEST_BODY_BYTES)).await
     }
     pub async fn put_blob(&self, id: &ObjectId, frame: &[u8], is_private: bool) -> Result<()> {
         self.put_signed_bytes(
-            NetOp::PeerBlobPut,
+            PeerBlobPut,
             &format!("/v2/objects/blob/{id}{}", if is_private { "?private=1" } else { "" }),
             frame,
             &[],
@@ -2257,10 +2285,10 @@ impl PeerClient {
         .await
     }
     pub async fn get_git(&self, oid: &GitOid) -> Result<Option<Vec<u8>>> {
-        self.get_opt_bytes(NetOp::PeerGitGet, &format!("/v2/objects/git/{oid}"), MAX_SINGLE_GIT_BODY_BYTES).await
+        self.get_opt_bytes(PeerGitGet, &format!("/v2/objects/git/{oid}"), MAX_SINGLE_GIT_BODY_BYTES).await
     }
     pub async fn put_git(&self, oid: &GitOid, raw: &[u8]) -> Result<()> {
-        self.put_signed_bytes(NetOp::PeerGitPut, &format!("/v2/objects/git/{oid}"), raw, &[]).await
+        self.put_signed_bytes(PeerGitPut, &format!("/v2/objects/git/{oid}"), raw, &[]).await
     }
 
     pub async fn batch_put(&self, items: &[BatchFrame]) -> Result<bool> {
@@ -2271,7 +2299,7 @@ impl PeerClient {
         let (wire, zstd) = maybe_compress_request(encode_batch_frames(items), has_raw && self.is_v22());
         let extra = if zstd { &[("content-encoding", "zstd")][..] } else { &[] };
         let resp = self
-            .send_signed_extra(NetOp::PeerBatchPut, Method::POST, "/v2/objects/batch-put", wire, Some(BATCH_MEDIA_TYPE), extra)
+            .send_signed_extra(PeerBatchPut, Method::POST, "/v2/objects/batch-put", wire, Some(BATCH_MEDIA_TYPE), extra)
             .await?;
         if matches!(resp.status(), StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED)
             || ((has_raw || zstd) && self.rejected_v22(resp.status()))
@@ -2290,11 +2318,15 @@ impl PeerClient {
         if blobs.is_empty() && git.is_empty() {
             return Ok(Some((vec![], HashSet::new())));
         }
+        self.with_retry("batch_get", || self.batch_get_once(blobs, git)).await
+    }
+
+    async fn batch_get_once(&self, blobs: &[ObjectId], git: &[GitOid]) -> Result<Option<(Vec<BatchFrame>, HashSet<String>)>> {
         let is_missing = |s| matches!(s, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED);
         if self.is_v22() {
             let resp = self
                 .send_signed_extra(
-                    NetOp::PeerBatchGet,
+                    PeerBatchGet,
                     Method::POST,
                     "/v2/objects/batch-get",
                     encode_lid1(blobs, git),
@@ -2320,8 +2352,7 @@ impl PeerClient {
             resp.drain_body().await;
         }
         let body = to_vec(&Self::ids_req(blobs, git))?;
-        let resp =
-            self.send_signed(NetOp::PeerBatchGet, Method::POST, "/v2/objects/batch-get", body, Some("application/json")).await?;
+        let resp = self.send_signed(PeerBatchGet, Method::POST, "/v2/objects/batch-get", body, Some("application/json")).await?;
         if is_missing(resp.status()) {
             resp.drain_body().await;
             return Ok(None);
@@ -2343,7 +2374,7 @@ impl PeerClient {
             Some(e) => vec![("accept-encoding", "zstd"), ("if-none-match", e)],
             None => vec![("accept-encoding", "zstd")],
         };
-        let resp = self.send_signed_extra(NetOp::PeerMeta, Method::GET, &path, vec![], None, &extra).await?;
+        let resp = self.send_signed_extra(PeerMeta, Method::GET, &path, vec![], None, &extra).await?;
         if allow_404 && resp.status() == StatusCode::NOT_FOUND {
             resp.drain_body().await;
             return Ok(None);
@@ -2391,14 +2422,14 @@ impl PeerClient {
         }
     }
     pub async fn push_project_meta(&self, project: &str, req: &ProjectPushRequest) -> Result<ProjectPushResponse> {
-        self.post_signed_json(NetOp::PeerPush, &format!("/v2/projects/{project}/push"), req, "decode ProjectPushResponse").await
+        self.post_signed_json(PeerPush, &format!("/v2/projects/{project}/push"), req, "decode ProjectPushResponse").await
     }
     pub async fn remote_run(&self, project: &str, req: &RemoteRunRequest) -> Result<RemoteRunResponse> {
-        self.post_signed_json(NetOp::PeerRun, &format!("/v2/projects/{project}/run"), req, "decode RemoteRunResponse").await
+        self.post_signed_json(PeerRun, &format!("/v2/projects/{project}/run"), req, "decode RemoteRunResponse").await
     }
     pub async fn get_action(&self, project: &str, key: &str) -> Result<Option<(ObjectId, Vec<u8>)>> {
         let Some(resp) = self
-            .get_opt_extra(NetOp::PeerActionGet, &format!("/v2/projects/{project}/action/{key}"), &[("accept", BATCH_MEDIA_TYPE)])
+            .get_opt_extra(PeerActionGet, &format!("/v2/projects/{project}/action/{key}"), &[("accept", BATCH_MEDIA_TYPE)])
             .await?
         else {
             return Ok(None);
@@ -2413,7 +2444,7 @@ impl PeerClient {
         if self.is_v22() {
             let resp = self
                 .send_signed_extra(
-                    NetOp::PeerActionPut,
+                    PeerActionPut,
                     Method::PUT,
                     &path,
                     encode_action_bundle(object_id, payload)?,
@@ -2428,7 +2459,7 @@ impl PeerClient {
             }
             resp.drain_body().await;
         }
-        self.put_signed_bytes(NetOp::PeerActionPut, &path, payload, &[(HEADER_OBJECT_ID, &hex)]).await?;
+        self.put_signed_bytes(PeerActionPut, &path, payload, &[(HEADER_OBJECT_ID, &hex)]).await?;
         Ok(())
     }
 

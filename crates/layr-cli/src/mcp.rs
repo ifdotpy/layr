@@ -15,7 +15,7 @@ use layr_api::{API_MAJOR, FileEncoding, RELEASE};
 use layr_cache::{ActionCache, CacheManager, PlatformKey, SaveOutcome, nothing_to_save};
 use layr_collab::{ChangeStatus, get_change, list_attachments, list_changes};
 use layr_core::{CommitOptions, short_oid};
-use layr_objects::ObjectId;
+use layr_objects::{ObjectId, fsutil::lossy};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, from_str, json, to_string};
 use std::{
@@ -307,7 +307,7 @@ fn dispatch_in_process(ctx: &CliCtx, name: &str, mut arguments: Value) -> InProc
                 let range = parse_range(a.start_line, a.end_line)?;
                 if let Some(blob_hex) = opt_str(&a.log_ref) {
                     let bytes = req_ctx.open_repo()?.pool.get_blob(&ObjectId::from_hex(blob_hex)?)?;
-                    let text = String::from_utf8_lossy(&bytes);
+                    let text = lossy(&bytes);
                     let (content, total_lines, truncated) = slice_text_lines(&text, range, max_bytes);
                     return to_json(json!({
                         "log_ref": blob_hex, "total_lines": total_lines, "truncated": truncated, "content": content,

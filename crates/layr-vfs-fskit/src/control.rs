@@ -8,25 +8,34 @@
 use crate::{Errno, ProjectState, parse_layers_json, parse_layers_value};
 use Ordering::*;
 use VfsError::*;
-use layr_objects::fsutil::parse_query_form;
+use layr_objects::fsutil::{lstat_opt, parse_query_form};
 use layr_vfs_core::{
     LayerSpec, LineVfs, VfsError, VfsResult, WritePolicy,
     overlap::{collect_line_overlaps, collect_line_who_else},
 };
 use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, from_slice, json};
 use std::{
     collections::BTreeMap,
+    fmt::Display,
     fs::{self, Permissions, remove_file, set_permissions, symlink_metadata},
     io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read, Write},
+    mem::DropGuard,
     net::TcpListener,
-    os::fd::{AsRawFd, RawFd},
-    os::unix::fs::{FileTypeExt, PermissionsExt},
-    os::unix::net::UnixListener,
+    os::{
+        fd::{AsRawFd, RawFd},
+        unix::{
+            fs::{FileTypeExt, PermissionsExt},
+            net::UnixListener,
+        },
+    },
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
-    sync::{Arc, Condvar, Mutex},
+    process,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -83,11 +92,12 @@ pub(crate) struct ControlServer {
 impl ControlServer {
     pub(crate) fn start(state: Arc<ProjectState>, sock_path: PathBuf) -> Result<Self, Errno> {
         // Remove stale socket file if present, refusing to clobber non-socket files.
-        match symlink_metadata(&sock_path) {
-            Ok(meta) if meta.file_type().is_socket() => remove_file(&sock_path)?,
-            Ok(_) => return Err(Errno(libc::EEXIST)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+        if let Some(meta) = lstat_opt(&sock_path)? {
+            if meta.file_type().is_socket() {
+                remove_file(&sock_path)?;
+            } else {
+                return Err(Errno(libc::EEXIST));
+            }
         }
 
         let (listener, ctl_path) = match UnixListener::bind(&sock_path) {
@@ -216,7 +226,7 @@ fn spawn_conn<S: Read + Write + Send + 'static>(
     let can_spawn = in_flight.0.lock().is_ok_and(|mut g| (*g < MAX_CONCURRENT_CONNS).then(|| *g += 1).is_some());
     if can_spawn {
         let st = state.clone();
-        let guard = std::mem::DropGuard::new(in_flight.clone(), |inf| {
+        let guard = DropGuard::new(in_flight.clone(), |inf| {
             if let Ok(mut g) = inf.0.lock() {
                 *g = g.saturating_sub(1);
                 if *g == 0 {
@@ -506,7 +516,7 @@ fn set_managed_links(vfs: &LineVfs, links: &BTreeMap<String, String>) -> VfsResu
     Ok(())
 }
 
-fn http_err(status: u16, msg: impl std::fmt::Display) -> HttpResponse {
+fn http_err(status: u16, msg: impl Display) -> HttpResponse {
     HttpResponse::error(status, msg)
 }
 
@@ -523,7 +533,7 @@ fn mounted_lines(state: &ProjectState) -> impl Iterator<Item = (String, Arc<Line
 }
 
 fn parse_body<T: DeserializeOwned>(req: &HttpRequest) -> Result<T, HttpResponse> {
-    serde_json::from_slice(&req.body).map_err(|e| http_err(400, e))
+    from_slice(&req.body).map_err(|e| http_err(400, e))
 }
 
 fn add_mount(state: &ProjectState, is_run: bool, name: &str, m: MountCommon) -> Result<Value, HttpResponse> {
@@ -543,7 +553,7 @@ fn add_mount(state: &ProjectState, is_run: bool, name: &str, m: MountCommon) -> 
 fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> Result<HttpResponse, HttpResponse> {
     let reply = match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/_host/health") => json!({
-            "pid": std::process::id(),
+            "pid": process::id(),
             "vfs_backend": "macos-fskit",
             "mounted_lines": state.project.list_lines(),
             "mounted_runs": state.project.list_runs(),
@@ -628,7 +638,7 @@ fn dispatch_request(state: &ProjectState, req: &HttpRequest) -> Result<HttpRespo
         ("GET", "/_host/live-dirty") => {
             // Every mounted line's lower trees and dirty paths in one reply: the overlap radar of
             // a project with many live lines costs one request, not one per line.
-            let lines: serde_json::Map<String, Value> = mounted_lines(state)
+            let lines: Map<String, Value> = mounted_lines(state)
                 .map(|(name, vfs)| {
                     let (lower, dirty_paths) = vfs.dirty_against_lower();
                     (name, json!({ "lower": lower, "dirty_paths": dirty_paths }))

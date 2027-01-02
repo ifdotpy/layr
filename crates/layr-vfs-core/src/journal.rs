@@ -10,7 +10,8 @@
 
 use crate::types::{VfsError, VfsResult as Result};
 use FrameStop::*;
-use layr_objects::fsutil::opt_io;
+use VfsError::*;
+use layr_objects::fsutil::{ensure_parent_dir, fsync_data, fsync_file, opt_io};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
@@ -165,9 +166,7 @@ impl MetadataJournal {
     /// without modifying `path` and returns an error.
     pub fn open_and_replay(path: impl AsRef<Path>) -> Result<(Self, Vec<JournalOp>)> {
         let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        ensure_parent_dir(&path)?;
 
         let raw = opt_io(fs::read(&path))?.unwrap_or_default();
         let (ops, mut offset) = if raw.is_empty() {
@@ -230,11 +229,11 @@ impl MetadataJournal {
             return Ok(vec![]);
         }
         let Some(body) = raw.strip_prefix(JOURNAL_MAGIC) else {
-            return Err(VfsError::Io(format!("corrupt journal header in {}", path.display())));
+            return Err(Io(format!("corrupt journal header in {}", path.display())));
         };
         let (ops, valid, stop) = decode_frames(body);
         if stop != Eof || valid != body.len() {
-            return Err(VfsError::Io(format!("incomplete journal in {}", path.display())));
+            return Err(Io(format!("incomplete journal in {}", path.display())));
         }
         Ok(ops)
     }
@@ -247,7 +246,7 @@ impl MetadataJournal {
     /// Append one `JournalOp` in `O(1)` without calling `fstat` or heap allocating. Fails closed while torn.
     pub fn append(&mut self, op: &JournalOp) -> Result<u64> {
         if self.torn {
-            return Err(VfsError::Io(format!(
+            return Err(Io(format!(
                 "journal {} ends in a torn frame (remount the line to compact and recover)",
                 self.path.display()
             )));
@@ -266,7 +265,7 @@ impl MetadataJournal {
 
     pub fn sync(&mut self) -> Result<()> {
         self.file.flush()?;
-        layr_objects::fsutil::fsync_data(&self.file)?;
+        fsync_data(&self.file)?;
         Ok(())
     }
 
@@ -280,7 +279,7 @@ impl MetadataJournal {
 
     /// Atomic `temp + sync_data + rename` journal compaction.
     pub fn compact(&mut self, ops: &[JournalOp]) -> Result<()> {
-        let parent = self.path.parent().ok_or_else(|| VfsError::Io("journal path has no parent".into()))?;
+        let parent = self.path.parent().ok_or_else(|| Io("journal path has no parent".into()))?;
         let tmp_path = parent.join(format!(".journal.tmp.{}.{}", std::process::id(), rand::random::<u32>()));
 
         let mut total_bytes = JOURNAL_MAGIC.len() as u64;
@@ -295,7 +294,7 @@ impl MetadataJournal {
                 total_bytes = total_bytes.saturating_add(frame.len() as u64);
             }
             tmp.flush()?;
-            layr_objects::fsutil::fsync_data(&tmp)?;
+            fsync_data(&tmp)?;
             fs::rename(&tmp_path, &self.path)?;
             Ok(())
         })();
@@ -309,7 +308,7 @@ impl MetadataJournal {
         self.offset = total_bytes;
         self.record_count = ops.len() as u64;
         self.torn = false;
-        layr_objects::fsutil::fsync_file(&File::open(parent)?)?;
+        fsync_file(&File::open(parent)?)?;
         Ok(())
     }
 }
@@ -334,12 +333,12 @@ fn preserve_corrupt_journal(path: &Path, raw: &[u8], reason: &str) -> VfsError {
     let backup = path.with_file_name(format!("{fname}.corrupt.{}.{}", std::process::id(), rand::random::<u32>()));
     let note = match OpenOptions::new().create_new(true).write(true).open(&backup).and_then(|mut f| {
         f.write_all(raw)?;
-        layr_objects::fsutil::fsync_data(&f)
+        fsync_data(&f)
     }) {
         Ok(()) => format!("preserved copy at {}", backup.display()),
         Err(e) => format!("failed to save backup copy at {}: {e}", backup.display()),
     };
-    VfsError::Io(format!("corrupt journal {} ({reason}); {note}", path.display()))
+    Io(format!("corrupt journal {} ({reason}); {note}", path.display()))
 }
 
 /// Decode the valid frames at the start of `buf`, the byte length of that prefix,

@@ -232,6 +232,17 @@ fn try_umount(mount: &Mutex<Option<Mount>>) -> io::Result<()> {
 }
 
 /// The session data structure
+#[cfg(target_os = "linux")]
+struct FatalHandler(Arc<dyn Fn() + Send + Sync>);
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for FatalHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FatalHandler(..)")
+    }
+}
+
+/// The session data structure
 #[derive(Debug)]
 pub struct Session<FS: Filesystem> {
     /// Filesystem operation implementations. None after `destroy` called.
@@ -256,6 +267,10 @@ pub struct Session<FS: Filesystem> {
     /// not `negotiated`, says whether the kernel can perform them
     pub(crate) kernel_capabilities: InitFlags,
     pub(crate) config: Config,
+    /// Optional connection-specific callback invoked once if a runtime `io_uring` queue fails or
+    /// panics after startup (layr patch: lets `FuseHub` abort the connection without pathname umount).
+    #[cfg(target_os = "linux")]
+    on_uring_fatal: Option<FatalHandler>,
 }
 
 impl<FS: Filesystem> AsFd for Session<FS> {
@@ -307,6 +322,8 @@ impl<FS: Filesystem> Session<FS> {
             negotiated: InitFlags::empty(),
             kernel_capabilities: InitFlags::empty(),
             config: options.clone(),
+            #[cfg(target_os = "linux")]
+            on_uring_fatal: None,
         };
 
         session.handshake()?;
@@ -352,6 +369,8 @@ impl<FS: Filesystem> Session<FS> {
             negotiated: InitFlags::empty(),
             kernel_capabilities: InitFlags::empty(),
             config,
+            #[cfg(target_os = "linux")]
+            on_uring_fatal: None,
         };
 
         session.handshake()?;
@@ -359,11 +378,30 @@ impl<FS: Filesystem> Session<FS> {
         Ok(session)
     }
 
+    /// Returns true if the kernel negotiated `InitFlags::FUSE_OVER_IO_URING` during `Session::new`.
+    #[cfg(target_os = "linux")]
+    pub fn negotiated_uring(&self) -> bool {
+        self.negotiated.contains(InitFlags::FUSE_OVER_IO_URING)
+    }
+
+    /// Register a callback invoked once if a runtime FUSE-over-`io_uring` queue fails unexpectedly
+    /// or panics after startup (allowing connection-specific abort without pathname unmounting).
+    #[cfg(target_os = "linux")]
+    pub fn set_uring_fatal_handler(&mut self, handler: Arc<dyn Fn() + Send + Sync>) {
+        self.on_uring_fatal = Some(FatalHandler(handler));
+    }
+
     /// Run the session loop in a background thread. If the returned handle is dropped,
     /// the filesystem is unmounted and the session is waited for, so that
     /// `Filesystem::destroy` has run when drop returns - except in the cases documented
     /// on [`BackgroundSession`], where the session thread is detached instead.
-    pub fn spawn(mut self) -> io::Result<BackgroundSession> {
+    pub fn spawn(self) -> io::Result<BackgroundSession> {
+        self.spawn_checked().map_err(|(err, _)| err)
+    }
+
+    /// Like [`Self::spawn`], but on failure also reports whether the mount was verified detached
+    /// (`true`) so callers only retry a fallback transport when cleanup succeeded.
+    pub fn spawn_checked(mut self) -> Result<BackgroundSession, (io::Error, bool)> {
         let sender = self.ch.sender();
         let fuse_device = self.ch.device();
         let kernel_capabilities = self.kernel_capabilities;
@@ -373,12 +411,23 @@ impl<FS: Filesystem> Session<FS> {
         let mount = std::mem::replace(&mut self.mount.mount, Arc::new(Mutex::new(None)));
         let mounted = mount.lock().is_some();
         let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-        let guard = thread::Builder::new()
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<io::Result<()>>();
+        let guard = match thread::Builder::new()
             .name("fuser-bg".to_string())
             .spawn(move || {
                 CURRENT_SESSION.set(id);
-                self.run()
-            })?;
+                self.run_with_ready(Some(ready_tx))
+            }) {
+            Ok(g) => g,
+            Err(err) => {
+                let detached = match mount.lock().take().map(|m| m.umount(Unmount::Final)) {
+                    None => true,
+                    Some(Ok(())) => crate::mnt::connection_ended(&fuse_device, UNMOUNT_WAIT),
+                    Some(Err(_)) => false,
+                };
+                return Err((err, detached));
+            }
+        };
         let session = BackgroundSession {
             id,
             guard: Some(guard),
@@ -389,10 +438,41 @@ impl<FS: Filesystem> Session<FS> {
             kernel_capabilities,
             kernel_abi,
         };
+        // Wait for event loops (and any FUSE-over-io_uring queues) to finish setup before
+        // returning; if setup fails, unmount and verify cleanup succeeded instead of hiding a
+        // still-mounted path.
+        match ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                if let Err(cleanup_err) = session.umount_and_join_checked() {
+                    return Err((
+                        io::Error::other(format!(
+                            "{err}; FUSE mount cleanup also failed: {cleanup_err}"
+                        )),
+                        false,
+                    ));
+                }
+                return Err((err, true));
+            }
+            Err(_) => {
+                return Err(match session.umount_and_join_checked() {
+                    Ok(Err(err)) => (err, true),
+                    Ok(Ok(())) => (io::Error::other("FUSE session exited before ready"), true),
+                    Err(cleanup_err) => (
+                        io::Error::other(format!(
+                            "FUSE session exited before ready; FUSE mount cleanup also failed: {cleanup_err}"
+                        )),
+                        false,
+                    ),
+                });
+            }
+        }
         // A mount that completes in the background must be done before the caller uses it.
         // If it fails, dropping the session unmounts what there is and waits for it to end
-        if let Some(mount) = &*session.mount.lock() {
-            mount.wait_mounted()?;
+        let wait_res = session.mount.lock().as_ref().map(|m| m.wait_mounted());
+        if let Some(Err(err)) = wait_res {
+            let detached = session.umount_and_join_checked().is_ok();
+            return Err((err, detached));
         }
         Ok(session)
     }
@@ -408,6 +488,13 @@ impl<FS: Filesystem> Session<FS> {
     /// # Errors
     /// Returns any final error when the session comes to an end.
     pub fn run(self) -> io::Result<()> {
+        self.run_with_ready(None)
+    }
+
+    fn run_with_ready(
+        self,
+        ready_tx: Option<std::sync::mpsc::Sender<io::Result<()>>>,
+    ) -> io::Result<()> {
         let Session {
             filesystem,
             ch,
@@ -419,6 +506,8 @@ impl<FS: Filesystem> Session<FS> {
             negotiated,
             kernel_capabilities,
             config,
+            #[cfg(target_os = "linux")]
+            on_uring_fatal,
         } = self;
 
         let n_threads = config.n_threads.unwrap_or(1);
@@ -455,17 +544,50 @@ impl<FS: Filesystem> Session<FS> {
         }
         channels.push(ch);
 
+        let clone_io_err = |err: &io::Error| {
+            err.raw_os_error().map_or_else(
+                || io::Error::new(err.kind(), err.to_string()),
+                io::Error::from_raw_os_error,
+            )
+        };
+
         let mut threads = Vec::with_capacity(n_threads);
         let session_id = CURRENT_SESSION.get();
         #[cfg(target_os = "linux")]
-        let uring_payload = if negotiated.contains(InitFlags::FUSE_OVER_IO_URING) {
-            crate::uring::PAYLOAD.load(Ordering::Relaxed)
+        let uring_negotiated = negotiated.contains(InitFlags::FUSE_OVER_IO_URING);
+        #[cfg(target_os = "linux")]
+        let uring_payload = if uring_negotiated {
+            if config.uring_payload == 0 {
+                let err = io::Error::other(
+                    "FUSE_OVER_IO_URING negotiated with Config::uring_payload == 0",
+                );
+                drop(channels);
+                if let Some(tx) = ready_tx {
+                    let _ = tx.send(Err(clone_io_err(&err)));
+                }
+                let _ = mount.umount();
+                return Err(err);
+            }
+            config.uring_payload
         } else {
             0
         };
         #[cfg(target_os = "linux")]
         let uring_count = if uring_payload > 0 {
-            crate::uring::possible_cpus()
+            match crate::uring::possible_cpu_count() {
+                Some(count) => count,
+                None => {
+                    let err = io::Error::other(
+                        "cannot determine possible CPUs for FUSE io_uring (/sys/devices/system/cpu/possible)",
+                    );
+                    drop(channels);
+                    if let Some(tx) = ready_tx {
+                        let _ = tx.send(Err(clone_io_err(&err)));
+                    }
+                    let _ = mount.umount();
+                    return Err(err);
+                }
+            }
         } else {
             0
         };
@@ -478,10 +600,10 @@ impl<FS: Filesystem> Session<FS> {
                 .chain((0..uring_count).map(|_| channels[0].sender())),
         ));
 
-        // layr patch: ring threads of FUSE over io_uring, when negotiated (`crate::set_uring`).
+        // layr patch: ring threads of FUSE over io_uring, when negotiated (`Config::uring_payload`).
         #[cfg(target_os = "linux")]
         let uring_threads = if uring_count > 0 {
-            crate::uring::spawn(
+            match crate::uring::spawn(
                 filesystem.clone(),
                 channels[0].device(),
                 allowed,
@@ -494,12 +616,30 @@ impl<FS: Filesystem> Session<FS> {
                 session_id,
                 uring_payload,
                 uring_count,
-            )
+                on_uring_fatal.map(|h| h.0),
+            ) {
+                Ok(t) => t,
+                Err(err) => {
+                    // Release BOTH `in_flight` (which holds `ChannelSender`/`Arc<DevFuse>` clones
+                    // for every cloned FD) and `channels` BEFORE signaling `Session::spawn` so
+                    // `fusermount3` has free descriptors even under tight `RLIMIT_NOFILE`.
+                    in_flight.end();
+                    drop(in_flight);
+                    drop(channels);
+                    if let Some(tx) = ready_tx {
+                        let _ = tx.send(Err(clone_io_err(&err)));
+                    }
+                    let _ = mount.umount();
+                    filesystem.destroy();
+                    return Err(err);
+                }
+            }
         } else {
             Vec::new()
         };
 
-        for (i, ch) in channels.into_iter().enumerate() {
+        let mut ch_iter = channels.into_iter().enumerate();
+        while let Some((i, ch)) = ch_iter.next() {
             let thread_name = format!("fuser-{i}");
             let event_loop = SessionEventLoop {
                 thread_name: thread_name.clone(),
@@ -513,23 +653,51 @@ impl<FS: Filesystem> Session<FS> {
                 in_flight: in_flight.clone(),
                 index: i,
             };
-            threads.push(thread::Builder::new().name(thread_name).spawn(move || {
+            match thread::Builder::new().name(thread_name).spawn(move || {
                 CURRENT_SESSION.set(session_id);
                 event_loop.event_loop()
-            })?);
+            }) {
+                Ok(t) => threads.push(t),
+                Err(err) => {
+                    drop(ch_iter);
+                    if let Some(tx) = ready_tx {
+                        let _ = tx.send(Err(clone_io_err(&err)));
+                    }
+                    let _ = mount.umount();
+                    #[cfg(target_os = "linux")]
+                    for t in uring_threads {
+                        let _ = t.join();
+                    }
+                    for t in threads {
+                        let _ = t.join();
+                    }
+                    in_flight.end();
+                    filesystem.destroy();
+                    return Err(err);
+                }
+            }
+        }
+        if let Some(tx) = ready_tx {
+            let _ = tx.send(Ok(()));
         }
 
         let mut reply: io::Result<()> = Ok(());
         #[cfg(target_os = "linux")]
         for t in uring_threads {
-            let _ = t.join();
+            let res = match t.join() {
+                Ok(res) => res,
+                Err(_) => Err(io::Error::other("io_uring queue thread panicked")),
+            };
+            if let Err(e) = res {
+                if reply.is_ok() {
+                    reply = Err(e);
+                }
+            }
         }
         for thread in threads {
             let res = match thread.join() {
                 Ok(res) => res,
-                Err(_) => {
-                    return Err(io::Error::other("event loop thread panicked"));
-                }
+                Err(_) => Err(io::Error::other("event loop thread panicked")),
             };
             if let Err(e) = res {
                 if reply.is_ok() {
@@ -878,17 +1046,7 @@ impl BackgroundSession {
         self.mounted = false;
     }
 
-    /// Unmount the filesystem and join the background thread, returning the
-    /// session result. `Filesystem::destroy` has run when this returns `Ok`.
-    ///
-    /// # Errors
-    /// Besides the session's own result: the unmount's error if it failed, and
-    /// `EBUSY` if the filesystem is still in use a few seconds after a lazy unmount
-    /// detached it. Either way the session thread is left detached, as waiting for
-    /// it could block indefinitely; a detached filesystem's session ends once it is
-    /// no longer in use. On macOS a filesystem in use is unmounted by force instead,
-    /// as when the session is dropped.
-    pub fn umount_and_join(mut self) -> io::Result<()> {
+    pub(crate) fn umount_and_join_checked(mut self) -> Result<io::Result<()>, io::Error> {
         if self.mounted {
             // Unless a SessionUnmounter got there first
             let mount = self.mount.lock().take();
@@ -917,7 +1075,21 @@ impl BackgroundSession {
             self.guard.take();
             return Err(Self::own_thread_error());
         }
-        self.join_impl()
+        Ok(self.join_impl())
+    }
+
+    /// Unmount the filesystem and join the background thread, returning the
+    /// session result. `Filesystem::destroy` has run when this returns `Ok`.
+    ///
+    /// # Errors
+    /// Besides the session's own result: the unmount's error if it failed, and
+    /// `EBUSY` if the filesystem is still in use a few seconds after a lazy unmount
+    /// detached it. Either way the session thread is left detached, as waiting for
+    /// it could block indefinitely; a detached filesystem's session ends once it is
+    /// no longer in use. On macOS a filesystem in use is unmounted by force instead,
+    /// as when the session is dropped.
+    pub fn umount_and_join(self) -> io::Result<()> {
+        self.umount_and_join_checked()?
     }
 
     /// Returns an object that can be used to send notifications to the kernel
@@ -927,6 +1099,11 @@ impl BackgroundSession {
             self.kernel_capabilities,
             self.kernel_abi,
         )
+    }
+
+    /// Wait up to `timeout` for the kernel FUSE connection to end before joining.
+    pub fn connection_ended(&self, timeout: std::time::Duration) -> bool {
+        crate::mnt::connection_ended(&self.fuse_device, timeout)
     }
 
     /// Join the filesystem thread without unmounting first: blocks until

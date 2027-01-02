@@ -7,12 +7,18 @@
 //! rewrites (`touch -r`, `cp -p`) while ignoring clean source lowerings from a prior restore.
 
 use crate::{adapters::Stamp, store::SkipReason};
-use layr_objects::{GitObjKind, GitOid, git_hash_with};
+use SkipReason::*;
+use layr_objects::{
+    GitObjKind, GitOid,
+    cost::{self, Cost},
+    fsutil::open_nofollow,
+    git_hash_with,
+};
 use rayon::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, Metadata},
-    io::{ErrorKind, Read},
+    io::{self, ErrorKind, Read},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -104,10 +110,10 @@ fn dev_and_ctime(m: &Metadata) -> Option<(u64, Stamp)> {
     Some((0, stamp_of(m.modified().ok()?)))
 }
 
-fn read_regular_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut f = layr_objects::fsutil::open_nofollow(path, false, false)?;
+fn read_regular_nofollow(path: &Path) -> io::Result<Vec<u8>> {
+    let mut f = open_nofollow(path, false, false)?;
     if !f.metadata()?.is_file() {
-        return Err(std::io::Error::from(ErrorKind::InvalidInput));
+        return Err(io::Error::from(ErrorKind::InvalidInput));
     }
     let mut buf = vec![];
     f.read_to_end(&mut buf)?;
@@ -145,7 +151,7 @@ pub(crate) fn capture_obligations(
     verify_blobs: bool,
     max: usize,
 ) -> Result<BTreeMap<String, Stamp>, (SkipReason, String)> {
-    let unknown = |msg: String| (SkipReason::Unknown, msg);
+    let unknown = |msg: String| (Unknown, msg);
     let root_meta = fs::metadata(root)
         .ok()
         .filter(|m| m.is_dir())
@@ -162,7 +168,7 @@ pub(crate) fn capture_obligations(
     let backdated = |mt: Stamp, ct: Stamp| run_start.is_some_and(|s| ct >= s && ct > mt);
 
     let dirs: BTreeSet<_> = tracked.keys().flat_map(|rel| parent_dirs(rel)).collect();
-    layr_objects::cost::add(layr_objects::cost::Cost::FilesStat, (tracked.len() + dirs.len()) as u64);
+    cost::add(Cost::FilesStat, (tracked.len() + dirs.len()) as u64);
 
     // Check ancestor directories top-down (sorted by path so parents always precede children)
     // to prevent symlink traversal outside `root` and detect moved/swapped directories.
@@ -198,7 +204,7 @@ pub(crate) fn capture_obligations(
             out.insert(d.to_owned(), (0, 0));
         }
         if out.len() > max {
-            return Err((SkipReason::PendingInputs, format!("more than {max} inputs changed after build outputs")));
+            return Err((PendingInputs, format!("more than {max} inputs changed after build outputs")));
         }
     }
 
@@ -240,7 +246,7 @@ pub(crate) fn capture_obligations(
     for (rel, stamp) in hits.into_iter().flatten() {
         out.insert(rel.clone(), stamp);
         if out.len() > max {
-            return Err((SkipReason::PendingInputs, format!("more than {max} inputs changed after build outputs")));
+            return Err((PendingInputs, format!("more than {max} inputs changed after build outputs")));
         }
     }
     Ok(out)
@@ -251,7 +257,7 @@ fn lstat_input(path: &Path, rel: &str) -> Result<Option<Metadata>, (SkipReason, 
     match path.symlink_metadata() {
         Ok(m) => Ok(Some(m)),
         Err(e) if crate::cache_common::is_not_found_or_not_dir(&e) => Ok(None),
-        Err(e) => Err((SkipReason::Unknown, format!("cannot stat input '{rel}': {}", e.kind()))),
+        Err(e) => Err((Unknown, format!("cannot stat input '{rel}': {}", e.kind()))),
     }
 }
 

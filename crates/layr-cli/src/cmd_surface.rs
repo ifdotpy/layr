@@ -15,11 +15,16 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
+use layr_api::RunDigest;
+use layr_core::{Repo, git_remotes::is_scp_ssh_url};
 use layr_node::{NodeDaemonConfig, client::DEFAULT_NODE_SOCKET};
-use layr_run::resolve_lease_mode;
-use serde_json::{json, to_value};
+use layr_objects::fsutil::lossy;
+use layr_run::{Job, RunResult, resolve_lease_mode};
+use serde_json::{from_reader, json, to_value};
 use std::{
     collections::VecDeque,
+    env::consts::{ARCH, OS},
+    io,
     path::{Path, PathBuf},
 };
 
@@ -27,7 +32,7 @@ fn is_remote_source(s: &str) -> bool {
     ["peer://", "layr://", "layr+http://", "s3://", "s3+file://", "http://", "https://", "git://", "ssh://", "file://"]
         .iter()
         .any(|p| s.starts_with(p))
-        || layr_core::git_remotes::is_scp_ssh_url(s, true)
+        || is_scp_ssh_url(s, true)
 }
 
 /// `layr new [src] [name]` — create a new project, import from local Git, or lazily clone a remote.
@@ -292,7 +297,7 @@ impl ForkOptions {
         self.list || (self.name.is_none() && self.from.is_none() && self.pod_id.is_none())
     }
 
-    pub fn create(mut self, repo: &layr_core::Repo) -> Result<CreatedLine> {
+    pub fn create(mut self, repo: &Repo) -> Result<CreatedLine> {
         let name = self.name.take().context("missing workspace name")?;
         if let Some(source) = self.from_line.take() {
             fork_line(repo, name, source, &self.mount)
@@ -595,7 +600,7 @@ impl UnifiedRunOptions {
 }
 
 /// Scan bounded line prefixes, including the first error before the tail.
-pub(crate) fn build_run_digest(res: &layr_run::RunResult, job: &layr_run::Job) -> layr_api::RunDigest {
+pub(crate) fn build_run_digest(res: &RunResult, job: &Job) -> RunDigest {
     use std::io::{BufRead, BufReader, Read};
     let mut tail = VecDeque::<String>::new();
     let mut signals: [Vec<(String, usize)>; 2] = Default::default();
@@ -610,7 +615,7 @@ pub(crate) fn build_run_digest(res: &layr_run::RunResult, job: &layr_run::Job) -
         if !bytes.ends_with(b"\n") {
             let _ = reader.skip_until(b'\n');
         }
-        let line = String::from_utf8_lossy(&bytes);
+        let line = lossy(&bytes);
         total_lines += 1;
         if tail.len() == 40 {
             let prev = tail.pop_front().unwrap();
@@ -636,7 +641,7 @@ pub(crate) fn build_run_digest(res: &layr_run::RunResult, job: &layr_run::Job) -
     for warning in job.cache_warnings.lock().unwrap().iter() {
         signal_lines.push(clip_chars(&format!("warning: {warning}"), 400));
     }
-    layr_api::RunDigest {
+    RunDigest {
         run: res.run.clone(),
         exit_code: res.exit_code,
         duration_ms: res.duration_ms,
@@ -657,7 +662,7 @@ pub(crate) fn build_run_digest(res: &layr_run::RunResult, job: &layr_run::Job) -
 /// `--on <peer>`, `--sandbox`, and `--freeze-on-fail`.
 pub fn cmd_run_unified(ctx: &CliCtx, mut opts: UnifiedRunOptions) -> Result<i32> {
     if opts.worker {
-        let mut input: UnifiedRunOptions = serde_json::from_reader(std::io::stdin())?;
+        let mut input: UnifiedRunOptions = from_reader(io::stdin())?;
         input.validate()?;
         input.worker = true;
         match jobs::dispatch(ctx, input) {
@@ -936,7 +941,7 @@ pub fn cmd_daemon_status(ctx: &CliCtx, role: Option<String>, node_socket: PathBu
 /// `layr sys version` — print canonical version string.
 pub fn print_version(ctx: &CliCtx) -> Result<()> {
     let build_id = option_env!("LAYR_BUILD_ID").unwrap_or("dev");
-    let (version, os, arch) = (env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
+    let (version, os, arch) = (env!("CARGO_PKG_VERSION"), OS, ARCH);
     ctx.emit_or(&json!({ "version": version, "build_id": build_id, "os": os, "arch": arch }), || {
         println!(
             "layr version {version} ({build_id} {os}-{arch})\nChanges: {}",

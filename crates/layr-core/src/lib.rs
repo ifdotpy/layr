@@ -56,9 +56,7 @@ pub fn path_is_within(path: &std::path::Path, root: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::path::Path;
-    use std::process::Command;
+    use std::{fs, path::Path, process::Command};
 
     struct TempDir(std::path::PathBuf);
     impl std::ops::Deref for TempDir {
@@ -4960,8 +4958,10 @@ url = "git://example.com/repo.git"
 
     #[test]
     fn prune_corrupt_cache_entries_and_disk_quota_helpers() {
-        use std::collections::{BTreeMap, HashSet};
-        use std::time::Duration;
+        use std::{
+            collections::{BTreeMap, HashSet},
+            time::Duration,
+        };
         let home = std::env::temp_dir().join(format!("layr-corrupt-cache-gc-{}", uuid::Uuid::now_v7()));
         fs::create_dir_all(&home).unwrap();
         let repo = Repo::init(&home, "app").unwrap();

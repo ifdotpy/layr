@@ -27,8 +27,7 @@ pub fn first_held_under<'a>(held: &'a [HeldPath], dir: &Path) -> Option<&'a Held
 #[cfg(target_os = "linux")]
 mod imp {
     use super::HeldPath;
-    use std::fs;
-    use std::path::PathBuf;
+    use std::{fs, path::PathBuf};
 
     pub fn held_paths() -> Option<Vec<HeldPath>> {
         let mut out = vec![];
@@ -73,11 +72,13 @@ mod imp {
 mod imp {
     use super::HeldPath;
     use libc::*;
-    use std::ffi::{CStr, OsStr};
-    use std::mem::{size_of, zeroed};
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::PathBuf;
-    use std::ptr::null_mut;
+    use std::{
+        ffi::{CStr, OsStr},
+        mem::{size_of, zeroed},
+        os::unix::ffi::OsStrExt,
+        path::PathBuf,
+        ptr::null_mut,
+    };
 
     // From <sys/proc_info.h>. The libc crate does not define these two.
     const PROC_PIDFDVNODEPATHINFO: c_int = 2;

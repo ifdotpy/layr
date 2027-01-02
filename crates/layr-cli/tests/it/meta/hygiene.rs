@@ -315,24 +315,43 @@ fn every_cost_counter_is_instrumented_and_disallowed_methods_cannot_be_broadly_s
         expect_counts: BTreeMap<String, usize>,
         errors: Vec<String>,
         file: String,
+        cost_glob: bool,
+        cost_imported: BTreeSet<String>,
+    }
+    fn collect_cost_uses(tree: &syn::UseTree, under_cost: bool, glob: &mut bool, imported: &mut BTreeSet<String>) {
+        match tree {
+            syn::UseTree::Path(p) => collect_cost_uses(&p.tree, under_cost || p.ident == "Cost", glob, imported),
+            syn::UseTree::Group(g) => {
+                for t in &g.items {
+                    collect_cost_uses(t, under_cost, glob, imported);
+                }
+            }
+            syn::UseTree::Glob(_) if under_cost => *glob = true,
+            syn::UseTree::Name(n) if under_cost => {
+                imported.insert(n.ident.to_string());
+            }
+            _ => {}
+        }
     }
     impl ProdAuditor {
-        fn collect_cost(expr: &Expr, out: &mut BTreeSet<String>) {
+        fn collect_cost(&self, expr: &Expr, out: &mut BTreeSet<String>) {
             match expr {
                 Expr::Path(ExprPath { path, .. }) => {
                     let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
                     if let Some(w) = segs.windows(2).find(|w| w[0] == "Cost") {
                         out.insert(w[1].clone());
+                    } else if segs.len() == 1 && (self.cost_glob || self.cost_imported.contains(&segs[0])) {
+                        out.insert(segs[0].clone());
                     }
                 }
-                Expr::Group(g) => Self::collect_cost(&g.expr, out),
-                Expr::Paren(p) => Self::collect_cost(&p.expr, out),
+                Expr::Group(g) => self.collect_cost(&g.expr, out),
+                Expr::Paren(p) => self.collect_cost(&p.expr, out),
                 Expr::If(i) => {
                     if let Some(syn::Stmt::Expr(e, None)) = i.then_branch.stmts.last() {
-                        Self::collect_cost(e, out);
+                        self.collect_cost(e, out);
                     }
                     if let Some((_, e)) = &i.else_branch {
-                        Self::collect_cost(e, out);
+                        self.collect_cost(e, out);
                     }
                 }
                 _ => {}
@@ -410,7 +429,9 @@ fn every_cost_counter_is_instrumented_and_disallowed_methods_cannot_be_broadly_s
                 && path.segments.last().is_some_and(|s| matches!(s.ident.to_string().as_str(), "inc" | "add"))
                 && let Some(arg) = node.args.first()
             {
-                Self::collect_cost(arg, &mut self.seen);
+                let mut found = BTreeSet::new();
+                self.collect_cost(arg, &mut found);
+                self.seen.extend(found);
             }
             visit::visit_expr_call(self, node);
         }
@@ -428,8 +449,14 @@ fn every_cost_counter_is_instrumented_and_disallowed_methods_cannot_be_broadly_s
             collect_rs_files(&src_dir, &mut prod_files);
         }
     }
-    let mut auditor =
-        ProdAuditor { seen: BTreeSet::new(), expect_counts: BTreeMap::new(), errors: Vec::new(), file: String::new() };
+    let mut auditor = ProdAuditor {
+        seen: BTreeSet::new(),
+        expect_counts: BTreeMap::new(),
+        errors: Vec::new(),
+        file: String::new(),
+        cost_glob: false,
+        cost_imported: BTreeSet::new(),
+    };
     // `LayrProcs` is incremented directly in `layr-objects/src/cost.rs::attach`.
     auditor.seen.insert("LayrProcs".into());
     for path in prod_files {
@@ -443,6 +470,15 @@ fn every_cost_counter_is_instrumented_and_disallowed_methods_cannot_be_broadly_s
             continue;
         }
         auditor.file = rel;
+        auditor.cost_glob = false;
+        auditor.cost_imported.clear();
+        for item in &parsed.items {
+            if let Item::Use(u) = item
+                && !has_test_attr(&u.attrs)
+            {
+                collect_cost_uses(&u.tree, false, &mut auditor.cost_glob, &mut auditor.cost_imported);
+            }
+        }
         auditor.visit_file(&parsed);
     }
     let expected_map: BTreeMap<String, usize> = EXPECT_DISALLOWED_ALLOWLIST.iter().map(|&(k, v)| (k.to_string(), v)).collect();

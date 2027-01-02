@@ -51,11 +51,15 @@ mod tests {
         EntryKind, GitObjKind, GitOid, GitTreeEntry, LayerKey, ObjectId, ObjectPool, ReadThroughFetcher, Tree, TreeEntry,
         encode_git_tree,
     };
-    use std::collections::{BTreeMap, BTreeSet, HashSet};
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::time::Instant;
+    use std::{
+        collections::{BTreeMap, BTreeSet, HashSet},
+        path::PathBuf,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Instant,
+    };
 
     struct TempDir(PathBuf);
     impl std::ops::Deref for TempDir {

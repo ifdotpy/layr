@@ -244,7 +244,7 @@ When fetching from a `git://` remote into a non-lazy local repo, `git_fetch_publ
 ### 5.6 Block-Device & EROFS Cache Acceleration (`layr-node`)
 
 - **Chunk-aligned EROFS packing:** `erofs.rs` sorts data files into `(tier, size >= chunk_size, idx)` and aligns the metadata region end, tier boundaries, and every file `>= chunk_size` to `chunk_size` boundaries (`256 KiB`), preventing small-file size drift from shifting downstream big-file chunk hashes across rebuilds.
-- **Concurrent `ublk` reads:** `ublk.rs` dispatches `UBLK_IO_OP_READ` requests across an 8-worker thread pool while keeping all `io_uring` SQE/CQE ownership strictly on the queue thread via a blocking `eventfd` (`IORING_OP_READ`), draining in-flight reads before any write/flush and returning `-ENOTSUP` for unsupported `WRITE_ZEROES`.
+- **Concurrent `ublk` reads:** `ublk.rs` dispatches `UBLK_IO_OP_READ` requests via `BlockBackend::dispatch_read` (async on Tokio for chunked/CoW devices, keeping remote misses off blocking OS threads) while keeping all `io_uring` SQE/CQE ownership strictly on the queue thread via a nonblocking `eventfd` (`IORING_OP_POLL_ADD`), draining in-flight reads before any write/flush and returning `-ENOTSUP` for unsupported `WRITE_ZEROES`.
 
 ---
 

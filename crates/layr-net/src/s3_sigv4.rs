@@ -13,16 +13,16 @@ use crate::{
     protocol::{ProjectMetaSnapshot, merge_change_record, sanitize_wire_change},
     remote::{AwsLocalConfig, max_signed_epoch, run_aws_local},
 };
+use NetOp::*;
 use anyhow::{Result, bail};
 use http::{Method, StatusCode};
 use jiff::Timestamp;
 use layr_cache::raw_toolchain;
 use layr_core::{git::validate_git_ref_name, layer::strictly_widens_paths, now_unix, short_oid};
-use layr_objects::fsutil::lossy;
 use layr_objects::{
     GitOid, ObjectPool, WrappedLayerKey,
     cost::NetOp,
-    fsutil::{percent_encode, sha256_hex},
+    fsutil::{lossy, percent_encode, sha256_hex},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -95,6 +95,7 @@ impl SigV4S3Client {
         body: Vec<u8>,
         extra: &[(&str, &str)],
     ) -> Result<MeteredResponse> {
+        let body = bytes::Bytes::from(body);
         let region = self.region.read().unwrap().clone();
         let resp = self.send_signed_once(op, method.clone(), key, &body, &region, extra).await?;
         // Auto-follow AWS S3 bucket region redirect header (`x-amz-bucket-region`) once
@@ -114,7 +115,7 @@ impl SigV4S3Client {
         op: NetOp,
         method: Method,
         key: &str,
-        body: &[u8],
+        body: &bytes::Bytes,
         region: &str,
         extra: &[(&str, &str)],
     ) -> Result<MeteredResponse> {
@@ -159,11 +160,11 @@ impl SigV4S3Client {
         if !body.is_empty() {
             req_hdrs.push(("content-type", "application/octet-stream"));
         }
-        self.client.send(op, method, &url, &req_hdrs, body.to_vec()).await
+        self.client.send(op, method, &url, &req_hdrs, body.clone()).await
     }
 
     pub async fn head_object(&self, key: &str) -> Result<bool> {
-        let resp = self.send_signed(NetOp::S3Head, Method::HEAD, key, vec![], &[]).await?;
+        let resp = self.send_signed(S3Head, Method::HEAD, key, vec![], &[]).await?;
         let status = resp.status();
         resp.drain_body().await;
         if status == StatusCode::NOT_FOUND {
@@ -176,7 +177,7 @@ impl SigV4S3Client {
     }
 
     pub async fn get_object_with_etag(&self, key: &str) -> Result<Option<(Vec<u8>, Option<String>)>> {
-        let resp = self.send_signed(NetOp::S3Get, Method::GET, key, vec![], &[]).await?;
+        let resp = self.send_signed(S3Get, Method::GET, key, vec![], &[]).await?;
         if resp.status() == StatusCode::NOT_FOUND {
             resp.drain_body().await;
             return Ok(None);
@@ -197,7 +198,7 @@ impl SigV4S3Client {
             Some(e) => &[("if-match", e)][..],
             None => &[],
         };
-        let resp = self.send_signed(NetOp::S3Put, Method::PUT, key, bytes, extra).await?;
+        let resp = self.send_signed(S3Put, Method::PUT, key, bytes, extra).await?;
         if cond.is_some() && matches!(resp.status(), StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT) {
             resp.drain_body().await;
             return Ok(false);

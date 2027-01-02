@@ -8,18 +8,22 @@ use crate::{
     context::{CliCtx, GIB, gib, mib},
     host_vfs::{self, HostStateFile, VfsHostState, bind_host_control_server, health_at, load_host_state, save_host_state},
 };
+use Ordering::*;
 use anyhow::{Context, Error, Result, anyhow, bail};
 use layr_cache::CacheManager;
 use layr_core::{
     db::CURRENT_SCHEMA_VERSION,
-    git::{LocalGitSubcmd, local_git_cmd},
-    git::{PushMode, push_tracked},
+    git::{LocalGitSubcmd, PushMode, local_git_cmd, push_tracked},
+    git_remotes::is_git_remote_url,
     *,
 };
 use layr_net::*;
-use layr_objects::fsutil::LstatExt;
-use layr_objects::{GitOid, ObjectPool};
+use layr_objects::{
+    GitOid, ObjectPool,
+    fsutil::{LstatExt, path_lossy},
+};
 use layr_run::build_remote_run_handler;
+use layr_vfs_fuse::{fuse_direct_io_mmap_available, fuse_uring_available};
 use lifecycle::{Lease, clear_owned_state, exec_in_place, owner_alive, retire_when_idle, state_matches, stop as stop_daemon};
 use rusqlite::params;
 use serde_json::{Value, from_str, json, to_string, to_value};
@@ -31,8 +35,10 @@ use std::{
     env, fs, future,
     io::Read,
     path::{Path, PathBuf},
-    sync::Arc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 use tokio::{
@@ -178,7 +184,7 @@ fn prewarm_object_pool_page_cache(home: &Path, stop: &AtomicBool) {
         let is_packs = sub == "objects/packs";
         let mut stack = vec![root];
         while let Some(dir) = stack.pop() {
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Relaxed) {
                 return;
             }
             let Ok(rd) = fs::read_dir(&dir) else { continue };
@@ -197,7 +203,7 @@ fn prewarm_object_pool_page_cache(home: &Path, stop: &AtomicBool) {
     let (mut warmed_files, mut warmed_bytes, mut capped) = (0usize, 0u64, false);
     let mut buf = vec![0u8; 256 * 1024];
     for (_, len, path) in files {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Relaxed) {
             return;
         }
         if max_bytes.is_some_and(|limit| warmed_bytes.saturating_add(len) > limit) {
@@ -245,7 +251,7 @@ async fn wait_for_shutdown_signal(home: &Path) -> Result<()> {
         let stop_file = lifecycle::stop_signal_path(home, std::process::id());
         let poll = async {
             loop {
-                if fs::symlink_metadata(&stop_file).is_ok() {
+                if stop_file.lstat_exists() {
                     let _ = fs::remove_file(&stop_file);
                     break;
                 }
@@ -359,7 +365,7 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
         });
 
         wait_for_shutdown_signal(&ctx.home).await?;
-        stop_flag.store(true, Ordering::Relaxed);
+        stop_flag.store(true, Relaxed);
         stop_notify.notify_waiters();
         if let Some(task) = gc_task { let _ = task.await; }
         if owns_host_files { clear_owned_state(&ctx.home); }
@@ -1019,7 +1025,7 @@ fn emit_pull_git_layers_summary(ctx: &CliCtx, headline: &str, report: &SyncRepor
 }
 
 pub fn cmd_clone(ctx: &CliCtx, source: String, project: String, lazy: bool, remote_name: String, priority: u32) -> Result<()> {
-    let is_url = source.contains("://") || layr_core::git_remotes::is_git_remote_url(&source);
+    let is_url = source.contains("://") || is_git_remote_url(&source);
     let (rname, url_opt) = if is_url { (remote_name, Some(source.as_str())) } else { (source.clone(), None) };
     let parsed_transport = url_opt.map(RemoteTransport::parse).transpose()?;
     Repo::validate_project_name(&project)?;
@@ -1405,8 +1411,7 @@ pub fn cmd_ref_import(ctx: &CliCtx, refs: Vec<String>, immutable: bool, dry_run:
 
 #[cfg(unix)]
 fn home_disk_space(home: &Path) -> Option<(u64, u64)> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let target = home.ancestors().find(|p| p.exists())?;
     let c = CString::new(target.as_os_str().as_bytes()).ok()?;
     let mut st: libc::statvfs = unsafe { mem::zeroed() };
@@ -1430,7 +1435,7 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
         for e in rd.flatten() {
             let p = e.path();
             if ["meta.sqlite", "common.git", "common.git.migrating"].iter().any(|f| p.join(f).lstat_exists()) {
-                project_set.insert(e.file_name().to_string_lossy().into_owned());
+                project_set.insert(path_lossy(e.file_name()));
             }
         }
     }
@@ -1489,11 +1494,7 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
     let vfs_info = if cfg!(target_os = "macos") {
         "macOS FSKit (single-volume ProjectVfs via liblayr_vfs_fskit.a + native host caches)"
     } else if cfg!(target_os = "linux") {
-        match (
-            Path::new("/dev/fuse").exists(),
-            layr_vfs_fuse::fuse_direct_io_mmap_available(),
-            layr_vfs_fuse::fuse_uring_available(),
-        ) {
+        match (Path::new("/dev/fuse").exists(), fuse_direct_io_mmap_available(), fuse_uring_available()) {
             (true, true, true) => "Linux FUSE3 (/dev/fuse present, direct-io-mmap=ok, io_uring=enabled)",
             (true, true, false) => "Linux FUSE3 (/dev/fuse present, direct-io-mmap=ok, /dev/fuse fallback)",
             (true, false, _) => {

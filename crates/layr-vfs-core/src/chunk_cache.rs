@@ -7,119 +7,12 @@
 //! Never holds its mutex across disk I/O, decompression, decryption, or buffer drops.
 
 use Ordering::*;
+pub use layr_objects::StampedLru;
 use layr_objects::{GitOid, LayerKey, ObjectId};
-use std::{
-    borrow::Borrow,
-    collections::{HashMap, VecDeque},
-    hash::Hash,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
-    sync::{Arc, Mutex},
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
-
-/// Generic stamped LRU map (`HashMap` + lazy chronological `VecDeque`).
-///
-/// Evicted and drained values are returned to the caller so heavy drops (`Arc<Vec<u8>>`,
-/// `Arc<File>`) can execute outside any mutex.
-pub struct StampedLru<K, V> {
-    map: HashMap<K, (V, u64)>,
-    order: VecDeque<(K, u64)>,
-    next_stamp: u64,
-}
-
-impl<K: Eq + Hash + Clone, V> StampedLru<K, V> {
-    pub fn with_capacity(cap: usize) -> Self {
-        Self { map: HashMap::with_capacity(cap), order: VecDeque::with_capacity(cap.saturating_mul(2)), next_stamp: 1 }
-    }
-
-    pub fn len(&self) -> usize {
-        self.map.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
-    }
-
-    fn alloc_stamp(&mut self) -> u64 {
-        let s = self.next_stamp;
-        self.next_stamp = self.next_stamp.wrapping_add(1).max(1);
-        s
-    }
-
-    /// Promote `key` to MRU and return a shared reference to its value if present.
-    pub fn touch<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> Option<&V>
-    where
-        K: Borrow<Q>,
-    {
-        let owned = self.map.get_key_value(key)?.0.clone();
-        let stamp = self.alloc_stamp();
-        self.order.push_back((owned, stamp));
-        if let Some((_, s)) = self.map.get_mut(key) {
-            *s = stamp;
-        }
-        self.compact_if_needed();
-        self.map.get(key).map(|(v, _)| v)
-    }
-
-    /// Insert or replace `key` as MRU, returning the displaced value if any.
-    pub fn insert(&mut self, key: K, val: V) -> Option<V> {
-        let stamp = self.alloc_stamp();
-        let old = self.map.insert(key.clone(), (val, stamp)).map(|(v, _)| v);
-        self.order.push_back((key, stamp));
-        self.compact_if_needed();
-        old
-    }
-
-    pub fn remove<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> Option<V>
-    where
-        K: Borrow<Q>,
-    {
-        let removed = self.map.remove(key).map(|(v, _)| v);
-        if removed.is_some() {
-            self.compact_if_needed();
-        }
-        removed
-    }
-
-    /// Remove every entry whose key matches `pred`, returning the removed values.
-    pub fn remove_where(&mut self, mut pred: impl FnMut(&K) -> bool) -> Vec<V> {
-        let keys: Vec<_> = self.map.keys().filter(|k| pred(k)).cloned().collect();
-        let removed = keys.iter().filter_map(|k| self.map.remove(k).map(|(v, _)| v)).collect();
-        self.compact_if_needed();
-        removed
-    }
-
-    /// Remove and return the least-recently-used live `(key, value)`, skipping stale queue entries.
-    pub fn pop_lru(&mut self) -> Option<(K, V)> {
-        while let Some((k, stamp)) = self.order.pop_front() {
-            if self.map.get(&k).is_some_and(|(_, cur)| *cur == stamp) {
-                return self.map.remove(&k).map(|(v, _)| (k, v));
-            }
-        }
-        None
-    }
-
-    /// Evict LRU entries until `self.len() <= max_len`, returning all evicted values.
-    pub fn evict_to_len(&mut self, max_len: usize) -> Vec<V> {
-        let mut evicted = vec![];
-        while self.map.len() > max_len {
-            let Some((_, v)) = self.pop_lru() else { break };
-            evicted.push(v);
-        }
-        self.compact_if_needed();
-        evicted
-    }
-
-    pub fn drain_values(&mut self) -> Vec<V> {
-        self.order.clear();
-        self.map.drain().map(|(_, (v, _))| v).collect()
-    }
-
-    pub fn compact_if_needed(&mut self) {
-        if self.order.len() > self.map.len().saturating_mul(4).max(64) {
-            let map = &self.map;
-            self.order.retain(|(k, s)| map.get(k).is_some_and(|(_, cur)| *cur == *s));
-        }
-    }
-}
 
 /// Default memory budget for [`ChunkCache`] (128 MiB).
 pub const DEFAULT_CHUNK_CACHE_BYTES: usize = 128 * 1024 * 1024;
@@ -214,7 +107,7 @@ impl ChunkCache {
 
     /// Whether `key` is cached, without counting a hit or promoting it.
     pub fn contains_key(&self, key: &ChunkCacheKey) -> bool {
-        self.inner.lock().unwrap().lru.map.contains_key(key)
+        self.inner.lock().unwrap().lru.contains_key(key)
     }
 
     /// Look up `key` in the cache, promoting it to MRU on hit.
@@ -245,19 +138,16 @@ impl ChunkCache {
         let mut evicted: Vec<Arc<Vec<u8>>> = vec![];
         {
             let mut g = self.inner.lock().unwrap();
-            if let Some(old) = g.lru.insert(key, data) {
-                g.used_bytes = g.used_bytes.saturating_sub(old.len());
+            let LruState { lru, used_bytes } = &mut *g;
+            if let Some(old) = lru.insert(key, data) {
+                *used_bytes = used_bytes.saturating_sub(old.len());
                 evicted.push(old);
             }
-            g.used_bytes = g.used_bytes.saturating_add(len);
-            while g.used_bytes > self.max_bytes {
-                let Some((_, removed)) = g.lru.pop_lru() else { break };
-                g.used_bytes = g.used_bytes.saturating_sub(removed.len());
-                evicted.push(removed);
-                self.evictions.fetch_add(1, Relaxed);
-            }
-            g.lru.compact_if_needed();
-            self.bytes_used.store(g.used_bytes, Relaxed);
+            *used_bytes = used_bytes.saturating_add(len);
+            let extra = lru.evict_bytes(used_bytes, self.max_bytes, |v| v.len());
+            self.evictions.fetch_add(extra.len() as u64, Relaxed);
+            evicted.extend(extra);
+            self.bytes_used.store(*used_bytes, Relaxed);
         }
         drop(evicted);
     }

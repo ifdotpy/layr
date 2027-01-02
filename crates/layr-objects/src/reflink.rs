@@ -3,21 +3,21 @@
 
 use crate::{
     cost::{Cost, add, inc},
-    fsutil,
+    fsutil::{self, LstatExt, create_symlink, ensure_parent_dir, lstat_opt},
 };
+use Cost::*;
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use std::{
-    fs::{self, File, create_dir, create_dir_all, metadata, read_dir, remove_dir_all, remove_file, set_permissions},
-    io::{self, ErrorKind},
+    fs::{self, File, create_dir, metadata, read_dir, remove_dir_all, remove_file, set_permissions},
+    io,
     path::{Component, Path, PathBuf, absolute},
     time::SystemTime,
 };
 
 #[cfg(target_os = "macos")]
 fn try_clonefile(src: &Path, dst: &Path) -> io::Result<bool> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let (Ok(csrc), Ok(cdst)) = (CString::new(src.as_os_str().as_bytes()), CString::new(dst.as_os_str().as_bytes())) else {
         return Ok(false);
     };
@@ -94,16 +94,14 @@ pub fn try_ficlone_fd(src: &File, dst: &File) -> io::Result<bool> {
 }
 
 fn reflink_file_mode(src: &Path, dst: &Path, exact: bool) -> Result<()> {
-    if let Some(parent) = dst.parent() {
-        create_dir_all(parent)?;
-    }
-    if dst.exists() || dst.symlink_metadata().is_ok() {
+    ensure_parent_dir(dst)?;
+    if dst.lstat_exists() {
         let _ = remove_file(dst);
     }
 
     #[cfg(target_os = "macos")]
     if matches!(try_clonefile(src, dst), Ok(true)) {
-        inc(Cost::ReflinkFiles);
+        inc(ReflinkFiles);
         return Ok(());
     }
 
@@ -113,7 +111,7 @@ fn reflink_file_mode(src: &Path, dst: &Path, exact: bool) -> Result<()> {
             let meta = s.metadata()?;
             apply_file_mtime(&d, dst, meta.modified()?, exact)?;
             let _ = set_permissions(dst, meta.permissions());
-            inc(Cost::ReflinkFiles);
+            inc(ReflinkFiles);
             return Ok(());
         }
         drop(d);
@@ -122,8 +120,8 @@ fn reflink_file_mode(src: &Path, dst: &Path, exact: bool) -> Result<()> {
 
     let src_meta = metadata(src)?;
     let copied = fs::copy(src, dst).with_context(|| format!("copy {} -> {}", src.display(), dst.display()))?;
-    inc(Cost::CopyFallbackFiles);
-    add(Cost::CopyFallbackBytes, copied);
+    inc(CopyFallbackFiles);
+    add(CopyFallbackBytes, copied);
     let f = File::open(dst).or_else(|_| fs::OpenOptions::new().write(true).open(dst))?;
     apply_file_mtime(&f, dst, src_meta.modified()?, exact)
 }
@@ -142,14 +140,12 @@ pub fn reflink_dir_no_replace(src: &Path, dst: &Path) -> Result<()> {
 }
 
 fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool, keep_times: bool) -> Result<()> {
-    if let Some(parent) = dst.parent() {
-        create_dir_all(parent)?;
-    }
-    if dst.symlink_metadata().is_ok() {
+    ensure_parent_dir(dst)?;
+    if let Some(m) = lstat_opt(dst)? {
         if !replace_existing {
             bail!("destination '{}' already exists", dst.display());
         }
-        if dst.is_dir() && !dst.symlink_metadata()?.file_type().is_symlink() {
+        if m.is_dir() {
             remove_dir_all(dst)?;
         } else {
             remove_file(dst)?;
@@ -163,7 +159,7 @@ fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool, keep_times:
                 remove_dir_tree_best_effort(dst);
                 return Err(err);
             }
-            inc(Cost::ReflinkDirs);
+            inc(ReflinkDirs);
             return Ok(());
         }
         Err(e) if !replace_existing && e.raw_os_error() == Some(libc::EEXIST) => {
@@ -338,18 +334,6 @@ impl CopyRoot {
     }
 }
 
-fn create_symlink(target: &Path, dst: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, dst)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (target, dst);
-        Err(io::Error::new(ErrorKind::Unsupported, "symlink creation unsupported on this OS"))
-    }
-}
-
 impl CopyPlan {
     fn copy(&mut self, src: &Path, dst: &Path) -> Result<()> {
         self.collect(src, dst)?;
@@ -429,18 +413,16 @@ impl CopyPlan {
         let mut source = canonical.clone();
         for part in rel {
             source.push(part);
-            match source.symlink_metadata() {
-                Ok(m) if m.is_symlink() => bail!("unsafe symlink in cache target {}", source.display()),
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    // Relative pnpm links can resolve only in the logical workspace.
-                    if self.roots.len() > 1 && target.is_relative() {
-                        return Ok(false);
-                    }
-                    create_dir(dst)?;
-                    return Ok(true);
+            let Some(m) = lstat_opt(&source)? else {
+                // Relative pnpm links can resolve only in the logical workspace.
+                if self.roots.len() > 1 && target.is_relative() {
+                    return Ok(false);
                 }
-                Err(e) => return Err(e.into()),
-                _ => {}
+                create_dir(dst)?;
+                return Ok(true);
+            };
+            if m.is_symlink() {
+                bail!("unsafe symlink in cache target {}", source.display());
             }
         }
         if source.is_file() {
@@ -464,9 +446,9 @@ mod macos_reflink_tests {
     fn restore_cloned_dir_times_uses_nofollow_and_rejects_symlink_dst() {
         let base = std::env::temp_dir().join(format!("layr-reflink-nofollow-{}", rand::random::<u64>()));
         let (src, dst, outside) = (base.join("src"), base.join("dst"), base.join("outside"));
-        create_dir_all(src.join("sub")).unwrap();
-        create_dir_all(&dst).unwrap();
-        create_dir_all(&outside).unwrap();
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::create_dir_all(&outside).unwrap();
         let src_time = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
         let ext_time = UNIX_EPOCH + Duration::from_secs(1_650_000_000);
         fs::File::open(src.join("sub")).unwrap().set_modified(src_time).unwrap();

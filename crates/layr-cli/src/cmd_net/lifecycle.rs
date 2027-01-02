@@ -7,13 +7,13 @@ use layr_objects::fsutil::layr_self_cmd;
 #[cfg(unix)]
 use layr_objects::fsutil::user_exec_cmd;
 #[cfg(target_os = "macos")]
-use layr_objects::fsutil::{LocalTool, local_tool_cmd};
+use layr_objects::fsutil::{LocalTool, local_tool_cmd, lossy};
 #[cfg(unix)]
 use std::io::Write;
 #[cfg(any(unix, test))]
 use std::{ffi::OsString, mem};
 use std::{
-    fs::{File, TryLockError},
+    fs::{File, TryLockError, remove_file},
     io,
     process::{self, Stdio},
     thread,
@@ -64,7 +64,7 @@ fn clear_owner_pid(_home: &Path, _name: &str, file: &File) -> Result<()> {
 
 #[cfg(not(unix))]
 fn clear_owner_pid(home: &Path, name: &str, _file: &File) -> Result<()> {
-    layr_objects::fsutil::opt_io(fs::remove_file(pid_path(home, name)))?;
+    layr_objects::fsutil::opt_io(remove_file(pid_path(home, name)))?;
     Ok(())
 }
 
@@ -113,7 +113,7 @@ impl Lease {
             Self { home: home.to_path_buf(), owner, waiting: None, previous: None }
         };
         #[cfg(windows)]
-        let _ = fs::remove_file(stop_signal_path(home, process::id()));
+        let _ = remove_file(stop_signal_path(home, process::id()));
         Ok(lease)
     }
 
@@ -261,7 +261,7 @@ fn process_exists(_pid: u32) -> bool {
 
 pub(super) fn clear_owned_state(home: &Path) {
     if load_host_state(home).is_some_and(|st| st.pid == process::id()) {
-        let _ = fs::remove_file(home.join("host.json"));
+        let _ = remove_file(home.join("host.json"));
     }
 }
 
@@ -306,7 +306,7 @@ pub(super) fn stop(home: &Path, st: &HostStateFile) -> Result<()> {
         loop {
             if load_host_state(home).is_none_or(|s| s.pid != st.pid) && (legacy || owner.try_lock().is_ok()) {
                 #[cfg(windows)]
-                let _ = fs::remove_file(&stop_file);
+                let _ = remove_file(&stop_file);
                 if let Some(old) = &st.predecessor
                     && load_host_state(home).is_some_and(|s| s.pid == old.pid)
                 {
@@ -316,7 +316,7 @@ pub(super) fn stop(home: &Path, st: &HostStateFile) -> Result<()> {
             }
             if Instant::now() >= deadline {
                 #[cfg(windows)]
-                let _ = fs::remove_file(&stop_file);
+                let _ = remove_file(&stop_file);
                 bail!("timed out waiting for daemon {} to stop", st.pid);
             }
             thread::sleep(Duration::from_millis(40));
@@ -458,7 +458,7 @@ fn same_executable(a: &Path, b: &Path) -> bool {
 #[cfg(target_os = "macos")]
 fn launchctl_print(uid: u32, label: &str) -> Option<String> {
     let out = local_tool_cmd(LocalTool::Launchctl).args(["print", &format!("gui/{uid}/{label}")]).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    out.status.success().then(|| lossy(&out.stdout).into_owned())
 }
 
 #[cfg(target_os = "macos")]
@@ -601,9 +601,7 @@ mod tests {
         launch_agent_home, launch_agent_program, launchd_job_is_running, launchd_job_pid, launchd_needs_lwcr_reload,
         process_exists, restart_args, shell_quote,
     };
-    use std::ffi::OsString;
-    use std::path::PathBuf;
-    use std::process;
+    use std::{ffi::OsString, path::PathBuf, process};
 
     #[test]
     fn restart_args_strips_replace_pid_forms() {

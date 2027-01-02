@@ -9,18 +9,22 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use layr_cache::{CacheEntryRecord, PlatformKey};
+use layr_cache::{CacheEntryRecord, PlatformKey, dir_disk_usage, sync_workspace_source_mtimes_from_git, verify_unbumpable_dir};
 use layr_core::{
-    CacheSyncPolicy, RemotePolicyConfig, Repo,
+    CacheSyncPolicy, ProjectDb, RemotePolicyConfig, Repo,
     db::{CACHE_FORMAT_EROFS, CACHE_FORMAT_EXT4},
+    git::{LocalGitSubcmd, local_git_cmd},
     now_unix, short_oid,
 };
-use layr_net::{PushOptions, resolve_peer_client_url, sync_push_with_options};
+use layr_net::{PushOptions, read_project_meta_snapshot, resolve_peer_client_url, sync_push_with_options};
 use layr_node::{
-    DEFAULT_NODE_SOCKET, LeaseQueryRequest, MountRequest, NodeHealthResponse, node_health, node_lease_info, node_leases,
-    node_mount, node_unmount,
+    DEFAULT_NODE_SOCKET, LeaseQueryRequest, MountRequest, MountResponse, NodeHealthResponse, node_health, node_lease_info,
+    node_leases, node_mount, node_unmount,
 };
-use layr_objects::ObjectId;
+use layr_objects::{
+    ObjectId,
+    fsutil::{elapsed_ms, ensure_parent_dir, lossy, path_lossy},
+};
 use serde_json::json;
 use std::{
     fs::{self, canonicalize},
@@ -75,6 +79,9 @@ pub struct CacheMountArgs {
     /// Skip workspace source mtime synchronization
     #[arg(long)]
     pub skip_git_mtime_sync: bool,
+    /// Opt-in Linux 5.10+ `overlayfs volatile` mode for disposable ephemeral pods (disables freeze)
+    #[arg(long)]
+    pub volatile: bool,
     /// Seconds to wait for peer `/v2/health` readiness before mounting (0 = do not wait)
     #[arg(long, default_value_t = 0)]
     pub peer_wait_secs: u64,
@@ -160,17 +167,13 @@ pub(crate) fn wait_peer_healthy(home: &Path, peer_url: &str, timeout_secs: u64) 
 }
 
 pub(crate) fn git_ancestors(workspace: &Path) -> (Vec<String>, Option<String>) {
-    let Ok(out) = layr_core::git::local_git_cmd(Some(workspace), layr_core::git::LocalGitSubcmd::RevList)
-        .args(["--max-count=512", "HEAD"])
-        .output()
-    else {
+    let Ok(out) = local_git_cmd(Some(workspace), LocalGitSubcmd::RevList).args(["--max-count=512", "HEAD"]).output() else {
         return Default::default();
     };
     if !out.status.success() {
         return Default::default();
     }
-    let ancestors: Vec<_> =
-        String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned).collect();
+    let ancestors: Vec<_> = lossy(&out.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned).collect();
     let head = ancestors.first().cloned();
     (ancestors, head)
 }
@@ -184,7 +187,7 @@ pub(crate) fn mount_workspace_context(workspace: Option<&Path>) -> Result<(Optio
 /// Sync source mtimes and link `into` to a mounted volume. On any failure, release the mount lease.
 pub(crate) fn attach_volume(
     socket: &Path,
-    rep: &layr_node::MountResponse,
+    rep: &MountResponse,
     canon_ws: Option<&Path>,
     head_oid: Option<&str>,
     rel_target: &str,
@@ -197,7 +200,7 @@ pub(crate) fn attach_volume(
             && rep.baseline_mtime > 0
             && let (Some(head), Some(warm)) = (head_oid, rep.commit_oid.as_deref())
         {
-            layr_cache::sync_workspace_source_mtimes_from_git(
+            sync_workspace_source_mtimes_from_git(
                 ws,
                 rel_target,
                 None,
@@ -206,7 +209,7 @@ pub(crate) fn attach_volume(
                 rep.baseline_mtime,
                 None,
                 |unbumpable, bumped_links| {
-                    layr_cache::verify_unbumpable_dir(
+                    verify_unbumpable_dir(
                         Path::new(&rep.merged_path),
                         ws,
                         rel_target,
@@ -221,9 +224,7 @@ pub(crate) fn attach_volume(
             )?;
         }
         if let Some(dst) = into {
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
-            }
+            ensure_parent_dir(dst)?;
             if let Ok(meta) = fs::symlink_metadata(dst) {
                 if meta.is_dir() { fs::remove_dir_all(dst)? } else { fs::remove_file(dst)? }
             }
@@ -243,7 +244,7 @@ pub fn cmd_cache_mount(ctx: &CliCtx, args: CacheMountArgs) -> Result<()> {
     let t0 = Instant::now();
     let emit_miss = |reason: &str| -> Result<()> {
         ctx.emit_or(
-            &json!({ "hit": false, "cache": args.name, "pod_id": args.pod_id, "reason": reason, "mount_ms": t0.elapsed().as_millis() as u64 }),
+            &json!({ "hit": false, "cache": args.name, "pod_id": args.pod_id, "reason": reason, "mount_ms": elapsed_ms(t0) }),
             || println!("Cache miss for '{}': {reason}", args.name),
         )
     };
@@ -288,6 +289,7 @@ pub fn cmd_cache_mount(ctx: &CliCtx, args: CacheMountArgs) -> Result<()> {
         toolchain: args.toolchain.clone(),
         key,
         exact_key: args.exact_key,
+        volatile: args.volatile,
         ..Default::default()
     };
 
@@ -298,7 +300,7 @@ pub fn cmd_cache_mount(ctx: &CliCtx, args: CacheMountArgs) -> Result<()> {
     };
     let rel_target = canon_ws
         .as_deref()
-        .and_then(|ws| args.into.as_deref().map(|p| p.strip_prefix(ws).unwrap_or(p).to_string_lossy().into_owned()))
+        .and_then(|ws| args.into.as_deref().map(|p| path_lossy(p.strip_prefix(ws).unwrap_or(p))))
         .unwrap_or_else(|| args.name.clone());
     attach_volume(
         &args.socket,
@@ -334,7 +336,7 @@ pub fn cmd_cache_mount(ctx: &CliCtx, args: CacheMountArgs) -> Result<()> {
 
 pub fn cmd_cache_publish(ctx: &CliCtx, args: CachePublishArgs) -> Result<()> {
     let t0 = Instant::now();
-    let elapsed = || t0.elapsed().as_millis() as u64;
+    let elapsed = || elapsed_ms(t0);
     let fmt = args.format.to_ascii_lowercase();
     if fmt != CACHE_FORMAT_EROFS && fmt != CACHE_FORMAT_EXT4 {
         bail!("unsupported cache format '{}' (expected 'erofs' or 'ext4')", args.format);
@@ -384,7 +386,7 @@ pub fn cmd_cache_publish(ctx: &CliCtx, args: CachePublishArgs) -> Result<()> {
             already_present = has_entry(&snap.cache_entries);
         }
         if !already_present && let Ok(repo) = Repo::open(&ctx.home, &project) {
-            already_present = layr_net::read_project_meta_snapshot(&repo, None, true).is_ok_and(|s| has_entry(&s.cache_entries));
+            already_present = read_project_meta_snapshot(&repo, None, true).is_ok_and(|s| has_entry(&s.cache_entries));
         }
         if already_present {
             return ctx.emit_or(
@@ -399,7 +401,7 @@ pub fn cmd_cache_publish(ctx: &CliCtx, args: CachePublishArgs) -> Result<()> {
 
     if args.max_size_gb > 0 {
         let meta = fs::metadata(&src_path).with_context(|| format!("stat {}", src_path.display()))?;
-        let actual = if meta.is_file() { meta.len() } else { layr_cache::dir_disk_usage(&src_path) };
+        let actual = if meta.is_file() { meta.len() } else { dir_disk_usage(&src_path) };
         if actual > args.max_size_gb.saturating_mul(GIB) {
             bail!(
                 "refusing to publish '{}': source {} is {:.2} GiB (exceeds --max-size-gb {})",
@@ -412,7 +414,7 @@ pub fn cmd_cache_publish(ctx: &CliCtx, args: CachePublishArgs) -> Result<()> {
     }
 
     let repo = Repo::open(&ctx.home, &project).or_else(|_| Repo::init(&ctx.home, &project))?;
-    let origin_root = canon_ws.as_ref().map(|w| w.to_string_lossy().into_owned());
+    let origin_root = canon_ws.as_ref().map(path_lossy);
     let (rep, _) = build_and_record_image(&repo, &commit_oid, &args.name, &src_path, plat, &fmt, origin_root, None)?;
     let (tree_id, total_bytes, chunk_count) = (rep.tree_id, rep.manifest.total_bytes, rep.chunk_count);
 
@@ -493,7 +495,7 @@ pub fn cmd_cache_status(ctx: &CliCtx, peer: Option<String>, socket: PathBuf) -> 
     };
     let local_groups = project
         .as_deref()
-        .map(|p| layr_core::ProjectDb::cache_entries_summary_conn(&Repo::open_project_db_readonly(&ctx.home, p)?.1))
+        .map(|p| ProjectDb::cache_entries_summary_conn(&Repo::open_project_db_readonly(&ctx.home, p)?.1))
         .transpose()?
         .unwrap_or_default();
     let local_entries: usize = local_groups.iter().map(|g| g.3).sum();
@@ -637,6 +639,7 @@ mod tests {
                 from_state: None,
                 extra_lower: Vec::new(),
                 skip_git_mtime_sync: true,
+                volatile: false,
                 peer_wait_secs: 0,
                 if_available: true,
             },

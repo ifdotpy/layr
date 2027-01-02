@@ -10,11 +10,16 @@ use crate::{
 };
 use WireObject::*;
 use anyhow::{Result, anyhow, bail};
-use layr_objects::{EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, decode_git_tree_with};
+use layr_core::{LayerRecord, LocalPeerConfig, MAIN_LAYER, Repo};
+use layr_objects::{
+    EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, decode_git_commit, decode_git_tag, decode_git_tree_with,
+};
 use rayon::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fs, mem,
+    env, fs,
+    future::Future,
+    mem,
     sync::Arc,
 };
 use tokio::{sync::Semaphore, task::JoinSet};
@@ -32,7 +37,7 @@ const BATCH_PUT_MAX_BYTES: usize = 32 << 20;
 const BATCH_PUT_SINGLE_ITEM_LIMIT: usize = 16 << 20;
 
 pub(crate) fn sync_concurrency() -> usize {
-    std::env::var("LAYR_SYNC_CONCURRENCY").ok().and_then(|s| s.parse().ok()).map_or(24, |n: usize| n.clamp(1, 128))
+    env::var("LAYR_SYNC_CONCURRENCY").ok().and_then(|s| s.parse().ok()).map_or(24, |n: usize| n.clamp(1, 128))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -89,7 +94,7 @@ pub(crate) enum ObjectBackend {
     S3(Arc<S3Store>),
 }
 impl ObjectBackend {
-    pub(crate) fn connect(t: &RemoteTransport, peer: layr_core::LocalPeerConfig, tok: Option<String>) -> Result<Self> {
+    pub(crate) fn connect(t: &RemoteTransport, peer: LocalPeerConfig, tok: Option<String>) -> Result<Self> {
         match t {
             RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
                 Ok(Self::Peer(Arc::new(PeerClient::new(base_url.clone(), peer)?.with_bearer_token(tok))))
@@ -137,7 +142,7 @@ pub(crate) async fn run_concurrent<T: Send + 'static, R: Send + 'static, F, Fut>
 ) -> Result<Vec<R>>
 where
     F: Fn(T) -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = Result<R>> + Send + 'static,
+    Fut: Future<Output = Result<R>> + Send + 'static,
 {
     let (sem, f, mut set) = (Arc::new(Semaphore::new(conc)), Arc::new(f), JoinSet::new());
     for item in items {
@@ -171,16 +176,16 @@ pub(crate) fn check_has_objects(
 
 pub(crate) fn store_batch_frames(pool: &ObjectPool, frames: Vec<BatchFrame>) -> Result<(Vec<ObjectId>, Vec<GitOid>)> {
     let (mut bs, mut gs, mut gr) = (vec![], vec![], vec![]);
-    for (k, id, d) in frames {
-        match k {
+    for (k, id, d) in &frames {
+        match *k {
             BATCH_KIND_BLOB => {
-                validate_raw_blob_frame(&d)?;
-                bs.push((parse_obj(&id)?, d));
+                validate_raw_blob_frame(d)?;
+                bs.push((parse_obj(id)?, d.as_slice()));
             }
-            BATCH_KIND_GIT => gs.push((parse_oid(&id)?, d)),
+            BATCH_KIND_GIT => gs.push((parse_oid(id)?, d.as_slice())),
             BATCH_KIND_GIT_RAW => {
-                let (gk, b) = decode_git_raw(&d)?;
-                gr.push((parse_oid(&id)?, gk, b.to_vec()));
+                let (gk, b) = decode_git_raw(d)?;
+                gr.push((parse_oid(id)?, gk, b));
             }
             _ => bail!("unknown LBP1 kind {k}"),
         }
@@ -188,8 +193,7 @@ pub(crate) fn store_batch_frames(pool: &ObjectPool, frames: Vec<BatchFrame>) -> 
     bs.par_iter().try_for_each(|(o, d)| pool.put_blob_raw_frame(o, d, false))?;
     gs.par_iter().try_for_each(|(o, d)| pool.put_git_raw(o, d))?;
     if !gr.is_empty() {
-        let refs: Vec<_> = gr.iter().map(|(o, k, b)| (*o, *k, b.as_slice())).collect();
-        pool.put_git_objects_batch(&refs)?;
+        pool.put_git_objects_batch(&gr)?;
     }
     Ok((
         bs.into_iter().map(|(o, _)| o).collect(),
@@ -262,7 +266,7 @@ async fn fetch_batched<R, F, Fut>(
 where
     R: Send + 'static,
     F: Fn(Vec<BatchFrame>) -> Fut + Clone + Send + Sync + 'static,
-    Fut: std::future::Future<Output = Result<(R, HashSet<String>)>> + Send + 'static,
+    Fut: Future<Output = Result<(R, HashSet<String>)>> + Send + 'static,
 {
     let mut out = vec![];
     if let ObjectBackend::Peer(client) = backend {
@@ -331,6 +335,11 @@ where
     Ok(out)
 }
 
+/// Download and validate raw blob frames from a peer using adaptive batching with single-GET fallback.
+pub async fn fetch_peer_blob_frames(peer: Arc<PeerClient>, ids: Vec<ObjectId>) -> Result<HashMap<ObjectId, Vec<u8>>> {
+    fetch_raw_blob_frames(&ObjectBackend::Peer(peer), ids, 16).await
+}
+
 pub(crate) async fn fetch_raw_blob_frames(
     backend: &ObjectBackend,
     ids: Vec<ObjectId>,
@@ -359,12 +368,8 @@ pub(crate) async fn fetch_raw_blob_frames(
 fn is_git_commit(c: &WireCommitRecord, gl: &HashSet<String>) -> bool {
     gl.contains(&c.layer) || c.oid.len() == 40
 }
-fn git_backed_layers<'a>(ls: impl IntoIterator<Item = &'a layr_core::LayerRecord>) -> HashSet<String> {
-    ls.into_iter()
-        .filter(|l| l.visibility.is_git_backed())
-        .map(|l| l.name.clone())
-        .chain([layr_core::MAIN_LAYER.into()])
-        .collect()
+fn git_backed_layers<'a>(ls: impl IntoIterator<Item = &'a LayerRecord>) -> HashSet<String> {
+    ls.into_iter().filter(|l| l.visibility.is_git_backed()).map(|l| l.name.clone()).chain([MAIN_LAYER.into()]).collect()
 }
 fn private_tree_blobs(pool: &ObjectPool, keys: &BTreeMap<String, Vec<LayerKey>>, layer: &str, tree: &ObjectId) -> Vec<ObjectId> {
     keys.get(layer)
@@ -493,7 +498,7 @@ fn collect_cache_tree_closure(pool: &ObjectPool, id: &ObjectId, out: &mut BTreeM
 }
 
 pub(crate) fn collect_push_objects(
-    repo: &layr_core::Repo,
+    repo: &Repo,
     snap: &ProjectMetaSnapshot,
     caches: bool,
     common: &[String],
@@ -589,7 +594,7 @@ pub(crate) fn collect_push_objects(
                 GitObjKind::Tree => diff_git_tree_local(pool, tgt, &[], &mut seen_t, &mut git, &mut skipped),
                 GitObjKind::Commit => {
                     git.insert(tgt);
-                    let parsed = layr_objects::decode_git_commit(&pool.get_git_object(&tgt)?.1)?;
+                    let parsed = decode_git_commit(&pool.get_git_object(&tgt)?.1)?;
                     let bases: Vec<_> = parsed
                         .parents
                         .iter()
@@ -955,7 +960,7 @@ impl ObjectPull {
             for o in self.ensure_git(mem::take(&mut tags)).await? {
                 match self.pool.get_git_object(&o) {
                     Ok((GitObjKind::Tag, r)) => {
-                        let (t, _) = layr_objects::decode_git_tag(&r)?;
+                        let (t, _) = decode_git_tag(&r)?;
                         req.insert(t);
                         if seen_r.insert(t) {
                             tags.push(t);
@@ -1012,7 +1017,7 @@ impl ObjectPull {
 }
 
 pub(crate) fn pull_missing_objects_parallel(
-    repo: &layr_core::Repo,
+    repo: &Repo,
     snap: &ProjectMetaSnapshot,
     eager: bool,
     backend: ObjectBackend,
@@ -1133,8 +1138,10 @@ pub(crate) fn pull_missing_objects_parallel(
 mod transfer_tests {
     use super::*;
     use crate::remote::mock_peer;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     fn scratch_pool(tag: &str) -> (PathBuf, ObjectPool) {
         let dir = std::env::temp_dir().join(format!("layr-transfer-{tag}-{}", rand::random::<u64>()));

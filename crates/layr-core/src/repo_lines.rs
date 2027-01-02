@@ -17,24 +17,26 @@ use crate::{
 };
 use ErrorKind::*;
 use anyhow::{Context, Result, anyhow, bail};
-use layr_objects::fsutil::LstatExt;
 #[cfg(unix)]
 use layr_objects::fsutil::open_nofollow;
 #[cfg(test)]
 use layr_objects::sha1_digest;
 use layr_objects::{
     GitObjKind, GitOid, ObjectPool,
-    fsutil::{FileStatKey, lossy},
+    fsutil::{FileStatKey, LstatExt, ensure_parent_dir, has_ctrl_byte, lossy, opt_io, path_lossy},
     git_hash_with, mountinfo,
     reflink::populate_workspace,
 };
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
-use serde_json::{from_str, to_string};
+use rusqlite::{Connection, OptionalExtension, Result as SqlResult, Row, Transaction, params};
+use serde_json::{from_str, to_string, to_vec};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    env,
     fs::{self, canonicalize, create_dir, create_dir_all, read_dir, read_to_string, remove_dir_all, remove_file},
     io::ErrorKind,
     path::{Component, Path, PathBuf},
+    str,
+    time::SystemTime,
 };
 
 /// A Git ref present in a line's `.git` mirror that is missing from or differs from Layr.
@@ -182,7 +184,7 @@ impl Repo {
         "name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, storage_id, is_attached, created_at, write_activity_at,
          write_activity_gen, pending_from_heads_json IS NOT NULL";
 
-    pub(crate) fn line_from_row(r: &Row<'_>) -> rusqlite::Result<LineRecord> {
+    pub(crate) fn line_from_row(r: &Row<'_>) -> SqlResult<LineRecord> {
         Ok(LineRecord {
             name: r.get(0)?,
             path: r.get(1)?,
@@ -286,7 +288,7 @@ impl Repo {
         is_attached: bool,
     ) -> (String, bool) {
         if Self::is_managed_for(home, name, raw_path, storage_id, is_attached) {
-            (project_dir.join("lines").join(name).to_string_lossy().to_string(), false)
+            (path_lossy(project_dir.join("lines").join(name)), false)
         } else {
             (raw_path.to_string(), true)
         }
@@ -316,7 +318,7 @@ impl Repo {
     pub(crate) fn raw_lines_conn(conn: &Connection) -> Result<Vec<LineRecord>> {
         let mut stmt = conn
             .prepare(&format!("SELECT {} FROM lines ORDER BY CASE WHEN name='main' THEN 0 ELSE 1 END, name", Self::LINE_COLS))?;
-        Ok(stmt.query_map([], Self::line_from_row)?.collect::<rusqlite::Result<_>>()?)
+        Ok(stmt.query_map([], Self::line_from_row)?.collect::<SqlResult<_>>()?)
     }
 
     fn list_lines_for_conn(home: &Path, project_dir: &Path, conn: &Connection) -> Result<Vec<LineRecord>> {
@@ -338,7 +340,7 @@ impl Repo {
             || name.starts_with(crate::WORK_SLOTS_DIR)
             || name.starts_with('-')
             || name.contains(['/', '\\'])
-            || layr_objects::fsutil::has_ctrl_byte(name)
+            || has_ctrl_byte(name)
         {
             bail!(
                 "invalid line name '{name}': must be a single safe path segment without '/', '\\\\', leading '-', or control characters"
@@ -373,7 +375,7 @@ impl Repo {
                 let entry = entry.with_context(|| {
                     format!("read entry in '{}' to verify non-overlapping workspace path", projects_root.display())
                 })?;
-                let proj = entry.file_name().to_string_lossy().to_string();
+                let proj = path_lossy(entry.file_name());
                 if proj == self.project {
                     continue;
                 }
@@ -420,11 +422,10 @@ impl Repo {
     fn resolve_and_check_attach_path(&self, attach_path: &Path) -> Result<PathBuf> {
         // Forbid non-UTF-8 attach paths uniformly across OSes (see `db::require_utf8_path`).
         require_utf8_path(attach_path, "attached workspace")?;
-        let abs_raw =
-            if attach_path.is_absolute() { attach_path.to_path_buf() } else { std::env::current_dir()?.join(attach_path) };
+        let abs_raw = if attach_path.is_absolute() { attach_path.to_path_buf() } else { env::current_dir()?.join(attach_path) };
         let abs_norm = resolve_path_with_symlinks(&abs_raw)?;
         let (mut cur, mut tail) = (abs_norm.as_path(), vec![]);
-        while cur.symlink_metadata().is_err() {
+        while !cur.lstat_exists() {
             let (Some(name), Some(par)) = (cur.file_name(), cur.parent()) else {
                 break;
             };
@@ -560,7 +561,7 @@ impl Repo {
         Ok(locks)
     }
 
-    fn directory_id(path: &Path) -> Option<(u64, u64, Option<std::time::SystemTime>)> {
+    fn directory_id(path: &Path) -> Option<(u64, u64, Option<SystemTime>)> {
         let m = path.symlink_metadata().ok()?;
         if !m.is_dir() {
             return None;
@@ -615,7 +616,7 @@ impl Repo {
         let marker = self.line_workspace_lock_path(name).with_extension("creating");
         let identity = || {
             let (dev, ino, born) = Self::directory_id(&path)?;
-            serde_json::to_vec(&(dev, ino, born?)).ok()
+            to_vec(&(dev, ino, born?)).ok()
         };
         if marker.try_exists()? {
             if !marker.symlink_metadata()?.is_file() {
@@ -697,9 +698,7 @@ impl Repo {
             let path = self.resolve_and_check_attach_path(p)?;
             let existing = path.try_exists()?;
             if !existing {
-                if let Some(p) = path.parent() {
-                    create_dir_all(p)?;
-                }
+                ensure_parent_dir(&path)?;
                 create_dir(&path)?;
             }
             (path, existing)
@@ -708,7 +707,7 @@ impl Repo {
         };
         let mut rec = LineRecord {
             name: name.into(),
-            path: path.to_string_lossy().into_owned(),
+            path: path_lossy(&path),
             mount_kind: "native".into(),
             layer_heads: heads,
             active_epoch: source.map_or(0, |s| s.active_epoch),
@@ -878,7 +877,7 @@ impl Repo {
             }
             return Ok(());
         }
-        if dg.join("index").symlink_metadata().is_err() {
+        if !dg.join("index").lstat_exists() {
             return Ok(());
         }
         let compare_oid = if require_synced {
@@ -968,9 +967,7 @@ impl Repo {
         }
         // Index entries are authoritative even without .gitmodules. A nested
         // repository can be staged directly with git add or git update-index.
-        if !dg.join("HEAD").is_file() {
-            bail!("missing .git/HEAD in {} while .git/index exists; restore .git/HEAD or inspect .git", dg.display());
-        }
+        Self::require_git_head_for_index(&dg)?;
         // Fast path: decode binary Git index directly (handles v2-v4 and split-index) without
         // spawning `git ls-files`, falling back to Git only for unsupported formats (e.g. sparse).
         let links = match git_index::read_gitlinks(&dg)? {
@@ -1081,11 +1078,7 @@ impl Repo {
         while let Some((b, _)) = split_parent_suffix(base) {
             base = b.trim();
         }
-        if matches!(base, "@" | "HEAD" | "head") {
-            line_context.unwrap_or(MAIN_LAYER)
-        } else {
-            base.strip_prefix("refs/heads/").unwrap_or(base)
-        }
+        if matches!(base, "@" | "HEAD" | "head") { line_context.unwrap_or(MAIN_LAYER) } else { short_branch(base) }
     }
 
     /// If `rev` targets a line (including parent-suffix expressions like `@~1`, `feat ^`, or
@@ -1111,11 +1104,8 @@ impl Repo {
 
     fn check_line_git_head_synced_in(&self, line: &LineRecord, dg: &Path) -> Result<()> {
         let layr_head = line.layer_heads.get(MAIN_LAYER).map(String::as_str);
-        match fs::metadata(dg) {
-            Ok(m) if m.is_dir() => {}
-            Ok(_) => return Ok(()),
-            Err(e) if e.kind() == NotFound => return Ok(()),
-            Err(e) => return Err(e).with_context(|| format!("cannot inspect {}", dg.display())),
+        if !opt_io(fs::metadata(dg)).with_context(|| format!("cannot inspect {}", dg.display()))?.is_some_and(|m| m.is_dir()) {
+            return Ok(());
         }
         self.sync_git_alternates_if_stale();
         let synced_head = read_synced_index_head_checked(dg)?;
@@ -1330,9 +1320,7 @@ impl Repo {
                 "cannot import active line branch '{rname}' from line '{line_name}'; run `layr snap -m ...` or move the native commit to another branch first"
             );
         }
-        let is_protected =
-            conn.query_row("SELECT EXISTS(SELECT 1 FROM protections WHERE ref_name = ?1)", [rname], |r| r.get(0))?;
-        if is_protected {
+        if conn.query_row("SELECT EXISTS(SELECT 1 FROM protections WHERE ref_name = ?1)", [rname], |r| r.get::<_, bool>(0))? {
             bail!("cannot import protected ref '{rname}' from line '{line_name}'");
         }
         let cur = Self::ref_state_conn(conn, MAIN_LAYER, rname)?;
@@ -1586,19 +1574,18 @@ impl Repo {
             if cols.len() < 6 {
                 bail!("malformed git for-each-ref output in line '{line_name}'");
             }
-            let rname = std::str::from_utf8(cols[0]).map_err(|_| {
+            let rname = str::from_utf8(cols[0]).map_err(|_| {
                 anyhow!(
                     "line '{line_name}' contains non-UTF-8 Git ref name '{}'; rename or delete it with native git",
                     lossy(cols[0])
                 )
             })?;
-            let col = |i: usize, what: &str| {
-                std::str::from_utf8(cols[i]).with_context(|| format!("non-UTF-8 {what} for ref '{rname}'"))
-            };
+            let col =
+                |i: usize, what: &str| str::from_utf8(cols[i]).with_context(|| format!("non-UTF-8 {what} for ref '{rname}'"));
             let (obj_type, actual_oid, peeled_type_raw, peeled_oid_raw) =
                 (col(1, "objecttype")?, col(2, "objectname")?, col(3, "peeled type")?, col(4, "peeled oid")?);
-            let symref_raw = std::str::from_utf8(cols[5])
-                .map_err(|_| anyhow!("line '{line_name}' symbolic ref '{rname}' has non-UTF-8 target"))?;
+            let symref_raw =
+                str::from_utf8(cols[5]).map_err(|_| anyhow!("line '{line_name}' symbolic ref '{rname}' has non-UTF-8 target"))?;
             rows.push(RawGitRef {
                 name: rname.to_owned(),
                 kind: obj_type.to_owned(),

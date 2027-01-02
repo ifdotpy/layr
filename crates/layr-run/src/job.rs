@@ -5,7 +5,7 @@ use layr_objects::{
     ObjectId,
     fsutil::{open_nofollow, opt_io},
 };
-use serde_json::{Value, from_str, json};
+use serde_json::{Value, from_reader, from_slice, from_str, json, to_vec};
 use std::{
     collections::BTreeSet,
     fs::{self, File, remove_file},
@@ -51,10 +51,10 @@ impl Job {
         let owner = {
             File::create_new(&path)?;
             let lock = Self::lock_path(&path);
-            let f = File::create_new(&lock).inspect_err(|_| drop(fs::remove_file(&path)))?;
+            let f = File::create_new(&lock).inspect_err(|_| drop(remove_file(&path)))?;
             f.lock().inspect_err(|_| {
-                let _ = fs::remove_file(&lock);
-                let _ = fs::remove_file(&path);
+                let _ = remove_file(&lock);
+                let _ = remove_file(&path);
             })?;
             f
         };
@@ -293,7 +293,7 @@ impl Job {
             && let Some(id) = out["artifacts"][path].as_str()
         {
             let bytes = repo.pool.blob_window(&ObjectId::from_hex(id)?, 0, 65537)?;
-            match serde_json::from_slice::<Value>(&bytes) {
+            match from_slice::<Value>(&bytes) {
                 Ok(m) if bytes.len() <= 65536 && m.is_object() => out["metrics"] = m,
                 _ => out["output_errors"][path] = json!("expected a metrics object up to 64 KiB"),
             }
@@ -305,7 +305,7 @@ impl Job {
     /// If retention fails, keep the command outcome beside its log until GC. Readers may open it
     /// while the worker still holds its lock, so it appears complete or not at all.
     pub fn fallback(&self, value: &Value) -> Result<()> {
-        let (tmp, bytes) = (self.path.with_extension("result.tmp"), serde_json::to_vec(value)?);
+        let (tmp, bytes) = (self.path.with_extension("result.tmp"), to_vec(value)?);
         let mut file = File::create_new(&tmp)?;
         let publish = file.write_all(&bytes).and_then(|()| fs::rename(&tmp, self.path.with_extension("result")));
         if publish.is_err() {
@@ -443,7 +443,7 @@ impl Job {
         let mut value = if let Some((report, _)) = &saved {
             from_str(report)?
         } else if let Ok(f) = open_nofollow(&path.with_extension("result"), false, false) {
-            serde_json::from_reader(f)?
+            from_reader(f)?
         } else if log.is_some() {
             timed_out = live && wait.is_some();
             json!({"state":state})
@@ -486,8 +486,7 @@ impl Job {
 
 #[cfg(windows)]
 fn is_hardlinked(file: &File) -> io::Result<bool> {
-    use std::ffi::c_void;
-    use std::os::windows::io::AsRawHandle;
+    use std::{ffi::c_void, os::windows::io::AsRawHandle};
     // Win32 BY_HANDLE_FILE_INFORMATION: 10 DWORDs before nNumberOfLinks, 2 DWORDs after.
     #[repr(C)]
     #[derive(Default)]
@@ -525,7 +524,7 @@ impl Drop for Job {
         let _ = remove_file(self.path.with_extension("cancel"));
         drop(self._owner.take());
         #[cfg(not(unix))]
-        let _ = fs::remove_file(Self::lock_path(&self.path));
+        let _ = remove_file(Self::lock_path(&self.path));
     }
 }
 

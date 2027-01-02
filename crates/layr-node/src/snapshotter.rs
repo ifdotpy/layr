@@ -12,8 +12,6 @@ use crate::{
     engine::{NodeImageEngine, RoLeaseRequest, RoReleaseRequest},
     image::{ANNO_LAYR_PEER, ANNO_LAYR_PROJECT, ANNO_LAYR_S3, ANNO_LAYR_TREE_ID},
 };
-#[cfg(unix)]
-use anyhow::Context;
 use anyhow::{Result, anyhow};
 use bytes::{BufMut, Bytes, BytesMut};
 use http::{HeaderValue, Request, Response, StatusCode};
@@ -23,15 +21,18 @@ use hyper::body::Incoming;
 use hyper::{server::conn::http2, service::service_fn};
 #[cfg(unix)]
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use layr_objects::fsutil::{lossy, path_lossy, unpoison, write_file_atomic};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use serde_json::from_slice;
+use serde_json::to_vec;
 use std::{
     collections::BTreeMap,
     fs,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    slice,
+    sync::{Arc, Mutex, MutexGuard},
 };
-#[cfg(unix)]
-use tokio::net::UnixListener;
 
 #[derive(Clone, Debug)]
 pub struct SnapshotterConfig {
@@ -70,17 +71,15 @@ struct SnapshotterState {
 
 impl SnapshotterState {
     fn persist(&self, store: &SnapshotMetaStore) -> Result<()> {
-        layr_objects::fsutil::write_file_atomic(
-            &self.cfg.root_dir.join("meta.json"),
-            &serde_json::to_vec(store)?,
-            "meta",
-            None,
-            false,
-        )
+        write_file_atomic(&self.cfg.root_dir.join("meta.json"), &to_vec(store)?, "meta", None, false)
     }
 
     fn snap_dir(&self, id: u64) -> PathBuf {
         self.cfg.root_dir.join("snapshots").join(id.to_string())
+    }
+
+    fn store_l(&self) -> MutexGuard<'_, SnapshotMetaStore> {
+        unpoison(self.store.lock())
     }
 
     fn build_mounts(&self, store: &SnapshotMetaStore, rec: &SnapshotRecord) -> Vec<PbMount> {
@@ -90,13 +89,12 @@ impl SnapshotterState {
         while !cur_parent.is_empty()
             && let Some(p) = store.records.get(cur_parent)
         {
-            lowers.push(p.layr_ro_dir.clone().unwrap_or_else(|| self.snap_dir(p.id).join("fs").to_string_lossy().to_string()));
+            lowers.push(p.layr_ro_dir.clone().unwrap_or_else(|| path_lossy(self.snap_dir(p.id).join("fs"))));
             cur_parent = &p.parent;
         }
 
         let my_dir = self.snap_dir(rec.id);
-        let fs_dir = my_dir.join("fs").to_string_lossy().to_string();
-        let work_dir = my_dir.join("work").to_string_lossy().to_string();
+        let (fs_dir, work_dir) = (path_lossy(my_dir.join("fs")), path_lossy(my_dir.join("work")));
 
         let is_view = rec.kind == 1; // VIEW (read-only)
         let lowerdir = format!("lowerdir={}", lowers.join(":"));
@@ -141,7 +139,7 @@ impl SnapshotterState {
             labels.insert("containerd.io/snapshot/remote".to_string(), "layr".to_string());
         }
 
-        let mut store = self.store.lock().unwrap();
+        let mut store = self.store_l();
         let id = store.next_id;
         store.next_id += 1;
         let dir = self.snap_dir(id);
@@ -165,7 +163,7 @@ impl SnapshotterState {
     }
 
     fn commit(&self, name: String, key: String, labels: BTreeMap<String, String>) -> Result<()> {
-        let mut store = self.store.lock().unwrap();
+        let mut store = self.store_l();
         let mut rec = store.records.remove(&key).ok_or_else(|| anyhow!("active snapshot '{key}' not found"))?;
         rec.name = name.clone();
         rec.kind = 3; // COMMITTED
@@ -176,7 +174,7 @@ impl SnapshotterState {
 
     fn remove(&self, key: &str) -> Result<()> {
         let removed_tree = {
-            let mut store = self.store.lock().unwrap();
+            let mut store = self.store_l();
             if let Some(rec) = store.records.remove(key) {
                 let _ = fs::remove_dir_all(self.snap_dir(rec.id));
                 self.persist(&store)?;
@@ -200,7 +198,7 @@ impl SnapshotterState {
     }
 
     fn stat(&self, key: &str) -> Option<SnapshotRecord> {
-        self.store.lock().unwrap().records.get(key).cloned()
+        self.store_l().records.get(key).cloned()
     }
 }
 
@@ -212,22 +210,15 @@ pub async fn run_snapshotter_server(cfg: SnapshotterConfig) -> Result<()> {
 /// Start the `containerd` snapshotter sharing an in-process `NodeImageEngine` when provided.
 #[cfg(unix)]
 pub async fn run_snapshotter_server_with_engine(cfg: SnapshotterConfig, engine: Option<Arc<NodeImageEngine>>) -> Result<()> {
-    if let Some(parent) = cfg.socket_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if cfg.socket_path.exists() {
-        let _ = fs::remove_file(&cfg.socket_path);
-    }
     fs::create_dir_all(cfg.root_dir.join("snapshots"))?;
     let meta_path = cfg.root_dir.join("meta.json");
     let store = if meta_path.is_file() {
-        serde_json::from_slice(&fs::read(&meta_path)?).unwrap_or_default()
+        from_slice(&fs::read(&meta_path)?).unwrap_or_default()
     } else {
         SnapshotMetaStore { next_id: 1, records: BTreeMap::new() }
     };
     let state = Arc::new(SnapshotterState { cfg: cfg.clone(), engine, store: Mutex::new(store) });
-    let listener =
-        UnixListener::bind(&cfg.socket_path).with_context(|| format!("bind snapshotter socket {}", cfg.socket_path.display()))?;
+    let listener = crate::daemon::bind_unix_listener(&cfg.socket_path, "snapshotter socket")?;
     eprintln!(
         "Layr v2 containerd Snapshotter listening on unix://{} (root={})",
         cfg.socket_path.display(),
@@ -268,15 +259,16 @@ async fn handle_grpc(
         "Prepare" | "View" => {
             let (kind, (key, parent, labels), st) =
                 (if method == "Prepare" { 2 } else { 1 }, decode_key_pair_labels_req(msg), state.clone());
-            let r = tokio::task::spawn_blocking(move || st.prepare_or_view(key, parent, labels, kind))
-                .await
-                .map_err(|e| anyhow!("panic: {e}"))
-                .and_then(|r| r);
+            let work = move || st.prepare_or_view(key, parent, labels, kind);
+            let r = match &state.engine {
+                Some(eng) => eng.run_blocking(method, work).await,
+                None => tokio::task::spawn_blocking(work).await.map_err(|e| anyhow!("panic: {e}")).and_then(|r| r),
+            };
             grpc_res(r, 13, |m| encode_mounts_resp(&m))
         }
         "Mounts" => {
             let key = decode_single_key_req(msg);
-            let store = state.store.lock().unwrap();
+            let store = state.store_l();
             let res = store
                 .records
                 .get(&key)
@@ -289,20 +281,23 @@ async fn handle_grpc(
             grpc_res(state.commit(name, key, labels), 13, |()| vec![])
         }
         "Remove" => grpc_res(state.remove(&decode_single_key_req(msg)), 13, |()| vec![]),
-        "Stat" => {
+        "Stat" | "Usage" => {
             let key = decode_single_key_req(msg);
-            grpc_res(state.stat(&key).ok_or_else(|| anyhow!("snapshot {key} not found")), 5, |r| encode_stat_resp(&r))
-        }
-        "Usage" => {
-            let key = decode_single_key_req(msg);
-            grpc_res(state.stat(&key).ok_or_else(|| anyhow!("snapshot {key} not found")), 5, |_| encode_usage_resp(4096, 1))
+            let res = state.stat(&key).ok_or_else(|| anyhow!("snapshot {key} not found"));
+            grpc_res(res, 5, |r| {
+                if method == "Stat" { encode_repeated(slice::from_ref(&r), encode_info) } else { encode_usage_resp(4096, 1) }
+            })
         }
         "List" => {
-            let recs: Vec<_> = state.store.lock().unwrap().records.values().cloned().collect();
-            (0, String::new(), encode_list_resp(&recs))
+            let recs: Vec<_> = state.store_l().records.values().cloned().collect();
+            (0, String::new(), encode_repeated(&recs, encode_info))
         }
         "Cleanup" => (0, String::new(), vec![]),
-        "Update" => (0, String::new(), state.stat(&decode_single_key_req(msg)).map_or_default(|r| encode_stat_resp(&r))),
+        "Update" => (
+            0,
+            String::new(),
+            state.stat(&decode_single_key_req(msg)).map_or_default(|r| encode_repeated(slice::from_ref(&r), encode_info)),
+        ),
         _ => (12, format!("unimplemented method {path}"), vec![]),
     };
 
@@ -408,16 +403,14 @@ fn write_pb_varint(out: &mut Vec<u8>, field_num: u32, v: u64) {
     }
 }
 
-fn decode_pb_fields(buf: &[u8]) -> Vec<(u32, Vec<u8>)> {
+fn decode_pb_fields(buf: &[u8]) -> Vec<(u32, &[u8])> {
     let mut out = vec![];
     let mut pos = 0usize;
     while pos < buf.len() {
         let Some(tag) = read_varint(buf, &mut pos) else {
             break;
         };
-        let field = (tag >> 3) as u32;
-        let wire = tag & 7;
-        match wire {
+        match tag & 7 {
             0 => {
                 let _ = read_varint(buf, &mut pos);
             }
@@ -427,7 +420,7 @@ fn decode_pb_fields(buf: &[u8]) -> Vec<(u32, Vec<u8>)> {
                     break;
                 };
                 let end = (pos + len as usize).min(buf.len());
-                out.push((field, buf[pos..end].to_vec()));
+                out.push(((tag >> 3) as u32, &buf[pos..end]));
                 pos = end;
             }
             5 => pos = (pos + 4).min(buf.len()),
@@ -438,33 +431,30 @@ fn decode_pb_fields(buf: &[u8]) -> Vec<(u32, Vec<u8>)> {
 }
 
 fn pb_string(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+    lossy(bytes).into_owned()
 }
 
 fn decode_map_entry(entry: &[u8]) -> Option<(String, String)> {
-    let mut k = String::new();
-    let mut v = String::new();
+    let (mut k, mut v) = (String::new(), String::new());
     for (f, bytes) in decode_pb_fields(entry) {
         match f {
-            1 => k = pb_string(&bytes),
-            2 => v = pb_string(&bytes),
+            1 => k = pb_string(bytes),
+            2 => v = pb_string(bytes),
             _ => {}
         }
     }
-    if k.is_empty() { None } else { Some((k, v)) }
+    (!k.is_empty()).then_some((k, v))
 }
 
 /// Prepare/View (`2: key, 3: parent, 4: labels`) and Commit (`2: name, 3: key, 4: labels`) share
 /// identical wire layout.
 fn decode_key_pair_labels_req(buf: &[u8]) -> (String, String, BTreeMap<String, String>) {
-    let mut first = String::new();
-    let mut second = String::new();
-    let mut labels = BTreeMap::new();
+    let (mut first, mut second, mut labels) = (String::new(), String::new(), BTreeMap::new());
     for (f, bytes) in decode_pb_fields(buf) {
         match f {
-            2 => first = pb_string(&bytes),
-            3 => second = pb_string(&bytes),
-            4 => labels.extend(decode_map_entry(&bytes)),
+            2 => first = pb_string(bytes),
+            3 => second = pb_string(bytes),
+            4 => labels.extend(decode_map_entry(bytes)),
             _ => {}
         }
     }
@@ -487,12 +477,16 @@ fn encode_mount(m: &PbMount) -> Vec<u8> {
     out
 }
 
-pub fn encode_mounts_resp(mounts: &[PbMount]) -> Vec<u8> {
+fn encode_repeated<T>(items: &[T], enc: fn(&T) -> Vec<u8>) -> Vec<u8> {
     let mut out = vec![];
-    for m in mounts {
-        write_pb_bytes(&mut out, 1, &encode_mount(m));
+    for item in items {
+        write_pb_bytes(&mut out, 1, &enc(item));
     }
     out
+}
+
+pub fn encode_mounts_resp(mounts: &[PbMount]) -> Vec<u8> {
+    encode_repeated(mounts, encode_mount)
 }
 
 fn encode_info(rec: &SnapshotRecord) -> Vec<u8> {
@@ -510,19 +504,6 @@ fn encode_info(rec: &SnapshotRecord) -> Vec<u8> {
         write_pb_string(&mut entry, 1, k);
         write_pb_string(&mut entry, 2, v);
         write_pb_bytes(&mut out, 6, &entry);
-    }
-    out
-}
-
-/// Stat (`1: info`) and List (`1: repeated info`) share identical wire layout.
-fn encode_stat_resp(rec: &SnapshotRecord) -> Vec<u8> {
-    encode_list_resp(std::slice::from_ref(rec))
-}
-
-fn encode_list_resp(recs: &[SnapshotRecord]) -> Vec<u8> {
-    let mut out = vec![];
-    for r in recs {
-        write_pb_bytes(&mut out, 1, &encode_info(r));
     }
     out
 }

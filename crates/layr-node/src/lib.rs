@@ -67,11 +67,13 @@ mod tests {
     use super::*;
     use crate::erofs::verify_erofs_bytes;
     use layr_objects::{ObjectPool, Tree};
-    use std::fs;
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
-    use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::{
+        fs,
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+        path::PathBuf,
+        sync::Arc,
+    };
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
@@ -595,8 +597,7 @@ mod tests {
 
     #[test]
     fn wave2_ublk_abi_sizes_backend_mode_resolution_and_io_dispatch() {
-        use std::mem::size_of;
-        use std::str::FromStr;
+        use std::{mem::size_of, str::FromStr};
 
         // 1. Verify exact Linux kernel ublk_cmd.h ABI sizes!
         assert_eq!(size_of::<UblksrvIoDesc>(), 24);
@@ -709,19 +710,25 @@ mod tests {
         let deduped = build_overlay_lowerdirs(base, Some(state), &[state.to_path_buf(), extra1.clone(), base.to_path_buf()]);
         assert_eq!(deduped, vec![state.to_path_buf(), extra1, base.to_path_buf()]);
 
-        // Verify MountRequest serde with and without `from_state`.
+        // Verify MountRequest serde with and without `from_state` and `volatile`.
         let legacy_json = r#"{"project":"p","pod_id":"pod-1"}"#;
         let legacy_req: MountRequest = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(legacy_req.from_state, None);
-        let pr_json = r#"{"project":"p","pod_id":"pod-2","from_state":"deadbeef"}"#;
+        assert!(!legacy_req.volatile);
+        let pr_json = r#"{"project":"p","pod_id":"pod-2","from_state":"deadbeef","volatile":true}"#;
         let pr_req: MountRequest = serde_json::from_str(pr_json).unwrap();
         assert_eq!(pr_req.from_state.as_deref(), Some("deadbeef"));
+        assert!(pr_req.volatile);
 
         // 2. Verify DaemonState::resolve_from_state_dir materializes both EROFS & cache Tree states!
         let dir = tmp_dir("from-state");
         let rt = tokio::runtime::Runtime::new().unwrap();
         let cfg = test_node_cfg(&dir);
         let state_daemon = DaemonState::new(cfg.clone(), rt.handle().clone()).unwrap();
+        // Volatile disposable pods must refuse `freeze`.
+        state_daemon.insert_test_volatile_pod_mount("vol-pod", dir.join("vol-upper"));
+        let freeze_err = state_daemon.freeze_for_test("vol-pod").unwrap_err();
+        assert!(freeze_err.to_string().contains("cannot freeze volatile"), "{freeze_err:#}");
 
         // 2a. Frozen EROFS delta tree (`node freeze` format)
         let pr_upper = dir.join("pr-upper");
@@ -761,8 +768,10 @@ mod tests {
 
     #[test]
     fn wave2_memo_vfs_native_trace_hit_miss_and_enoent_invalidation() {
-        use std::collections::BTreeSet;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::{
+            collections::BTreeSet,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
 
         let dir = tmp_dir("wave2-memo-vfs");
         let home = dir.join("home");
@@ -903,7 +912,7 @@ mod tests {
             fs::create_dir_all(states_root.join(format!("state-{i}"))).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
-        crate::daemon::prune_old_state_dirs(&states_root, 2);
+        crate::daemon::prune_old_state_dirs(&states_root, 2, &Default::default());
         assert!(states_root.join(".tmp-staging").is_dir());
         let kept: Vec<String> = fs::read_dir(&states_root)
             .unwrap()
@@ -1191,8 +1200,7 @@ mod tests {
     #[test]
     fn chunked_device_retries_transient_peer_errors_without_eio() {
         use http_body_util::{BodyExt, Full};
-        use hyper::body::Bytes;
-        use hyper::{Response, StatusCode};
+        use hyper::{Response, StatusCode, body::Bytes};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let dir = tmp_dir("peer-retry-no-eio");
@@ -1293,6 +1301,177 @@ mod tests {
         assert!(state.unmount_for_test("pod-ro-1").unwrap());
         assert!(shared_ro.join("sentinel").is_file(), "unmounting an erofs-ro lease must not delete the shared RO mount dir");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression for Tokio blocking-pool deadlock: 512+ concurrent `spawn_block_read` demand reads
+    /// across 4+ devices must never wedge `ChunkIo::fetch_batch` chunk decoding.
+    #[test]
+    fn concurrent_cold_block_reads_across_four_devices_do_not_deadlock_blocking_pool() {
+        use bytes::Bytes;
+        use http::{Response, StatusCode};
+        use http_body_util::{BodyExt, Full};
+        use hyper::{body::Incoming, service::service_fn};
+        use std::{
+            collections::HashMap,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        let dir = tmp_dir("ublk-blocking-pool-deadlock");
+        let src = dir.join("src");
+        fs::create_dir_all(&src).unwrap();
+        let chunk_size = 64 * 1024;
+        // 130 chunks (> 8 MiB) so 4 devices x 128 reads = 512 simultaneous cold demand reads.
+        let payload: Vec<u8> = (0..(130 * chunk_size)).map(|i| ((i / 251) ^ (i % 199)) as u8).collect();
+        fs::write(src.join("big.bin"), &payload).unwrap();
+
+        let src_pool = ObjectPool::open(dir.join("src-pool")).unwrap();
+        let rep = build_erofs_tree_to_pool(&src, 1_700_000_000, 1000, 1000, chunk_size, None, &src_pool).unwrap();
+        let tree = Tree::decode(&src_pool.get_blob(&rep.tree_id).unwrap()).unwrap();
+        let img_oid = tree.entries[IMAGE_ENTRY_EROFS].object_id.unwrap();
+        let cm = src_pool.get_chunk_manifest(&img_oid).unwrap();
+        assert!(cm.chunks.len() >= 128);
+
+        let mut frames = HashMap::new();
+        for oid in &cm.chunks {
+            frames.insert(oid.to_hex(), src_pool.get_blob_raw_frame(oid).unwrap());
+        }
+        let frames = Arc::new(frames);
+
+        // Constrain max_blocking_threads to 16 and connect via `localhost` (forcing reqwest DNS
+        // onto Tokio's blocking pool) so 4 x 128 = 512 simultaneous cold demand reads prove
+        // `spawn_block_read` never starves Tokio's blocking pool for DNS or chunk decoding.
+        let rt =
+            tokio::runtime::Builder::new_multi_thread().worker_threads(4).max_blocking_threads(16).enable_all().build().unwrap();
+        let (addr, server) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("localhost:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let frames = frames.clone();
+            let handle = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let frames = frames.clone();
+                    tokio::spawn(async move {
+                        let svc = service_fn(move |req: http::Request<Incoming>| {
+                            let frames = frames.clone();
+                            async move {
+                                let path = req.uri().path().to_string();
+                                let _ = req.into_body().collect().await;
+                                // Slight delay ensures all blocking threads park waiting on fetch_batch.
+                                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                                if let Some(hex) = path.strip_prefix("/v2/objects/blob/")
+                                    && let Some(raw) = frames.get(hex)
+                                {
+                                    return Ok::<_, hyper::Error>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .body(Full::new(Bytes::copy_from_slice(raw)))
+                                            .unwrap(),
+                                    );
+                                }
+                                Ok(Response::builder().status(StatusCode::NOT_FOUND).body(Full::new(Bytes::new())).unwrap())
+                            }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                            .await;
+                    });
+                }
+            });
+            (addr, handle)
+        });
+
+        let client_home = dir.join("home");
+        let completed = Arc::new(AtomicUsize::new(0));
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let total_reads = 4 * 128;
+        for dev_i in 0..4usize {
+            let pool = ObjectPool::open(dir.join(format!("client-pool-{dev_i}"))).unwrap();
+            let fetcher =
+                RemoteChunkFetcher::from_urls(&client_home, Some(&format!("http://localhost:{}", addr.port())), None).unwrap();
+            let dev: Arc<dyn BlockBackend> = Arc::new(ChunkedBlockDevice::new(
+                rep.manifest.clone(),
+                cm.chunks.clone(),
+                pool,
+                fetcher,
+                rt.handle().clone(),
+                16,
+                Arc::new(ChunkStats::default()),
+            ));
+            for c in 0..128usize {
+                let done = completed.clone();
+                let tx = done_tx.clone();
+                dev.clone().dispatch_read(
+                    (c * chunk_size) as u64,
+                    vec![0u8; 4096],
+                    4096,
+                    Box::new(move |res, _buf| {
+                        res.unwrap();
+                        if done.fetch_add(1, Ordering::SeqCst) + 1 == total_reads {
+                            let _ = tx.send(());
+                        }
+                    }),
+                );
+            }
+        }
+        drop(done_tx);
+        done_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or_else(|_| {
+            panic!(
+                "blocking-pool deadlock: only {}/{total_reads} concurrent cold reads completed",
+                completed.load(Ordering::SeqCst)
+            )
+        });
+        assert_eq!(completed.load(Ordering::SeqCst), total_reads);
+
+        // Silent-peer isolation: 128 reads parked on an unresponsive peer on device A must NEVER
+        // stall a local/warm read on device B (zero blocking threads held by parked remote misses).
+        let (silent_addr, _silent_srv) = rt.block_on(async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = l.local_addr().unwrap();
+            let h = tokio::spawn(async move {
+                let mut conns = vec![];
+                while let Ok((s, _)) = l.accept().await {
+                    conns.push(s);
+                }
+            });
+            (a, h)
+        });
+        let silent_dev: Arc<dyn BlockBackend> = Arc::new(ChunkedBlockDevice::new(
+            rep.manifest.clone(),
+            cm.chunks.clone(),
+            ObjectPool::open(dir.join("silent-pool")).unwrap(),
+            RemoteChunkFetcher::from_urls(&client_home, Some(&format!("http://{silent_addr}")), None).unwrap(),
+            rt.handle().clone(),
+            16,
+            Arc::new(ChunkStats::default()),
+        ));
+        for c in 0..128usize {
+            silent_dev.clone().dispatch_read((c * chunk_size) as u64, vec![0u8; 4096], 4096, Box::new(|_, _| {}));
+        }
+        let local_dev: Arc<dyn BlockBackend> = Arc::new(ChunkedBlockDevice::new(
+            rep.manifest.clone(),
+            cm.chunks.clone(),
+            src_pool,
+            RemoteChunkFetcher::None,
+            rt.handle().clone(),
+            16,
+            Arc::new(ChunkStats::default()),
+        ));
+        let (ltx, lrx) = std::sync::mpsc::channel();
+        local_dev.dispatch_read(
+            0,
+            vec![0u8; 4096],
+            4096,
+            Box::new(move |res, _| {
+                let _ = ltx.send(res.is_ok());
+            }),
+        );
+        assert!(
+            lrx.recv_timeout(std::time::Duration::from_secs(2)).expect("local device must not stall behind silent peer"),
+            "local device read must succeed"
+        );
+
+        _silent_srv.abort();
+        server.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }

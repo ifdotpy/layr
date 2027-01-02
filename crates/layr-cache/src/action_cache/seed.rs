@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use layr_core::ProjectDb;
 use layr_objects::{
     ObjectPool,
-    fsutil::{FileStatKey, user_exec_cmd},
+    fsutil::{FileStatKey, elapsed_ms, lossy, user_exec_cmd},
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -334,7 +334,7 @@ pub fn load_compdb_from_ninja(ninja_dir: &Path, ninja_bin: Option<&Path>) -> Res
         .output()
         .with_context(|| format!("run {} -C {} -t compdb", bin.display(), ninja_dir.display()))?;
     if !out.status.success() {
-        bail!("ninja -t compdb failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim());
+        bail!("ninja -t compdb failed ({}): {}", out.status, lossy(&out.stderr).trim());
     }
     serde_json::from_slice(&out.stdout).with_context(|| format!("parse ninja -t compdb JSON from {}", ninja_dir.display()))
 }
@@ -461,7 +461,7 @@ pub fn seed_compdb(pool: &ObjectPool, db: &ProjectDb, entries: &[CompDbEntry], o
             }
         }
     }
-    report.elapsed_ms = started.elapsed().as_millis() as u64;
+    report.elapsed_ms = elapsed_ms(started);
     Ok(report)
 }
 
@@ -649,8 +649,7 @@ mod tests {
     use super::*;
     use crate::ActionCache;
     use layr_core::Repo;
-    use std::fs;
-    use std::process::Command;
+    use std::{fs, process::Command};
 
     fn has_clang() -> bool {
         Command::new("clang++").arg("--version").output().is_ok_and(|o| o.status.success())

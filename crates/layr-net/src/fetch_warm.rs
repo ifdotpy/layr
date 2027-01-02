@@ -13,13 +13,17 @@ use layr_core::{
     git::{LocalGitSubcmd, local_git_cmd},
     normalize_repo_path,
 };
-use layr_objects::{ObjectPool, fsutil::lossy, materialize_cache_tree};
+use layr_objects::{
+    ObjectPool,
+    fsutil::{elapsed_ms, lossy, now_unix_nanos},
+    materialize_cache_tree,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::Instant,
 };
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -79,7 +83,7 @@ pub fn stream_fetch_and_warm_cache(
     let miss_report = |t: Instant| StreamWarmReport {
         cache_dir: target_dir.clone(),
         transport: label.clone(),
-        total_ms: t.elapsed().as_millis() as u64,
+        total_ms: elapsed_ms(t),
         ..Default::default()
     };
     let snap = match &backend {
@@ -117,12 +121,7 @@ pub fn stream_fetch_and_warm_cache(
     let (root_id, exact, inherited) = (entry.tree_id, entry.commit_oid == head_oid, Some(entry.commit_oid.clone()));
     let parent = target_dir.parent().context("cache path has no parent")?;
     fs::create_dir_all(parent)?;
-    let tmp_dir = parent.join(format!(
-        ".tmp-layr-stream-{}-{}-{}",
-        root_id.short(),
-        std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
-    ));
+    let tmp_dir = parent.join(format!(".tmp-layr-stream-{}-{}-{}", root_id.short(), std::process::id(), now_unix_nanos()));
     fs::create_dir_all(&tmp_dir)?;
     let local_pool = home.join("objects").is_dir().then(|| ObjectPool::open_readonly(home.join("objects")));
 
@@ -147,7 +146,7 @@ pub fn stream_fetch_and_warm_cache(
     .inspect_err(|_| {
         let _ = fs::remove_dir_all(&tmp_dir);
     })?;
-    let fetch_and_unpack_ms = t_fetch.elapsed().as_millis() as u64;
+    let fetch_and_unpack_ms = elapsed_ms(t_fetch);
     let t_reloc = Instant::now();
     let (warm_hit, exact_hit, cold_fallback, diagnostic) = match layr_cache::store::install_git_cache(
         &tmp_dir,
@@ -173,8 +172,8 @@ pub fn stream_fetch_and_warm_cache(
         blobs_fetched,
         bytes_written,
         fetch_and_unpack_ms,
-        relocate_ms: t_reloc.elapsed().as_millis() as u64,
-        total_ms: t_total.elapsed().as_millis() as u64,
+        relocate_ms: elapsed_ms(t_reloc),
+        total_ms: elapsed_ms(t_total),
         transport: label,
         diagnostic,
     })

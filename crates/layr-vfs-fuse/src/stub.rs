@@ -5,11 +5,13 @@
 //! non-Linux hosts.
 
 use crate::FuseMountConfig;
-use anyhow::{Result, anyhow};
+use anyhow::{Result, bail};
 use layr_vfs_core::{LayerSpec, LineVfs, OverlapRegistry, TreeCache};
 use std::sync::Arc;
 
-const UNSUPPORTED_MSG: &str = "Unsupported on this OS (Linux FUSE only)";
+fn unsupported<T>() -> Result<T> {
+    bail!("Unsupported on this OS (Linux FUSE only)")
+}
 
 /// Returns `false` on non-Linux operating systems.
 pub fn fuse_direct_io_mmap_available() -> bool {
@@ -42,17 +44,19 @@ impl FuseHub {
         &self.overlap_registry
     }
 
+    pub fn drain_stale(&self) {}
+
     pub fn mount_line(&self, _name: impl Into<String>, _vfs: Arc<LineVfs>, _cfg: FuseMountConfig) -> Result<()> {
-        Err(anyhow!(UNSUPPORTED_MSG))
+        unsupported()
     }
 
     #[cfg(test)]
     pub fn unmount_line(&self, _name: &str) -> Result<()> {
-        Err(anyhow!(UNSUPPORTED_MSG))
+        unsupported()
     }
 
     pub fn unmount_line_checked(&self, _name: &str, _expected_token: Option<&str>) -> Result<crate::UnmountStatus> {
-        Err(anyhow!(UNSUPPORTED_MSG))
+        unsupported()
     }
 
     pub fn unmount_all(&self) -> Result<()> {
@@ -68,11 +72,11 @@ impl FuseHub {
     }
 
     pub fn fsmonitor_query_v2(&self, _name: &str, _token: &str) -> Result<(String, Vec<String>)> {
-        Err(anyhow!(UNSUPPORTED_MSG))
+        unsupported()
     }
 
     pub fn rollback_line(&self, _name: &str, _epoch: u64) -> Result<usize> {
-        Err(anyhow!(UNSUPPORTED_MSG))
+        unsupported()
     }
 
     pub fn switch_base_line(
@@ -83,6 +87,6 @@ impl FuseHub {
         _reset_upper: bool,
         _clear_paths: &[String],
     ) -> Result<usize> {
-        Err(anyhow!(UNSUPPORTED_MSG))
+        unsupported()
     }
 }

@@ -2,19 +2,26 @@
 
 use super::{CLIENT_IO_TIMEOUT, CcDaemonState, IDLE_READ_TIMEOUT, read_line_max, run_accept, run_cc_client, serve_cc_io};
 use anyhow::{Context, Result};
-use layr_net::{LocalLoopbackClient, pairing::constant_time_eq};
-use layr_objects::fsutil::{open_nofollow, sha256_hex};
+use layr_net::{LocalLoopbackClient, http_client::DeadlineStream, pairing::constant_time_eq};
+use layr_objects::{
+    LayerKey,
+    fsutil::{ensure_parent_dir, open_nofollow, sha256_hex},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_str, to_vec};
-use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener as StdTcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncWriteExt, BufReader as TokioBufReader};
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use std::{
+    fs::{self, File},
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpListener as StdTcpListener, TcpStream},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncWriteExt, BufReader as TokioBufReader},
+    net::TcpListener,
+    sync::oneshot,
+};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -45,7 +52,7 @@ pub fn cc_addr_path(home: &Path) -> PathBuf {
 }
 
 fn hex32() -> String {
-    hex::encode(layr_objects::LayerKey::generate().0)
+    hex::encode(LayerKey::generate().0)
 }
 
 fn proof(domain: &[u8], token: &str, nonce: &str) -> String {
@@ -53,9 +60,7 @@ fn proof(domain: &[u8], token: &str, nonce: &str) -> String {
 }
 
 fn lock_addr(path: &Path) -> io::Result<File> {
-    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(p)?;
-    }
+    ensure_parent_dir(path)?;
     let f = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path.with_extension("addr.lock"))?;
     let deadline = Instant::now() + LOCK_TIMEOUT;
     loop {
@@ -80,12 +85,14 @@ pub(super) fn write_addr_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(windows)]
 mod win_acl {
     use anyhow::{Result, bail};
-    use std::ffi::c_void;
-    use std::fs::{self, File, OpenOptions};
-    use std::io::Write;
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-    use std::path::Path;
-    use std::ptr::null_mut;
+    use std::{
+        ffi::c_void,
+        fs::{self, File, OpenOptions},
+        io::Write,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+        path::Path,
+        ptr::null_mut,
+    };
 
     type Ptr = *mut c_void;
     #[repr(C)]
@@ -318,7 +325,7 @@ fn client_handshake(s: TcpStream, token: &str) -> Option<TcpStream> {
     let nonce = hex32()[..NONCE_HEX_LEN].to_string();
     let mut payload = to_vec(&AuthReq { auth: proof(b"layr-cc-c2s\0", token, &nonce), nonce: nonce.clone() }).ok()?;
     payload.push(b'\n');
-    let mut ds = layr_net::http_client::DeadlineStream::new(s, deadline);
+    let mut ds = DeadlineStream::new(s, deadline);
     ds.write_all(&payload).and_then(|()| ds.flush()).ok()?;
     let mut buf = Vec::new();
     let mut r = BufReader::new(ds);

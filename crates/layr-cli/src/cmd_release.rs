@@ -1,5 +1,6 @@
 use crate::{cmd_net::lifecycle::heal_macos_launch_agents_after_update, context::CliCtx};
-use anyhow::{Context, Result, anyhow, bail};
+use NetOp::*;
+use anyhow::{Context, Error, Result, anyhow, bail};
 use flate2::read::GzDecoder;
 use http::Method;
 use layr_core::{GlobalConfig, LocalPeerConfig};
@@ -9,17 +10,18 @@ use layr_net::{
 };
 use layr_objects::{
     cost::NetOp,
-    fsutil::lossy,
-    fsutil::{sha256_hex, user_exec_cmd},
+    fsutil::{lossy, sha256_hex, user_exec_cmd},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, to_vec};
 use std::{
     collections::BTreeMap,
     env,
     fs::{self, read_to_string},
     io::Read,
+    ops::Range,
     path::{Path, PathBuf},
+    process,
     str::from_utf8,
     sync::Arc,
     time::Duration,
@@ -106,7 +108,7 @@ pub fn extract_tar_gz_member(tar_gz: &[u8], member_basename: &str) -> Result<Vec
         if hdr.iter().all(|&b| b == 0) {
             break;
         }
-        let field = |r: std::ops::Range<usize>| from_utf8(&hdr[r]).unwrap_or("");
+        let field = |r: Range<usize>| from_utf8(&hdr[r]).unwrap_or("");
         let typeflag = hdr[156];
         let size_field = field(124..136).trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
         let size = if size_field.is_empty() {
@@ -171,8 +173,7 @@ struct ReleasePublisher {
 
 impl ReleasePublisher {
     async fn put_once(&self, url: &str, hdrs: &[(&str, &str)], bytes: Vec<u8>) -> Result<(u16, String)> {
-        let resp =
-            self.client.send(NetOp::ReleaseUpload, Method::PUT, url, hdrs, bytes).await.with_context(|| format!("PUT {url}"))?;
+        let resp = self.client.send(ReleaseUpload, Method::PUT, url, hdrs, bytes).await.with_context(|| format!("PUT {url}"))?;
         let code = resp.status().as_u16();
         let body = if upload_ok(code) {
             resp.drain_body().await;
@@ -284,7 +285,7 @@ pub fn cmd_release_publish(
         let mut merged_state = state;
         if append {
             let list_get_url = format!("{}/p/{}/release/{}", pub_ctx.origin, pub_ctx.project, pub_ctx.tag);
-            if let Ok(r) = pub_ctx.client.send(NetOp::ReleaseList, Method::GET, &list_get_url, GET_JSON_HDRS, vec![]).await
+            if let Ok(r) = pub_ctx.client.send(ReleaseList, Method::GET, &list_get_url, GET_JSON_HDRS, vec![]).await
                 && r.status().is_success()
                 && let Ok(existing) = r.json::<PublicReleaseList>().await
             {
@@ -298,8 +299,8 @@ pub fn cmd_release_publish(
         }
         let list =
             PublicReleaseList { version: pub_ctx.tag.clone(), state: merged_state, files: entries_map.into_values().collect() };
-        pub_ctx.upload("files.json", serde_json::to_vec(&list)?, use_v2, false).await?;
-        Ok::<_, anyhow::Error>(list)
+        pub_ctx.upload("files.json", to_vec(&list)?, use_v2, false).await?;
+        Ok::<_, Error>(list)
     })?;
 
     ctx.emit_or(
@@ -364,7 +365,7 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
     let manifest_url = format!("{base}/release/{}", release_ref(version.as_deref()));
     let client = MeteredHttpClient::new(Duration::from_secs(60), None)?;
     let resp = client
-        .send_blocking(NetOp::ReleaseList, Method::GET, &manifest_url, GET_JSON_HDRS, vec![])
+        .send_blocking(ReleaseList, Method::GET, &manifest_url, GET_JSON_HDRS, vec![])
         .with_context(|| format!("GET {manifest_url}"))?;
     if !resp.status().is_success() {
         bail!("failed to query release metadata at {manifest_url}: HTTP {}", resp.status().as_u16());
@@ -409,7 +410,7 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
         .ok_or_else(|| anyhow!("release {} has no archive for platform {platform}", list.version))?;
     let download_url = format!("{base}/release/{}/{}", list.version, asset.name);
     let dl = client
-        .send_blocking(NetOp::ReleaseDownload, Method::GET, &download_url, &[], vec![])
+        .send_blocking(ReleaseDownload, Method::GET, &download_url, &[], vec![])
         .with_context(|| format!("downloading {download_url}"))?;
     if !dl.status().is_success() {
         bail!("failed to download {download_url}: HTTP {}", dl.status().as_u16());
@@ -427,7 +428,7 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
     };
     let exe_dir = exe_path.parent().ok_or_else(|| anyhow!("executable path has no parent: {}", exe_path.display()))?;
     fs::create_dir_all(exe_dir)?;
-    let tmp_path = exe_dir.join(format!(".layr-update-{}.tmp", std::process::id()));
+    let tmp_path = exe_dir.join(format!(".layr-update-{}.tmp", process::id()));
     fs::write(&tmp_path, &bin_bytes).with_context(|| format!("writing staging binary {}", tmp_path.display()))?;
     #[cfg(unix)]
     {
@@ -457,8 +458,9 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
     if let Some(exe_name) = exe_path.file_name()
         && exe_name == "layr"
     {
+        use layr_objects::fsutil::LstatExt;
         let cc_link = exe_dir.join("layr-cc");
-        if fs::symlink_metadata(&cc_link).is_err() {
+        if !cc_link.lstat_exists() {
             let _ = std::os::unix::fs::symlink(exe_name, &cc_link);
         }
     }
@@ -489,8 +491,7 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
+    use flate2::{Compression, write::GzEncoder};
     use std::io::Write;
 
     #[test]
