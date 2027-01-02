@@ -23,11 +23,14 @@ use hyper::body::Incoming;
 use hyper::{server::conn::http2, service::service_fn};
 #[cfg(unix)]
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use layr_objects::fsutil::{lossy, write_file_atomic};
 use serde::{Deserialize, Serialize};
+use serde_json::{from_slice, to_vec};
 use std::{
     collections::BTreeMap,
     fs,
     path::PathBuf,
+    slice,
     sync::{Arc, Mutex},
 };
 #[cfg(unix)]
@@ -70,13 +73,7 @@ struct SnapshotterState {
 
 impl SnapshotterState {
     fn persist(&self, store: &SnapshotMetaStore) -> Result<()> {
-        layr_objects::fsutil::write_file_atomic(
-            &self.cfg.root_dir.join("meta.json"),
-            &serde_json::to_vec(store)?,
-            "meta",
-            None,
-            false,
-        )
+        write_file_atomic(&self.cfg.root_dir.join("meta.json"), &to_vec(store)?, "meta", None, false)
     }
 
     fn snap_dir(&self, id: u64) -> PathBuf {
@@ -219,7 +216,7 @@ pub async fn run_snapshotter_server_with_engine(cfg: SnapshotterConfig, engine: 
     fs::create_dir_all(cfg.root_dir.join("snapshots"))?;
     let meta_path = cfg.root_dir.join("meta.json");
     let store = if meta_path.is_file() {
-        serde_json::from_slice(&fs::read(&meta_path)?).unwrap_or_default()
+        from_slice(&fs::read(&meta_path)?).unwrap_or_default()
     } else {
         SnapshotMetaStore { next_id: 1, records: BTreeMap::new() }
     };
@@ -291,7 +288,7 @@ async fn handle_grpc(
             let key = decode_single_key_req(msg);
             let res = state.stat(&key).ok_or_else(|| anyhow!("snapshot {key} not found"));
             grpc_res(res, 5, |r| {
-                if method == "Stat" { encode_repeated(std::slice::from_ref(&r), encode_info) } else { encode_usage_resp(4096, 1) }
+                if method == "Stat" { encode_repeated(slice::from_ref(&r), encode_info) } else { encode_usage_resp(4096, 1) }
             })
         }
         "List" => {
@@ -302,7 +299,7 @@ async fn handle_grpc(
         "Update" => (
             0,
             String::new(),
-            state.stat(&decode_single_key_req(msg)).map_or_default(|r| encode_repeated(std::slice::from_ref(&r), encode_info)),
+            state.stat(&decode_single_key_req(msg)).map_or_default(|r| encode_repeated(slice::from_ref(&r), encode_info)),
         ),
         _ => (12, format!("unimplemented method {path}"), vec![]),
     };
@@ -437,7 +434,7 @@ fn decode_pb_fields(buf: &[u8]) -> Vec<(u32, &[u8])> {
 }
 
 fn pb_string(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+    lossy(bytes).into_owned()
 }
 
 fn decode_map_entry(entry: &[u8]) -> Option<(String, String)> {

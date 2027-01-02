@@ -70,21 +70,7 @@ fn launch(ctx: &CliCtx, opts: &UnifiedRunOptions) -> Result<Value> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let handoff = layr_objects::cost::handoff_in_flight(true);
-    if handoff {
-        cmd.env("LAYR_COST_HANDOFF", "1");
-    }
-    let mut worker = match cmd.spawn() {
-        Ok(w) => w,
-        Err(e) => {
-            if handoff {
-                layr_objects::cost::handoff_in_flight(false);
-            }
-            return Err(e.into());
-        }
-    };
+    let mut worker = crate::host_vfs::spawn_detached_handoff(&mut cmd)?;
     let (input, output) = (worker.stdin.take().unwrap(), worker.stdout.take().unwrap());
     std::thread::spawn(move || worker.wait());
     to_writer(input, opts)?;

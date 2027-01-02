@@ -328,7 +328,6 @@ impl UblkServer {
 #[cfg(target_os = "linux")]
 mod linux_ublk {
     use super::*;
-    use crate::nbd::spawn_block_read;
     use anyhow::{Context, anyhow};
     use layr_objects::fsutil::unpoison;
     use libc::*;
@@ -339,6 +338,7 @@ mod linux_ublk {
     };
     use std::fs::{self, File, OpenOptions};
     use std::io::Error;
+    use std::mem::{self, DropGuard};
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::ptr;
@@ -650,10 +650,10 @@ mod linux_ublk {
             // holds a pointer into a userspace stack/heap buffer across async ring teardown.
             let efd_raw = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
             let efd = (efd_raw >= 0).then(|| Arc::new(unsafe { OwnedFd::from_raw_fd(efd_raw) }));
-            let done = Arc::new((Mutex::new(Vec::<(usize, i32, Vec<u8>)>::new()), Condvar::new()));
+            let done = Arc::new((Mutex::new(Vec::<(usize, i32, Option<Vec<u8>>)>::new()), Condvar::new()));
             // Unwind-safe drain guard: even if task submission panics, wait for all dispatched
             // workers to finish before leaving `serve()`. Each worker also owns its `Vec<u8>`.
-            let mut inflight = std::mem::DropGuard::new((0usize, done.clone()), |(mut n, d)| {
+            let mut inflight = DropGuard::new((0usize, done.clone()), |(mut n, d)| {
                 let mut g = unpoison(d.0.lock());
                 while n > 0 {
                     if g.is_empty() {
@@ -676,9 +676,9 @@ mod linux_ublk {
                     if wait && g.is_empty() {
                         g = unpoison(done.1.wait(g));
                     }
-                    for (dt, res, buf) in std::mem::take(&mut *g) {
+                    for (dt, res, buf) in mem::take(&mut *g) {
                         *inf = inf.saturating_sub(1);
-                        s.bufs[dt] = Some(buf);
+                        s.bufs[dt] = Some(buf.unwrap_or_else(|| vec![0u8; DEFAULT_MAX_IO_BUF_BYTES as usize]));
                         if s.push(commit_op, dt, res).is_ok() {
                             *sub += 1;
                         }
@@ -724,25 +724,31 @@ mod linux_ublk {
                         continue;
                     }
                     let desc = unsafe { *self.descs.at::<UblksrvIoDesc>(0).add(tag) };
+                    let len = desc.len_bytes();
                     if efd_armed
                         && desc.op() == UBLK_IO_OP_READ
                         && let Some(ref e) = efd
+                        && self.bufs[tag].as_ref().is_some_and(|b| len <= b.len())
                         && let Some(buf) = self.bufs[tag].take()
                     {
-                        let (b, d, wfd) = (backend.clone(), done.clone(), e.clone());
+                        let (d, wfd) = (done.clone(), e.clone());
                         inflight.0 += 1;
-                        // Move buffer ownership into the task; DropGuard returns `(tag, res, buf)`
-                        // even if the runtime drops the task unrun or panics during submission.
-                        let mut guard = std::mem::DropGuard::new((d, wfd, -EIO, Some(buf)), move |(d, wfd, res, mut buf)| {
-                            if let Some(buf) = buf.take() {
-                                unpoison(d.0.lock()).push((tag, res, buf));
-                                d.1.notify_all();
-                            }
+                        // DropGuard ensures `(tag, res, buf)` is always delivered and eventfd woken
+                        // even if the async runtime drops the task unrun or panics before `done`.
+                        let mut guard = DropGuard::new((d, wfd, -EIO, None::<Vec<u8>>), move |(d, wfd, res, buf)| {
+                            unpoison(d.0.lock()).push((tag, res, buf));
+                            d.1.notify_all();
                             wake_eventfd(wfd.as_raw_fd());
                         });
-                        spawn_block_read(move || {
-                            guard.2 = run_ublk_io(b.as_ref(), &desc, guard.3.as_mut().expect("ublk read buffer"));
-                        });
+                        backend.clone().dispatch_read(
+                            desc.offset_bytes(),
+                            buf,
+                            len,
+                            Box::new(move |res, buf| {
+                                guard.2 = if res.is_ok() { len as i32 } else { -EIO };
+                                guard.3 = Some(buf);
+                            }),
+                        );
                         continue;
                     }
                     drain_done(self, &mut inflight.0, &mut to_submit, true);
@@ -878,9 +884,6 @@ mod linux_ublk {
             }
             fn flush(&self) -> Result<()> {
                 Ok(())
-            }
-            fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
-                None
             }
         }
 

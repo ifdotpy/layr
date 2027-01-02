@@ -1394,16 +1394,19 @@ mod tests {
                 Arc::new(ChunkStats::default()),
             ));
             for c in 0..128usize {
-                let d = dev.clone();
                 let done = completed.clone();
                 let tx = done_tx.clone();
-                crate::nbd::spawn_block_read(move || {
-                    let mut buf = vec![0u8; 4096];
-                    d.read_at((c * chunk_size) as u64, &mut buf).unwrap();
-                    if done.fetch_add(1, Ordering::SeqCst) + 1 == total_reads {
-                        let _ = tx.send(());
-                    }
-                });
+                dev.clone().dispatch_read(
+                    (c * chunk_size) as u64,
+                    vec![0u8; 4096],
+                    4096,
+                    Box::new(move |res, _buf| {
+                        res.unwrap();
+                        if done.fetch_add(1, Ordering::SeqCst) + 1 == total_reads {
+                            let _ = tx.send(());
+                        }
+                    }),
+                );
             }
         }
         drop(done_tx);
@@ -1415,6 +1418,55 @@ mod tests {
         });
         assert_eq!(completed.load(Ordering::SeqCst), total_reads);
 
+        // Silent-peer isolation: 128 reads parked on an unresponsive peer on device A must NEVER
+        // stall a local/warm read on device B (zero blocking threads held by parked remote misses).
+        let (silent_addr, _silent_srv) = rt.block_on(async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = l.local_addr().unwrap();
+            let h = tokio::spawn(async move {
+                let mut conns = vec![];
+                while let Ok((s, _)) = l.accept().await {
+                    conns.push(s);
+                }
+            });
+            (a, h)
+        });
+        let silent_dev: Arc<dyn BlockBackend> = Arc::new(ChunkedBlockDevice::new(
+            rep.manifest.clone(),
+            cm.chunks.clone(),
+            ObjectPool::open(dir.join("silent-pool")).unwrap(),
+            RemoteChunkFetcher::from_urls(&client_home, Some(&format!("http://{silent_addr}")), None).unwrap(),
+            rt.handle().clone(),
+            16,
+            Arc::new(ChunkStats::default()),
+        ));
+        for c in 0..128usize {
+            silent_dev.clone().dispatch_read((c * chunk_size) as u64, vec![0u8; 4096], 4096, Box::new(|_, _| {}));
+        }
+        let local_dev: Arc<dyn BlockBackend> = Arc::new(ChunkedBlockDevice::new(
+            rep.manifest.clone(),
+            cm.chunks.clone(),
+            src_pool,
+            RemoteChunkFetcher::None,
+            rt.handle().clone(),
+            16,
+            Arc::new(ChunkStats::default()),
+        ));
+        let (ltx, lrx) = std::sync::mpsc::channel();
+        local_dev.dispatch_read(
+            0,
+            vec![0u8; 4096],
+            4096,
+            Box::new(move |res, _| {
+                let _ = ltx.send(res.is_ok());
+            }),
+        );
+        assert!(
+            lrx.recv_timeout(std::time::Duration::from_secs(2)).expect("local device must not stall behind silent peer"),
+            "local device read must succeed"
+        );
+
+        _silent_srv.abort();
         server.abort();
         let _ = fs::remove_dir_all(&dir);
     }

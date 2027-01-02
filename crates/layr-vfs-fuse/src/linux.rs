@@ -41,19 +41,27 @@ use fuser::{
     ReplyStatfs, ReplyWrite, Request, SecurityContext, Session, SessionACL, SetAttr as FuseSetAttr, TimeOrNow, WriteFlags,
 };
 use layr_objects::{
-    fsutil::{LocalTool, linux_kernel_at_least, local_tool_cmd, time_parts},
+    fsutil::{LocalTool, linux_kernel_at_least, local_tool_cmd, lossy, time_parts},
     mountinfo::{self, MountRow},
 };
 use layr_vfs_core::*;
+use libc::{
+    EACCES, EBUSY, ENODEV, ENOTCONN, EPERM, F_GETFL, F_SETFL, O_ACCMODE, O_NONBLOCK, O_RDONLY, RLIM_INFINITY, RLIMIT_NOFILE,
+    SYS_io_uring_setup, close, fcntl, geteuid, getrlimit, major, minor, rlimit, statfs, syscall,
+};
 use std::{
     cell::RefCell,
-    collections::HashMap,
-    ffi::OsStr,
+    collections::{HashMap, HashSet},
+    env,
+    ffi::{CString, OsStr},
     fmt, fs,
     io::{self, Error as IoError, ErrorKind, Result as IoResult},
+    mem::{ManuallyDrop, MaybeUninit},
     ops::Range,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    process::{Child, Command},
+    slice,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU32, Ordering::*},
@@ -98,10 +106,10 @@ pub fn fuse_uring_available() -> bool {
     }
     let mut params = [0u64; 15];
     // SAFETY: valid zeroed 120-byte `io_uring_params` struct passed to `io_uring_setup`.
-    let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, 2u32, params.as_mut_ptr()) } as i32;
+    let fd = unsafe { syscall(SYS_io_uring_setup, 2u32, params.as_mut_ptr()) } as i32;
     if fd >= 0 {
         unsafe {
-            libc::close(fd);
+            close(fd);
         }
         true
     } else {
@@ -113,8 +121,8 @@ pub fn fuse_uring_available() -> bool {
 /// (`/dev/fuse` clones, `abort_fd`, `fusermount3`, and VFS reads) before enabling FUSE io_uring.
 fn fuse_uring_has_fd_headroom() -> bool {
     let Some(queues) = fuser::uring_queue_count() else { return false };
-    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 || lim.rlim_cur == libc::RLIM_INFINITY {
+    let mut lim = rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { getrlimit(RLIMIT_NOFILE, &mut lim) } != 0 || lim.rlim_cur == RLIM_INFINITY {
         return true;
     }
     let Ok(open) = fs::read_dir("/proc/self/fd").map(|d| d.count()) else { return true };
@@ -135,7 +143,7 @@ fn build_fuser_config(name: &str, allow_other: bool, use_uring: bool) -> FuserCo
 }
 
 fn is_permission_denied(err: &io::Error) -> bool {
-    err.kind() == ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES))
+    err.kind() == ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(EPERM | EACCES))
 }
 
 #[inline]
@@ -260,6 +268,25 @@ impl DirCursorCache {
     }
 }
 
+fn abort_and_reap(
+    abort_fd: Option<fs::File>,
+    mut sess: BackgroundSession,
+    detach: Option<(PathBuf, u64, String)>,
+) -> Option<JoinHandle<()>> {
+    let aborted = abort_fd.is_some_and(|mut f| io::Write::write_all(&mut f, b"1").is_ok());
+    sess.disarm_mount();
+    let sess = ManuallyDrop::new(sess);
+    Builder::new()
+        .name("fuse-reap".into())
+        .spawn(move || {
+            if let Some((mp, dev, key)) = detach {
+                let _ = detach_layr_mounts_inner(&mp, dev, &key, aborted);
+            }
+            let _ = ManuallyDrop::into_inner(sess).join();
+        })
+        .ok()
+}
+
 /// Thin Linux FUSE filesystem adapter implementing `Filesystem` directly over
 /// [`Arc<LineVfs>`].
 pub struct LayrFuseFs {
@@ -289,7 +316,7 @@ impl LayrFuseFs {
     /// Writable handles use `FOPEN_DIRECT_IO` (with `FUSE_DIRECT_IO_ALLOW_MMAP` negotiated at init)
     /// so every write goes directly to the VFS without kernel page-cache staleness.
     fn file_open_flags(open_flags: i32) -> FopenFlags {
-        if open_flags & libc::O_ACCMODE != libc::O_RDONLY {
+        if open_flags & O_ACCMODE != O_RDONLY {
             FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_DIRECT_IO
         } else {
             FopenFlags::FOPEN_KEEP_CACHE
@@ -299,7 +326,7 @@ impl LayrFuseFs {
     /// Open `ino` with `open_flags`: the handle is `1` for a writable open, which the core tracks
     /// until `release`.
     fn open_handle(&self, ino: u64, open_flags: i32) -> (FileHandle, FopenFlags) {
-        let writable = open_flags & libc::O_ACCMODE != libc::O_RDONLY;
+        let writable = open_flags & O_ACCMODE != O_RDONLY;
         if writable {
             self.vfs.mark_ino_dirty_for_open(ino);
         }
@@ -611,7 +638,7 @@ impl Filesystem for LayrFuseFs {
             match self.vfs.read_into(ino.0, offset, dst) {
                 Ok((n, _)) => {
                     // SAFETY: `LineVfs::read_into` initialized the first `n` bytes of `dst`.
-                    let data = unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), n) };
+                    let data = unsafe { slice::from_raw_parts(dst.as_ptr().cast::<u8>(), n) };
                     reply.data(data);
                 }
                 Err(e) => reply.error(vfs_err_to_errno(e)),
@@ -801,7 +828,7 @@ pub struct FuseHub {
     mount_lock: Mutex<()>,
     /// Serializes detaches so `unmount_all` / concurrent unmounts never race past `FREEZING`.
     detach_lock: Mutex<()>,
-    mounted: RwLock<HashMap<String, MountedLine>>,
+    mounted: Arc<RwLock<HashMap<String, MountedLine>>>,
 }
 
 impl fmt::Debug for FuseHub {
@@ -818,7 +845,7 @@ impl FuseHub {
             overlap_registry,
             mount_lock: Mutex::new(()),
             detach_lock: Mutex::new(()),
-            mounted: RwLock::new(HashMap::new()),
+            mounted: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -844,11 +871,11 @@ impl FuseHub {
         }
 
         let try_allow_other = cfg.allow_other
-            || match std::env::var("LAYR_FUSE_ALLOW_OTHER").ok().as_deref().map(str::trim) {
+            || match env::var("LAYR_FUSE_ALLOW_OTHER").ok().as_deref().map(str::trim) {
                 Some(t) if t == "0" || t.eq_ignore_ascii_case("false") => false,
                 Some(t) if t == "1" || t.eq_ignore_ascii_case("true") => true,
                 _ => {
-                    (unsafe { libc::geteuid() == 0 })
+                    (unsafe { geteuid() == 0 })
                         || fs::read_to_string("/etc/fuse.conf").is_ok_and(|c| parse_fuse_conf_allow_other(&c))
                 }
             };
@@ -869,12 +896,29 @@ impl FuseHub {
         let pre_mount_dev = device_of(&mount_point).ok();
         let mount_ctx = |what: &str| format!("{what} FUSE line '{name}' at {}", mount_point.display());
         let open_session = |use_uring: bool| -> Result<Session<LayrFuseFs>> {
-            let make = |allow_other: bool| {
-                Session::new(
+            let make = |allow_other: bool| -> io::Result<Session<LayrFuseFs>> {
+                let mut s = Session::new(
                     LayrFuseFs::new(vfs.clone(), &cfg, use_uring),
                     &mount_point,
                     &build_fuser_config(&name, allow_other, use_uring),
-                )
+                )?;
+                if use_uring {
+                    let (mounted_ref, name_ref, vfs_ref) = (Arc::clone(&self.mounted), name.clone(), Arc::clone(&vfs));
+                    s.set_uring_fatal_handler(Arc::new(move || {
+                        // Connection-specific abort + hub eviction without unverified pathname umount.
+                        vfs_ref.mark_closed_and_unmount();
+                        let removed = {
+                            let mut g = mounted_ref.write().unwrap();
+                            g.get(&name_ref).is_some_and(|m| Arc::ptr_eq(&m.vfs, &vfs_ref)).then(|| g.remove(&name_ref)).flatten()
+                        };
+                        if let Some(mut m) = removed
+                            && let Some(sess) = m.session.take()
+                        {
+                            abort_and_reap(m.abort_fd.take(), sess, Some((m.mount_point, m.mount_dev, name_ref.clone())));
+                        }
+                    }));
+                }
+                Ok(s)
             };
             match make(try_allow_other) {
                 Ok(session) => Ok(session),
@@ -884,36 +928,34 @@ impl FuseHub {
             }
         };
         let session = open_session(want_uring)?;
-        let (negotiated_uring, notifier) = (session.negotiated_uring(), session.notifier());
-        let (notifier, mut bg) = match session.spawn_checked() {
-            Ok(bg) => (notifier, bg),
+        let negotiated_uring = session.negotiated_uring();
+        let bg = match session.spawn_checked() {
+            Ok(bg) => bg,
             Err((err, true))
                 if want_uring && negotiated_uring && pre_mount_dev.is_some() && device_of(&mount_point).ok() == pre_mount_dev =>
             {
                 // Ring creation/registration failed on one or more queues and the original mount
                 // was verified detached; retry on `/dev/fuse`.
                 eprintln!("warning: FUSE io_uring setup failed for '{name}' ({err}); falling back to /dev/fuse");
-                let fallback = open_session(false)?;
-                (fallback.notifier(), fallback.spawn().with_context(|| mount_ctx("failed to spawn session thread for"))?)
+                open_session(false)?.spawn().with_context(|| mount_ctx("failed to spawn session thread for"))?
             }
             Err((err, _)) => return Err(anyhow::Error::from(err).context(mount_ctx("failed to spawn session thread for"))),
         };
+        let notifier = bg.notifier();
 
         // Wait until the kernel mount is actively answering `getattr(ROOT_INO)` before
         // returning to the caller.
         if let Err(err) = wait_until_mount_ready(&mount_point) {
             // Bounded unmount+join; a session that refused `init` reports why.
-            let err = bg.umount_and_join().err().filter(|e| e.raw_os_error() != Some(libc::EBUSY)).map_or(err, Into::into);
+            let err = bg.umount_and_join().err().filter(|e| e.raw_os_error() != Some(EBUSY)).map_or(err, Into::into);
             return Err(err).with_context(|| mount_ctx("mount did not become ready for"));
         }
 
         let mount_dev = device_of(&mount_point).unwrap_or(0);
         // Open fusectl abort fd while this session still holds `/dev/fuse` open, then verify
         // `(mount_dev, layr:<name>)` in mountinfo so `abort_fd` is bound to this kernel `fuse_conn`.
-        let abort_fd = (mount_dev != 0 && libc::major(mount_dev) == 0)
-            .then(|| {
-                fs::OpenOptions::new().write(true).open(format!("/sys/fs/fuse/connections/{}/abort", libc::minor(mount_dev))).ok()
-            })
+        let abort_fd = (mount_dev != 0 && major(mount_dev) == 0)
+            .then(|| fs::OpenOptions::new().write(true).open(format!("/sys/fs/fuse/connections/{}/abort", minor(mount_dev))).ok())
             .flatten();
         let verified = mount_dev != 0
             && mountinfo::read_file(&mut mountinfo_file).is_ok_and(|rows| family_state(&rows, mount_dev, &name) == Owned)
@@ -922,19 +964,19 @@ impl FuseHub {
             drop(abort_fd);
             // Permanently close VFS so an unverified session can never stay writable outside the hub.
             vfs.mark_closed_and_unmount();
-            bg.disarm_mount();
-            let _ = Builder::new().name("fuse-reap".into()).spawn(move || {
-                let _ = bg.join();
-            });
+            abort_and_reap(None, bg, None);
             return Err(anyhow!("failed to verify LayrFS mount identity for line '{name}' at {}", mount_point.display()));
+        }
+        let mut mounted = self.mounted.write().unwrap();
+        if vfs.is_closed() {
+            drop(mounted);
+            abort_and_reap(abort_fd, bg, Some((mount_point, mount_dev, name.clone())));
+            return Err(anyhow!("FUSE io_uring queue failed during startup for line '{name}'"));
         }
         // Attach the hub's shared OverlapRegistry only after verification succeeds (under `mount_lock`)
         // so a failed or losing concurrent mount never sends dirty events.
         vfs.attach_overlap_registry(self.overlap_registry.clone());
-        self.mounted
-            .write()
-            .unwrap()
-            .insert(name, MountedLine { vfs, mount_point, mount_dev, abort_fd, notifier, session: Some(bg) });
+        mounted.insert(name, MountedLine { vfs, mount_point, mount_dev, abort_fd, notifier, session: Some(bg) });
         Ok(())
     }
 
@@ -982,19 +1024,9 @@ impl FuseHub {
         vfs.mark_closed_and_unmount();
         let mounted = self.mounted.write().unwrap().remove(name);
         let reap = mounted.and_then(|mut m| {
-            let mut session = m.session.take()?;
-            let abort_fd = m.abort_fd.take();
-            session.disarm_mount();
+            let (sess, abort_fd) = (m.session.take()?, m.abort_fd.take());
             drop(m);
-            if let Some(mut f) = abort_fd {
-                let _ = io::Write::write_all(&mut f, b"1");
-            }
-            Builder::new()
-                .name("fuse-reap".into())
-                .spawn(move || {
-                    let _ = session.join();
-                })
-                .ok()
+            abort_and_reap(abort_fd, sess, None)
         });
         Ok((UnmountStatus::Detached { token_checked: expected_token.is_some() }, reap))
     }
@@ -1087,7 +1119,7 @@ impl FuseHub {
 /// A connection that is already gone holds no cache to invalidate (`fuser` ignores `ENOENT` itself).
 fn ignore_inval_err(res: IoResult<()>) -> IoResult<()> {
     match res {
-        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTCONN | libc::ENODEV)) => Ok(()),
+        Err(e) if matches!(e.raw_os_error(), Some(ENOTCONN | ENODEV)) => Ok(()),
         res => res,
     }
 }
@@ -1159,7 +1191,7 @@ enum MountOwnership {
 /// True when `target` is safe to detach: no non-ancestor row covers `target.mount_point` or
 /// any ancestor directory of it, and no foreign child mount is nested beneath `target`.
 fn row_is_visible(rows: &[MountRow], target: &MountRow, dev: u64, key: &str) -> bool {
-    let mut ancestors = std::collections::HashSet::new();
+    let mut ancestors = HashSet::new();
     let mut cur = target.mount_id;
     while ancestors.insert(cur) {
         let Some(r) = rows.iter().find(|r| r.mount_id == cur) else { break };
@@ -1189,7 +1221,7 @@ fn family_state(rows: &[MountRow], dev: u64, key: &str) -> MountOwnership {
     if rows.iter().filter(|r| ours(r)).all(|r| row_is_visible(rows, r, dev, key)) { Owned } else { Ambiguous }
 }
 
-fn reap_child_bounded(mut child: std::process::Child) {
+fn reap_child_bounded(mut child: Child) {
     let _ = child.kill();
     let deadline = Instant::now() + Duration::from_millis(50);
     while Instant::now() < deadline {
@@ -1208,7 +1240,7 @@ fn run_cmd_bounded(tool: LocalTool, args: &[&OsStr], timeout: Duration) -> Resul
     run_cmd_bounded_inner(local_tool_cmd(tool), tool.program(), args, timeout)
 }
 
-fn run_cmd_bounded_inner(mut cmd: std::process::Command, bin: &str, args: &[&OsStr], timeout: Duration) -> Result<(), String> {
+fn run_cmd_bounded_inner(mut cmd: Command, bin: &str, args: &[&OsStr], timeout: Duration) -> Result<(), String> {
     use std::process::Stdio;
     let mut child = cmd
         .args(args)
@@ -1231,14 +1263,14 @@ fn run_cmd_bounded_inner(mut cmd: std::process::Command, bin: &str, args: &[&OsS
                     let fd = stderr.as_raw_fd();
                     // SAFETY: `fd` is an open pipe descriptor owned by `stderr`.
                     unsafe {
-                        let flags = libc::fcntl(fd, libc::F_GETFL);
+                        let flags = fcntl(fd, F_GETFL);
                         if flags >= 0 {
-                            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                            let _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK);
                         }
                     }
                     let mut buf = [0u8; 4096];
                     let n = stderr.read(&mut buf).unwrap_or(0);
-                    String::from_utf8_lossy(&buf[..n]).trim().to_owned()
+                    lossy(&buf[..n]).trim().to_owned()
                 });
                 return Err(format!("{bin} exited {:?}: {err}", status.code()));
             }
@@ -1260,14 +1292,14 @@ fn run_cmd_bounded_inner(mut cmd: std::process::Command, bin: &str, args: &[&OsS
 
 fn is_enotconn(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
-    let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
-    let mut stat = std::mem::MaybeUninit::uninit();
+    let mut stat = MaybeUninit::uninit();
     // FUSE can serve cached attributes/dentries after a crash; STATFS requires a live connection.
     // SAFETY: `cpath` is NUL-terminated and `stat` is writable storage for `statfs`.
-    let rc = unsafe { libc::statfs(cpath.as_ptr(), stat.as_mut_ptr()) };
-    rc != 0 && IoError::last_os_error().raw_os_error() == Some(libc::ENOTCONN)
+    let rc = unsafe { statfs(cpath.as_ptr(), stat.as_mut_ptr()) };
+    rc != 0 && IoError::last_os_error().raw_os_error() == Some(ENOTCONN)
 }
 
 fn verify_target_visible(target: &Path, dev: u64, dead: bool) -> bool {
@@ -1404,7 +1436,7 @@ mod tests {
         }
         // Root can mount directly via mount(2); unprivileged users need fusermount3 or fusermount.
         // SAFETY: geteuid is a thread-safe syscall with no memory arguments.
-        if unsafe { libc::geteuid() } == 0 {
+        if unsafe { geteuid() } == 0 {
             return true;
         }
         for bin in ["fusermount3", "fusermount"] {
@@ -2392,5 +2424,29 @@ mod tests {
         assert_eq!(fuser::parse_uring_cpu_count("3-1"), None);
         assert_eq!(fuser::parse_uring_cpu_count("0,,2"), None);
         assert_eq!(fuser::parse_uring_cpu_count("abc"), None);
+    }
+
+    #[test]
+    fn live_fuse_uring_umount_and_join_returns_ok_not_enotconn() {
+        if std::env::var("LAYR_TEST_FUSE").as_deref() != Ok("1") || !fuse_uring_available() || !fuse_uring_has_fd_headroom() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("layr-fuse-uring-umount-{}", rand::random::<u64>()));
+        let mp = dir.join("mnt");
+        fs::create_dir_all(&mp).unwrap();
+        let pool = layr_objects::ObjectPool::open(dir.join("pool")).unwrap();
+        let tc = Arc::new(layr_vfs_core::TreeCache::new());
+        let vfs = Arc::new(
+            LineVfs::open(layr_vfs_core::LineConfig::new("u", dir.join("st"), pool, tc, vec![], 1_700_000_000)).unwrap(),
+        );
+        let cfg = FuseMountConfig::new(mp.clone());
+        let session = Session::new(LayrFuseFs::new(vfs.clone(), &cfg, true), &mp, &build_fuser_config("u-test", false, true))
+            .expect("mount io_uring session");
+        assert!(session.negotiated_uring(), "expected FUSE_OVER_IO_URING negotiation");
+        let bg = session.spawn().expect("spawn io_uring session");
+        wait_until_mount_ready(&mp).expect("mount ready");
+        bg.umount_and_join().expect("clean io_uring umount_and_join must return Ok(()) instead of ENOTCONN");
+        vfs.unmount();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

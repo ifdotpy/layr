@@ -473,18 +473,7 @@ pub(crate) fn lookup_action_oid(db: &ProjectDb, key: &str) -> Result<Option<Obje
 
 pub(crate) fn upsert_action_row(db: &ProjectDb, key: &str, oid: &ObjectId, stored_len: i64) -> Result<()> {
     let now = now_unix();
-    db.write(|tx| {
-        tx.execute(
-            "INSERT INTO action_cache(key, object_id, bytes, created_at, last_used_at)
-             VALUES(?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(key) DO UPDATE SET
-                object_id = excluded.object_id,
-                bytes = excluded.bytes,
-                last_used_at = excluded.last_used_at",
-            params![key, oid.to_hex(), stored_len, now, now],
-        )?;
-        Ok(())
-    })
+    db.write(|tx| layr_core::db::upsert_action_cache_tx(tx, key, &oid.to_hex(), stored_len, now, now))
 }
 
 /// Expand before option parsing (including values such as `-D @definitions`), only for

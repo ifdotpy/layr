@@ -422,6 +422,23 @@ pub fn insert_attachment_ignore_tx(
     )?)
 }
 
+pub fn upsert_action_cache_tx(
+    tx: &Transaction<'_>,
+    key: &str,
+    object_id: &str,
+    bytes: i64,
+    created_at: i64,
+    last_used_at: i64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO action_cache(key, object_id, bytes, created_at, last_used_at) VALUES(?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(key) DO UPDATE SET object_id = excluded.object_id, bytes = excluded.bytes,
+           last_used_at = MAX(action_cache.last_used_at, excluded.last_used_at)",
+        params![key, object_id, bytes, created_at, last_used_at],
+    )?;
+    Ok(())
+}
+
 const ACTION_CACHE_ACCOUNTING_DDL: &str = "
 CREATE INDEX IF NOT EXISTS idx_action_cache_lru ON action_cache(last_used_at, created_at);
 CREATE TABLE IF NOT EXISTS action_cache_meta (

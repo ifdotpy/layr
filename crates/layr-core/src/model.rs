@@ -268,23 +268,24 @@ pub enum SyncRefOutcome {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MergeResult {
     pub commit_oid: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub base_oid: Option<String>,
     pub has_conflicts: bool,
     pub conflicted_paths: Vec<String>,
     /// Compact diff3 conflict hunks (±2 context lines) for conflicted paths.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub conflict_hunks: Vec<layr_api::ConflictHunk>,
     /// Paths whose pure insert/insert collisions were deterministically auto-resolved.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub auto_resolved_paths: Vec<String>,
     /// Files merged with `merge=union` from `.gitattributes`, with the number of regions.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub union_merged: Vec<UnionMerge>,
     /// Rebase only: commits not replayed because their change is already in the target.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dropped_commits: Vec<String>,
 }
 

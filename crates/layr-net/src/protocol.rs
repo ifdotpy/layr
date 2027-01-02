@@ -40,7 +40,7 @@ use layr_core::{
     LayerVisibility::*,
     LocalPeerConfig, MAIN_LAYER, MirrorReconcile, PeerRecord, ProjectDb, RefRecord, Repo,
     SyncRefOutcome::*,
-    db::{ATTACHMENT_SELECT_COLS, insert_attachment_ignore_tx},
+    db::{ATTACHMENT_SELECT_COLS, insert_attachment_ignore_tx, upsert_action_cache_tx},
     git::validate_git_ref_name,
     layer::{strictly_widens_paths, validate_non_main_layer_name},
     now_unix, short_oid, verify_peer_signature,
@@ -73,6 +73,7 @@ use tokio::{
     runtime::{Builder as RtBuilder, Handle, Runtime, RuntimeFlavor},
     select,
     task::{JoinHandle, block_in_place},
+    time::sleep,
 };
 fn parse_oid(h: &str) -> Result<GitOid> {
     GitOid::from_hex(h)
@@ -271,20 +272,19 @@ pub struct ProjectPushRequest {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProjectPushResponse {
     pub accepted_layers: usize,
     pub accepted_commits: usize,
     pub accepted_refs: usize,
     pub accepted_caches: usize,
-    #[serde(default)]
     pub accepted_action_caches: usize,
     pub accepted_changes: usize,
     pub accepted_attachments: usize,
     /// Received branch refs not written because they would move back (the sender is behind).
-    #[serde(default)]
     pub skipped_refs: usize,
     /// Received branch refs refused because a local line stands on a divergent commit (#497).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused_refs: Vec<String>,
 }
 
@@ -672,13 +672,7 @@ fn storage_err(err: AnyError) -> HttpError {
 
 /// Insert an action cache row, or point an existing key at the new object without moving `last_used_at` back.
 fn upsert_action_cache(tx: &Transaction<'_>, ac: &ActionCacheRecord) -> Result<()> {
-    tx.execute(
-        "INSERT INTO action_cache(key, object_id, bytes, created_at, last_used_at) VALUES(?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(key) DO UPDATE SET object_id = excluded.object_id, bytes = excluded.bytes,
-           last_used_at = MAX(action_cache.last_used_at, excluded.last_used_at)",
-        params![ac.key, ac.object_id, ac.bytes as i64, ac.created_at, ac.last_used_at],
-    )?;
-    Ok(())
+    upsert_action_cache_tx(tx, &ac.key, &ac.object_id, ac.bytes as i64, ac.created_at, ac.last_used_at)
 }
 
 fn next_queue_seq(tx: &Transaction<'_>) -> Result<i64> {
@@ -2033,6 +2027,7 @@ pub struct PeerClient {
     bearer_token: Option<String>,
     /// Negotiated protocol version: `0` unknown, `1` v2.0, `2` v2.2, `3` sticky downgrade.
     proto: Arc<AtomicU8>,
+    retry_transient: bool,
 }
 
 fn resolve_bearer_token(explicit: Option<&str>) -> Option<String> {
@@ -2071,7 +2066,39 @@ impl PeerClient {
             client: MeteredHttpClient::new(timeout, Some(Duration::from_secs(2)))?,
             bearer_token: resolve_bearer_token(None),
             proto: Arc::new(AtomicU8::new(0)),
+            retry_transient: false,
         })
+    }
+
+    /// Enable bounded exponential-backoff retries on transient (non-400..405) blob-fetch errors.
+    pub fn with_transient_retries(mut self) -> Self {
+        self.retry_transient = true;
+        self
+    }
+
+    async fn with_retry<T, F, Fut>(&self, label: &str, mut op: F) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let mut backoff = Duration::from_millis(200);
+        for attempt in 1..=5 {
+            let err = match op().await {
+                Ok(v) => return Ok(v),
+                Err(e) => e,
+            };
+            let msg = format!("{err:#}");
+            if !self.retry_transient
+                || attempt == 5
+                || ["(400 ", "(401 ", "(403 ", "(404 ", "(405 "].iter().any(|s| msg.contains(s))
+            {
+                return Err(err);
+            }
+            eprintln!("layr-net: {label} retry {attempt}/5: {msg}");
+            sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(2));
+        }
+        unreachable!()
     }
 
     pub fn is_v22(&self) -> bool {
@@ -2245,7 +2272,8 @@ impl PeerClient {
         }
     }
     pub async fn get_blob(&self, id: &ObjectId) -> Result<Option<Vec<u8>>> {
-        self.get_opt_bytes(NetOp::PeerBlobGet, &format!("/v2/objects/blob/{id}"), MAX_REQUEST_BODY_BYTES).await
+        let path = format!("/v2/objects/blob/{id}");
+        self.with_retry("get_blob", || self.get_opt_bytes(NetOp::PeerBlobGet, &path, MAX_REQUEST_BODY_BYTES)).await
     }
     pub async fn put_blob(&self, id: &ObjectId, frame: &[u8], is_private: bool) -> Result<()> {
         self.put_signed_bytes(
@@ -2290,6 +2318,10 @@ impl PeerClient {
         if blobs.is_empty() && git.is_empty() {
             return Ok(Some((vec![], HashSet::new())));
         }
+        self.with_retry("batch_get", || self.batch_get_once(blobs, git)).await
+    }
+
+    async fn batch_get_once(&self, blobs: &[ObjectId], git: &[GitOid]) -> Result<Option<(Vec<BatchFrame>, HashSet<String>)>> {
         let is_missing = |s| matches!(s, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED);
         if self.is_v22() {
             let resp = self

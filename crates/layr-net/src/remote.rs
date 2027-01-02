@@ -163,6 +163,7 @@ impl RemoteTransport {
 
 /// Summary returned by `sync_push` / `sync_pull`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SyncReport {
     pub remote: String,
     pub transport: String,
@@ -174,13 +175,11 @@ pub struct SyncReport {
     pub synced_caches: usize,
     pub filtered_layers: Vec<String>,
     /// Git-backed upper layers (`visibility = "git"`, ADR-0009) synced with their dedicated remotes.
-    #[serde(default)]
     pub synced_git_layers: Vec<String>,
     /// Git-backed upper layers skipped gracefully due to missing credentials / access denial.
-    #[serde(default)]
     pub skipped_unauthorized_layers: Vec<(String, String)>,
     /// Ref -> installed OID pairs confirmed on the remote during push (e.g. `refs/heads/main`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub pushed_ref_oids: BTreeMap<String, String>,
 }
 

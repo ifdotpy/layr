@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use layr_core::ProjectDb;
 use layr_objects::{
     ObjectPool,
-    fsutil::{FileStatKey, user_exec_cmd},
+    fsutil::{FileStatKey, lossy, user_exec_cmd},
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -334,7 +334,7 @@ pub fn load_compdb_from_ninja(ninja_dir: &Path, ninja_bin: Option<&Path>) -> Res
         .output()
         .with_context(|| format!("run {} -C {} -t compdb", bin.display(), ninja_dir.display()))?;
     if !out.status.success() {
-        bail!("ninja -t compdb failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim());
+        bail!("ninja -t compdb failed ({}): {}", out.status, lossy(&out.stderr).trim());
     }
     serde_json::from_slice(&out.stdout).with_context(|| format!("parse ninja -t compdb JSON from {}", ninja_dir.display()))
 }

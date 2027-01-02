@@ -24,7 +24,7 @@ use layr_objects::fsutil::open_nofollow;
 use layr_objects::sha1_digest;
 use layr_objects::{
     GitObjKind, GitOid, ObjectPool,
-    fsutil::{FileStatKey, lossy},
+    fsutil::{FileStatKey, has_ctrl_byte, lossy},
     git_hash_with, mountinfo,
     reflink::populate_workspace,
 };
@@ -32,9 +32,12 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde_json::{from_str, to_string};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    env,
     fs::{self, canonicalize, create_dir, create_dir_all, read_dir, read_to_string, remove_dir_all, remove_file},
     io::ErrorKind,
     path::{Component, Path, PathBuf},
+    str,
+    time::SystemTime,
 };
 
 /// A Git ref present in a line's `.git` mirror that is missing from or differs from Layr.
@@ -338,7 +341,7 @@ impl Repo {
             || name.starts_with(crate::WORK_SLOTS_DIR)
             || name.starts_with('-')
             || name.contains(['/', '\\'])
-            || layr_objects::fsutil::has_ctrl_byte(name)
+            || has_ctrl_byte(name)
         {
             bail!(
                 "invalid line name '{name}': must be a single safe path segment without '/', '\\\\', leading '-', or control characters"
@@ -420,8 +423,7 @@ impl Repo {
     fn resolve_and_check_attach_path(&self, attach_path: &Path) -> Result<PathBuf> {
         // Forbid non-UTF-8 attach paths uniformly across OSes (see `db::require_utf8_path`).
         require_utf8_path(attach_path, "attached workspace")?;
-        let abs_raw =
-            if attach_path.is_absolute() { attach_path.to_path_buf() } else { std::env::current_dir()?.join(attach_path) };
+        let abs_raw = if attach_path.is_absolute() { attach_path.to_path_buf() } else { env::current_dir()?.join(attach_path) };
         let abs_norm = resolve_path_with_symlinks(&abs_raw)?;
         let (mut cur, mut tail) = (abs_norm.as_path(), vec![]);
         while cur.symlink_metadata().is_err() {
@@ -560,7 +562,7 @@ impl Repo {
         Ok(locks)
     }
 
-    fn directory_id(path: &Path) -> Option<(u64, u64, Option<std::time::SystemTime>)> {
+    fn directory_id(path: &Path) -> Option<(u64, u64, Option<SystemTime>)> {
         let m = path.symlink_metadata().ok()?;
         if !m.is_dir() {
             return None;
@@ -1586,19 +1588,18 @@ impl Repo {
             if cols.len() < 6 {
                 bail!("malformed git for-each-ref output in line '{line_name}'");
             }
-            let rname = std::str::from_utf8(cols[0]).map_err(|_| {
+            let rname = str::from_utf8(cols[0]).map_err(|_| {
                 anyhow!(
                     "line '{line_name}' contains non-UTF-8 Git ref name '{}'; rename or delete it with native git",
                     lossy(cols[0])
                 )
             })?;
-            let col = |i: usize, what: &str| {
-                std::str::from_utf8(cols[i]).with_context(|| format!("non-UTF-8 {what} for ref '{rname}'"))
-            };
+            let col =
+                |i: usize, what: &str| str::from_utf8(cols[i]).with_context(|| format!("non-UTF-8 {what} for ref '{rname}'"));
             let (obj_type, actual_oid, peeled_type_raw, peeled_oid_raw) =
                 (col(1, "objecttype")?, col(2, "objectname")?, col(3, "peeled type")?, col(4, "peeled oid")?);
-            let symref_raw = std::str::from_utf8(cols[5])
-                .map_err(|_| anyhow!("line '{line_name}' symbolic ref '{rname}' has non-UTF-8 target"))?;
+            let symref_raw =
+                str::from_utf8(cols[5]).map_err(|_| anyhow!("line '{line_name}' symbolic ref '{rname}' has non-UTF-8 target"))?;
             rows.push(RawGitRef {
                 name: rname.to_owned(),
                 kind: obj_type.to_owned(),

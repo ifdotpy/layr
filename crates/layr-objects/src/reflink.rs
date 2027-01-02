@@ -3,7 +3,7 @@
 
 use crate::{
     cost::{Cost, add, inc},
-    fsutil,
+    fsutil::{self, create_symlink},
 };
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
@@ -335,18 +335,6 @@ struct CopyRoot {
 impl CopyRoot {
     fn new(src: &Path, dst: &Path) -> Result<Self> {
         Ok(Self { raw: absolute(src)?, physical: src.canonicalize()?, dst: absolute(dst)? })
-    }
-}
-
-fn create_symlink(target: &Path, dst: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, dst)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (target, dst);
-        Err(io::Error::new(ErrorKind::Unsupported, "symlink creation unsupported on this OS"))
     }
 }
 

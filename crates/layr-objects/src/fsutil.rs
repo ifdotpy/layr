@@ -23,11 +23,14 @@ use std::os::{
 use std::{
     borrow::Cow,
     collections::BTreeMap,
+    env,
     ffi::OsStr,
     fs::{self, File, Metadata, OpenOptions},
     io::{Error as IoError, ErrorKind, Read, Result as IoResult, Write},
+    iter,
     path::{Component, Path, PathBuf},
     process::{self, Command},
+    str,
     sync::{LockResult, PoisonError},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -108,7 +111,7 @@ pub fn fsync_data(file: &File) -> IoResult<()> {
 /// Takes no program path so it cannot be misused to launch arbitrary tools, and clears
 /// `LAYR_COST_HANDOFF` by default so nested spawns never double-decrement `in_flight`.
 pub fn layr_self_cmd() -> IoResult<Command> {
-    let exe = std::env::current_exe()?;
+    let exe = env::current_exe()?;
     #[expect(clippy::disallowed_methods)]
     let mut cmd = Command::new(exe);
     cmd.env_remove("LAYR_COST_HANDOFF");
@@ -124,7 +127,7 @@ pub fn short_uds_path(home: &Path, filename: &str, tmp_prefix: &str) -> PathBuf 
     }
     let tag = &sha256_hex(direct.as_os_str().as_encoded_bytes())[..16];
     let short_name = format!("{tmp_prefix}-{tag}.sock");
-    let td = std::env::temp_dir().join(&short_name);
+    let td = env::temp_dir().join(&short_name);
     if td.is_absolute() && td.as_os_str().len() <= 96 {
         return td;
     }
@@ -739,7 +742,7 @@ impl DirCursor {
 
 /// Iterate parent directory prefixes of a slash-separated relative path (`"a/b/c"` -> `"a/b"`, `"a"`).
 pub fn path_ancestors(p: &str) -> impl Iterator<Item = &str> {
-    std::iter::successors(p.rsplit_once('/').map(|(d, _)| d), |d| d.rsplit_once('/').map(|(x, _)| x))
+    iter::successors(p.rsplit_once('/').map(|(d, _)| d), |d| d.rsplit_once('/').map(|(x, _)| x))
 }
 
 /// Decode raw bytes as UTF-8, replacing invalid sequences with U+FFFD.
@@ -830,7 +833,7 @@ fn percent_decode_with(s: &str, plus_as_space: bool) -> String {
             && i + 2 < bytes.len()
             && bytes[i + 1].is_ascii_hexdigit()
             && bytes[i + 2].is_ascii_hexdigit()
-            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(hex) = str::from_utf8(&bytes[i + 1..i + 3])
             && let Ok(v) = u8::from_str_radix(hex, 16)
         {
             out.push(v);
@@ -849,6 +852,29 @@ fn parse_query_with(query: &str, form: bool) -> BTreeMap<String, String> {
         .filter_map(|p| if form { (!p.is_empty()).then(|| p.split_once('=').unwrap_or((p, ""))) } else { p.split_once('=') })
         .map(|(k, v)| (percent_decode_with(k, form), percent_decode_with(v, form)))
         .collect()
+}
+
+/// Create a filesystem symlink `link -> target` across Unix and Windows.
+pub fn create_symlink(target: &Path, link: &Path) -> IoResult<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        let probe =
+            if target.is_absolute() { target.to_path_buf() } else { link.parent().unwrap_or(Path::new(".")).join(target) };
+        if probe.is_dir() {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        Err(IoError::new(Unsupported, "symlinks unsupported on this OS"))
+    }
 }
 
 pub fn parse_query(query: &str) -> BTreeMap<String, String> {

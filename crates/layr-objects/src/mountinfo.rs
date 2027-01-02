@@ -1,5 +1,6 @@
 //! Single `/proc/self/mountinfo` parser shared by `layr-core`, `layr-vfs-fuse`, and `layr-cli`.
 
+use crate::fsutil::lossy;
 use std::{io, path::PathBuf, str};
 
 /// One parsed `/proc/self/mountinfo` entry with octal-unescaped paths and source.
@@ -55,7 +56,7 @@ fn bytes_to_path(bytes: Vec<u8>) -> PathBuf {
     }
     #[cfg(not(unix))]
     {
-        PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+        PathBuf::from(lossy(&bytes).into_owned())
     }
 }
 
@@ -86,7 +87,7 @@ fn parse_row(line: &[u8]) -> Option<MountRow> {
         dev,
         mount_point: bytes_to_path(unescape_octal(mp)),
         fstype: str::from_utf8(right.next()?).ok()?.to_owned(),
-        source: String::from_utf8_lossy(&unescape_octal(right.next()?)).into_owned(),
+        source: lossy(&unescape_octal(right.next()?)).into_owned(),
     })
 }
 

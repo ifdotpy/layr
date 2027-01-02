@@ -24,7 +24,7 @@ use layr_net::{
     AttachmentRecord as NetAttachmentRecord, PeerClient, PushOptions, RemoteRunHandler, RemoteRunRequest, RemoteRunResponse,
     RemoteTransport, compute_allowed_layers, resolve_remote_policy, sync_push_with_options,
 };
-use layr_objects::fsutil::lossy;
+use layr_objects::fsutil::{fs_clock_marker, lossy, strip_win_verbatim, user_exec_cmd};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, to_vec};
@@ -68,8 +68,8 @@ pub struct RunSpec {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RunResult {
-    #[serde(default)]
     pub run: Option<layr_api::RunInfo>,
     pub commit_oid: String,
     pub exit_code: i32,
@@ -81,13 +81,11 @@ pub struct RunResult {
     pub check_attachment_id: Option<String>,
     pub saved_caches: Vec<CacheEntryRecord>,
     /// Caches this run asked to save but did not publish, with why.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skipped_caches: Vec<SkippedSave>,
-    #[serde(default)]
     pub work_slots_saved: usize,
-    #[serde(default)]
     pub skipped_unchanged: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reused_from_commit: Option<String>,
 }
 
@@ -617,7 +615,7 @@ fn run_local(
                 return None;
             }
             #[expect(clippy::disallowed_methods)]
-            let mut probe = layr_objects::fsutil::user_exec_cmd(bin);
+            let mut probe = user_exec_cmd(bin);
             probe.current_dir(repo.get_line(name).ok()??.path);
             Some(probe)
         });
@@ -630,7 +628,7 @@ fn run_local(
     // Keep every ephemeral path (including managed links) under the same
     // physical root. The failure snapshot verifies exact link targets.
     let mut canon_repo = repo.clone();
-    canon_repo.project_dir = layr_objects::fsutil::strip_win_verbatim(&repo.project_dir.canonicalize()?).into_owned();
+    canon_repo.project_dir = strip_win_verbatim(&repo.project_dir.canonicalize()?).into_owned();
     let repo = &canon_repo;
     let runs_dir = repo.project_dir.join("runs");
     fs::create_dir_all(&runs_dir)?;
@@ -821,7 +819,7 @@ fn run_local(
         job.prepare_outputs(&run_root, decl);
     }
     let cutoff = now_unix().saturating_sub(1);
-    let run_start = layr_objects::fsutil::fs_clock_marker(&run_root).or(Some((cutoff, 0)));
+    let run_start = fs_clock_marker(&run_root).or(Some((cutoff, 0)));
     let (exit_code, stdout, stderr) = if let Some(job) = job {
         (job.execute(&mut cmd)?, String::new(), String::new())
     } else {

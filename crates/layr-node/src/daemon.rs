@@ -10,7 +10,7 @@ use crate::{
     },
     client::{DEFAULT_CACHE_NAME, DEFAULT_NODE_SOCKET},
     debug::DebugSnapshotManifest,
-    engine::{AttachedBlockDevice, MAX_IDLE_RO_MOUNTS, NodeImageEngine, RoLeaseRequest, RoReleaseRequest, mount_fs, umount_lazy},
+    engine::{AttachedBlockDevice, MAX_IDLE_RO_MOUNTS, NodeImageEngine, RoLeaseRequest, RoReleaseRequest, mount_fs},
     erofs::{
         BlockImageKind, DEFAULT_IMAGE_CHUNK_SIZE, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_MANIFEST, build_erofs_tree_to_pool_filtered,
         extract_erofs_bytes,
@@ -24,19 +24,28 @@ use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
-use layr_net::{ProjectMetaSnapshot, RemoteTransport, S3Store};
-use layr_objects::{ObjectId, ObjectPool, Tree};
-use serde::{Deserialize, Serialize};
+use layr_core::{
+    db::{CACHE_FORMAT_EROFS, CACHE_FORMAT_EXT4},
+    now_unix,
+};
+use layr_net::{CacheEntryRecord, ProjectMetaSnapshot, RemoteTransport, S3Store};
+use layr_objects::{
+    ObjectId, ObjectPool, Tree,
+    cost::{Cost, inc},
+    fsutil::unpoison,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::HashMap,
     fs,
+    mem::DropGuard,
     net::SocketAddr,
     path::{Path, PathBuf},
     process,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -45,6 +54,7 @@ use tokio::{
     net::TcpListener,
     runtime::Handle,
     spawn,
+    sync::Mutex as AsyncMutex,
     task::{JoinHandle, spawn_blocking},
 };
 #[cfg(unix)]
@@ -58,7 +68,7 @@ use tokio::{
 pub use layr_net::PROMETHEUS_CONTENT_TYPE;
 #[cfg(unix)]
 use layr_objects::fsutil::{LocalTool, local_tool_cmd, lossy};
-use serde_json::json;
+use serde_json::{from_slice, json, to_vec};
 
 #[derive(Clone, Debug)]
 pub struct NodeDaemonConfig {
@@ -242,7 +252,7 @@ impl Default for MountRequest {
             from_state: None,
             remote_url: None,
             s3_url: None,
-            mode: default_mount_mode(),
+            mode: "erofs-overlay".into(),
             owner_uid: None,
             owner_gid: None,
             toolchain: None,
@@ -251,10 +261,6 @@ impl Default for MountRequest {
             volatile: false,
         }
     }
-}
-
-fn default_mount_mode() -> String {
-    "erofs-overlay".to_string()
 }
 
 fn default_health_block_backend() -> String {
@@ -287,17 +293,11 @@ pub fn build_overlay_lowerdirs(base_lower: &Path, from_state_dir: Option<&Path>,
 /// Decouples block-image `format` (`erofs` | `ext4`) from adapter `toolchain` while preserving
 /// the build-evidence invariant: partial/obligation-bearing build trees (`v3/...`) and plain
 /// non-`noop` directory trees are never mounted by name.
-pub fn is_mountable_image_entry(
-    ce: &layr_net::CacheEntryRecord,
-    cache_name: &str,
-    raw_noop: &str,
-    wanted_toolchain: Option<&str>,
-) -> bool {
+pub fn is_mountable_image_entry(ce: &CacheEntryRecord, cache_name: &str, raw_noop: &str, wanted_toolchain: Option<&str>) -> bool {
     if ce.cache_name != cache_name || ce.toolchain.starts_with("v3/") {
         return false;
     }
-    let is_block_image = matches!(ce.format.as_str(), layr_core::db::CACHE_FORMAT_EROFS | layr_core::db::CACHE_FORMAT_EXT4)
-        || ce.toolchain == raw_noop;
+    let is_block_image = matches!(ce.format.as_str(), CACHE_FORMAT_EROFS | CACHE_FORMAT_EXT4) || ce.toolchain == raw_noop;
     if !is_block_image {
         return false;
     }
@@ -329,17 +329,26 @@ pub struct DaemonState {
     engine: Arc<NodeImageEngine>,
     draining: AtomicBool,
     state_materialize_lock: Mutex<()>,
-    pod_op_lock: Mutex<()>,
+    pod_locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     pod_mounts: Mutex<HashMap<String, PodMount>>,
     meta_cache: Mutex<HashMap<String, (Instant, ProjectMetaSnapshot)>>,
 }
 
 impl DaemonState {
     fn pods_l(&self) -> MutexGuard<'_, HashMap<String, PodMount>> {
-        self.pod_mounts.lock().unwrap()
+        unpoison(self.pod_mounts.lock())
     }
     fn meta_l(&self) -> MutexGuard<'_, HashMap<String, (Instant, ProjectMetaSnapshot)>> {
-        self.meta_cache.lock().unwrap()
+        unpoison(self.meta_cache.lock())
+    }
+    fn pod_lock(&self, pod_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut map = unpoison(self.pod_locks.lock());
+        map.retain(|_, w| w.strong_count() > 0);
+        map.get(pod_id).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let lock = Arc::new(AsyncMutex::new(()));
+            map.insert(pod_id.to_owned(), Arc::downgrade(&lock));
+            lock
+        })
     }
     pub fn new(cfg: NodeDaemonConfig, rt: Handle) -> Result<Self> {
         let engine = Arc::new(
@@ -360,7 +369,7 @@ impl DaemonState {
             engine,
             draining: AtomicBool::new(false),
             state_materialize_lock: Mutex::new(()),
-            pod_op_lock: Mutex::new(()),
+            pod_locks: Mutex::new(HashMap::new()),
             pod_mounts: Mutex::new(HashMap::new()),
             meta_cache: Mutex::new(HashMap::new()),
         })
@@ -417,7 +426,7 @@ impl DaemonState {
         let s3_url = req.s3_url.as_deref().or(self.cfg.s3_prefix.as_deref());
 
         let snap = self.fetch_meta_snapshot(&req.project, peer_url, s3_url)?;
-        let mut by_commit: HashMap<&str, &layr_net::CacheEntryRecord> = HashMap::new();
+        let mut by_commit: HashMap<&str, &CacheEntryRecord> = HashMap::new();
         let raw = layr_cache::PlatformKey::for_adapter("noop").toolchain;
         for ce in &snap.cache_entries {
             if is_mountable_image_entry(ce, cache_name, &raw, req.toolchain.as_deref()) {
@@ -529,7 +538,7 @@ impl DaemonState {
         let raw = self.engine.pool.get_blob(&state_oid)?;
         let target_tree_id = if Tree::decode(&raw).is_ok() {
             state_oid
-        } else if let Ok(snap) = serde_json::from_slice::<DebugSnapshotManifest>(&raw) {
+        } else if let Ok(snap) = from_slice::<DebugSnapshotManifest>(&raw) {
             let hex = snap
                 .body
                 .overlay_tree_id
@@ -602,10 +611,14 @@ impl DaemonState {
         let s3_url = req.s3_url.as_deref().or(self.cfg.s3_prefix.as_deref());
         let (tree_id, fallback_baseline, matched_commit) = self.resolve_tree_id(&req)?;
 
-        let _pod_op = self.pod_op_lock.lock().unwrap();
-        let _ = self.unmount_pod_locked(&req.pod_id);
+        self.unmount_pod_locked(&req.pod_id)?;
 
         let lease_holder = format!("pod:{}", req.pod_id);
+        let mut lease_guard = DropGuard::new(true, |armed| {
+            if armed {
+                self.engine.release_ro_lease(&lease_holder, None);
+            }
+        });
         let ensure_ro =
             |id, cache| self.engine.ensure_shared_ro_erofs(id, peer_url, s3_url, Some(&req.project), cache, Some(&lease_holder));
         let base_cache = req.cache_name.as_deref().or(Some(DEFAULT_CACHE_NAME));
@@ -631,6 +644,7 @@ impl DaemonState {
                     fs::create_dir_all(&pod_dir)?;
                     fs::create_dir_all(&merged_path)?;
                     if mode == "cow-block" {
+                        detach_stale_mount(&merged_path)?;
                         let (manifest, base_dev, pf) = self.engine.load_block_device(
                             tree_id,
                             peer_url,
@@ -741,10 +755,11 @@ impl DaemonState {
             tree_id: tree_hex.clone(),
             baseline_mtime: baseline,
             mode: req.mode,
-            mounted_at: layr_core::now_unix(),
+            mounted_at: now_unix(),
             volatile: req.volatile,
         };
         self.pods_l().insert(req.pod_id.clone(), PodMount { info, merged_path, upper_path, pod_dir, devices, ro_keys, cow_dev });
+        *lease_guard = false;
         Ok(MountResponse {
             ok: true,
             pod_id: req.pod_id,
@@ -760,21 +775,26 @@ impl DaemonState {
         })
     }
 
-    fn handle_unmount(&self, pod_id: &str) -> Result<bool> {
-        Self::validate_pod_id(pod_id)?;
-        let _pod_op = self.pod_op_lock.lock().unwrap();
-        self.unmount_pod_locked(pod_id)
-    }
-
     fn unmount_pod_locked(&self, pod_id: &str) -> Result<bool> {
+        Self::validate_pod_id(pod_id)?;
+        let Some((mode, merged_path, devices, has_cow)) = self
+            .pods_l()
+            .get(pod_id)
+            .map(|pm| (pm.info.mode.clone(), pm.merged_path.clone(), pm.devices.clone(), pm.cow_dev.is_some()))
+        else {
+            return Ok(false);
+        };
+        for dev in &devices {
+            let _ = if has_cow { dev.flush_hotset() } else { dev.persist_hotset_snapshot() };
+        }
+        if mode != "erofs-ro" {
+            // Require verified detachment before removing the lease or deleting backing dirs.
+            detach_stale_mount(&merged_path)?;
+        }
         let Some(mut pm) = self.pods_l().remove(pod_id) else {
             return Ok(false);
         };
-        for dev in &pm.devices {
-            let _ = if pm.cow_dev.is_some() { dev.flush_hotset() } else { dev.persist_hotset_snapshot() };
-        }
         if pm.info.mode != "erofs-ro" {
-            let _ = umount_lazy(&pm.merged_path);
             if let Some(ref mut dev) = pm.cow_dev {
                 dev.detach();
             }
@@ -807,7 +827,7 @@ impl DaemonState {
         for dev in &devices {
             let _ = dev.persist_hotset_snapshot();
         }
-        let now = layr_core::now_unix();
+        let now = now_unix();
         let skip_cutoff = base_mtime_cutoff.filter(|&m| m < now);
         let rep = build_erofs_tree_to_pool_filtered(
             &upper,
@@ -920,7 +940,7 @@ impl DaemonState {
 
     #[cfg(test)]
     pub(crate) fn unmount_for_test(&self, pod_id: &str) -> Result<bool> {
-        self.handle_unmount(pod_id)
+        self.unmount_pod_locked(pod_id)
     }
 }
 
@@ -1058,7 +1078,8 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
     }
     let pod_ids: Vec<_> = state.pods_l().keys().cloned().collect();
     for pid in pod_ids {
-        let _ = state.handle_unmount(&pid);
+        let _g = state.pod_lock(&pid).lock_owned().await;
+        let _ = state.unmount_pod_locked(&pid);
     }
     state.engine.shutdown_ro_mounts();
     let _ = fs::remove_file(&cfg.socket_path);
@@ -1069,15 +1090,19 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
 type HttpReply = (StatusCode, &'static str, Vec<u8>);
 
 fn json_resp<T: Serialize>(code: StatusCode, val: &T) -> Result<HttpReply> {
-    Ok((code, "application/json", serde_json::to_vec(val)?))
+    Ok((code, "application/json", to_vec(val)?))
+}
+
+fn json_ok<T: Serialize>(val: &T) -> Result<HttpReply> {
+    json_resp(StatusCode::OK, val)
 }
 
 fn json_err(code: StatusCode, msg: &str) -> Result<HttpReply> {
     json_resp(code, &json!({ "error": msg }))
 }
 
-async fn read_json_body<T: serde::de::DeserializeOwned>(req: Request<Incoming>) -> Result<T> {
-    Ok(serde_json::from_slice(&req.into_body().collect().await?.to_bytes())?)
+async fn read_json_body<T: DeserializeOwned>(req: Request<Incoming>) -> Result<T> {
+    Ok(from_slice(&req.into_body().collect().await?.to_bytes())?)
 }
 
 /// `GET /health` and `GET /metrics`, the only routes of the TCP listener; anything else is a 404.
@@ -1094,10 +1119,11 @@ fn observability_reply(method: &Method, path: &str, state: &DaemonState) -> Resu
     }
 }
 
-async fn post_blocking<Req: serde::de::DeserializeOwned + Send + 'static, Resp: Serialize + Send + 'static>(
+async fn post_blocking<Req: DeserializeOwned + Send + 'static, Resp: Serialize + Send + 'static>(
     req: Request<Incoming>,
     state: Arc<DaemonState>,
     reject_draining: bool,
+    pod_id: Option<fn(&Req) -> &str>,
     f: impl FnOnce(Arc<DaemonState>, Req) -> Result<Resp> + Send + 'static,
 ) -> Result<HttpReply> {
     if reject_draining && state.is_draining() {
@@ -1105,8 +1131,19 @@ async fn post_blocking<Req: serde::de::DeserializeOwned + Send + 'static, Resp: 
     }
     let path = req.uri().path().to_string();
     let body: Req = read_json_body(req).await?;
-    let resp = spawn_blocking(move || f(state, body)).await.map_err(|e| anyhow!("{path} task panicked: {e}"))??;
-    json_resp(StatusCode::OK, &resp)
+    // Acquire the per-pod async mutex BEFORE dispatching to Tokio's blocking pool so slow peer
+    // mounts on one pod never block unrelated pods or occupy blocking threads while queued.
+    let pod_guard = match pod_id {
+        Some(id_of) => Some(state.pod_lock(id_of(&body)).lock_owned().await),
+        None => None,
+    };
+    let resp = spawn_blocking(move || {
+        let _guard = pod_guard;
+        f(state, body)
+    })
+    .await
+    .map_err(|e| anyhow!("{path} task panicked: {e}"))??;
+    json_ok(&resp)
 }
 
 async fn handle_http_inner(req: Request<Incoming>, state: Arc<DaemonState>) -> Result<HttpReply> {
@@ -1114,28 +1151,32 @@ async fn handle_http_inner(req: Request<Incoming>, state: Arc<DaemonState>) -> R
     let path = req.uri().path().to_string();
 
     match (method, path.as_str()) {
-        (Method::GET, "/v1/leases") => json_resp(StatusCode::OK, &state.list_leases()),
+        (Method::GET, "/v1/leases") => json_ok(&state.list_leases()),
         (Method::POST, "/v1/lease-info") => match state.find_lease(&read_json_body::<LeaseQueryRequest>(req).await?) {
-            Some(info) => json_resp(StatusCode::OK, &info),
+            Some(info) => json_ok(&info),
             None => json_err(StatusCode::NOT_FOUND, "lease not found"),
         },
         (Method::POST, "/v1/ro-acquire") => {
-            post_blocking(req, state, true, |st, r: RoLeaseRequest| st.engine().acquire_ro_lease(&r)).await
+            post_blocking(req, state, true, None, |st, r: RoLeaseRequest| st.engine().acquire_ro_lease(&r)).await
         }
         (Method::POST, "/v1/ro-release") => {
-            post_blocking(req, state, false, |st, r: RoReleaseRequest| {
+            post_blocking(req, state, false, None, |st, r: RoReleaseRequest| {
                 Ok(json!({ "ok": true, "released": st.engine().release_ro_lease(&r.holder_id, r.tree_id.as_deref()) }))
             })
             .await
         }
-        (Method::POST, "/v1/mount") => post_blocking(req, state, true, |st, r: MountRequest| st.handle_mount(r)).await,
+        (Method::POST, "/v1/mount") => {
+            post_blocking(req, state, true, Some(|r: &MountRequest| r.pod_id.as_str()), |st, r| st.handle_mount(r)).await
+        }
         (Method::POST, "/v1/unmount") => {
-            post_blocking(req, state, false, |st, r: UnmountRequest| {
-                Ok(json!({ "ok": true, "unmounted": st.handle_unmount(&r.pod_id)? }))
+            post_blocking(req, state, false, Some(|r: &UnmountRequest| r.pod_id.as_str()), |st, r| {
+                Ok(json!({ "ok": true, "unmounted": st.unmount_pod_locked(&r.pod_id)? }))
             })
             .await
         }
-        (Method::POST, "/v1/freeze") => post_blocking(req, state, false, |st, r: FreezeRequest| st.handle_freeze(r)).await,
+        (Method::POST, "/v1/freeze") => {
+            post_blocking(req, state, false, Some(|r: &FreezeRequest| r.pod_id.as_str()), |st, r| st.handle_freeze(r)).await
+        }
         (method, path) => observability_reply(&method, path, &state),
     }
 }
@@ -1151,7 +1192,7 @@ pub(crate) async fn handle_http(
     req: Request<Incoming>,
     state: Arc<DaemonState>,
 ) -> std::result::Result<Response<Full<Bytes>>, hyper::Error> {
-    layr_objects::cost::inc(layr_objects::cost::Cost::Served);
+    inc(Cost::Served);
     Ok(build_http_resp(handle_http_inner(req, state).await))
 }
 
@@ -1159,7 +1200,7 @@ pub(crate) fn prune_old_state_dirs(states_root: &Path, max_keep: usize) {
     let Ok(rd) = fs::read_dir(states_root) else {
         return;
     };
-    let mut entries: Vec<(std::time::SystemTime, PathBuf)> = rd
+    let mut entries: Vec<(SystemTime, PathBuf)> = rd
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let name = e.file_name();
@@ -1170,7 +1211,7 @@ pub(crate) fn prune_old_state_dirs(states_root: &Path, max_keep: usize) {
             if !meta.is_dir() {
                 return None;
             }
-            Some((meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH), e.path()))
+            Some((meta.modified().unwrap_or(UNIX_EPOCH), e.path()))
         })
         .collect();
     if entries.len() <= max_keep {
@@ -1205,9 +1246,19 @@ fn is_unsupported_volatile_option(err: &anyhow::Error) -> bool {
 
 #[cfg(unix)]
 fn detach_stale_mount(path: &Path) -> Result<()> {
+    use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt;
-    let is_mounted = || matches!((fs::metadata(path), path.parent().and_then(|p| fs::metadata(p).ok())), (Ok(m), Some(pm)) if m.dev() != pm.dev());
-    if !is_mounted() {
+    let is_mounted = || -> Result<bool> {
+        let m = match fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => return Ok(true),
+            Err(e) => return Err(e).with_context(|| format!("stat mount path {}", path.display())),
+        };
+        let parent = path.parent().ok_or_else(|| anyhow!("mount path {} has no parent", path.display()))?;
+        Ok(m.dev() != fs::metadata(parent).with_context(|| format!("stat parent {}", parent.display()))?.dev())
+    };
+    if !is_mounted()? {
         return Ok(());
     }
     let out = local_tool_cmd(LocalTool::Umount)
@@ -1215,7 +1266,7 @@ fn detach_stale_mount(path: &Path) -> Result<()> {
         .arg(path)
         .output()
         .with_context(|| format!("exec umount {}", path.display()))?;
-    if !out.status.success() || is_mounted() {
+    if !out.status.success() || is_mounted()? {
         bail!("stale mount at {} could not be detached: {}", path.display(), lossy(&out.stderr).trim());
     }
     Ok(())

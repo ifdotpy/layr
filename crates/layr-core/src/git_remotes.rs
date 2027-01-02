@@ -7,7 +7,7 @@
 
 use crate::{git::clean_git_in, git_index::common_git_dir};
 use anyhow::{Result, bail};
-use layr_objects::fsutil::lossy;
+use layr_objects::fsutil::{fsync_file, lossy};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
@@ -185,7 +185,7 @@ fn write_atomic_replacing(
         }
         f.write_all(data)?;
         if sync {
-            layr_objects::fsutil::fsync_file(&f)?;
+            fsync_file(&f)?;
         }
         fs::rename(tmp, path)?;
         Ok(())

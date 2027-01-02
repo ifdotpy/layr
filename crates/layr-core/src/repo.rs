@@ -29,11 +29,10 @@ use GitHashAlgo::*;
 use GitObjKind::*;
 use LayerVisibility::*;
 use anyhow::{Context, Result, anyhow, bail};
-use layr_objects::fsutil::LstatExt;
 use layr_objects::{
     Tree,
     cost::{self, Cost},
-    fsutil::{lossy, lstat_opt, open_nofollow, opt_io, unpoison},
+    fsutil::{DirCursor, LstatExt, has_ctrl_byte, lossy, lstat_opt, open_nofollow, opt_io, unpoison},
     *,
 };
 use rayon::prelude::*;
@@ -387,7 +386,7 @@ impl Repo {
         }
         if name.starts_with(['.', '-'])
             || name.contains(['/', '\\', ':'])
-            || layr_objects::fsutil::has_ctrl_byte(name)
+            || has_ctrl_byte(name)
             || !Self::single_normal_component(name)
         {
             bail!("invalid project name '{name}'");
@@ -403,11 +402,7 @@ impl Repo {
                 "nested project name '{name}' is unsupported in Layr v2.7; move the project directory to a top-level name under <home>/projects/ and try again"
             );
         }
-        if name.is_empty()
-            || name.len() > 256
-            || layr_objects::fsutil::has_ctrl_byte(name)
-            || !Self::single_normal_component(name)
-        {
+        if name.is_empty() || name.len() > 256 || has_ctrl_byte(name) || !Self::single_normal_component(name) {
             bail!("invalid project name '{name}'");
         }
         Ok(())
@@ -2327,7 +2322,7 @@ impl Repo {
         };
         if let Some((donor_root, donor_fence, donor_stat)) = donor {
             #[cfg(unix)]
-            let mut donor_cursor = layr_objects::fsutil::DirCursor::open(&donor_root);
+            let mut donor_cursor = DirCursor::open(&donor_root);
             let mut ficlone_ok = true;
             for (rel, leaf) in git_leaves {
                 if !ficlone_ok || leaf.is_symlink() {

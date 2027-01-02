@@ -21,33 +21,19 @@ use std::{
 use tokio::sync::Notify;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StorePolicy {
-    #[serde(default)]
     pub keep_cache_entries: usize,
-    #[serde(default)]
     pub max_action_cache_bytes: u64,
-    #[serde(default)]
     pub max_pool_bytes: u64,
     /// Reject single cache entries larger than this limit on `POST /v2/projects/{p}/push` (0 = unlimited).
-    #[serde(default)]
     pub max_entry_bytes: u64,
     /// Per-project cache quota enforced during GC so one repo cannot evict others (0 = unlimited).
-    #[serde(default)]
     pub max_project_bytes: u64,
-    #[serde(default)]
     pub gc_interval_secs: u64,
-    #[serde(default = "default_gc_grace_secs")]
     pub gc_grace_secs: u64,
     /// Trigger an immediate GC cycle when pool usage reaches this percentage of `max_pool_bytes` (0 = off).
-    #[serde(default = "default_gc_watermark_percent")]
     pub gc_watermark_percent: u8,
-}
-
-fn default_gc_grace_secs() -> u64 {
-    600
-}
-fn default_gc_watermark_percent() -> u8 {
-    85
 }
 
 impl Default for StorePolicy {
@@ -59,8 +45,8 @@ impl Default for StorePolicy {
             max_entry_bytes: 0,
             max_project_bytes: 0,
             gc_interval_secs: 0,
-            gc_grace_secs: default_gc_grace_secs(),
-            gc_watermark_percent: default_gc_watermark_percent(),
+            gc_grace_secs: 600,
+            gc_watermark_percent: 85,
         }
     }
 }

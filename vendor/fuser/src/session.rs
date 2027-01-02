@@ -232,6 +232,17 @@ fn try_umount(mount: &Mutex<Option<Mount>>) -> io::Result<()> {
 }
 
 /// The session data structure
+#[cfg(target_os = "linux")]
+struct FatalHandler(Arc<dyn Fn() + Send + Sync>);
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for FatalHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FatalHandler(..)")
+    }
+}
+
+/// The session data structure
 #[derive(Debug)]
 pub struct Session<FS: Filesystem> {
     /// Filesystem operation implementations. None after `destroy` called.
@@ -256,6 +267,10 @@ pub struct Session<FS: Filesystem> {
     /// not `negotiated`, says whether the kernel can perform them
     pub(crate) kernel_capabilities: InitFlags,
     pub(crate) config: Config,
+    /// Optional connection-specific callback invoked once if a runtime `io_uring` queue fails or
+    /// panics after startup (layr patch: lets `FuseHub` abort the connection without pathname umount).
+    #[cfg(target_os = "linux")]
+    on_uring_fatal: Option<FatalHandler>,
 }
 
 impl<FS: Filesystem> AsFd for Session<FS> {
@@ -307,6 +322,8 @@ impl<FS: Filesystem> Session<FS> {
             negotiated: InitFlags::empty(),
             kernel_capabilities: InitFlags::empty(),
             config: options.clone(),
+            #[cfg(target_os = "linux")]
+            on_uring_fatal: None,
         };
 
         session.handshake()?;
@@ -352,6 +369,8 @@ impl<FS: Filesystem> Session<FS> {
             negotiated: InitFlags::empty(),
             kernel_capabilities: InitFlags::empty(),
             config,
+            #[cfg(target_os = "linux")]
+            on_uring_fatal: None,
         };
 
         session.handshake()?;
@@ -363,6 +382,13 @@ impl<FS: Filesystem> Session<FS> {
     #[cfg(target_os = "linux")]
     pub fn negotiated_uring(&self) -> bool {
         self.negotiated.contains(InitFlags::FUSE_OVER_IO_URING)
+    }
+
+    /// Register a callback invoked once if a runtime FUSE-over-`io_uring` queue fails unexpectedly
+    /// or panics after startup (allowing connection-specific abort without pathname unmounting).
+    #[cfg(target_os = "linux")]
+    pub fn set_uring_fatal_handler(&mut self, handler: Arc<dyn Fn() + Send + Sync>) {
+        self.on_uring_fatal = Some(FatalHandler(handler));
     }
 
     /// Run the session loop in a background thread. If the returned handle is dropped,
@@ -384,19 +410,19 @@ impl<FS: Filesystem> Session<FS> {
         // session thread keeps none, so that it does not unmount when the session ends
         let mount = std::mem::replace(&mut self.mount.mount, Arc::new(Mutex::new(None)));
         let mounted = mount.lock().is_some();
-        let runtime_unmounter = mount.clone();
         let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<io::Result<()>>();
         let guard = match thread::Builder::new()
             .name("fuser-bg".to_string())
             .spawn(move || {
                 CURRENT_SESSION.set(id);
-                self.run_with_ready(Some(ready_tx), Some(runtime_unmounter))
+                self.run_with_ready(Some(ready_tx))
             }) {
             Ok(g) => g,
             Err(err) => {
                 let detached = match mount.lock().take().map(|m| m.umount(Unmount::Final)) {
-                    None | Some(Ok(())) => true,
+                    None => true,
+                    Some(Ok(())) => crate::mnt::connection_ended(&fuse_device, UNMOUNT_WAIT),
                     Some(Err(_)) => false,
                 };
                 return Err((err, detached));
@@ -462,13 +488,12 @@ impl<FS: Filesystem> Session<FS> {
     /// # Errors
     /// Returns any final error when the session comes to an end.
     pub fn run(self) -> io::Result<()> {
-        self.run_with_ready(None, None)
+        self.run_with_ready(None)
     }
 
     fn run_with_ready(
         self,
         ready_tx: Option<std::sync::mpsc::Sender<io::Result<()>>>,
-        runtime_unmounter: Option<Arc<Mutex<Option<Mount>>>>,
     ) -> io::Result<()> {
         let Session {
             filesystem,
@@ -481,6 +506,8 @@ impl<FS: Filesystem> Session<FS> {
             negotiated,
             kernel_capabilities,
             config,
+            #[cfg(target_os = "linux")]
+            on_uring_fatal,
         } = self;
 
         let n_threads = config.n_threads.unwrap_or(1);
@@ -576,7 +603,6 @@ impl<FS: Filesystem> Session<FS> {
         // layr patch: ring threads of FUSE over io_uring, when negotiated (`Config::uring_payload`).
         #[cfg(target_os = "linux")]
         let uring_threads = if uring_count > 0 {
-            let unmounter = runtime_unmounter.unwrap_or_else(|| mount.mount.clone());
             match crate::uring::spawn(
                 filesystem.clone(),
                 channels[0].device(),
@@ -590,7 +616,7 @@ impl<FS: Filesystem> Session<FS> {
                 session_id,
                 uring_payload,
                 uring_count,
-                unmounter,
+                on_uring_fatal.map(|h| h.0),
             ) {
                 Ok(t) => t,
                 Err(err) => {
@@ -609,11 +635,8 @@ impl<FS: Filesystem> Session<FS> {
                 }
             }
         } else {
-            drop(runtime_unmounter);
             Vec::new()
         };
-        #[cfg(not(target_os = "linux"))]
-        drop(runtime_unmounter);
 
         let mut ch_iter = channels.into_iter().enumerate();
         while let Some((i, ch)) = ch_iter.next() {
@@ -663,9 +686,7 @@ impl<FS: Filesystem> Session<FS> {
         for t in uring_threads {
             let res = match t.join() {
                 Ok(res) => res,
-                Err(_) => {
-                    return Err(io::Error::other("io_uring queue thread panicked"));
-                }
+                Err(_) => Err(io::Error::other("io_uring queue thread panicked")),
             };
             if let Err(e) = res {
                 if reply.is_ok() {
@@ -676,9 +697,7 @@ impl<FS: Filesystem> Session<FS> {
         for thread in threads {
             let res = match thread.join() {
                 Ok(res) => res,
-                Err(_) => {
-                    return Err(io::Error::other("event loop thread panicked"));
-                }
+                Err(_) => Err(io::Error::other("event loop thread panicked")),
             };
             if let Err(e) = res {
                 if reply.is_ok() {

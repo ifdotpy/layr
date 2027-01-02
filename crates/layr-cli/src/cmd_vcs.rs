@@ -33,8 +33,11 @@ use layr_core::{
     *,
 };
 use layr_net::{decode_box_public, find_peer_in_home, get_peer, grant_caps, open_home_peers_db};
-use layr_objects::fsutil::LstatExt;
-use layr_objects::{GitObjKind, fsutil::write_file_atomic, reflink_file};
+use layr_objects::{
+    GitObjKind,
+    fsutil::{LstatExt, lossy, write_file_atomic},
+    reflink_file,
+};
 use layr_run::{GateCaches, Job, RunSpec};
 use layr_vfs_core::{JournalOp, MetadataJournal, WritePolicy, overlap::fsmonitor_position};
 use serde::{Deserialize, Serialize};
@@ -3196,7 +3199,7 @@ fn scan_git_working_tree_unimported(git_src: &Path) -> (Vec<String>, Vec<String>
         return Default::default();
     }
     let (mut uncommitted, mut gitignored) = (vec![], vec![]);
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
+    for line in lossy(&out.stdout).lines() {
         if line.len() < 4 {
             continue;
         }

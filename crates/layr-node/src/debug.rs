@@ -24,7 +24,7 @@ use layr_core::{
     git::{LocalGitSubcmd, local_git_cmd},
     now_unix, verify_peer_signature,
 };
-use layr_objects::{ObjectId, ObjectPool, Tree};
+use layr_objects::{ObjectId, ObjectPool, Tree, fsutil::lossy};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, to_vec, to_vec_pretty};
 use std::{
@@ -157,7 +157,7 @@ pub fn debug_freeze_with_managed(
             .output()
             .ok()
             .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .map(|o| lossy(&o.stdout).trim().to_string())
     });
 
     let body = DebugSnapshotBody {

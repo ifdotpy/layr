@@ -53,33 +53,32 @@ pub(crate) fn stamp_to_system_time((secs, nanos): Stamp) -> Option<SystemTime> {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct CacheOriginMeta {
     pub origin_root: Option<String>,
     pub adapter: String,
     pub baseline_mtime: i64,
-    #[serde(default)]
     pub lockfile_hash: Option<String>,
     /// Install identity (lockfiles, or manifests + manager when lockless). Ignored by 2.15.x
     /// peers, which continue reading `lockfile_hash`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub install_identity: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<PlatformKey>,
     /// The source revision the outputs were built for.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub source_commit: Option<String>,
     /// Moving a graph within a checkout changes the meaning of its relative inputs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub graph_path: Option<PathBuf>,
-    #[serde(default)]
     pub version: u32,
     /// Inputs that changed after the outputs were built, with the time a restore gave them.
     /// Empty: the outputs were verified at `source_commit`. Absent: unknown history.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub obligations: Option<BTreeMap<String, Stamp>>,
     /// Workspace filesystem `ctime` clock reading right after restore finished lowering clean
     /// sources, so a subsequent save distinguishes post-restore edits from restore lowering.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub settled_at: Option<Stamp>,
 }
 

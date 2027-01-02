@@ -1,6 +1,7 @@
 //! Ninja / GN / Siso build-graph relocation adapter.
 
 use anyhow::{Context, Result, bail};
+use layr_objects::fsutil::{LocalTool, local_tool_cmd, lossy};
 use rayon::prelude::*;
 use std::{
     collections::{HashMap, HashSet},
@@ -239,7 +240,7 @@ fn verify_graph(
     if siso {
         let from = old.context("missing original Siso workspace")?;
         if from != root {
-            let out = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Siso)
+            let out = local_tool_cmd(LocalTool::Siso)
                 .current_dir(root)
                 .args(["fs", "relocate", "-C"])
                 .arg(dir)
@@ -248,7 +249,7 @@ fn verify_graph(
                 .output()
                 .context("siso fs relocate")?;
             if !out.status.success() {
-                bail!("siso fs relocate: {}", String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("failed"));
+                bail!("siso fs relocate: {}", lossy(&out.stderr).lines().next().unwrap_or("failed"));
             }
             report.rewritten_files += 1;
         }

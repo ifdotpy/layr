@@ -47,7 +47,7 @@ pub use remote::{
     effective_remotes, lazy_clone_project, push_snapshot_digest, resolve_remote_policy, run_aws, sync_fetch, sync_pull,
     sync_pull_git_layers, sync_pull_if_changed, sync_push_git_layers_with_expect, sync_push_tags, sync_push_with_options,
 };
-pub use transfer::push_tree_closure_to_peer;
+pub use transfer::{fetch_peer_blob_frames, push_tree_closure_to_peer};
 
 #[cfg(test)]
 mod tests {

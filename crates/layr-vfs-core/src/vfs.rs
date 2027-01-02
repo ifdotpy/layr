@@ -402,6 +402,10 @@ impl LineVfs {
         self.unmount();
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.lifecycle.load(Acquire) == LIFECYCLE_CLOSED
+    }
+
     /// Dynamically update the VFS-level [`WritePolicy`] for this line, for tests.
     #[cfg(test)]
     pub(crate) fn set_write_policy(&self, policy: WritePolicy) {

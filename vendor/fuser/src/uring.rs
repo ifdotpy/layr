@@ -18,6 +18,7 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -570,6 +571,23 @@ pub(crate) fn possible_cpu_count() -> Option<usize> {
     parse_cpu_count(&raw)
 }
 
+/// Invokes an optional fatal-error callback once if a runtime queue exits unexpectedly or panics.
+struct FatalGuard {
+    on_fatal: Option<Arc<dyn Fn() + Send + Sync>>,
+    fired: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl Drop for FatalGuard {
+    fn drop(&mut self) {
+        if self.armed && !self.fired.swap(true, Ordering::AcqRel) {
+            if let Some(cb) = self.on_fatal.take() {
+                cb();
+            }
+        }
+    }
+}
+
 /// Start and register all `io_uring` queue threads using a two-phase barrier:
 /// - Phase 1: every thread allocates its buffers and calls `Ring::new(8)` before any `CMD_REGISTER`.
 /// - Phase 2: every thread submits `CMD_REGISTER` and checks immediate error CQEs before entering
@@ -591,12 +609,13 @@ pub(crate) fn spawn<FS: Filesystem>(
     session_id: u64,
     payload: usize,
     num_queues: usize,
-    runtime_unmounter: Arc<parking_lot::Mutex<Option<crate::mnt::Mount>>>,
+    on_fatal: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> io::Result<Vec<JoinHandle<io::Result<()>>>> {
     let (p1_tx, p1_rx) = mpsc::channel::<io::Result<()>>();
     let (p2_tx, p2_rx) = mpsc::channel::<io::Result<()>>();
     let gate1 = Arc::new(Gate::new());
     let gate2 = Arc::new(Gate::new());
+    let fatal_fired = Arc::new(AtomicBool::new(false));
     let mut threads = Vec::with_capacity(num_queues);
 
     let abort_and_join = |threads: Vec<JoinHandle<io::Result<()>>>| {
@@ -611,14 +630,19 @@ pub(crate) fn spawn<FS: Filesystem>(
         let (fs, dev, in_flight) = (fs.clone(), dev.clone(), in_flight.clone());
         let (tx1, tx2) = (p1_tx.clone(), p2_tx.clone());
         let (g1, g2) = (gate1.clone(), gate2.clone());
-        let unmounter = runtime_unmounter.clone();
+        let (on_fatal, fatal_fired) = (on_fatal.clone(), fatal_fired.clone());
         match std::thread::Builder::new()
             .name(format!("fuser-uring-{q}"))
             .spawn(move || {
                 set_current_session(session_id);
                 let mut tx1 = Some(tx1);
                 let mut tx2 = Some(tx2);
-                if let Err(e) = queue_loop(
+                let mut fatal = FatalGuard {
+                    on_fatal,
+                    fired: fatal_fired,
+                    armed: false,
+                };
+                match queue_loop(
                     q,
                     fs,
                     dev,
@@ -634,21 +658,40 @@ pub(crate) fn spawn<FS: Filesystem>(
                     &g1,
                     &mut tx2,
                     &g2,
+                    &mut fatal.armed,
                 ) {
-                    if let Some(tx) = tx1.take() {
-                        let _ = tx.send(Err(e));
-                    } else if let Some(tx) = tx2.take() {
-                        let _ = tx.send(Err(e));
-                    } else if !matches!(e.raw_os_error(), Some(libc::ENODEV | libc::ECANCELED)) {
-                        log::warn!("fuse io_uring queue {q}: {e}");
-                        // Tear down the session rather than leaving this CPU's kernel queue wedged.
-                        if let Some(m) = unmounter.lock().take() {
-                            let _ = m.umount(crate::mnt::Unmount::Orderly);
+                    Ok(()) => {
+                        fatal.armed = false;
+                        Ok(())
+                    }
+                    Err(e) => {
+                        if let Some(tx) = tx1.take() {
+                            fatal.armed = false;
+                            let _ = tx.send(Err(e));
+                            Ok(())
+                        } else if let Some(tx) = tx2.take() {
+                            fatal.armed = false;
+                            let _ = tx.send(Err(e));
+                            Ok(())
+                        } else if matches!(
+                            e.raw_os_error(),
+                            Some(
+                                libc::ENODEV
+                                    | libc::ECANCELED
+                                    | libc::ENOTCONN
+                                    | libc::ECONNABORTED
+                            )
+                        ) {
+                            // Normal unmount or fusectl abort on Linux 6.14+ (`fs/fuse/dev_uring.c`).
+                            fatal.armed = false;
+                            Ok(())
+                        } else {
+                            log::warn!("fuse io_uring queue {q}: {e}");
+                            // `FatalGuard::drop` triggers connection-specific teardown once.
+                            Err(e)
                         }
-                        return Err(e);
                     }
                 }
-                Ok(())
             }) {
             Ok(t) => threads.push(t),
             Err(e) => {
@@ -720,6 +763,7 @@ fn queue_loop<FS: Filesystem>(
     gate1: &Gate,
     p2_tx: &mut Option<mpsc::Sender<io::Result<()>>>,
     gate2: &Gate,
+    runtime_armed: &mut bool,
 ) -> io::Result<()> {
     pin(q);
     let payload = payload.max(1 << 20);
@@ -763,6 +807,7 @@ fn queue_loop<FS: Filesystem>(
     if !gate2.wait() {
         return Ok(());
     }
+    *runtime_armed = true;
 
     let se = SessionEventLoop {
         thread_name: format!("fuser-uring-{q}"),

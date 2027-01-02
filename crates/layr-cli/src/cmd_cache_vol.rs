@@ -13,6 +13,7 @@ use layr_cache::{CacheEntryRecord, PlatformKey};
 use layr_core::{
     CacheSyncPolicy, RemotePolicyConfig, Repo,
     db::{CACHE_FORMAT_EROFS, CACHE_FORMAT_EXT4},
+    git::{LocalGitSubcmd, local_git_cmd},
     now_unix, short_oid,
 };
 use layr_net::{PushOptions, resolve_peer_client_url, sync_push_with_options};
@@ -20,7 +21,7 @@ use layr_node::{
     DEFAULT_NODE_SOCKET, LeaseQueryRequest, MountRequest, NodeHealthResponse, node_health, node_lease_info, node_leases,
     node_mount, node_unmount,
 };
-use layr_objects::ObjectId;
+use layr_objects::{ObjectId, fsutil::lossy};
 use serde_json::json;
 use std::{
     fs::{self, canonicalize},
@@ -163,17 +164,13 @@ pub(crate) fn wait_peer_healthy(home: &Path, peer_url: &str, timeout_secs: u64) 
 }
 
 pub(crate) fn git_ancestors(workspace: &Path) -> (Vec<String>, Option<String>) {
-    let Ok(out) = layr_core::git::local_git_cmd(Some(workspace), layr_core::git::LocalGitSubcmd::RevList)
-        .args(["--max-count=512", "HEAD"])
-        .output()
-    else {
+    let Ok(out) = local_git_cmd(Some(workspace), LocalGitSubcmd::RevList).args(["--max-count=512", "HEAD"]).output() else {
         return Default::default();
     };
     if !out.status.success() {
         return Default::default();
     }
-    let ancestors: Vec<_> =
-        String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned).collect();
+    let ancestors: Vec<_> = lossy(&out.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned).collect();
     let head = ancestors.first().cloned();
     (ancestors, head)
 }

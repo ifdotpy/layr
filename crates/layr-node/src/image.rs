@@ -18,7 +18,7 @@ use layr_net::{MeteredHttpClient, run_aws};
 use layr_objects::{
     ObjectPool,
     cost::NetOp,
-    fsutil::{LocalTool, local_tool_cmd, sha256_hex},
+    fsutil::{LocalTool, local_tool_cmd, lossy, sha256_hex},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, to_vec};
@@ -309,7 +309,7 @@ fn resolve_oci_auth_header(host: &str, explicit_token: Option<&str>) -> Result<O
             if let Ok(o) = out
                 && o.status.success()
             {
-                let pw = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                let pw = lossy(&o.stdout).trim().to_string();
                 if !pw.is_empty() {
                     return Ok(Some(basic(&pw)));
                 }

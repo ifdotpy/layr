@@ -7,7 +7,7 @@ use layr_objects::fsutil::layr_self_cmd;
 #[cfg(unix)]
 use layr_objects::fsutil::user_exec_cmd;
 #[cfg(target_os = "macos")]
-use layr_objects::fsutil::{LocalTool, local_tool_cmd};
+use layr_objects::fsutil::{LocalTool, local_tool_cmd, lossy};
 #[cfg(unix)]
 use std::io::Write;
 #[cfg(any(unix, test))]
@@ -458,7 +458,7 @@ fn same_executable(a: &Path, b: &Path) -> bool {
 #[cfg(target_os = "macos")]
 fn launchctl_print(uid: u32, label: &str) -> Option<String> {
     let out = local_tool_cmd(LocalTool::Launchctl).args(["print", &format!("gui/{uid}/{label}")]).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    out.status.success().then(|| lossy(&out.stdout).into_owned())
 }
 
 #[cfg(target_os = "macos")]

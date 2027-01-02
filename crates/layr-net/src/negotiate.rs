@@ -79,15 +79,13 @@ pub const MAX_HAVE_OIDS: usize = 96;
 pub const CURSOR_FULL_SYNC_SECS: i64 = 24 * 3600;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SyncCursor {
     pub etag: Option<String>,
     pub state_hash: String,
     pub full_at: i64,
-    #[serde(default)]
     pub fetch_only: bool,
-    #[serde(default)]
     pub synced_refs: BTreeMap<String, String>,
-    #[serde(default)]
     pub mirror_refs: BTreeMap<String, (String, i64, String)>,
 }
 

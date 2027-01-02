@@ -334,12 +334,12 @@ pub fn decode_git_commit(raw: &[u8]) -> Result<GitCommitData> {
                 .iter()
                 .any(|label| value.trim_ascii().eq_ignore_ascii_case(label));
         } else if let Some(value) = line.strip_prefix(b"change-id ") {
-            change_id = Some(String::from_utf8_lossy(value.trim_ascii()).into_owned());
+            change_id = Some(crate::fsutil::lossy(value.trim_ascii()).into_owned());
         }
     }
 
     let decode = |bytes: &[u8]| -> String {
-        if latin1 { bytes.iter().copied().map(char::from).collect() } else { String::from_utf8_lossy(bytes).into_owned() }
+        if latin1 { bytes.iter().copied().map(char::from).collect() } else { crate::fsutil::lossy(bytes).into_owned() }
     };
     let author = decode(author);
     let (name, email, time) = author

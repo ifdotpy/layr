@@ -16,6 +16,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
 use layr_node::{NodeDaemonConfig, client::DEFAULT_NODE_SOCKET};
+use layr_objects::fsutil::lossy;
 use layr_run::resolve_lease_mode;
 use serde_json::{json, to_value};
 use std::{
@@ -610,7 +611,7 @@ pub(crate) fn build_run_digest(res: &layr_run::RunResult, job: &layr_run::Job) -
         if !bytes.ends_with(b"\n") {
             let _ = reader.skip_until(b'\n');
         }
-        let line = String::from_utf8_lossy(&bytes);
+        let line = lossy(&bytes);
         total_lines += 1;
         if tail.len() == 40 {
             let prev = tail.pop_front().unwrap();

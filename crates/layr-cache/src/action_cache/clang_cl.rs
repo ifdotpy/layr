@@ -5,6 +5,7 @@
 
 use super::bin_stem_lower;
 use crate::cache_common::resolve_under;
+use layr_objects::fsutil::lossy;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -99,7 +100,7 @@ pub(super) fn direct_pinned(p: u8, env: &BTreeMap<String, String>) -> bool {
 }
 
 pub(super) fn extract_show_includes(stderr: &[u8]) -> String {
-    String::from_utf8_lossy(stderr).split_inclusive('\n').filter(|l| l.starts_with("Note: including file:")).collect()
+    lossy(stderr).split_inclusive('\n').filter(|l| l.starts_with("Note: including file:")).collect()
 }
 
 const HAZARD_EXACT: &[&str] =

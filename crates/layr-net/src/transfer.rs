@@ -330,6 +330,11 @@ where
     Ok(out)
 }
 
+/// Download and validate raw blob frames from a peer using adaptive batching with single-GET fallback.
+pub async fn fetch_peer_blob_frames(peer: Arc<PeerClient>, ids: Vec<ObjectId>) -> Result<HashMap<ObjectId, Vec<u8>>> {
+    fetch_raw_blob_frames(&ObjectBackend::Peer(peer), ids, 16).await
+}
+
 pub(crate) async fn fetch_raw_blob_frames(
     backend: &ObjectBackend,
     ids: Vec<ObjectId>,

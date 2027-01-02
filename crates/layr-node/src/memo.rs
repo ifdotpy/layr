@@ -3,11 +3,12 @@
 //! negative-lookup (`ENOENT`) & directory-listing soundness, and Ed25519 cryptographic attestation
 //! (`attestation: PASS`) persisted locally and on `layr-peer` (`layr-cache-0`).
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use layr_core::{GlobalConfig, now_unix, verify_peer_signature};
 use layr_net::PeerClient;
 use layr_objects::{
     ObjectId,
+    cost::{Cost, inc},
     fsutil::{lossy, user_exec_cmd},
 };
 use rayon::prelude::*;
@@ -693,7 +694,7 @@ mod linux_tracer {
         thread::scope(|s| {
             s.spawn(|| run_on_tracer_thread(workspace, command, exclude_prefixes, extra_env))
                 .join()
-                .map_err(|_| anyhow::anyhow!("memo tracer thread panicked"))?
+                .map_err(|_| anyhow!("memo tracer thread panicked"))?
         })
     }
 
@@ -807,7 +808,7 @@ mod linux_tracer {
         }
 
         // Parent tracer: account for the traced subprocess execution and close write ends.
-        layr_objects::cost::inc(layr_objects::cost::Cost::ExecTools);
+        inc(Cost::ExecTools);
         drop((out_w, err_w));
         let out_handle = drain_pipe_fd(out_r);
         let err_handle = drain_pipe_fd(err_r);

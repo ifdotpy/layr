@@ -2311,14 +2311,14 @@ pub struct KeptGitPack {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GcReport {
     pub scanned_objects: u64,
     pub deleted_objects: u64,
     pub freed_bytes: u64,
     pub kept_bytes: u64,
-    #[serde(default)]
     pub git_packs_removed: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub git_packs_kept: Vec<KeptGitPack>,
 }
 
@@ -2329,6 +2329,7 @@ pub fn materialize_cache_tree(
     dst: &Path,
     mut load_frames: impl FnMut(&[ObjectId]) -> Result<HashMap<ObjectId, Vec<u8>>>,
 ) -> Result<u64> {
+    use std::mem::{DropGuard, take};
     use std::sync::{Condvar, Mutex, atomic::AtomicU64};
     type Dest = (PathBuf, u32, Option<SystemTime>);
     const CHUNK_WAVE_MAX: usize = 256;
@@ -2343,7 +2344,7 @@ pub fn materialize_cache_tree(
                 avail = self.1.wait(avail).unwrap_or_else(|e| e.into_inner());
             }
             *avail -= need;
-            std::mem::DropGuard::new(need, |k| {
+            DropGuard::new(need, |k| {
                 *self.0.lock().unwrap_or_else(|e| e.into_inner()) += k;
                 self.1.notify_all();
             })
@@ -2414,7 +2415,7 @@ pub fn materialize_cache_tree(
         (vec![], vec![], HashMap::<ObjectId, Vec<Dest>>::new(), vec![(*tree_id, dst.to_path_buf())]);
     while !wave.is_empty() {
         let frames = load_frames(&wave.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
-        for (tid, dir) in std::mem::take(&mut wave) {
+        for (tid, dir) in take(&mut wave) {
             create_dir_all(&dir)?;
             let raw = match decode_and_verify_blob_frame(&tid, frames.get(&tid).ok_or_else(|| anyhow!("missing {tid}"))?)? {
                 Raw(b) => b,

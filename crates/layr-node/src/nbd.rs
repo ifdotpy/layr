@@ -8,19 +8,20 @@
 use crate::block_store::BlockBackend;
 #[cfg(unix)]
 use anyhow::Context;
-use anyhow::{Result, bail};
-#[cfg(target_os = "linux")]
-use std::thread::{self, JoinHandle};
+use anyhow::{Result, anyhow, bail};
 #[cfg(unix)]
 use std::{
-    io::{Read, Write},
+    io::{ErrorKind::UnexpectedEof, Read, Write},
     os::unix::net::UnixStream,
-    sync::Mutex,
+    sync::mpsc,
+    thread,
 };
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+#[cfg(target_os = "linux")]
+use std::{sync::Mutex, thread::JoinHandle, time::Duration};
 
 pub const NBD_REQUEST_MAGIC: u32 = 0x2560_9513;
 pub const NBD_REPLY_MAGIC: u32 = 0x6744_6698;
@@ -35,44 +36,39 @@ pub const NBD_FLAG_HAS_FLAGS: u64 = 1 << 0;
 pub const NBD_FLAG_READ_ONLY: u64 = 1 << 1;
 pub const NBD_FLAG_SEND_FLUSH: u64 = 1 << 2;
 
-/// Dispatch a blocking block-device read on a dedicated bounded worker pool isolated from
-/// Tokio's blocking pool (so demand reads never starve `reqwest` DNS or `spawn_blocking`
-/// chunk decoding) and from the global `rayon` zstd pool.
-#[cfg(unix)]
-pub(crate) fn spawn_block_read(task: impl FnOnce() + Send + 'static) {
-    static READ_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
-    let pool = READ_POOL.get_or_init(|| {
-        // 4x logical CPUs (clamped 32..=128) pipelines concurrent ublk/NBD page faults
-        // without occupying any thread of Tokio's blocking pool or global rayon pool.
-        let threads = (std::thread::available_parallelism().map_or(4, |n| n.get()) * 4).clamp(32, 128);
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|i| format!("layr-blk-{i}"))
-            .panic_handler(|_| {})
-            .build()
-            .expect("init layr block read pool")
-    });
-    pool.spawn(task);
-}
-
 /// Serve the Linux kernel NBD wire protocol over `stream` against `backend` until `NBD_CMD_DISC`
 /// or EOF. Works on both Linux and macOS (unit tests).
 #[cfg(unix)]
 pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> Result<()> {
     let mut reader = stream.try_clone()?;
-    let writer = Arc::new(Mutex::new(stream));
+    let (reply_tx, reply_rx) = mpsc::channel::<(u64, u32, Vec<u8>)>();
+    let writer_thread = thread::Builder::new().name("layr-nbd-tx".into()).spawn(move || {
+        let mut w = stream;
+        for (handle, err_code, data) in reply_rx {
+            if w.write_all(&reply_header(handle, err_code)).is_err()
+                || (err_code == 0 && !data.is_empty() && w.write_all(&data).is_err())
+            {
+                break;
+            }
+        }
+    })?;
     let mut hdr = [0u8; 28];
 
+    let mut loop_res = Ok(());
     loop {
         match reader.read_exact(&mut hdr) {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(e).context("read NBD request header"),
+            Err(e) if e.kind() == UnexpectedEof => break,
+            Err(e) => {
+                loop_res = Err(e).context("read NBD request header");
+                break;
+            }
         }
 
         let magic = u32::from_be_bytes(hdr[0..4].try_into()?);
         if magic != NBD_REQUEST_MAGIC {
-            bail!("invalid NBD request magic: {magic:#x}");
+            loop_res = Err(anyhow!("invalid NBD request magic: {magic:#x}"));
+            break;
         }
         let cmd_type = u16::from_be_bytes(hdr[6..8].try_into()?);
         let handle = u64::from_be_bytes(hdr[8..16].try_into()?);
@@ -82,17 +78,15 @@ pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> R
         let err_code = match cmd_type {
             NBD_CMD_DISC => break,
             NBD_CMD_READ => {
-                let b = backend.clone();
-                let w = writer.clone();
-                spawn_block_read(move || {
-                    let mut data = vec![0u8; length];
-                    let err_code = nbd_errno(b.read_at(offset, &mut data));
-                    let mut guard = w.lock().unwrap();
-                    let _ = guard.write_all(&reply_header(handle, err_code));
-                    if err_code == 0 {
-                        let _ = guard.write_all(&data);
-                    }
-                });
+                let tx = reply_tx.clone();
+                backend.clone().dispatch_read(
+                    offset,
+                    vec![0u8; length],
+                    length,
+                    Box::new(move |res, data| {
+                        let _ = tx.send((handle, nbd_errno(res), data));
+                    }),
+                );
                 continue;
             }
             NBD_CMD_WRITE => {
@@ -104,9 +98,13 @@ pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> R
             NBD_CMD_TRIM => 0,
             _ => libc::EINVAL as u32,
         };
-        writer.lock().unwrap().write_all(&reply_header(handle, err_code))?;
+        if reply_tx.send((handle, err_code, vec![])).is_err() {
+            break;
+        }
     }
-    Ok(())
+    drop(reply_tx);
+    let _ = writer_thread.join();
+    loop_res
 }
 
 #[cfg(unix)]
@@ -150,6 +148,7 @@ impl AttachedNbd {
 #[cfg(target_os = "linux")]
 mod linux_nbd {
     use super::*;
+    use layr_objects::fsutil::{LocalTool, local_tool_cmd};
     use std::fs::{self, OpenOptions};
     use std::os::unix::io::AsRawFd;
 
@@ -175,7 +174,7 @@ mod linux_nbd {
 
     pub fn ensure_nbd_module() -> Result<()> {
         if !Path::new("/dev/nbd0").exists() {
-            let status = layr_objects::fsutil::local_tool_cmd(layr_objects::fsutil::LocalTool::Modprobe)
+            let status = local_tool_cmd(LocalTool::Modprobe)
                 .args(["nbd", "max_part=0", "nbds_max=64"])
                 .status()
                 .context("exec modprobe nbd")?;
@@ -254,7 +253,7 @@ mod linux_nbd {
             {
                 break;
             }
-            thread::sleep(std::time::Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(5));
         }
 
         // Tune Linux NBD queue for high-throughput lazy paging (1 MiB kernel read-ahead +

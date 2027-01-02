@@ -30,9 +30,13 @@ use similar::{DiffTag, TextDiff};
 #[cfg(test)]
 use std::fs;
 use std::{
+    array,
+    borrow::Cow,
     cmp::Ordering,
     collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry},
+    iter,
     path::Path,
+    str::from_utf8,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -566,8 +570,7 @@ pub fn path_to_repo_rel(path: &Path) -> String {
 
 /// Normalize a user-supplied repo-relative path (strips leading `./` or `/`, converts `\` on Windows, rejects `..`).
 pub fn normalize_repo_path(raw: &str) -> Result<String> {
-    let replaced: std::borrow::Cow<'_, str> =
-        if cfg!(windows) && raw.contains('\\') { raw.replace('\\', "/").into() } else { raw.into() };
+    let replaced: Cow<'_, str> = if cfg!(windows) && raw.contains('\\') { raw.replace('\\', "/").into() } else { raw.into() };
     let mut parts = vec![];
     for seg in replaced.split('/') {
         match seg {
@@ -699,7 +702,7 @@ impl Repo {
         if !out.status.success() {
             bail!("cannot resolve Git ref {name}: {}", lossy(&out.stderr));
         }
-        let native = std::str::from_utf8(&out.stdout)?.trim();
+        let native = from_utf8(&out.stdout)?.trim();
         parse_oid(native)?;
         if native == layr_oid {
             return Ok(());
@@ -749,7 +752,7 @@ pub(crate) struct ShardedBlobCounts {
 
 impl Default for ShardedBlobCounts {
     fn default() -> Self {
-        Self { shards: std::array::from_fn(|_| Mutex::new(HashMap::new())) }
+        Self { shards: array::from_fn(|_| Mutex::new(HashMap::new())) }
     }
 }
 
@@ -1388,7 +1391,7 @@ impl Repo {
                         let path = file.path.as_str();
                         // Check `path` and every non-empty ancestor directory so renamed directories match.
                         let live_hit = dirty.as_ref().map(|paths| {
-                            std::iter::successors(Some(path), |p| p.rfind('/').map(|i| &p[..i])).any(|p| paths.contains(p))
+                            iter::successors(Some(path), |p| p.rfind('/').map(|i| &p[..i])).any(|p| paths.contains(p))
                         });
                         if let Some(source) = query.source(line, layer, path, live_hit, &mut probe, &mut st.uncovered_lines) {
                             hits.push((path, source));

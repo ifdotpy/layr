@@ -42,7 +42,7 @@ use clang::{Search, TRACE_FLAGS, TraceErr, TraceState, normalize_lexical, suppor
 use layr_core::{ProjectDb, now_unix};
 use layr_objects::{
     ObjectId, ObjectPool,
-    fsutil::{FileStatKey, user_exec_cmd},
+    fsutil::{FileStatKey, lossy, user_exec_cmd},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, to_vec};
@@ -267,6 +267,7 @@ enum DirectPrep {
 /// Metadata captured on a cache miss so the client can invoke the real compiler locally
 /// (preserving process group, stdio, and signals) and then hand the compiled `.o` back to store.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PreparedCompileMiss {
     response_files: ResponseFiles,
     pub action_key: String,
@@ -281,15 +282,12 @@ pub struct PreparedCompileMiss {
     direct_prep: DirectPrep,
     dep_file: Option<PathBuf>,
     depfile: Option<String>,
-    #[serde(default)]
     profile_inputs: Vec<(PathBuf, String)>,
-    #[serde(default)]
     profile_stats: Vec<FileStatKey>,
-    #[serde(default)]
     profile_link_stats: Vec<Vec<FileStatKey>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     show_includes: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     plugin_inputs: Vec<(String, Vec<(usize, String)>)>,
     action_cache_max_bytes: Option<u64>,
 }
@@ -2049,7 +2047,7 @@ fn compute_action_key(
         || (parsed.is_clang_cl && parsed.recorded_args.is_some() && !parsed.effective_relative_file_cd);
     let mut hasher = compile_key(b"layr-cc-v4\0", version, parsed, ctx, include_cwd, None);
     if parsed.is_clang_cl {
-        for line in String::from_utf8_lossy(&pp.stderr).lines().filter(|l| l.contains("-cc1")) {
+        for line in lossy(&pp.stderr).lines().filter(|l| l.contains("-cc1")) {
             let mut it = line.split_whitespace();
             while let Some(t) = it.next() {
                 let t = t.trim_matches('"');
@@ -2461,8 +2459,7 @@ fn compiler_version_fingerprint(db: &ProjectDb, compiler: &str, cwd: &Path, env:
     cmd.current_dir(cwd).arg("--version");
     ActionExecCtx::apply_env(&mut cmd, env);
     let out = cmd.output().ok().filter(|o| o.status.success())?;
-    let ver =
-        [&out.stdout, &out.stderr].into_iter().map(|b| String::from_utf8_lossy(b).trim().to_owned()).find(|t| !t.is_empty())?;
+    let ver = [&out.stdout, &out.stderr].into_iter().map(|b| lossy(b).trim().to_owned()).find(|t| !t.is_empty())?;
     let Some(b3) = hit.map(|e| e.blake3.clone()).or_else(|| hash_open_file_blake3(&mut f).ok()) else {
         return Some(format!("{}|{}|{}\n{ver}", res.display(), sk.size, sk.mtime_secs));
     };

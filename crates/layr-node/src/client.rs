@@ -11,6 +11,7 @@ use anyhow::Context;
 use anyhow::{Result, bail};
 #[cfg(unix)]
 use layr_objects::fsutil::http1_exchange;
+use layr_objects::fsutil::lossy;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::from_slice;
 use std::path::Path;
@@ -37,7 +38,7 @@ fn unix_http_raw(_socket_path: &Path, _method: &str, _path: &str, _body: Option<
 
 fn ok_body(path: &str, (code, resp): (u16, Vec<u8>)) -> Result<Vec<u8>> {
     if code != 200 {
-        bail!("NodeDaemon {path} failed ({code}): {}", String::from_utf8_lossy(&resp));
+        bail!("NodeDaemon {path} failed ({code}): {}", lossy(&resp));
     }
     Ok(resp)
 }

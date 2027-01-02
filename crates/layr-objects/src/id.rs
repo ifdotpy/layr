@@ -51,6 +51,12 @@ macro_rules! impl_hex_traits {
 pub struct ObjectId(pub [u8; 32]);
 impl_hex_traits!(ObjectId, 12);
 
+fn decode_hex_array<const N: usize>(kind: &str, s: &str) -> Result<[u8; N]> {
+    let mut out = [0u8; N];
+    hex::decode_to_slice(s, &mut out).map_err(|e| anyhow!("invalid {kind} hex '{s}': {e}"))?;
+    Ok(out)
+}
+
 impl ObjectId {
     pub const LEN: usize = 32;
     pub const ZERO: Self = Self([0u8; 32]);
@@ -61,12 +67,10 @@ impl ObjectId {
 
     pub fn from_hex(s: &str) -> Result<Self> {
         let s = s.trim();
-        let mut out = [0u8; 32];
         if s.len() != 64 {
             bail!("invalid ObjectId hex length: expected 64 hex chars (32 bytes), got {} ('{s}')", s.len());
         }
-        hex::decode_to_slice(s, &mut out).map_err(|e| anyhow!("invalid ObjectId hex '{s}': {e}"))?;
-        Ok(Self(out))
+        Ok(Self(decode_hex_array("ObjectId", s)?))
     }
 
     pub fn hash_bytes(data: &[u8]) -> Self {
@@ -179,16 +183,8 @@ impl GitOid {
     pub fn from_hex(s: &str) -> Result<Self> {
         let s = s.trim();
         match s.len() {
-            40 => {
-                let mut out = [0u8; 20];
-                hex::decode_to_slice(s, &mut out).map_err(|e| anyhow!("invalid GitOid hex '{s}': {e}"))?;
-                Ok(Self::Sha1(out))
-            }
-            64 => {
-                let mut out = [0u8; 32];
-                hex::decode_to_slice(s, &mut out).map_err(|e| anyhow!("invalid GitOid hex '{s}': {e}"))?;
-                Ok(Self::Sha256(out))
-            }
+            40 => Ok(Self::Sha1(decode_hex_array("GitOid", s)?)),
+            64 => Ok(Self::Sha256(decode_hex_array("GitOid", s)?)),
             n => bail!("invalid GitOid hex length: expected 40 (SHA-1) or 64 (SHA-256) hex chars, got {n} ('{s}')"),
         }
     }

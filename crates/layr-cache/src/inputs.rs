@@ -7,12 +7,17 @@
 //! rewrites (`touch -r`, `cp -p`) while ignoring clean source lowerings from a prior restore.
 
 use crate::{adapters::Stamp, store::SkipReason};
-use layr_objects::{GitObjKind, GitOid, git_hash_with};
+use layr_objects::{
+    GitObjKind, GitOid,
+    cost::{self, Cost},
+    fsutil::open_nofollow,
+    git_hash_with,
+};
 use rayon::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, Metadata},
-    io::{ErrorKind, Read},
+    io::{self, ErrorKind, Read},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -104,10 +109,10 @@ fn dev_and_ctime(m: &Metadata) -> Option<(u64, Stamp)> {
     Some((0, stamp_of(m.modified().ok()?)))
 }
 
-fn read_regular_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut f = layr_objects::fsutil::open_nofollow(path, false, false)?;
+fn read_regular_nofollow(path: &Path) -> io::Result<Vec<u8>> {
+    let mut f = open_nofollow(path, false, false)?;
     if !f.metadata()?.is_file() {
-        return Err(std::io::Error::from(ErrorKind::InvalidInput));
+        return Err(io::Error::from(ErrorKind::InvalidInput));
     }
     let mut buf = vec![];
     f.read_to_end(&mut buf)?;
@@ -162,7 +167,7 @@ pub(crate) fn capture_obligations(
     let backdated = |mt: Stamp, ct: Stamp| run_start.is_some_and(|s| ct >= s && ct > mt);
 
     let dirs: BTreeSet<_> = tracked.keys().flat_map(|rel| parent_dirs(rel)).collect();
-    layr_objects::cost::add(layr_objects::cost::Cost::FilesStat, (tracked.len() + dirs.len()) as u64);
+    cost::add(Cost::FilesStat, (tracked.len() + dirs.len()) as u64);
 
     // Check ancestor directories top-down (sorted by path so parents always precede children)
     // to prevent symlink traversal outside `root` and detect moved/swapped directories.

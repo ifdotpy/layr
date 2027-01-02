@@ -27,10 +27,13 @@ use layr_objects::fsutil;
 use layr_objects::{
     GitHashAlgo, GitObjKind, GitOid, ObjectId, Tree, TreeEntry,
     cost::{Cost, inc},
-    fsutil::{FileStatKey, LstatExt, advance_clock_marker, open_nofollow, set_link_mtime, set_mtime},
+    fsutil::{
+        FileStatKey, LstatExt, advance_clock_marker, create_symlink, dir_tracks_mapped_writes, open_nofollow, path_ancestors,
+        set_link_mtime, set_mtime,
+    },
     git_hash_with,
     reflink::{make_tree_removable, reflink_file_exact, reflink_workspace},
-    reflink_dir,
+    reflink_dir, reflink_dir_no_replace,
 };
 use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, Result as SqlResult, Row, Transaction, params};
@@ -855,7 +858,7 @@ impl CacheManager {
             // outputs were built. On filesystems where read-then-write `MAP_SHARED` stores stay
             // invisible to `ctime` (e.g. Linux `tmpfs`), a build can look clean after a mapped
             // source edit, so fail closed and skip publishing.
-            if !layr_objects::fsutil::dir_tracks_mapped_writes(root) {
+            if !dir_tracks_mapped_writes(root) {
                 return skip(Unknown, "workspace filesystem does not advance ctime on mapped writes");
             }
             let Ok(listing) = history.listing(head) else {
@@ -1474,7 +1477,7 @@ impl CacheManager {
         run_root: &Path,
         batch: &mut RestoreBatch,
     ) -> Result<std::result::Result<Option<MaterializeReport>, String>> {
-        if !work_slot_eligible(&decl.adapter) || !layr_objects::fsutil::dir_tracks_mapped_writes(run_root) {
+        if !work_slot_eligible(&decl.adapter) || !dir_tracks_mapped_writes(run_root) {
             return Ok(Ok(None));
         }
         validate_rel(run_root, &decl.path)?;
@@ -1559,7 +1562,7 @@ impl CacheManager {
     ) -> Result<bool> {
         let handler = adapter_for_name(&decl.adapter);
         if !work_slot_eligible(&decl.adapter)
-            || !layr_objects::fsutil::dir_tracks_mapped_writes(run_root)
+            || !dir_tracks_mapped_writes(run_root)
             || (exit_code != 0 && !(exit_code > 0 && exit_code < 128 && handler.allows_partial_work_cache()))
         {
             return Ok(false);
@@ -1710,7 +1713,7 @@ impl CacheManager {
                     if e.kind() != CrossesDevices {
                         return Err(e.into());
                     }
-                    layr_objects::reflink_dir_no_replace(dir, &kept)?;
+                    reflink_dir_no_replace(dir, &kept)?;
                     remove_path_any(dir)?;
                 }
                 if !handler.in_workspace() {
@@ -3000,28 +3003,6 @@ pub(crate) fn remove_path_any(path: &Path) -> Result<()> {
     }
 }
 
-fn create_symlink(target: &Path, link: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link)
-    }
-    #[cfg(windows)]
-    {
-        let probe =
-            if target.is_absolute() { target.to_path_buf() } else { link.parent().unwrap_or(Path::new(".")).join(target) };
-        if probe.is_dir() {
-            std::os::windows::fs::symlink_dir(target, link)
-        } else {
-            std::os::windows::fs::symlink_file(target, link)
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (target, link);
-        Err(io::Error::new(io::ErrorKind::Unsupported, "symlinks unsupported on this OS"))
-    }
-}
-
 /// Rename a staged link over the old link atomically. Move a physical directory aside
 /// only after staging succeeds, and restore it if publication fails.
 pub(crate) fn install_managed_symlink(native_dir: &Path, symlink_path: &Path) -> Result<()> {
@@ -3892,7 +3873,7 @@ fn raise_time(times: &mut BTreeMap<String, SystemTime>, path: &str, time: System
 }
 
 fn ancestors(rel: &str) -> impl Iterator<Item = &str> {
-    layr_objects::fsutil::path_ancestors(rel).chain(std::iter::once("").filter(|_| !rel.is_empty()))
+    path_ancestors(rel).chain(once("").filter(|_| !rel.is_empty()))
 }
 
 /// The directories whose entries changed between `old` and `new` for the changed `paths`: the
@@ -4164,14 +4145,7 @@ struct RootDir(OwnedFd);
 #[cfg(unix)]
 impl RootDir {
     fn open(root: &Path) -> IoResult<Self> {
-        let root_c =
-            CString::new(root.as_os_str().as_bytes()).map_err(|_| IoError::new(InvalidInput, "root path contains NUL byte"))?;
-        // SAFETY: `root_c` is NUL-terminated; returned descriptor is immediately wrapped in `OwnedFd`.
-        let fd = unsafe { libc::open(root_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(IoError::last_os_error());
-        }
-        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+        Ok(Self(open_nofollow(root, false, true)?.into()))
     }
 
     fn file(&self) -> IoResult<File> {
@@ -4187,6 +4161,7 @@ impl RootDir {
 /// returning `(parent_dir_fd_or_none_for_root, leaf_component)` or `None` if an ancestor is missing.
 #[cfg(unix)]
 fn open_parent_dir(root: &RootDir, rel: &Path) -> IoResult<Option<(Option<OwnedFd>, CString)>> {
+    use libc::*;
     let inv = |msg: &str| IoError::new(InvalidInput, msg);
     let mut parts = vec![];
     for c in rel.components() {
@@ -4202,20 +4177,18 @@ fn open_parent_dir(root: &RootDir, rel: &Path) -> IoResult<Option<(Option<OwnedF
     for parent in parts {
         let dir_fd = root.dir_fd(owned_dir.as_ref());
         // SAFETY: `dir_fd` is a valid directory fd and `parent` is a NUL-terminated single component.
-        let fd = unsafe {
-            libc::openat(dir_fd, parent.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        };
+        let fd = unsafe { openat(dir_fd, parent.as_ptr(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) };
         if fd < 0 {
             let err = IoError::last_os_error();
             return match err.raw_os_error() {
-                Some(libc::ENOENT) => Ok(None),
-                Some(libc::ELOOP) => Err(inv("ancestor component is a symbolic link")),
-                Some(libc::ENOTDIR) => {
-                    let mut st = mem::MaybeUninit::<libc::stat>::uninit();
+                Some(ENOENT) => Ok(None),
+                Some(ELOOP) => Err(inv("ancestor component is a symbolic link")),
+                Some(ENOTDIR) => {
+                    let mut st = mem::MaybeUninit::<stat>::uninit();
                     // SAFETY: `dir_fd` is valid, `parent` is NUL-terminated, `st` is writable.
                     let is_link = unsafe {
-                        libc::fstatat(dir_fd, parent.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) == 0
-                            && (st.assume_init().st_mode & libc::S_IFMT) == libc::S_IFLNK
+                        fstatat(dir_fd, parent.as_ptr(), st.as_mut_ptr(), AT_SYMLINK_NOFOLLOW) == 0
+                            && (st.assume_init().st_mode & S_IFMT) == S_IFLNK
                     };
                     if is_link { Err(inv("ancestor component is a symbolic link")) } else { Ok(None) }
                 }
@@ -4251,17 +4224,17 @@ fn read_link_nofollow(root: &RootDir, rel: &Path) -> IoResult<PathBuf> {
 /// leaf component cannot escape the workspace or race with the expected-mtime check.
 #[cfg(unix)]
 fn open_regular_nofollow(root: &RootDir, rel: &Path) -> IoResult<OpenRegular> {
+    use libc::*;
     let Some((owned_dir, leaf)) = open_parent_dir(root, rel)? else { return Ok(OpenRegular::Skipped) };
     let dir_fd = root.dir_fd(owned_dir.as_ref());
     // `O_NONBLOCK` prevents blocking if a FIFO sits at the leaf before `fstat` rejects it.
     // SAFETY: `dir_fd` is a valid directory fd and `leaf` is NUL-terminated.
-    let fd =
-        unsafe { libc::openat(dir_fd, leaf.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    let fd = unsafe { openat(dir_fd, leaf.as_ptr(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) };
     if fd < 0 {
         let err = IoError::last_os_error();
         return match err.raw_os_error() {
-            Some(libc::ELOOP) => Ok(OpenRegular::Symlink),
-            Some(libc::ENOENT | libc::ENOTDIR) => Ok(OpenRegular::Skipped),
+            Some(ELOOP) => Ok(OpenRegular::Symlink),
+            Some(ENOENT | ENOTDIR) => Ok(OpenRegular::Skipped),
             _ => Err(err),
         };
     }
