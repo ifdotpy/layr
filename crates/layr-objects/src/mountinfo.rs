@@ -21,9 +21,16 @@ impl MountRow {
         self.dev == dev && self.is_layr_source(key)
     }
 
-    /// True when this row has LayrFS fstype and exact source `layr:<key>` (any `dev`).
+    /// True when this row has LayrFS fstype and source `layr:<key>` (or a per-mount instance
+    /// `layr:<key>#<16-hex>`).
     pub fn is_layr_source(&self, key: &str) -> bool {
-        matches!(self.fstype.as_str(), "fuse.layrfs" | "fuse") && self.source.strip_prefix("layr:") == Some(key)
+        matches!(self.fstype.as_str(), "fuse.layrfs" | "fuse")
+            && self.source.strip_prefix("layr:").is_some_and(|s| {
+                s == key
+                    || s.strip_prefix(key)
+                        .and_then(|r| r.strip_prefix('#'))
+                        .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
     }
 }
 
@@ -128,11 +135,13 @@ mod tests {
             "287 461 0:181 / /work/my\\040dir/a\\011b\\134c rw,nosuid shared:484 master:2 - fuse.layrfs layr:p/a\\040line rw,user_id=1000\n",
             "288 461 0:182 / /work/direct rw - fuse layr:p/a rw\n",
             "289 461 0:183 / /work/prefix rw - fuse.layrfs layr:p/ab rw\n",
+            "290 461 0:184 / /work/inst rw - fuse.layrfs layr:p/a#0123456789abcdef rw\n",
+            "291 461 0:185 / /work/badhex rw - fuse.layrfs layr:p/a#nothex rw\n",
             "malformed line without separator\n",
             "1 2 bad:dev / /x rw - ext4 /dev/sda1 rw\n",
         );
         let rows = parse(raw.as_bytes());
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 5);
         assert_eq!((rows[0].mount_id, rows[0].parent_id), (287, 461));
         assert_eq!(rows[0].mount_point, PathBuf::from("/work/my dir/a\tb\\c"));
         assert_eq!(rows[0].source, "layr:p/a line");
@@ -142,6 +151,11 @@ mod tests {
         assert!(!rows[1].is_layr(rows[1].dev, "p/ab"));
         assert!(!rows[2].is_layr(rows[2].dev, "p/a"));
         assert!(rows[2].is_layr(rows[2].dev, "p/ab"));
+        assert!(rows[3].is_layr(rows[3].dev, "p/a"));
+        assert!(rows[3].is_layr(rows[3].dev, "p/a#0123456789abcdef"));
+        assert!(!rows[3].is_layr(rows[3].dev, "p/a#fedcba9876543210"));
+        assert!(!rows[3].is_layr(rows[3].dev, "p/ab"));
+        assert!(!rows[4].is_layr(rows[4].dev, "p/a"));
 
         #[cfg(target_os = "linux")]
         assert_eq!(rows[0].dev, libc::makedev(0, 181) as u64);
