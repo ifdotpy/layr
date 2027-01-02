@@ -360,6 +360,10 @@ pub struct LineWorkspaceGuard {
     _barrier: File,
 }
 
+fn main_head(heads: &BTreeMap<String, String>) -> Option<&str> {
+    heads.get(MAIN_LAYER).map(String::as_str)
+}
+
 #[derive(Clone)]
 pub struct Repo {
     pub home: PathBuf,
@@ -2104,12 +2108,7 @@ impl Repo {
     ) -> Result<()> {
         if Self::only_main_changed(old_heads, new_heads) {
             return self
-                .diff_and_check_main_transition(
-                    line,
-                    old_heads.get("main").map(String::as_str),
-                    new_heads.get("main").map(String::as_str),
-                    router_override,
-                )
+                .diff_and_check_main_transition(line, main_head(old_heads), main_head(new_heads), router_override)
                 .map(|_| ());
         }
         let (old_files, _new_files, deleted_owned) = self.preflight_flat_tree_transition(line, old_heads, new_heads)?;
@@ -2135,7 +2134,7 @@ impl Repo {
         old_heads: &LayerHeads,
         new_heads: &LayerHeads,
     ) -> Result<(FlatFiles, FlatFiles, BTreeSet<String>)> {
-        let (old_main, new_main) = (old_heads.get("main").map(String::as_str), new_heads.get("main").map(String::as_str));
+        let (old_main, new_main) = (main_head(old_heads), main_head(new_heads));
         if old_main != new_main {
             let allow = self.read_pending_workspace_json(&line.name)?.and(new_main);
             self.check_no_staged_git_index_edits(line, old_main, true, allow, None)?;
@@ -2173,12 +2172,7 @@ impl Repo {
     pub fn sync_line_workspace_from_trees(&self, line: &LineRecord, old_heads: &LayerHeads) -> Result<()> {
         if Self::only_main_changed(old_heads, &line.layer_heads) {
             create_dir_all(&line.path)?;
-            let owned = self.diff_and_check_main_transition(
-                line,
-                old_heads.get("main").map(String::as_str),
-                line.layer_heads.get("main").map(String::as_str),
-                None,
-            )?;
+            let owned = self.diff_and_check_main_transition(line, main_head(old_heads), main_head(&line.layer_heads), None)?;
             let refs: Vec<_> = owned.iter().map(|(r, o, n)| (r.as_str(), o.as_ref(), n.as_ref())).collect();
             return self.apply_git_diff(line, &refs);
         }
@@ -2607,18 +2601,12 @@ impl Repo {
                 if self.vfs_offline(&line) || !line.root().is_dir() {
                     bail!("cannot repair Git on offline line '{line_name}'");
                 }
-                self.check_no_staged_git_index_edits(
-                    &line,
-                    from_heads.get("main").map(String::as_str),
-                    false,
-                    line.layer_heads.get("main").map(String::as_str),
-                    None,
-                )?;
+                self.check_no_staged_git_index_edits(&line, main_head(&from_heads), false, main_head(&line.layer_heads), None)?;
             } else {
                 self.sync_line_workspace_from_trees(&line, &from_heads)?;
             }
             if line.layer_heads.get(MAIN_LAYER) != from_heads.get(MAIN_LAYER) {
-                self.refresh_line_git_cas_unlocked(line_name, Some(from_heads.get(MAIN_LAYER).map(String::as_str)))?;
+                self.refresh_line_git_cas_unlocked(line_name, Some(main_head(&from_heads)))?;
             }
             self.clear_workspace_sync_pending(line_name, &line.layer_heads)?;
         }
@@ -2991,7 +2979,7 @@ impl Repo {
         let _ws = self.lock_line_workspace(name)?;
         self.repair_pending_workspace_unlocked(name)?;
         let line = self.get_line(name)?.context("unknown workspace")?;
-        if line.layer_heads.get("main").map(String::as_str) != Some(base_oid) {
+        if main_head(&line.layer_heads) != Some(base_oid) {
             bail!("input_changed: base moved");
         }
         let mut observed = self.work_scan(&line)?;
@@ -3222,7 +3210,7 @@ impl Repo {
         if snapping_main {
             self.ensure_no_index_only_content(
                 &line,
-                orig_heads.get(MAIN_LAYER).map(String::as_str),
+                main_head(&orig_heads),
                 scan.base.get(MAIN_LAYER),
                 path_filter.is_some(),
                 path_matches,
@@ -3253,8 +3241,7 @@ impl Repo {
             && (!snapping_main || !path_matches("layr.toml"))
             && prepared_sync.iter().any(|op| matches!(op, LayerSyncOp::UpdateEncryptedPaths { .. }))
         {
-            let committed_router =
-                LayerRouter::from_layers(&self.committed_layers_at_mode(orig_heads.get(MAIN_LAYER).map(String::as_str), true)?)?;
+            let committed_router = LayerRouter::from_layers(&self.committed_layers_at_mode(main_head(&orig_heads), true)?)?;
             for lname in &dirty_layers {
                 if is_enc(lname)
                     && changes
@@ -3454,7 +3441,7 @@ impl Repo {
         // Keep the new OID available for same-commit recovery when git
         // read-tree fails. Git still checks the original OID under its lock.
         if snapping_main {
-            let expected = Some(orig_heads.get(MAIN_LAYER).map(String::as_str));
+            let expected = Some(main_head(&orig_heads));
             self.refresh_line_git_cas_unlocked(line_name, expected)?;
             self.clear_workspace_sync_pending(line_name, &line.layer_heads)?;
         }
@@ -3826,7 +3813,7 @@ impl Repo {
 
         let check_transition_locked = |candidate_oid: &str| -> Result<()> {
             let (_ws_lock, cur) = self.lock_repaired_line(line_name)?;
-            let cur_head = cur.layer_heads.get("main").map(String::as_str);
+            let cur_head = main_head(&cur.layer_heads);
             if cur_head != Some(ours_oid.as_str()) {
                 bail!(MergeTargetChanged(format!(
                     "target line '{line_name}' changed during merge preparation: expected {ours_oid}, actual {}; target untouched",
@@ -3982,7 +3969,7 @@ impl Repo {
         let expected_old = prep.expected_target_oid.as_deref().unwrap_or(&prep.base_oid);
         let expected_ref_old = prep.expected_target_oid.as_deref().or(prep.base_ref_oid.as_deref());
 
-        let cur_line_head = line.layer_heads.get("main").map(String::as_str);
+        let cur_line_head = main_head(&line.layer_heads);
         if cur_line_head != Some(expected_old) {
             bail!(MergeTargetChanged(format!(
                 "target line '{}' changed before merge finalized: expected {expected_old}, actual {}; target untouched",
@@ -4375,7 +4362,7 @@ impl Repo {
         ws_lock: LineWorkspaceGuard,
     ) -> Result<()> {
         self.sync_line_workspace_from_trees(line, old_heads)?;
-        self.refresh_line_git_cas_unlocked(&line.name, Some(old_heads.get(MAIN_LAYER).map(String::as_str)))?;
+        self.refresh_line_git_cas_unlocked(&line.name, Some(main_head(old_heads)))?;
         self.clear_workspace_sync_pending(&line.name, new_heads)?;
         drop(ws_lock);
         Ok(())
@@ -4396,20 +4383,20 @@ impl Repo {
         self.check_line_git_head_synced(&orig)?;
         let (now, ref_name) = (now_unix(), Self::line_attached_ref(line));
         let layer_sync = self.verify_main_commit_routing_with_sync_ops(
-            old_heads.get(MAIN_LAYER).map(String::as_str),
+            main_head(old_heads),
             new_oid,
             line.name == MAIN_LAYER || ref_name == MAIN_REF,
         )?;
         self.check_tree_transition_safe(line, old_heads, &line.layer_heads)?;
         let old_heads_json = to_string(old_heads)?;
-        let expected_main = old_heads.get("main").map(String::as_str);
+        let expected_main = main_head(old_heads);
         let cur_heads = self.write_op(op_kind, op_summary, |tx| {
             let mut cur_heads: LayerHeads = line_heads_json_conn(tx, &line.name)
                 .ok()
                 .flatten()
                 .and_then(|s| from_str(&s).ok())
                 .unwrap_or_else(|| line.layer_heads.clone());
-            if cur_heads.get("main").map(String::as_str) != expected_main {
+            if main_head(&cur_heads) != expected_main {
                 bail!("line '{}' changed concurrently during {op_kind}; retry", line.name);
             }
             // A new head built on the ref's current commit only moves the ref forward and
@@ -4446,7 +4433,7 @@ impl Repo {
             let cur_heads_json =
                 line_heads_json_conn(tx, &line.name)?.ok_or_else(|| anyhow!("line '{}' disappeared during merge", line.name))?;
             let mut cur_heads: LayerHeads = from_str(&cur_heads_json).unwrap_or_default();
-            if cur_heads.get("main").map(String::as_str) != Some(expected_line_oid) {
+            if main_head(&cur_heads) != Some(expected_line_oid) {
                 bail!(MergeTargetChanged(format!(
                     "target line '{}' changed concurrently: expected {expected_line_oid}, actual {}; target untouched",
                     line.name,
@@ -4515,7 +4502,7 @@ impl Repo {
             created[0].parents.first().cloned().ok_or_else(|| anyhow!("cannot stash root commit on line '{line_name}'"))?;
         let stash_ref = format!("refs/stash/{line_name}/{}", new_v7().simple());
         let mut l2 = self.require_line(line_name)?;
-        if l2.layer_heads.get("main").map(String::as_str) != Some(stash_oid.as_str()) {
+        if main_head(&l2.layer_heads) != Some(stash_oid.as_str()) {
             bail!("line '{line_name}' advanced concurrently during stash_push; stash commit kept at {}", short_oid(&stash_oid));
         }
         let stashed_heads = l2.layer_heads.clone();
@@ -5559,7 +5546,7 @@ impl Repo {
             self.restore_undo_layer_paths_tx(tx, &op_id, &before_json, &after_json)?;
             tx.execute("DELETE FROM op_log WHERE seq = ?1", params![seq])?;
             for &l in &created {
-                self.release_worktree(l, l.layer_heads.get("main").map(String::as_str), false)?;
+                self.release_worktree(l, main_head(&l.layer_heads), false)?;
                 changes.push(WorktreeUndo::Reattach(l.clone()));
             }
             for l in &lines {
@@ -5693,10 +5680,10 @@ impl Repo {
                 (Self::parse_op_snapshot(&before), Self::parse_op_snapshot(&after))
                 && let Some(a_line) = Self::find_line_gen(&a_lines, line)
             {
-                let b_head = Self::find_line_gen(&b_lines, line).and_then(|l| l.layer_heads.get(MAIN_LAYER).map(String::as_str));
+                let b_head = Self::find_line_gen(&b_lines, line).and_then(|l| main_head(&l.layer_heads));
                 let b_oid = Self::main_ref_oid(&b_refs, line_ref);
                 if let Some(a_oid) = Self::main_ref_oid(&a_refs, line_ref)
-                    && a_line.layer_heads.get(MAIN_LAYER).map(String::as_str) == Some(a_oid)
+                    && main_head(&a_line.layer_heads) == Some(a_oid)
                     && b_head != Some(a_oid)
                     && b_oid != Some(a_oid)
                 {

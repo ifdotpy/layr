@@ -15,7 +15,9 @@ use Component::{CurDir, Normal, ParentDir};
 use DiffState::*;
 use Evidence::Install;
 use History::*;
+use LocalGitSubcmd::*;
 use SetMtime::Updated;
+use SetMtime::*;
 use SkipReason::*;
 use anyhow::{Context, Result, anyhow, bail};
 use layr_core::{
@@ -2947,7 +2949,7 @@ fn git_tree(root: &Path, rev: &str) -> Option<Listing> {
     if !safe_git_rev(rev) {
         return None;
     }
-    let tree = git_stdout(root, LocalGitSubcmd::LsTree, &["-r", "-z", "--end-of-options", rev])?;
+    let tree = git_stdout(root, LsTree, &["-r", "-z", "--end-of-options", rev])?;
     tree.split_terminator('\0')
         .filter_map(|row| {
             let (header, path) = row.split_once('\t')?;
@@ -3073,12 +3075,8 @@ impl History<'_> {
                 if !safe_git_rev(from) || !safe_git_rev(to) {
                     None
                 } else {
-                    git_stdout(
-                        root,
-                        LocalGitSubcmd::Diff,
-                        &["--name-only", "--no-renames", "-z", "--end-of-options", from, to, "--"],
-                    )
-                    .map(|d| d.split_terminator('\0').map(str::to_owned).collect())
+                    git_stdout(root, Diff, &["--name-only", "--no-renames", "-z", "--end-of-options", from, to, "--"])
+                        .map(|d| d.split_terminator('\0').map(str::to_owned).collect())
                 }
             }
         };
@@ -3646,8 +3644,7 @@ impl RestoreBatch {
 }
 
 fn lock_git_cache(root: &Path) -> Result<File> {
-    let git_path = git_stdout(root, LocalGitSubcmd::RevParse, &["--git-path", "layr-git-caches.lock"])
-        .ok_or_else(|| anyhow!(no_history()))?;
+    let git_path = git_stdout(root, RevParse, &["--git-path", "layr-git-caches.lock"]).ok_or_else(|| anyhow!(no_history()))?;
     let lock_path = root.join(git_path.trim());
     let lock = open_lock_rw(&lock_path)?;
     lock.lock().with_context(|| format!("lock {}", lock_path.display()))?;
@@ -3733,7 +3730,7 @@ fn discover_git_siblings(
     }
     let displaced = displaced.map(|d| d.trim_end_matches('/'));
     let mut unreadable = false;
-    match git_stdout(root, LocalGitSubcmd::LsFiles, &["--others", "--directory", "-z"]) {
+    match git_stdout(root, LsFiles, &["--others", "--directory", "-z"]) {
         None => unreadable = true,
         Some(text) => {
             let sidecar_suffix = format!("/{CACHE_META_FILE}");
@@ -3786,7 +3783,7 @@ fn plan_git_workspace_mtimes(
     let git = |sub, args: &[&str]| git_stdout(root, sub, args).ok_or_else(|| anyhow!(no_history()));
     let cache_norm = normalize_repo_path(cache.trim_end_matches('/'))?;
     let (siblings, unreadable) = discover_git_siblings(root, &cache_norm, displaced)?;
-    let status = git(LocalGitSubcmd::Status, &["--porcelain", "--no-renames", "--untracked-files=no", "-z"])?;
+    let status = git(Status, &["--porcelain", "--no-renames", "--untracked-files=no", "-z"])?;
     let dirty = status
         .split_terminator('\0')
         .map(|e| e.get(3..).map(str::to_owned))
@@ -3800,7 +3797,7 @@ fn plan_git_workspace_mtimes(
         .collect();
     let args: Vec<_> =
         ["--others", "--exclude-standard", "-z", "--"].into_iter().chain(excludes.iter().map(String::as_str)).collect();
-    let untracked = git(LocalGitSubcmd::LsFiles, &args)?.split_terminator('\0').map(str::to_owned).collect();
+    let untracked = git(LsFiles, &args)?.split_terminator('\0').map(str::to_owned).collect();
     let mut batch = RestoreBatch { head: Some(head.to_owned()), dirty, untracked, ..Default::default() };
     if unreadable {
         batch.live_floor = Some(0);
@@ -4025,8 +4022,8 @@ fn bump_changed(
             return Ok(());
         }
         match set_regular_file_mtime(root_dir, Path::new(rel), time, None, None) {
-            Ok(Updated(_) | SetMtime::Skipped) => Ok(()),
-            Ok(SetMtime::Symlink) => {
+            Ok(Updated(_) | Skipped) => Ok(()),
+            Ok(Symlink) => {
                 links.lock().unwrap().push(rel.as_str());
                 Ok(())
             }
@@ -4313,12 +4310,12 @@ fn set_regular_file_mtime(
 ) -> IoResult<SetMtime> {
     let file = match open_regular_nofollow(root, rel)? {
         OpenRegular::File(f) => f,
-        OpenRegular::Skipped => return Ok(SetMtime::Skipped),
-        OpenRegular::Symlink => return Ok(SetMtime::Symlink),
+        OpenRegular::Skipped => return Ok(Skipped),
+        OpenRegular::Symlink => return Ok(Symlink),
     };
     let meta = file.metadata()?;
     if !meta.is_file() || pin.is_some_and(|p| FileStatKey::of(&meta) != *p) {
-        return Ok(SetMtime::Skipped);
+        return Ok(Skipped);
     }
     let current = meta.modified()?;
     let Some(expected) = expected else {
@@ -4332,7 +4329,7 @@ fn set_regular_file_mtime(
         return Ok(Updated(None));
     };
     let Some(after) = try_lower_mtime(&file, current, target, expected)? else {
-        return Ok(SetMtime::Skipped);
+        return Ok(Skipped);
     };
     #[cfg(unix)]
     let mode = PermissionsExt::mode(&after.permissions()) & 0o777;

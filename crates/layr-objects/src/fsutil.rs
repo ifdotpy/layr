@@ -3,6 +3,7 @@
 use crate::cost::{Cost, inc};
 use Cost::*;
 use ErrorKind::*;
+use StatAt::*;
 use anyhow::{Context, Result};
 #[cfg(unix)]
 use libc::{c_int, statfs};
@@ -333,8 +334,8 @@ fn statfs_of(at: StatAt<'_>) -> Option<statfs> {
     let mut st: statfs = unsafe { zeroed() };
     // SAFETY: open fd or NUL-terminated path, `st` is writable POD memory.
     let rc = match at {
-        StatAt::File(file) => unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) },
-        StatAt::Path(path) => {
+        File(file) => unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) },
+        Path(path) => {
             let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
             unsafe { libc::statfs(cpath.as_ptr(), &mut st) }
         }
@@ -353,7 +354,7 @@ pub fn has_trusted_ctime(_at: StatAt<'_>) -> bool {
 }
 
 pub fn path_has_trusted_ctime(path: &Path) -> bool {
-    has_trusted_ctime(StatAt::Path(path))
+    has_trusted_ctime(Path(path))
 }
 
 /// Whether `file` currently has NO open write descriptors and NO live writable `MAP_SHARED`
@@ -452,7 +453,7 @@ pub fn dir_tracks_mapped_writes(dir: &Path) -> bool {
     if !meta.is_dir() {
         return false;
     }
-    let Some(st) = statfs_of(StatAt::Path(dir)) else { return false };
+    let Some(st) = statfs_of(Path(dir)) else { return false };
     if statfs_trusted_ctime(&st) {
         return true;
     }
@@ -516,7 +517,7 @@ fn probe_read_first_mmap_ctime(dir: &Path) -> Option<bool> {
 
 #[cfg(target_os = "macos")]
 pub fn dir_tracks_mapped_writes(dir: &Path) -> bool {
-    statfs_of(StatAt::Path(dir)).is_some_and(|st| matches!(statfs_fstype(&st).as_str(), "apfs" | "hfs" | "layrfs"))
+    statfs_of(Path(dir)).is_some_and(|st| matches!(statfs_fstype(&st).as_str(), "apfs" | "hfs" | "layrfs"))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -542,7 +543,7 @@ fn touch_atime_marker(file: &File) -> Option<FileStatKey> {
 /// advances its `ctime` to the clock. Touched twice to defeat Linux multigrain timestamps. `None`
 /// when the filesystem does not keep durable `ctime`, or the object cannot be touched.
 pub fn ctime_marker(file: &File) -> Option<FileStatKey> {
-    if !has_trusted_ctime(StatAt::File(file)) {
+    if !has_trusted_ctime(File(file)) {
         return None;
     }
     touch_atime_marker(file)
@@ -677,7 +678,7 @@ impl FileStatKey {
     /// racy window ([`Self::settled`]) and no active writer/writable shared mapping
     /// ([`file_has_no_live_writer`]).
     pub fn trusted(&self, file: &File, now: i64) -> bool {
-        self.settled(now) && has_trusted_ctime(StatAt::File(file)) && file_has_no_live_writer(file, true)
+        self.settled(now) && has_trusted_ctime(File(file)) && file_has_no_live_writer(file, true)
     }
 
     /// Both times are outside the one-second racy window before `now`, so a later write in the

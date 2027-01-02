@@ -25,6 +25,7 @@ pub use crate::{
         validate_raw_blob_frame,
     },
 };
+use NetOp::*;
 use anyhow::{Context, Error as AnyError, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use bytes::Bytes;
@@ -2219,7 +2220,7 @@ impl PeerClient {
     }
 
     pub async fn health(&self) -> Result<HealthResponse> {
-        let resp = self.client.send(NetOp::PeerHealth, Method::GET, &format!("{}/v2/health", self.base_url), &[], vec![]).await?;
+        let resp = self.client.send(PeerHealth, Method::GET, &format!("{}/v2/health", self.base_url), &[], vec![]).await?;
         self.note_proto(&resp);
         resp.ensure_ok("GET /v2/health").await?.json().await.context("decode HealthResponse")
     }
@@ -2239,13 +2240,12 @@ impl PeerClient {
         ObjectsHasRequest { blobs: blobs.iter().map(ObjectId::to_hex).collect(), git: git.iter().map(GitOid::to_hex).collect() }
     }
     pub async fn has_objects(&self, blobs: &[ObjectId], git: &[GitOid]) -> Result<ObjectsHasResponse> {
-        self.post_signed_json(NetOp::PeerHas, "/v2/objects/has", &Self::ids_req(blobs, git), "decode ObjectsHasResponse").await
+        self.post_signed_json(PeerHas, "/v2/objects/has", &Self::ids_req(blobs, git), "decode ObjectsHasResponse").await
     }
     pub async fn has_objects_missing(&self, blobs: &[ObjectId], git: &[GitOid]) -> Result<(Vec<ObjectId>, Vec<GitOid>, usize)> {
         let (miss_blobs, miss_git): (Vec<_>, Vec<_>) = if self.is_v22()
-            && let resp = self
-                .send_signed(NetOp::PeerHas, Method::POST, "/v2/objects/has", encode_lid1(blobs, git), Some(IDS_MEDIA_TYPE))
-                .await?
+            && let resp =
+                self.send_signed(PeerHas, Method::POST, "/v2/objects/has", encode_lid1(blobs, git), Some(IDS_MEDIA_TYPE)).await?
             && !self.rejected_v22(resp.status())
         {
             let bits = decode_bitmask(&Self::ok_bytes(resp, "POST /v2/objects/has").await?, blobs.len() + git.len())?;
@@ -2273,11 +2273,11 @@ impl PeerClient {
     }
     pub async fn get_blob(&self, id: &ObjectId) -> Result<Option<Vec<u8>>> {
         let path = format!("/v2/objects/blob/{id}");
-        self.with_retry("get_blob", || self.get_opt_bytes(NetOp::PeerBlobGet, &path, MAX_REQUEST_BODY_BYTES)).await
+        self.with_retry("get_blob", || self.get_opt_bytes(PeerBlobGet, &path, MAX_REQUEST_BODY_BYTES)).await
     }
     pub async fn put_blob(&self, id: &ObjectId, frame: &[u8], is_private: bool) -> Result<()> {
         self.put_signed_bytes(
-            NetOp::PeerBlobPut,
+            PeerBlobPut,
             &format!("/v2/objects/blob/{id}{}", if is_private { "?private=1" } else { "" }),
             frame,
             &[],
@@ -2285,10 +2285,10 @@ impl PeerClient {
         .await
     }
     pub async fn get_git(&self, oid: &GitOid) -> Result<Option<Vec<u8>>> {
-        self.get_opt_bytes(NetOp::PeerGitGet, &format!("/v2/objects/git/{oid}"), MAX_SINGLE_GIT_BODY_BYTES).await
+        self.get_opt_bytes(PeerGitGet, &format!("/v2/objects/git/{oid}"), MAX_SINGLE_GIT_BODY_BYTES).await
     }
     pub async fn put_git(&self, oid: &GitOid, raw: &[u8]) -> Result<()> {
-        self.put_signed_bytes(NetOp::PeerGitPut, &format!("/v2/objects/git/{oid}"), raw, &[]).await
+        self.put_signed_bytes(PeerGitPut, &format!("/v2/objects/git/{oid}"), raw, &[]).await
     }
 
     pub async fn batch_put(&self, items: &[BatchFrame]) -> Result<bool> {
@@ -2299,7 +2299,7 @@ impl PeerClient {
         let (wire, zstd) = maybe_compress_request(encode_batch_frames(items), has_raw && self.is_v22());
         let extra = if zstd { &[("content-encoding", "zstd")][..] } else { &[] };
         let resp = self
-            .send_signed_extra(NetOp::PeerBatchPut, Method::POST, "/v2/objects/batch-put", wire, Some(BATCH_MEDIA_TYPE), extra)
+            .send_signed_extra(PeerBatchPut, Method::POST, "/v2/objects/batch-put", wire, Some(BATCH_MEDIA_TYPE), extra)
             .await?;
         if matches!(resp.status(), StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED)
             || ((has_raw || zstd) && self.rejected_v22(resp.status()))
@@ -2326,7 +2326,7 @@ impl PeerClient {
         if self.is_v22() {
             let resp = self
                 .send_signed_extra(
-                    NetOp::PeerBatchGet,
+                    PeerBatchGet,
                     Method::POST,
                     "/v2/objects/batch-get",
                     encode_lid1(blobs, git),
@@ -2352,8 +2352,7 @@ impl PeerClient {
             resp.drain_body().await;
         }
         let body = to_vec(&Self::ids_req(blobs, git))?;
-        let resp =
-            self.send_signed(NetOp::PeerBatchGet, Method::POST, "/v2/objects/batch-get", body, Some("application/json")).await?;
+        let resp = self.send_signed(PeerBatchGet, Method::POST, "/v2/objects/batch-get", body, Some("application/json")).await?;
         if is_missing(resp.status()) {
             resp.drain_body().await;
             return Ok(None);
@@ -2375,7 +2374,7 @@ impl PeerClient {
             Some(e) => vec![("accept-encoding", "zstd"), ("if-none-match", e)],
             None => vec![("accept-encoding", "zstd")],
         };
-        let resp = self.send_signed_extra(NetOp::PeerMeta, Method::GET, &path, vec![], None, &extra).await?;
+        let resp = self.send_signed_extra(PeerMeta, Method::GET, &path, vec![], None, &extra).await?;
         if allow_404 && resp.status() == StatusCode::NOT_FOUND {
             resp.drain_body().await;
             return Ok(None);
@@ -2423,14 +2422,14 @@ impl PeerClient {
         }
     }
     pub async fn push_project_meta(&self, project: &str, req: &ProjectPushRequest) -> Result<ProjectPushResponse> {
-        self.post_signed_json(NetOp::PeerPush, &format!("/v2/projects/{project}/push"), req, "decode ProjectPushResponse").await
+        self.post_signed_json(PeerPush, &format!("/v2/projects/{project}/push"), req, "decode ProjectPushResponse").await
     }
     pub async fn remote_run(&self, project: &str, req: &RemoteRunRequest) -> Result<RemoteRunResponse> {
-        self.post_signed_json(NetOp::PeerRun, &format!("/v2/projects/{project}/run"), req, "decode RemoteRunResponse").await
+        self.post_signed_json(PeerRun, &format!("/v2/projects/{project}/run"), req, "decode RemoteRunResponse").await
     }
     pub async fn get_action(&self, project: &str, key: &str) -> Result<Option<(ObjectId, Vec<u8>)>> {
         let Some(resp) = self
-            .get_opt_extra(NetOp::PeerActionGet, &format!("/v2/projects/{project}/action/{key}"), &[("accept", BATCH_MEDIA_TYPE)])
+            .get_opt_extra(PeerActionGet, &format!("/v2/projects/{project}/action/{key}"), &[("accept", BATCH_MEDIA_TYPE)])
             .await?
         else {
             return Ok(None);
@@ -2445,7 +2444,7 @@ impl PeerClient {
         if self.is_v22() {
             let resp = self
                 .send_signed_extra(
-                    NetOp::PeerActionPut,
+                    PeerActionPut,
                     Method::PUT,
                     &path,
                     encode_action_bundle(object_id, payload)?,
@@ -2460,7 +2459,7 @@ impl PeerClient {
             }
             resp.drain_body().await;
         }
-        self.put_signed_bytes(NetOp::PeerActionPut, &path, payload, &[(HEADER_OBJECT_ID, &hex)]).await?;
+        self.put_signed_bytes(PeerActionPut, &path, payload, &[(HEADER_OBJECT_ID, &hex)]).await?;
         Ok(())
     }
 

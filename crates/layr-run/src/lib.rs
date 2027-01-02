@@ -9,8 +9,7 @@ pub mod sandbox;
 pub use lease::{LEASE_TICKET_ENV, LeaseMode, MachineLease, RUN_SLOTS_ENV, resolve_lease_mode};
 pub use sandbox::{SandboxPolicy, build_sandboxed_command};
 
-use std::mem::DropGuard;
-
+use Checks::*;
 use LeaseMode::*;
 use anyhow::{Context, Result, anyhow, bail};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -37,7 +36,8 @@ use std::{
     env,
     env::consts::{ARCH, OS},
     ffi::{OsStr, OsString},
-    fs,
+    fs::{self, create_dir_all, remove_dir_all, remove_file},
+    mem::DropGuard,
     path::{Path, PathBuf},
     process,
     sync::Arc,
@@ -632,7 +632,7 @@ fn run_local(
     canon_repo.project_dir = strip_win_verbatim(&repo.project_dir.canonicalize()?).into_owned();
     let repo = &canon_repo;
     let runs_dir = repo.project_dir.join("runs");
-    fs::create_dir_all(&runs_dir)?;
+    create_dir_all(&runs_dir)?;
     let run_lock_path = runs_dir.join(format!(".{run_id}.lock"));
     let run_lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&run_lock_path)?;
     run_lock.try_lock().with_context(|| format!("acquire per-run lock {}", run_lock_path.display()))?;
@@ -640,13 +640,13 @@ fn run_local(
     fs::create_dir(&run_root)?;
     let mut guard = DropGuard::new((None::<&dyn RunHost>, false), |(mounted, keep)| {
         if !keep && mounted.is_none_or(|host| host.unmount(repo, &run_id)) {
-            let _ = fs::remove_dir_all(&run_root);
+            let _ = remove_dir_all(&run_root);
             for dir in ["caches", "vfs-state"] {
-                let _ = fs::remove_dir_all(repo.project_dir.join(dir).join(&run_id));
+                let _ = remove_dir_all(repo.project_dir.join(dir).join(&run_id));
             }
-            let _ = fs::remove_dir_all(repo.project_dir.join("git").join(format!("{run_id}.git")));
+            let _ = remove_dir_all(repo.project_dir.join("git").join(format!("{run_id}.git")));
         }
-        let _ = fs::remove_file(&run_lock_path);
+        let _ = remove_file(&run_lock_path);
     });
 
     let ephemeral_line = LineRecord {
@@ -685,7 +685,7 @@ fn run_local(
         let git = repo.project_dir.join("git").join(format!("{run_id}.git"));
         let state = repo.project_dir.join("vfs-state").join(&run_id);
         for dir in [&git, &state] {
-            fs::create_dir_all(dir.parent().unwrap())?;
+            create_dir_all(dir.parent().unwrap())?;
             fs::create_dir(dir)?;
         }
         repo.sync_workspace_git(&git, &git, "main", Some(commit_oid))?;
@@ -1292,23 +1292,23 @@ pub fn bisect_with_host(
 
 fn create_queue_temp_line<'a>(repo: &'a Repo, name: String, rev: &str) -> Result<DropGuard<String, impl FnOnce(String) + 'a>> {
     let locks_dir = repo.project_dir.join("locks");
-    fs::create_dir_all(&locks_dir)?;
+    create_dir_all(&locks_dir)?;
     let marker = locks_dir.join(format!(".owned-line-{name}"));
     fs::write(&marker, b"")?;
     if let Err(e) = repo.line_new(&name, Some(rev), None) {
-        let _ = fs::remove_file(&marker);
+        let _ = remove_file(&marker);
         return Err(e);
     }
     Ok(DropGuard::new(name, move |name| {
         let _ = repo.line_delete(&name, true);
         let _ = repo.sweep_trash();
-        let _ = fs::remove_file(&marker);
+        let _ = remove_file(&marker);
     }))
 }
 
 fn acquire_queue_drain_lock_and_sweep(repo: &Repo) -> Result<fs::File> {
     let lock_dir = repo.project_dir.join("locks");
-    fs::create_dir_all(&lock_dir)?;
+    create_dir_all(&lock_dir)?;
     let lock_file =
         fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(lock_dir.join("queue-drain.lock"))?;
     lock_file.lock()?;
@@ -1320,7 +1320,7 @@ fn acquire_queue_drain_lock_and_sweep(repo: &Repo) -> Result<fs::File> {
             let s = fname.to_string_lossy();
             if let Some(line_name) = s.strip_prefix(".owned-line-") {
                 let _ = repo.line_delete(line_name, true);
-                let _ = fs::remove_file(entry.path());
+                let _ = remove_file(entry.path());
                 cleaned = true;
             }
         }
@@ -1395,7 +1395,7 @@ impl QueueCandidate {
             )?;
             let code = result.exit_code;
             if code != 0 {
-                return Ok(Checks::Failed(if speculative {
+                return Ok(Failed(if speculative {
                     format!("speculative check '{name}' failed (exit {code})")
                 } else {
                     format!("check '{name}' exited {code}")
@@ -1406,10 +1406,10 @@ impl QueueCandidate {
         if speculative {
             let missing = self.missing(repo)?;
             if !missing.is_empty() {
-                return Ok(Checks::Failed(format!("gate unsatisfied: {}", missing.join(", "))));
+                return Ok(Failed(format!("gate unsatisfied: {}", missing.join(", "))));
             }
         }
-        Ok(Checks::Passed(caches))
+        Ok(Passed(caches))
     }
 
     fn missing(&self, repo: &Repo) -> Result<Vec<String>> {
@@ -1546,15 +1546,15 @@ fn drain_queue(repo: &Repo, options: Option<SpeculativeQueueOptions>) -> Result<
         for (candidate, result) in wave.iter().zip(results) {
             let ch = &candidate.change;
             let checked = match result {
-                Err(e) if speculative => Checks::Failed(format!("speculative runner error: {e}")),
+                Err(e) if speculative => Failed(format!("speculative runner error: {e}")),
                 other => other?,
             };
             let outcome = match checked {
-                Checks::Failed(reason) => {
+                Failed(reason) => {
                     reopen_if_queued(repo, ch)?;
                     blocked(ch, Some(&candidate.oid), reason)
                 }
-                Checks::Passed(caches) => {
+                Passed(caches) => {
                     // A previous landing can change the trusted policy. Retest the affected suffix.
                     let missing = candidate.missing(repo)?;
                     if missing.is_empty() {

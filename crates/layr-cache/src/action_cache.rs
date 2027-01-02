@@ -34,8 +34,10 @@ use crate::{
         HeaderFlags, hash_and_scan_file_cached, hash_file_blake3_with_memo, hash_open_file_blake3, stat_and_hash_file,
     },
 };
+use CompDir::*;
 use CounterKind::*;
 use DirectPrep::*;
+use GnuMode::*;
 use anyhow::{Context, Result, bail};
 use blake3::{Hash, Hasher};
 use clang::{Search, TRACE_FLAGS, TraceErr, TraceState, normalize_lexical, supported, trace};
@@ -1312,7 +1314,7 @@ enum GnuMode {
 
 fn next_arg<'a>(args: &'a [String], i: usize, flag: &str, mode: GnuMode) -> Result<(&'a str, usize), Vec<String>> {
     let raw = args.get(i + 1).ok_or_else(|| vec![format!("flag {flag} without a value")])?;
-    if mode == GnuMode::ClangPassthrough {
+    if mode == ClangPassthrough {
         strip_clang_passthrough(raw).map(|v| (v, 2)).ok_or_else(|| vec![format!("flag {flag} without a /clang: value")])
     } else {
         Ok((raw, 2))
@@ -1396,7 +1398,7 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
                     i += 1;
                     continue;
                 }
-                GnuMode::ClangPassthrough
+                ClangPassthrough
             } else {
                 use MsvcStep::*;
                 let step = clang_cl::classify_msvc(&args, i, cwd)?;
@@ -1471,7 +1473,7 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
                     i += n;
                     continue;
                 }
-                GnuMode::ClangClNative
+                ClangClNative
             }
         } else if !a.starts_with('-') {
             push_in(&mut input_file, a, saw_unknown)?;
@@ -1480,10 +1482,10 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
             i += 1;
             continue;
         } else {
-            GnuMode::Posix
+            Posix
         };
 
-        let (pt, tok) = if mode == GnuMode::ClangPassthrough { (&a[..7], &a[7..]) } else { ("", a.as_str()) };
+        let (pt, tok) = if mode == ClangPassthrough { (&a[..7], &a[7..]) } else { ("", a.as_str()) };
         let content = file_flag(CONTENT_FLAGS, tok);
         let (step, keep) = if let Some((prefix, raw_path)) = content.or_else(|| file_flag(PROFILE_FLAGS, tok)) {
             let abs = resolve_under(cwd, Path::new(raw_path));
@@ -1504,24 +1506,21 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
                 push(format!("unreadable file in {prefix}"));
             }
             (1, false)
-        } else if mode != GnuMode::ClangClNative && tok == "-c" {
+        } else if mode != ClangClNative && tok == "-c" {
             has_c = true;
             (1, false)
-        } else if mode == GnuMode::ClangPassthrough && tok.starts_with("-o") {
+        } else if mode == ClangPassthrough && tok.starts_with("-o") {
             push(unsupported(a));
             (1, false)
-        } else if mode != GnuMode::ClangClNative
+        } else if mode != ClangClNative
             && ((output_spelling.is_some() && tok.starts_with("-o")) || (dep_file.is_some() && tok.starts_with("-MF")))
         {
             return err("repeated -o or -MF");
-        } else if mode != GnuMode::ClangClNative
-            && let Some((flag, rest)) = (if mode == GnuMode::ClangPassthrough {
-                ["-MF", "-MT", "-MQ"].as_slice()
-            } else {
-                ["-o", "-MF", "-MT", "-MQ"].as_slice()
-            })
-            .iter()
-            .find_map(|&f| tok.strip_prefix(f).map(|r| (f, r)))
+        } else if mode != ClangClNative
+            && let Some((flag, rest)) =
+                (if mode == ClangPassthrough { ["-MF", "-MT", "-MQ"].as_slice() } else { ["-o", "-MF", "-MT", "-MQ"].as_slice() })
+                    .iter()
+                    .find_map(|&f| tok.strip_prefix(f).map(|r| (f, r)))
         {
             let (val, step) = if rest.is_empty() { next_arg(&args, i, a, mode)? } else { (rest, 1) };
             match flag {
@@ -1530,14 +1529,14 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
                 _ => dep_target_flags.extend([flag.into(), val.into()]),
             }
             (step, false)
-        } else if mode != GnuMode::ClangClNative && matches!(tok, "-MD" | "-MMD" | "-MP") {
+        } else if mode != ClangClNative && matches!(tok, "-MD" | "-MMD" | "-MP") {
             if tok != "-MP" && replace(&mut has_md, true) {
                 return err("repeated -MD or -MMD");
             }
             dep_flags.push(tok.into());
             (1, false)
         } else if tok.starts_with("-M")
-            || (mode != GnuMode::Posix && (tok.starts_with("-F") || tok.starts_with("-iframework") || tok == "-isysroot"))
+            || (mode != Posix && (tok.starts_with("-F") || tok.starts_with("-iframework") || tok == "-isysroot"))
         {
             saw_unknown = true;
             push(unsupported(a));
@@ -1556,7 +1555,7 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
                 (step, true)
             } else if next == "-target-feature" {
                 let f2 = args.get(i + step).and_then(|s| {
-                    let t = if mode == GnuMode::ClangPassthrough { strip_clang_passthrough(s)? } else { s.as_str() };
+                    let t = if mode == ClangPassthrough { strip_clang_passthrough(s)? } else { s.as_str() };
                     next_xclang(&args, i + step, t, mode).ok()
                 });
                 match f2 {
@@ -1570,7 +1569,7 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
                         false
                     }),
                 }
-            } else if mode != GnuMode::ClangPassthrough && (next == "-add-plugin" || next.starts_with("-plugin-arg-")) {
+            } else if mode != ClangPassthrough && (next == "-add-plugin" || next.starts_with("-plugin-arg-")) {
                 let cfg = ac_cfg.get_or_insert_with(|| load_action_cache_cfg(db, cwd));
                 let step =
                     match parse_xclang_plugin(db, is_clang, &args, i, next, step, cwd, &cfg.clang_plugins, &mut plugin_args) {
@@ -1617,15 +1616,15 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
             (step, true)
         } else if let Some((flag @ ("-fdebug-compilation-dir" | "-ffile-compilation-dir"), dir)) = tok.split_once('=') {
             let cd = if dir.is_empty() {
-                CompDir::Empty
+                Empty
             } else if flag == "-ffile-compilation-dir" {
-                if is_abs_compilation_dir(dir) { CompDir::FileAbs } else { CompDir::FileRel }
+                if is_abs_compilation_dir(dir) { FileAbs } else { FileRel }
             } else if is_abs_compilation_dir(dir) {
-                CompDir::DebugAbs
+                DebugAbs
             } else {
-                CompDir::DebugRel
+                DebugRel
             };
-            if mode == GnuMode::ClangPassthrough {
+            if mode == ClangPassthrough {
                 cd_pt = Some(cd);
             } else {
                 cd_native = Some(cd);
@@ -1636,7 +1635,7 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
             (1, true)
         } else if let Some((cdir, cdir_abs)) = assembler_flag(tok) {
             if !is_clang_cl && cdir {
-                cd_native = Some(if cdir_abs { CompDir::DebugAbs } else { CompDir::DebugRel });
+                cd_native = Some(if cdir_abs { DebugAbs } else { DebugRel });
             }
             canonical_args.push(a.clone());
             (1, false)
@@ -1644,7 +1643,7 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
             if let Some(rest) = tok.strip_prefix("--sysroot=").filter(|r| !r.is_empty()) {
                 isysroot = Some(resolve_under(cwd, Path::new(rest)));
             }
-            let is_pt = mode == GnuMode::ClangPassthrough;
+            let is_pt = mode == ClangPassthrough;
             match tok {
                 "-grecord-command-line" | "-grecord-gcc-switches" => g_record = true,
                 "-gno-record-command-line" | "-gno-record-gcc-switches" => g_record = false,
@@ -1686,7 +1685,7 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
                 }
             }
             (1, true)
-        } else if mode == GnuMode::ClangPassthrough {
+        } else if mode == ClangPassthrough {
             saw_unknown = true;
             push(unsupported(a));
             (1, false)
@@ -1787,9 +1786,9 @@ fn parse_cacheable_compile(db: &ProjectDb, compiler: &str, args: &[String], cwd:
     let debug_info = debug_pt.unwrap_or(debug_native);
     let no_cv_cmd = no_cv_pt.unwrap_or(no_cv_native);
     let effective_cd = cd_pt.or(cd_native);
-    let explicit_compilation_dir = !matches!(effective_cd, None | Some(CompDir::Empty));
-    let abs_cd = matches!(effective_cd, Some(CompDir::DebugAbs | CompDir::FileAbs));
-    let effective_relative_file_cd = effective_cd == Some(CompDir::FileRel);
+    let explicit_compilation_dir = !matches!(effective_cd, None | Some(Empty));
+    let abs_cd = matches!(effective_cd, Some(DebugAbs | FileAbs));
+    let effective_relative_file_cd = effective_cd == Some(FileRel);
     let key_output_spelling = is_clang_cl && (debug_info || has_gcodeview);
     let key_abs_output_path = key_output_spelling && abs_cd;
     let thinlto_raw_args = thinlto_index.is_some().then(|| args.to_vec());

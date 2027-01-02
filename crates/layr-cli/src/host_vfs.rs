@@ -772,6 +772,7 @@ fn mount_line_blocking(state: &VfsHostState, req: MountLineRequest, recovery_ino
         bail!("missing layer heads for '{key}'");
     }
     let (state_dir, mount_point) = (PathBuf::from(&req.state_dir), PathBuf::from(&req.mount_point));
+    state.hub.drain_stale();
     create_dir_all(&state_dir)?;
     create_dir_all(&mount_point)?;
 
@@ -787,6 +788,7 @@ fn fork_line_blocking(state: &VfsHostState, req: ForkLineRequest) -> Result<()> 
     let (src_key, dst_key) = (hub_key(&req.project, &req.src_line), hub_key(&req.project, &req.dst_line));
     let src_vfs = state.hub.get_line(&src_key).ok_or_else(|| anyhow!("source line '{src_key}' is not live-mounted"))?;
     let (dst_state_dir, dst_mount) = (PathBuf::from(&req.dst_state_dir), PathBuf::from(&req.dst_mount_point));
+    state.hub.drain_stale();
     create_dir_all(&dst_state_dir)?;
     create_dir_all(&dst_mount)?;
 

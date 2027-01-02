@@ -44,6 +44,8 @@ impl FuseHub {
         &self.overlap_registry
     }
 
+    pub fn drain_stale(&self) {}
+
     pub fn mount_line(&self, _name: impl Into<String>, _vfs: Arc<LineVfs>, _cfg: FuseMountConfig) -> Result<()> {
         unsupported()
     }
