@@ -381,26 +381,29 @@ fn abort_and_reap(
     }
     // Publish cleanup ownership synchronously BEFORE spawning or returning so an immediate
     // `unmount_all`/`Drop` or concurrent `mount_line` can never miss or bypass it.
-    if let Some(m) = item {
+    let entry = item.map(|m| {
         let mp = m.mp.clone();
         let entry = Arc::new(Mutex::new(Some(m)));
         unpoison(stale.lock()).push(StaleEntry { mp, inner: entry.clone() });
-        let (e_bg, stale_bg) = (entry.clone(), stale.clone());
-        if Builder::new().name("fuse-detach".into()).spawn(move || drain_entry(&stale_bg, &e_bg, false)).is_err() {
-            drain_entry(&stale, &entry, true);
-        }
-    }
-    // Reap `sess` on its own lock-free thread: never holds any stale-entry mutex across
-    // `sess.join()` and never waits behind detach helpers or concurrent `drain_stale()`.
+        entry
+    });
+    // Spawn lock-free `fuse-reap` BEFORE `fuse-detach` so a single remaining thread slot
+    // preserves session error delivery while detach falls back cleanly inline.
     let (tx, rx) = sync_channel(1);
-    let h = Builder::new()
+    let reap = Builder::new()
         .name("fuse-reap".into())
         .spawn(move || {
             let err = sess.connection_ended(ms(200)).then(|| sess.join().err()).flatten();
             let _ = tx.send(err);
         })
-        .ok()?;
-    Some((h, rx))
+        .ok();
+    if let Some(entry) = entry {
+        let (e_bg, stale_bg) = (entry.clone(), stale.clone());
+        if Builder::new().name("fuse-detach".into()).spawn(move || drain_entry(&stale_bg, &e_bg, false)).is_err() {
+            drain_entry(&stale, &entry, true);
+        }
+    }
+    reap.map(|h| (h, rx))
 }
 
 /// Thin Linux FUSE filesystem adapter implementing `Filesystem` directly over
