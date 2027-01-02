@@ -74,7 +74,14 @@ impl Channel {
     pub(crate) fn sender(&self) -> ChannelSender {
         // Since write/writev syscalls are threadsafe, we can simply create
         // a sender by using the same file and use it in other threads.
-        ChannelSender(self.device_ref().clone(), None)
+        #[cfg(target_os = "linux")]
+        {
+            ChannelSender(self.device_ref().clone(), None)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            ChannelSender(self.device_ref().clone())
+        }
     }
 
     /// Clone the FUSE device fd using FUSE_DEV_IOC_CLONE ioctl.
@@ -100,24 +107,32 @@ impl Channel {
     }
 }
 
-/// Sends replies: to the device, or (layr patch: io_uring) into a buffer that the ring thread
-/// copies to its ring entry.
+/// Sends replies: to the device, or (layr patch: io_uring) directly into the registered ring entry
+/// buffer without an intermediate heap copy.
 #[derive(Clone, Debug)]
-pub(crate) struct ChannelSender(Arc<DevFuse>, Option<Arc<std::sync::Mutex<Vec<u8>>>>);
+#[cfg(target_os = "linux")]
+pub(crate) struct ChannelSender(
+    Arc<DevFuse>,
+    Option<Arc<std::sync::Mutex<crate::uring::UringEntryBuf>>>,
+);
+
+#[derive(Clone, Debug)]
+#[cfg(not(target_os = "linux"))]
+pub(crate) struct ChannelSender(Arc<DevFuse>);
 
 impl ChannelSender {
     #[cfg(target_os = "linux")]
-    pub(crate) fn capture(dev: Arc<DevFuse>, buf: Arc<std::sync::Mutex<Vec<u8>>>) -> Self {
+    pub(crate) fn uring_entry(
+        dev: Arc<DevFuse>,
+        buf: Arc<std::sync::Mutex<crate::uring::UringEntryBuf>>,
+    ) -> Self {
         ChannelSender(dev, Some(buf))
     }
 
     pub(crate) fn send(&self, bufs: &[io::IoSlice<'_>]) -> io::Result<()> {
-        if let Some(c) = &self.1 {
-            let mut c = c.lock().unwrap();
-            for b in bufs {
-                c.extend_from_slice(b);
-            }
-            return Ok(());
+        #[cfg(target_os = "linux")]
+        if let Some(entry) = &self.1 {
+            return entry.lock().unwrap().write_reply(bufs);
         }
         #[cfg(not(target_os = "netbsd"))]
         let rc = nix::sys::uio::writev(&self.0, bufs)?;

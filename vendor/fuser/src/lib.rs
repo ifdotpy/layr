@@ -80,6 +80,12 @@ pub fn dispatch_captured_tracked<FS: Filesystem>(fs: FS, raw_req: &[u8]) -> io::
     uring::dispatch_captured_tracked(fs, raw_req)
 }
 
+#[doc(hidden)]
+#[cfg(target_os = "linux")]
+pub fn parse_uring_cpu_list(raw: &str) -> Option<Vec<usize>> {
+    uring::parse_cpu_list(raw)
+}
+
 pub use crate::poll_events::PollEvents;
 pub use crate::rename_flags::RenameFlags;
 pub use crate::reply::ReplyAttr;

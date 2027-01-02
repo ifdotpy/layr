@@ -6,16 +6,18 @@
 //! INTERRUPT still come through `/dev/fuse`, so the normal session threads keep running.
 //!
 //! A request arrives split in three parts (the `fuse_in_header`, the operation header, the
-//! payload). This module joins them into the layout of a `/dev/fuse` read, dispatches it as
-//! usual with a sender that keeps the reply, and splits the reply into the out header and the
-//! payload of the ring entry.
+//! payload). This module joins them into a reusable `/dev/fuse`-layout staging buffer, dispatches
+//! with a sender that writes the reply directly into the kernel-registered ring entry buffer (zero
+//! per-request reply allocation or second copy), and commits the entry back to the kernel.
 
+use std::fmt;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 use crate::Filesystem;
@@ -47,7 +49,10 @@ const OP_IN: usize = 128;
 const ENT_IN_OUT: usize = 256;
 const IN_HEADER: usize = 40;
 const OUT_HEADER: usize = 16;
-/// Ring entries per queue.
+/// Ring entries per queue: 2 gives minimum double-buffering for a single synchronous worker
+/// thread per queue (one entry in dispatch while the other stays armed in the kernel). Larger
+/// depths only increase pinned memory (`ENTRIES * 1 MiB * num_possible_cpus`) with no added
+/// per-queue parallelism.
 const ENTRIES: usize = 2;
 
 /// The payload size of each entry; must be at least the kernel's max(max_write, max_pages pages).
@@ -221,6 +226,35 @@ impl Ring {
         self.pending += 1;
     }
 
+    /// Submit queued entries without blocking for completions (used to verify `CMD_REGISTER`).
+    fn submit_only(&mut self) -> io::Result<()> {
+        while self.pending > 0 {
+            // SAFETY: io_uring_enter on our ring.
+            let r = unsafe {
+                libc::syscall(
+                    libc::SYS_io_uring_enter,
+                    self.fd,
+                    self.pending,
+                    0u32,
+                    0u32,
+                    std::ptr::null::<u8>(),
+                    0usize,
+                )
+            };
+            if r > 0 {
+                self.pending -= (r as u32).min(self.pending);
+            } else if r == 0 {
+                return Err(io::Error::other("io_uring_enter submitted 0 entries"));
+            } else {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() != Some(libc::EINTR) {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Submit the queued entries and wait for at least one completion.
     fn submit_and_wait(&mut self) -> io::Result<()> {
         loop {
@@ -270,21 +304,139 @@ impl Ring {
     }
 }
 
-struct Ent {
-    header: Vec<u64>, // HEADER bytes, 8-byte aligned
-    payload: Vec<u8>,
-    iov: Box<[libc::iovec; 2]>,
+/// Fixed-address header and payload buffers registered with kernel FUSE io_uring (`CMD_REGISTER`).
+/// Heap addresses remain stable for the lifetime of the ring; replies write directly into them.
+pub(crate) struct UringEntryBuf {
+    header: Box<[u64; HEADER / 8]>,
+    payload: Box<[u8]>,
+    writable: bool,
+    replied: bool,
+    overflow: bool,
+    reply_payload_len: usize,
 }
 
-impl Ent {
-    fn header(&mut self) -> &mut [u8] {
-        // SAFETY: the u64 buffer holds HEADER bytes.
-        unsafe { std::slice::from_raw_parts_mut(self.header.as_mut_ptr().cast(), HEADER) }
+impl fmt::Debug for UringEntryBuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UringEntryBuf")
+            .field("payload_cap", &self.payload.len())
+            .field("replied", &self.replied)
+            .field("reply_payload_len", &self.reply_payload_len)
+            .finish()
     }
 }
 
+impl UringEntryBuf {
+    pub(crate) fn new(payload_len: usize) -> Self {
+        Self {
+            header: vec![0u64; HEADER / 8].into_boxed_slice().try_into().unwrap(),
+            payload: vec![0u8; payload_len].into_boxed_slice(),
+            writable: false,
+            replied: false,
+            overflow: false,
+            reply_payload_len: 0,
+        }
+    }
+
+    fn header_bytes(&self) -> &[u8] {
+        // SAFETY: `header` is a contiguous `[u64; HEADER / 8]` (`HEADER` bytes).
+        unsafe { std::slice::from_raw_parts(self.header.as_ptr().cast(), HEADER) }
+    }
+
+    fn header_bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `header` is a contiguous `[u64; HEADER / 8]` (`HEADER` bytes).
+        unsafe { std::slice::from_raw_parts_mut(self.header.as_mut_ptr().cast(), HEADER) }
+    }
+
+    fn begin_dispatch(&mut self) {
+        self.writable = true;
+        self.replied = false;
+        self.overflow = false;
+        self.reply_payload_len = 0;
+    }
+
+    pub(crate) fn write_reply(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<()> {
+        if !self.writable || self.replied {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        let total: usize = bufs.iter().map(|b| b.len()).sum();
+        if total < OUT_HEADER {
+            return Ok(());
+        }
+        let data_len = total - OUT_HEADER;
+        if data_len > self.payload.len() {
+            self.replied = true;
+            self.overflow = true;
+            self.reply_payload_len = data_len;
+            return Ok(());
+        }
+        let mut pos = 0usize;
+        // Split borrows between fixed header and fixed payload buffers.
+        let hdr: &mut [u8] =
+            unsafe { std::slice::from_raw_parts_mut(self.header.as_mut_ptr().cast(), HEADER) };
+        let payload = &mut *self.payload;
+        for slice in bufs {
+            let b: &[u8] = slice;
+            if pos < OUT_HEADER {
+                let take = (OUT_HEADER - pos).min(b.len());
+                hdr[pos..pos + take].copy_from_slice(&b[..take]);
+                pos += take;
+                if take < b.len() {
+                    let rest = &b[take..];
+                    let off = pos - OUT_HEADER;
+                    payload[off..off + rest.len()].copy_from_slice(rest);
+                    pos += rest.len();
+                }
+            } else {
+                let off = pos - OUT_HEADER;
+                payload[off..off + b.len()].copy_from_slice(b);
+                pos += b.len();
+            }
+        }
+        self.replied = true;
+        self.overflow = false;
+        self.reply_payload_len = data_len;
+        Ok(())
+    }
+
+    fn finish_dispatch(&mut self, unique: u64) {
+        self.writable = false;
+        let payload_cap = self.payload.len();
+        if self.replied && !self.overflow {
+            let len = self.reply_payload_len as u32;
+            self.header_bytes_mut()[ENT_IN_OUT + 16..ENT_IN_OUT + 20]
+                .copy_from_slice(&len.to_ne_bytes());
+        } else if self.overflow {
+            log::error!(
+                "fuse io_uring reply payload ({} bytes) exceeds ring buffer ({} bytes); returning EMSGSIZE",
+                self.reply_payload_len,
+                payload_cap
+            );
+            let h = self.header_bytes_mut();
+            h[..4].copy_from_slice(&(OUT_HEADER as u32).to_ne_bytes());
+            h[4..8].copy_from_slice(&(-libc::EMSGSIZE).to_ne_bytes());
+            h[8..16].copy_from_slice(&unique.to_ne_bytes());
+            h[ENT_IN_OUT + 16..ENT_IN_OUT + 20].copy_from_slice(&0u32.to_ne_bytes());
+        } else {
+            // No reply: an I/O error.
+            let h = self.header_bytes_mut();
+            h[..4].copy_from_slice(&(OUT_HEADER as u32).to_ne_bytes());
+            h[4..8].copy_from_slice(&(-libc::EIO).to_ne_bytes());
+            h[8..16].copy_from_slice(&unique.to_ne_bytes());
+            h[ENT_IN_OUT + 16..ENT_IN_OUT + 20].copy_from_slice(&0u32.to_ne_bytes());
+        }
+    }
+}
+
+struct Ent {
+    buf: Arc<Mutex<UringEntryBuf>>,
+    iov: Box<[libc::iovec; 2]>,
+}
+
 fn pin(cpu: usize) {
-    // SAFETY: a CPU set on the stack for this thread.
+    if cpu >= libc::CPU_SETSIZE as usize {
+        return;
+    }
+    // SAFETY: `cpu < CPU_SETSIZE` and `set` is a zeroed stack `cpu_set_t`.
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         libc::CPU_SET(cpu, &mut set);
@@ -292,20 +444,45 @@ fn pin(cpu: usize) {
     }
 }
 
-pub(crate) fn possible_cpus() -> usize {
-    std::fs::read_to_string("/sys/devices/system/cpu/possible")
-        .ok()
-        .and_then(|s| {
-            s.trim()
-                .rsplit(['-', ','])
-                .next()
-                .and_then(|n| n.parse::<usize>().ok())
-        })
-        .map(|n| n + 1)
-        .unwrap_or(1)
+/// Parse Linux sysfs cpulist syntax (e.g. `0-31`, `0-3,8-11`, `0`) into ordered CPU IDs.
+/// Kernel `fs/fuse/dev_uring.c` allocates `num_possible_cpus()` queues and waits for every queue
+/// to register before the mount becomes ready, so parse failure returns `None` rather than
+/// guessing `1`.
+pub(crate) fn parse_cpu_list(raw: &str) -> Option<Vec<usize>> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut cpus = Vec::new();
+    for part in s.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        if let Some((a, b)) = part.split_once('-') {
+            let start: usize = a.parse().ok()?;
+            let end: usize = b.parse().ok()?;
+            if start > end || end.saturating_sub(start) >= 65_536 {
+                return None;
+            }
+            cpus.extend(start..=end);
+        } else {
+            cpus.push(part.parse::<usize>().ok()?);
+        }
+    }
+    cpus.sort_unstable();
+    cpus.dedup();
+    (!cpus.is_empty()).then_some(cpus)
 }
 
-/// Start the ring threads; they end when the connection ends.
+pub(crate) fn possible_cpus() -> Option<Vec<usize>> {
+    let raw = std::fs::read_to_string("/sys/devices/system/cpu/possible").ok()?;
+    parse_cpu_list(&raw)
+}
+
+/// Start and register all `io_uring` queue threads. Returns `Ok(threads)` only after every queue
+/// has created its ring and submitted `CMD_REGISTER` without error; on any setup failure returns
+/// `Err((first_err, already_spawned_threads))` so the caller can unmount and join cleanly.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn<FS: Filesystem>(
     fs: Arc<FilesystemHolder<FS>>,
@@ -319,17 +496,22 @@ pub(crate) fn spawn<FS: Filesystem>(
     base_index: usize,
     session_id: u64,
     payload: usize,
-    n_queues: usize,
-) -> Vec<JoinHandle<()>> {
-    let mut threads = Vec::with_capacity(n_queues);
-    for q in 0..n_queues {
-        let (fs, dev, in_flight) = (fs.clone(), dev.clone(), in_flight.clone());
-        let t = std::thread::Builder::new()
+    cpus: &[usize],
+) -> Result<Vec<JoinHandle<()>>, (io::Error, Vec<JoinHandle<()>>)> {
+    let (ready_tx, ready_rx) = mpsc::channel::<io::Result<()>>();
+    let mut threads = Vec::with_capacity(cpus.len());
+    let mut first_err: Option<io::Error> = None;
+
+    for (q, &cpu) in cpus.iter().enumerate() {
+        let (fs, dev, in_flight, tx) = (fs.clone(), dev.clone(), in_flight.clone(), ready_tx.clone());
+        match std::thread::Builder::new()
             .name(format!("fuser-uring-{q}"))
             .spawn(move || {
                 set_current_session(session_id);
+                let mut ready = Some(tx);
                 if let Err(e) = queue_loop(
                     q,
+                    cpu,
                     fs,
                     dev,
                     allowed,
@@ -340,23 +522,57 @@ pub(crate) fn spawn<FS: Filesystem>(
                     in_flight,
                     base_index + q,
                     payload,
+                    &mut ready,
                 ) {
-                    if q == 0 {
+                    if let Some(tx) = ready.take() {
+                        let _ = tx.send(Err(e));
+                    } else if q == 0 {
                         log::warn!("fuse io_uring queue {q}: {e}");
-                        eprintln!("fuser: io_uring queue {q} ended: {e}");
                     }
                 }
-            });
-        if let Ok(t) = t {
-            threads.push(t);
+            }) {
+            Ok(t) => threads.push(t),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+                break;
+            }
         }
     }
-    threads
+    drop(ready_tx);
+
+    let mut ready_ok = 0usize;
+    for res in ready_rx {
+        match res {
+            Ok(()) => ready_ok += 1,
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+
+    if let Some(err) = first_err {
+        return Err((err, threads));
+    }
+    if ready_ok != cpus.len() {
+        return Err((
+            io::Error::other(format!(
+                "fuse io_uring only registered {ready_ok} of {} queues",
+                cpus.len()
+            )),
+            threads,
+        ));
+    }
+    Ok(threads)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn queue_loop<FS: Filesystem>(
     q: usize,
+    cpu: usize,
     fs: Arc<FilesystemHolder<FS>>,
     dev: Arc<DevFuse>,
     allowed: SessionACL,
@@ -367,34 +583,33 @@ fn queue_loop<FS: Filesystem>(
     in_flight: Arc<InFlight>,
     index: usize,
     payload: usize,
+    ready: &mut Option<mpsc::Sender<io::Result<()>>>,
 ) -> io::Result<()> {
-    pin(q);
+    pin(cpu);
     let payload = payload.max(1 << 20);
-    let mut ring = Ring::new(8)?;
-    let devfd = dev.as_raw_fd();
-    let mut ents: Vec<Ent> = (0..ENTRIES)
+    // Declare `ents` BEFORE `ring` so Rust drops `ring` (closing the io_uring fd) before freeing
+    // the kernel-registered entry buffers on exit.
+    let ents: Vec<Ent> = (0..ENTRIES)
         .map(|_| {
-            let mut e = Ent {
-                header: vec![0u64; HEADER / 8],
-                payload: vec![0u8; payload],
-                iov: Box::new(
-                    [libc::iovec {
-                        iov_base: std::ptr::null_mut(),
-                        iov_len: 0,
-                    }; 2],
-                ),
-            };
-            e.iov[0] = libc::iovec {
-                iov_base: e.header.as_mut_ptr().cast(),
-                iov_len: HEADER,
-            };
-            e.iov[1] = libc::iovec {
-                iov_base: e.payload.as_mut_ptr().cast(),
-                iov_len: payload,
-            };
-            e
+            let mut buf = UringEntryBuf::new(payload);
+            let iov = Box::new([
+                libc::iovec {
+                    iov_base: buf.header.as_mut_ptr().cast(),
+                    iov_len: HEADER,
+                },
+                libc::iovec {
+                    iov_base: buf.payload.as_mut_ptr().cast(),
+                    iov_len: payload,
+                },
+            ]);
+            Ent {
+                buf: Arc::new(Mutex::new(buf)),
+                iov,
+            }
         })
         .collect();
+    let mut ring = Ring::new(8)?;
+    let devfd = dev.as_raw_fd();
     for (i, e) in ents.iter().enumerate() {
         ring.push_cmd(
             devfd,
@@ -405,6 +620,16 @@ fn queue_loop<FS: Filesystem>(
             q as u16,
         );
     }
+    ring.submit_only()?;
+    let mut done = Vec::new();
+    ring.reap(&mut done);
+    if let Some(&(_, res)) = done.iter().find(|&&(_, res)| res < 0) {
+        return Err(io::Error::from_raw_os_error(-res));
+    }
+    if let Some(tx) = ready.take() {
+        let _ = tx.send(Ok(()));
+    }
+
     let se = SessionEventLoop {
         thread_name: format!("fuser-uring-{q}"),
         ch: Channel::new(dev.clone()),
@@ -417,49 +642,50 @@ fn queue_loop<FS: Filesystem>(
         in_flight,
         index,
     };
-    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let mut done = Vec::new();
     // 8-byte aligned request staging buffer (satisfies `ArgumentIterator` alignment check).
     let mut buf_words: Vec<u64> = vec![0u64; (payload + IN_HEADER + OP_IN).div_ceil(8)];
     loop {
-        ring.submit_and_wait()?;
-        done.clear();
-        ring.reap(&mut done);
+        if done.is_empty() {
+            ring.submit_and_wait()?;
+            ring.reap(&mut done);
+        }
         for &(idx, res) in &done {
             let i = idx as usize;
             if res < 0 {
                 return Err(io::Error::from_raw_os_error(-res));
             }
-            let e = &mut ents[i];
-            let payload_len = e.payload.len();
-            let (len, unique, commit_id, psz) = {
-                let h = e.header();
-                (
-                    u32::from_ne_bytes(h[0..4].try_into().unwrap()) as usize,
-                    u64::from_ne_bytes(h[8..16].try_into().unwrap()),
-                    u64::from_ne_bytes(h[ENT_IN_OUT + 8..ENT_IN_OUT + 16].try_into().unwrap()),
+            let e = &ents[i];
+            let (unique, commit_id, total_len) = {
+                let mut g = e.buf.lock().unwrap();
+                let payload_len = g.payload.len();
+                let h = g.header_bytes();
+                let len = u32::from_ne_bytes(h[0..4].try_into().unwrap()) as usize;
+                let unique = u64::from_ne_bytes(h[8..16].try_into().unwrap());
+                let commit_id =
+                    u64::from_ne_bytes(h[ENT_IN_OUT + 8..ENT_IN_OUT + 16].try_into().unwrap());
+                let psz =
                     u32::from_ne_bytes(h[ENT_IN_OUT + 16..ENT_IN_OUT + 20].try_into().unwrap())
-                        as usize,
-                )
-            };
-            let op = len.saturating_sub(IN_HEADER + psz).min(OP_IN);
-            let pcopy = psz.min(payload_len);
-            let total_len = IN_HEADER + op + pcopy;
-            // SAFETY: `buf_words` is 8-byte aligned and sized for `IN_HEADER + OP_IN + payload`.
-            let buf: &mut [u8] =
-                unsafe { std::slice::from_raw_parts_mut(buf_words.as_mut_ptr().cast(), total_len) };
-            {
-                let h = e.header();
+                        as usize;
+                let op = len.saturating_sub(IN_HEADER + psz).min(OP_IN);
+                let pcopy = psz.min(payload_len);
+                let total_len = IN_HEADER + op + pcopy;
+                // SAFETY: `buf_words` is 8-byte aligned and sized for `IN_HEADER + OP_IN + payload`.
+                let buf: &mut [u8] = unsafe {
+                    std::slice::from_raw_parts_mut(buf_words.as_mut_ptr().cast(), total_len)
+                };
                 buf[..IN_HEADER].copy_from_slice(&h[..IN_HEADER]);
                 buf[IN_HEADER..IN_HEADER + op].copy_from_slice(&h[OP_IN..OP_IN + op]);
-            }
-            buf[IN_HEADER + op..total_len].copy_from_slice(&e.payload[..pcopy]);
-            // The joined request has the length of a /dev/fuse read.
-            let total = total_len as u32;
-            buf[0..4].copy_from_slice(&total.to_ne_bytes());
-            captured.lock().unwrap().clear();
+                buf[IN_HEADER + op..total_len].copy_from_slice(&g.payload[..pcopy]);
+                // The joined request has the length of a /dev/fuse read.
+                buf[0..4].copy_from_slice(&(total_len as u32).to_ne_bytes());
+                g.begin_dispatch();
+                (unique, commit_id, total_len)
+            };
+            // SAFETY: `buf_words[..total_len]` was initialized above and does not alias `e.buf`.
+            let buf: &[u8] =
+                unsafe { std::slice::from_raw_parts(buf_words.as_ptr().cast(), total_len) };
             match RequestWithSender::new(
-                ChannelSender::capture(dev.clone(), captured.clone()),
+                ChannelSender::uring_entry(dev.clone(), e.buf.clone()),
                 buf,
                 negotiated,
             ) {
@@ -474,41 +700,14 @@ fn queue_loop<FS: Filesystem>(
                 }
                 None => {}
             }
-            let out = std::mem::take(&mut *captured.lock().unwrap());
-            if out.len() >= OUT_HEADER {
-                let data = &out[OUT_HEADER..];
-                if data.len() <= payload_len {
-                    e.header()[..OUT_HEADER].copy_from_slice(&out[..OUT_HEADER]);
-                    e.payload[..data.len()].copy_from_slice(data);
-                    let h = e.header();
-                    h[ENT_IN_OUT + 16..ENT_IN_OUT + 20]
-                        .copy_from_slice(&(data.len() as u32).to_ne_bytes());
-                } else {
-                    log::error!(
-                        "fuse io_uring reply payload ({} bytes) exceeds ring buffer ({} bytes); returning EMSGSIZE",
-                        data.len(),
-                        payload_len
-                    );
-                    let h = e.header();
-                    h[..4].copy_from_slice(&(OUT_HEADER as u32).to_ne_bytes());
-                    h[4..8].copy_from_slice(&(-libc::EMSGSIZE).to_ne_bytes());
-                    h[8..16].copy_from_slice(&unique.to_ne_bytes());
-                    h[ENT_IN_OUT + 16..ENT_IN_OUT + 20].copy_from_slice(&0u32.to_ne_bytes());
-                }
-            } else {
-                // No reply: an I/O error.
-                let h = e.header();
-                h[..4].copy_from_slice(&(OUT_HEADER as u32).to_ne_bytes());
-                h[4..8].copy_from_slice(&(-libc::EIO).to_ne_bytes());
-                h[8..16].copy_from_slice(&unique.to_ne_bytes());
-                h[ENT_IN_OUT + 16..ENT_IN_OUT + 20].copy_from_slice(&0u32.to_ne_bytes());
-            }
+            e.buf.lock().unwrap().finish_dispatch(unique);
             ring.push_cmd(devfd, CMD_COMMIT_AND_FETCH, 0, idx, commit_id, q as u16);
         }
+        done.clear();
     }
 }
 
-/// Dispatch one synthetic FUSE request through a tracked `io_uring` `ChannelSender::capture`
+/// Dispatch one synthetic FUSE request through a tracked `io_uring` `ChannelSender::uring_entry`
 /// worker slot and return the captured wire reply bytes (used by `layr-vfs-fuse` regression tests).
 pub(crate) fn dispatch_captured_tracked<FS: Filesystem>(
     fs: FS,
@@ -530,14 +729,22 @@ pub(crate) fn dispatch_captured_tracked<FS: Filesystem>(
         in_flight: in_flight.clone(),
         index: 1,
     };
-    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let entry = Arc::new(Mutex::new(UringEntryBuf::new(1 << 20)));
+    entry.lock().unwrap().begin_dispatch();
     let req = RequestWithSender::new(
-        ChannelSender::capture(dev, captured.clone()),
+        ChannelSender::uring_entry(dev, entry.clone()),
         raw_req,
         se.negotiated,
     )
     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid synthetic FUSE request"))?;
     req.dispatch(&se);
     in_flight.end();
-    Ok(std::mem::take(&mut *captured.lock().unwrap()))
+    let g = entry.lock().unwrap();
+    if !g.replied || g.overflow {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(OUT_HEADER + g.reply_payload_len);
+    out.extend_from_slice(&g.header_bytes()[..OUT_HEADER]);
+    out.extend_from_slice(&g.payload[..g.reply_payload_len]);
+    Ok(out)
 }

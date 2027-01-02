@@ -53,7 +53,7 @@ use std::{
     fmt, fs,
     io::{self, Error as IoError, ErrorKind, Result as IoResult},
     ops::Range,
-    os::unix::fs::{FileExt, MetadataExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
@@ -176,20 +176,6 @@ fn unix_to_system_time(secs: i64, nsec: u32) -> SystemTime {
 /// Device of the filesystem visible at `path` (a final symlink is not followed).
 fn device_of(path: &Path) -> IoResult<u64> {
     fs::symlink_metadata(path).map(|meta| meta.dev())
-}
-
-/// Fill `buf` from `offset`; a short count means end of file.
-fn read_full_at(file: &fs::File, buf: &mut [u8], offset: u64) -> IoResult<usize> {
-    let mut total = 0;
-    while total < buf.len() {
-        match file.read_at(&mut buf[total..], offset.saturating_add(total as u64)) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(total)
 }
 
 #[derive(Clone, Debug)]
@@ -611,39 +597,26 @@ impl Filesystem for LayrFuseFs {
             reply.data(&[]);
             return;
         }
-
-        // Fast path for upper files: sample the fd-cache generation BEFORE looking up `upper_abs`
-        // so a concurrent CoW/truncate cannot publish a frozen descriptor under the new generation.
-        let fd_gen = self.vfs.fd_cache().inval_gen();
-        if let Some((upper_abs, _)) = self.vfs.upper_file_for_ino(ino.0)
-            && let Ok(file) = self.vfs.fd_cache().get_or_open_read_checked(ino.0, &upper_abs, fd_gen)
-        {
-            // Confirm no concurrent CoW epoch transition swapped `upper_abs` while opening,
-            // and clamp to the freshly read committed size.
-            if let Some((p, file_size)) = self.vfs.upper_file_for_ino(ino.0)
-                && p == upper_abs
-            {
-                // Bytes past the recorded size belong to no write (`LineVfs::read` clamps too).
-                let want = (size as u64).min(file_size.saturating_sub(offset)) as usize;
-                READ_BUF.with_borrow_mut(|buf| {
-                    if buf.len() < want {
-                        buf.resize(want, 0);
-                    }
-                    match read_full_at(&file, &mut buf[..want], offset) {
-                        Ok(n) => reply.data(&buf[..n]),
-                        Err(e) => reply.error(Errno::from(e)),
-                    }
-                    if buf.capacity() > MAX_RETAINED_READ_BUF {
-                        buf.clear();
-                        buf.shrink_to(MAX_RETAINED_READ_BUF);
-                    }
-                });
-                return;
+        // Reuse one per-worker thread-local buffer for BOTH upper and lower reads so 1 MiB FUSE
+        // reads never allocate/munmap a fresh Vec per RPC (eliminating ~328k page faults/1.28 GiB).
+        READ_BUF.with_borrow_mut(|buf| {
+            let want = size as usize;
+            if buf.capacity() < want {
+                buf.reserve(want);
             }
-            self.vfs.fd_cache().drop_read_fd(ino.0);
-        }
-
-        Self::send_data(self.vfs.read(ino.0, offset, size), reply);
+            let dst = &mut buf.spare_capacity_mut()[..want];
+            match self.vfs.read_into(ino.0, offset, dst) {
+                Ok((n, _)) => {
+                    // SAFETY: `LineVfs::read_into` initialized the first `n` bytes of `dst`.
+                    let data = unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), n) };
+                    reply.data(data);
+                }
+                Err(e) => reply.error(vfs_err_to_errno(e)),
+            }
+            if buf.capacity() > MAX_RETAINED_READ_BUF {
+                buf.shrink_to(MAX_RETAINED_READ_BUF);
+            }
+        });
     }
 
     fn write(
@@ -886,26 +859,38 @@ impl FuseHub {
         fs::create_dir_all(&cfg.mount_point)
             .with_context(|| format!("failed to create mount point directory {}", cfg.mount_point.display()))?;
         let want_uring = cfg.use_uring && fuse_uring_available();
-        let make_session = |allow_other: bool| {
-            set_uring(if want_uring { URING_PAYLOAD_SIZE } else { 0 });
-            Session::new(
-                LayrFuseFs::new(vfs.clone(), &cfg, want_uring),
-                &cfg.mount_point,
-                &build_fuser_config(&name, allow_other),
-            )
-        };
         let mount_ctx = |what: &str| format!("{what} FUSE line '{name}' at {}", cfg.mount_point.display());
-        let session = match make_session(try_allow_other) {
-            Ok(session) => session,
-            Err(err) if try_allow_other && is_permission_denied(&err) => {
-                // Graceful fallback for unprivileged hosts without `user_allow_other`.
-                make_session(false)
-                    .with_context(|| format!("{} (fallback without allow_other after: {err})", mount_ctx("failed to mount")))?
-            }
-            Err(err) => return Err(anyhow::Error::from(err).context(mount_ctx("failed to mount"))),
+        let start_session = |use_uring: bool| -> Result<(Notifier, BackgroundSession)> {
+            let make = |allow_other: bool| {
+                set_uring(if use_uring { URING_PAYLOAD_SIZE } else { 0 });
+                Session::new(
+                    LayrFuseFs::new(vfs.clone(), &cfg, use_uring),
+                    &cfg.mount_point,
+                    &build_fuser_config(&name, allow_other),
+                )
+            };
+            let session = match make(try_allow_other) {
+                Ok(session) => session,
+                Err(err) if try_allow_other && is_permission_denied(&err) => {
+                    // Graceful fallback for unprivileged hosts without `user_allow_other`.
+                    make(false)
+                        .with_context(|| format!("{} (fallback without allow_other after: {err})", mount_ctx("failed to mount")))?
+                }
+                Err(err) => return Err(anyhow::Error::from(err).context(mount_ctx("failed to mount"))),
+            };
+            let notifier = session.notifier();
+            let bg = session.spawn().with_context(|| mount_ctx("failed to spawn session thread for"))?;
+            Ok((notifier, bg))
         };
-        let notifier = session.notifier();
-        let mut bg = session.spawn().with_context(|| mount_ctx("failed to spawn session thread for"))?;
+        let (notifier, mut bg) = match start_session(want_uring) {
+            Ok(started) => started,
+            Err(err) if want_uring => {
+                // Ring creation/registration failed on one or more queues; retry cleanly on `/dev/fuse`.
+                eprintln!("warning: FUSE io_uring setup failed for '{name}' ({err:#}); falling back to /dev/fuse");
+                start_session(false)?
+            }
+            Err(err) => return Err(err),
+        };
 
         // Wait until the kernel mount is actively answering `getattr(ROOT_INO)` before
         // returning to the caller.
@@ -2357,6 +2342,7 @@ mod tests {
     /// publish the frozen epoch's descriptor under the new generation.
     #[test]
     fn fuse_read_checked_generation_rejects_frozen_descriptor_after_truncate() {
+        use std::os::unix::fs::FileExt;
         let dir = std::env::temp_dir().join(format!("layr-fuse-fdgen-{}", rand::random::<u64>()));
         let pool = layr_objects::ObjectPool::open(dir.join("pool")).unwrap();
         let tc = Arc::new(layr_vfs_core::TreeCache::new());
@@ -2387,5 +2373,16 @@ mod tests {
         assert_eq!(&buf, b"NEW");
         vfs.unmount();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uring_parse_cpu_list_handles_ranges_gaps_and_rejects_malformed() {
+        assert_eq!(fuser::parse_uring_cpu_list("0\n"), Some(vec![0]));
+        assert_eq!(fuser::parse_uring_cpu_list("0-3"), Some(vec![0, 1, 2, 3]));
+        assert_eq!(fuser::parse_uring_cpu_list("0-1,4,6-7\n"), Some(vec![0, 1, 4, 6, 7]));
+        assert_eq!(fuser::parse_uring_cpu_list(""), None);
+        assert_eq!(fuser::parse_uring_cpu_list("3-1"), None);
+        assert_eq!(fuser::parse_uring_cpu_list("0,,2"), None);
+        assert_eq!(fuser::parse_uring_cpu_list("abc"), None);
     }
 }

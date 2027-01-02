@@ -373,11 +373,12 @@ impl<FS: Filesystem> Session<FS> {
         let mount = std::mem::replace(&mut self.mount.mount, Arc::new(Mutex::new(None)));
         let mounted = mount.lock().is_some();
         let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<io::Result<()>>();
         let guard = thread::Builder::new()
             .name("fuser-bg".to_string())
             .spawn(move || {
                 CURRENT_SESSION.set(id);
-                self.run()
+                self.run_with_ready(Some(ready_tx))
             })?;
         let session = BackgroundSession {
             id,
@@ -389,6 +390,21 @@ impl<FS: Filesystem> Session<FS> {
             kernel_capabilities,
             kernel_abi,
         };
+        // Wait for event loops (and any FUSE-over-io_uring queues) to finish setup before
+        // returning; if setup fails, unmount immediately so partially registered queues unblock.
+        match ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                let _ = session.umount_and_join();
+                return Err(err);
+            }
+            Err(_) => {
+                let join_res = session.umount_and_join();
+                return Err(join_res
+                    .err()
+                    .unwrap_or_else(|| io::Error::other("FUSE session exited before ready")));
+            }
+        }
         // A mount that completes in the background must be done before the caller uses it.
         // If it fails, dropping the session unmounts what there is and waits for it to end
         if let Some(mount) = &*session.mount.lock() {
@@ -408,6 +424,13 @@ impl<FS: Filesystem> Session<FS> {
     /// # Errors
     /// Returns any final error when the session comes to an end.
     pub fn run(self) -> io::Result<()> {
+        self.run_with_ready(None)
+    }
+
+    fn run_with_ready(
+        self,
+        ready_tx: Option<std::sync::mpsc::Sender<io::Result<()>>>,
+    ) -> io::Result<()> {
         let Session {
             filesystem,
             ch,
@@ -464,11 +487,25 @@ impl<FS: Filesystem> Session<FS> {
             0
         };
         #[cfg(target_os = "linux")]
-        let uring_count = if uring_payload > 0 {
-            crate::uring::possible_cpus()
+        let uring_cpus = if uring_payload > 0 {
+            match crate::uring::possible_cpus() {
+                Some(cpus) => cpus,
+                None => {
+                    let err = io::Error::other(
+                        "cannot determine possible CPUs for FUSE io_uring (/sys/devices/system/cpu/possible)",
+                    );
+                    if let Some(tx) = ready_tx {
+                        let _ = tx.send(Err(io::Error::new(err.kind(), err.to_string())));
+                    }
+                    let _ = mount.umount();
+                    return Err(err);
+                }
+            }
         } else {
-            0
+            Vec::new()
         };
+        #[cfg(target_os = "linux")]
+        let uring_count = uring_cpus.len();
         #[cfg(not(target_os = "linux"))]
         let uring_count = 0usize;
         let in_flight = Arc::new(InFlight::new(
@@ -481,7 +518,7 @@ impl<FS: Filesystem> Session<FS> {
         // layr patch: ring threads of FUSE over io_uring, when negotiated (`crate::set_uring`).
         #[cfg(target_os = "linux")]
         let uring_threads = if uring_count > 0 {
-            crate::uring::spawn(
+            match crate::uring::spawn(
                 filesystem.clone(),
                 channels[0].device(),
                 allowed,
@@ -493,8 +530,24 @@ impl<FS: Filesystem> Session<FS> {
                 n_threads,
                 session_id,
                 uring_payload,
-                uring_count,
-            )
+                &uring_cpus,
+            ) {
+                Ok(t) => t,
+                Err((err, partial)) => {
+                    // Notify `Session::spawn` BEFORE joining partial ring threads so its
+                    // `umount_and_join` detaches the mount and unblocks registered queues.
+                    if let Some(tx) = ready_tx {
+                        let _ = tx.send(Err(io::Error::new(err.kind(), err.to_string())));
+                    }
+                    let _ = mount.umount();
+                    for t in partial {
+                        let _ = t.join();
+                    }
+                    in_flight.end();
+                    filesystem.destroy();
+                    return Err(err);
+                }
+            }
         } else {
             Vec::new()
         };
@@ -513,10 +566,31 @@ impl<FS: Filesystem> Session<FS> {
                 in_flight: in_flight.clone(),
                 index: i,
             };
-            threads.push(thread::Builder::new().name(thread_name).spawn(move || {
+            match thread::Builder::new().name(thread_name).spawn(move || {
                 CURRENT_SESSION.set(session_id);
                 event_loop.event_loop()
-            })?);
+            }) {
+                Ok(t) => threads.push(t),
+                Err(err) => {
+                    if let Some(tx) = ready_tx {
+                        let _ = tx.send(Err(io::Error::new(err.kind(), err.to_string())));
+                    }
+                    let _ = mount.umount();
+                    #[cfg(target_os = "linux")]
+                    for t in uring_threads {
+                        let _ = t.join();
+                    }
+                    for t in threads {
+                        let _ = t.join();
+                    }
+                    in_flight.end();
+                    filesystem.destroy();
+                    return Err(err);
+                }
+            }
+        }
+        if let Some(tx) = ready_tx {
+            let _ = tx.send(Ok(()));
         }
 
         let mut reply: io::Result<()> = Ok(());
