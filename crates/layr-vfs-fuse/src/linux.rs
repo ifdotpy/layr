@@ -39,7 +39,6 @@ use fuser::{
     FopenFlags, Generation, INodeNo, InitFlags, KernelConfig, LockOwner, Mode, MountOption, Notifier, OpenFlags, Owner,
     RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen,
     ReplyStatfs, ReplyWrite, Request, SecurityContext, Session, SessionACL, SetAttr as FuseSetAttr, TimeOrNow, WriteFlags,
-    set_uring,
 };
 use layr_objects::{
     fsutil::{LocalTool, linux_kernel_at_least, local_tool_cmd, time_parts},
@@ -110,11 +109,12 @@ pub fn fuse_uring_available() -> bool {
     }
 }
 
-fn build_fuser_config(name: &str, allow_other: bool) -> FuserConfig {
+fn build_fuser_config(name: &str, allow_other: bool, use_uring: bool) -> FuserConfig {
     let mut fuser_cfg = FuserConfig::default();
     fuser_cfg.acl = if allow_other { SessionACL::All } else { SessionACL::Owner };
     fuser_cfg.n_threads = Some(available_parallelism().map_or(2, |n| n.get().clamp(2, 8)));
     fuser_cfg.clone_fd = true;
+    fuser_cfg.uring_payload = if use_uring { URING_PAYLOAD_SIZE } else { 0 };
     fuser_cfg.mount_options = vec![FSName(format!("layr:{name}")), Subtype("layrfs".to_string()), RW, NoDev, NoSuid, NoAtime];
     if allow_other {
         fuser_cfg.mount_options.push(DefaultPermissions);
@@ -388,13 +388,6 @@ impl LayrFuseFs {
             Err(e) => reply.error(vfs_err_to_errno(e)),
         }
     }
-
-    fn send_data(res: VfsResult<Vec<u8>>, reply: ReplyData) {
-        match res {
-            Ok(data) => reply.data(&data),
-            Err(e) => reply.error(vfs_err_to_errno(e)),
-        }
-    }
 }
 
 impl Filesystem for LayrFuseFs {
@@ -431,9 +424,6 @@ impl Filesystem for LayrFuseFs {
         // Explicitly NEVER request FUSE_PASSTHROUGH (ADR-0005).
         if self.use_uring_requested && caps.contains(InitFlags::FUSE_OVER_IO_URING) {
             let _ = config.add_capabilities(InitFlags::FUSE_OVER_IO_URING);
-        } else if self.use_uring_requested {
-            // Kernel did not advertise FUSE_OVER_IO_URING -> fall back cleanly to `/dev/fuse`.
-            set_uring(0);
         }
 
         Ok(())
@@ -487,7 +477,10 @@ impl Filesystem for LayrFuseFs {
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
-        Self::send_data(self.vfs.readlink(ino.0).map(String::into_bytes), reply);
+        match self.vfs.readlink(ino.0) {
+            Ok(target) => reply.data(target.as_bytes()),
+            Err(e) => reply.error(vfs_err_to_errno(e)),
+        }
     }
 
     fn mknod(
@@ -601,9 +594,7 @@ impl Filesystem for LayrFuseFs {
         // reads never allocate/munmap a fresh Vec per RPC (eliminating ~328k page faults/1.28 GiB).
         READ_BUF.with_borrow_mut(|buf| {
             let want = size as usize;
-            if buf.capacity() < want {
-                buf.reserve(want);
-            }
+            buf.reserve(want);
             let dst = &mut buf.spare_capacity_mut()[..want];
             match self.vfs.read_into(ino.0, offset, dst) {
                 Ok((n, _)) => {
@@ -794,7 +785,7 @@ struct MountedLine {
 pub struct FuseHub {
     tree_cache: Arc<TreeCache>,
     overlap_registry: Arc<OverlapRegistry>,
-    /// Serializes `set_uring` + `Session::new` + `Session::spawn` readiness probe.
+    /// Serializes duplicate check, `Session::new`, `Session::spawn`, and readiness verification.
     mount_lock: Mutex<()>,
     /// Serializes detaches so `unmount_all` / concurrent unmounts never race past `FREEZING`.
     detach_lock: Mutex<()>,
@@ -850,8 +841,8 @@ impl FuseHub {
                 }
             };
 
-        // Serialize duplicate check + global `set_uring` + session handshake + mount
-        // identity verification + hub registration so two mounts of the same name never race.
+        // Serialize duplicate check + session handshake + mount identity verification + hub
+        // registration so two mounts of the same name never race.
         let _ml = self.mount_lock.lock().unwrap();
         if self.mounted.read().unwrap().contains_key(&name) {
             return Err(anyhow!("line '{name}' is already mounted"));
@@ -859,38 +850,43 @@ impl FuseHub {
         fs::create_dir_all(&cfg.mount_point)
             .with_context(|| format!("failed to create mount point directory {}", cfg.mount_point.display()))?;
         let want_uring = cfg.use_uring && fuse_uring_available();
+        let pre_mount_dev = device_of(&cfg.mount_point).ok();
         let mount_ctx = |what: &str| format!("{what} FUSE line '{name}' at {}", cfg.mount_point.display());
-        let start_session = |use_uring: bool| -> Result<(Notifier, BackgroundSession)> {
+        let open_session = |use_uring: bool| -> Result<Session<LayrFuseFs>> {
             let make = |allow_other: bool| {
-                set_uring(if use_uring { URING_PAYLOAD_SIZE } else { 0 });
                 Session::new(
                     LayrFuseFs::new(vfs.clone(), &cfg, use_uring),
                     &cfg.mount_point,
-                    &build_fuser_config(&name, allow_other),
+                    &build_fuser_config(&name, allow_other, use_uring),
                 )
             };
-            let session = match make(try_allow_other) {
-                Ok(session) => session,
-                Err(err) if try_allow_other && is_permission_denied(&err) => {
-                    // Graceful fallback for unprivileged hosts without `user_allow_other`.
-                    make(false).with_context(|| {
-                        format!("{} (fallback without allow_other after: {err})", mount_ctx("failed to mount"))
-                    })?
-                }
-                Err(err) => return Err(anyhow::Error::from(err).context(mount_ctx("failed to mount"))),
-            };
-            let notifier = session.notifier();
-            let bg = session.spawn().with_context(|| mount_ctx("failed to spawn session thread for"))?;
-            Ok((notifier, bg))
-        };
-        let (notifier, mut bg) = match start_session(want_uring) {
-            Ok(started) => started,
-            Err(err) if want_uring => {
-                // Ring creation/registration failed on one or more queues; retry cleanly on `/dev/fuse`.
-                eprintln!("warning: FUSE io_uring setup failed for '{name}' ({err:#}); falling back to /dev/fuse");
-                start_session(false)?
+            match make(try_allow_other) {
+                Ok(session) => Ok(session),
+                Err(err) if try_allow_other && is_permission_denied(&err) => make(false)
+                    .with_context(|| format!("{} (fallback without allow_other after: {err})", mount_ctx("failed to mount"))),
+                Err(err) => Err(anyhow::Error::from(err).context(mount_ctx("failed to mount"))),
             }
-            Err(err) => return Err(err),
+        };
+        let spawn_session = |s: Session<LayrFuseFs>| -> io::Result<(Notifier, BackgroundSession)> {
+            let n = s.notifier();
+            Ok((n, s.spawn()?))
+        };
+        let session = open_session(want_uring)?;
+        let negotiated_uring = session.negotiated_uring();
+        let (notifier, mut bg) = match spawn_session(session) {
+            Ok(started) => started,
+            Err(err)
+                if want_uring
+                    && negotiated_uring
+                    && pre_mount_dev.is_some()
+                    && device_of(&cfg.mount_point).ok() == pre_mount_dev =>
+            {
+                // Ring creation/registration failed on one or more queues and the original mount
+                // detached cleanly; retry on `/dev/fuse`.
+                eprintln!("warning: FUSE io_uring setup failed for '{name}' ({err}); falling back to /dev/fuse");
+                spawn_session(open_session(false)?).with_context(|| mount_ctx("failed to spawn session thread for"))?
+            }
+            Err(err) => return Err(anyhow::Error::from(err).context(mount_ctx("failed to spawn session thread for"))),
         };
 
         // Wait until the kernel mount is actively answering `getattr(ROOT_INO)` before
@@ -905,13 +901,19 @@ impl FuseHub {
         let mount_dev = device_of(&mount_point).unwrap_or(0);
         // Open fusectl abort fd while this session still holds `/dev/fuse` open, then verify
         // `(mount_dev, layr:<name>)` in mountinfo so `abort_fd` is bound to this kernel `fuse_conn`.
-        let abort_fd = (mount_dev != 0 && libc::major(mount_dev) == 0)
+        let mut abort_fd = (mount_dev != 0 && libc::major(mount_dev) == 0)
             .then(|| {
                 fs::OpenOptions::new().write(true).open(format!("/sys/fs/fuse/connections/{}/abort", libc::minor(mount_dev))).ok()
             })
             .flatten();
+        let mut rows = mountinfo::read();
+        if rows.is_err() && abort_fd.is_some() {
+            // Release optional abort_fd and retry mountinfo verification under tight FD limits.
+            abort_fd = None;
+            rows = mountinfo::read();
+        }
         let verified = mount_dev != 0
-            && mountinfo::read().is_ok_and(|rows| family_state(&rows, mount_dev, &name) == Owned)
+            && rows.is_ok_and(|rows| family_state(&rows, mount_dev, &name) == Owned)
             && device_of(&mount_point).is_ok_and(|dev| dev == mount_dev);
         if !verified {
             drop(abort_fd);
@@ -1550,12 +1552,14 @@ mod tests {
 
     #[test]
     fn build_fuser_config_and_permission_denied_helpers() {
-        let cfg_allow = build_fuser_config("alpha", true);
+        let cfg_allow = build_fuser_config("alpha", true, true);
         assert_eq!(cfg_allow.acl, SessionACL::All);
+        assert_eq!(cfg_allow.uring_payload, URING_PAYLOAD_SIZE);
         assert!(cfg_allow.mount_options.contains(&MountOption::DefaultPermissions));
 
-        let cfg_owner = build_fuser_config("alpha", false);
+        let cfg_owner = build_fuser_config("alpha", false, false);
         assert_eq!(cfg_owner.acl, SessionACL::Owner);
+        assert_eq!(cfg_owner.uring_payload, 0);
         assert!(!cfg_owner.mount_options.contains(&MountOption::DefaultPermissions));
 
         assert!(is_permission_denied(&IoError::new(ErrorKind::PermissionDenied, "only allowed if 'user_allow_other' is set")));
@@ -2377,13 +2381,13 @@ mod tests {
     }
 
     #[test]
-    fn uring_parse_cpu_list_handles_ranges_gaps_and_rejects_malformed() {
-        assert_eq!(fuser::parse_uring_cpu_list("0\n"), Some(vec![0]));
-        assert_eq!(fuser::parse_uring_cpu_list("0-3"), Some(vec![0, 1, 2, 3]));
-        assert_eq!(fuser::parse_uring_cpu_list("0-1,4,6-7\n"), Some(vec![0, 1, 4, 6, 7]));
-        assert_eq!(fuser::parse_uring_cpu_list(""), None);
-        assert_eq!(fuser::parse_uring_cpu_list("3-1"), None);
-        assert_eq!(fuser::parse_uring_cpu_list("0,,2"), None);
-        assert_eq!(fuser::parse_uring_cpu_list("abc"), None);
+    fn uring_parse_cpu_count_handles_ranges_gaps_and_rejects_malformed() {
+        assert_eq!(fuser::parse_uring_cpu_count("0\n"), Some(1));
+        assert_eq!(fuser::parse_uring_cpu_count("0-3"), Some(4));
+        assert_eq!(fuser::parse_uring_cpu_count("0-1,4,6-7\n"), Some(5));
+        assert_eq!(fuser::parse_uring_cpu_count(""), None);
+        assert_eq!(fuser::parse_uring_cpu_count("3-1"), None);
+        assert_eq!(fuser::parse_uring_cpu_count("0,,2"), None);
+        assert_eq!(fuser::parse_uring_cpu_count("abc"), None);
     }
 }

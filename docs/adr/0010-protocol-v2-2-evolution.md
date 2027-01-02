@@ -47,7 +47,7 @@ Evolve the existing HTTP protocol in place as **Layr v2.2** — zero new HTTP en
 
 - `ObjectPool::ingest_cache` chunks build-cache files `> 1 MiB` using deterministic Gear-hash FastCDC (`64 KiB / 256 KiB / 1 MiB`) recorded in `ChunkManifest.chunk_lens` (optional for backward compatibility), increasing chunk reuse on rebuilt artifacts from ~7% to ~44%.
 - `erofs.rs` sorts and aligns metadata end, tier boundaries, and files `>= chunk_size` to `chunk_size` boundaries to stop small-file drift from shifting large-file chunks.
-- `ublk.rs` runs an 8-worker read pool coordinated with the `io_uring` thread via blocking `eventfd` (`IORING_OP_READ`), draining reads before writes/flushes.
+- `ublk.rs` dispatches reads via the shared `nbd::spawn_block_read` helper coordinated with the `io_uring` thread via nonblocking `eventfd` (`IORING_OP_POLL_ADD`), draining reads before writes/flushes.
 - `git_fetch_public_with_have` attaches `objects/info/alternates` and `refs/layr-have/*` under `ObjectPool::import_pin()` so `git://` pulls transfer only new pack deltas.
 - S3 metadata updates use `If-Match` / `If-None-Match: *` with up to 4 merge retries to prevent concurrent lost updates.
 

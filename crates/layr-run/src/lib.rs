@@ -957,19 +957,19 @@ fn run_local(
         }
     } else if exit_code == 0
         && !spec.save_caches
-        && !spec.work
+        && publish
         && let Some(check_name) = &spec.check_name
-        && declared_check.is_some_and(|d| !d.save_caches)
+        && declared_check.is_some()
     {
         let discarded: Vec<_> = materialized_caches
             .iter()
-            .filter(|(name, decl, _, _)| {
-                cold_caches.contains(name)
+            .filter_map(|(name, decl, _, _)| {
+                (cold_caches.contains(name)
                     && layr_cache::adapter_evidence(&decl.adapter) != layr_cache::Evidence::None
                     && CacheManager::declared_dir(repo, &run_root, Some(&run_id), name, decl)
-                        .is_ok_and(|dir| dir.exists() && !dir_is_empty(&decl.adapter, &dir))
+                        .is_ok_and(|dir| dir.exists() && !dir_is_empty(&decl.adapter, &dir)))
+                .then_some(name.as_str())
             })
-            .map(|(name, ..)| name.as_str())
             .collect();
         if !discarded.is_empty() {
             cache_warning(
@@ -1808,40 +1808,58 @@ mod tests {
             assert_eq!(res.stdout.trim(), "blocked-ok");
         }
 
-        // 5. On Linux with Landlock ABI >= 6, --no-net scopes abstract AF_UNIX sockets so
-        //    sandboxed processes cannot connect to out-of-domain abstract brokers.
+        // 5. On Linux with Landlock ABI >= 6, --no-net scopes abstract AF_UNIX sockets (both
+        //    STREAM and DGRAM) for standalone `--no-net` and combined `--sandbox --no-net`, while
+        //    leaving SCOPE_SIGNAL off so job-control signaling still works.
         #[cfg(target_os = "linux")]
         {
             use std::os::linux::net::SocketAddrExt;
-            use std::os::unix::net::{SocketAddr, UnixListener};
+            use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener};
             let abi = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0usize, 1u32) };
             if abi >= 6 {
-                let abs_name = format!("layr-test-abs-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple());
-                let listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(&abs_name).unwrap()).unwrap();
+                let tag = format!("{}-{}", std::process::id(), uuid::Uuid::now_v7().simple());
+                let stream_name = format!("layr-test-abs-stream-{tag}");
+                let dgram_name = format!("layr-test-abs-dgram-{tag}");
+                let _listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(&stream_name).unwrap()).unwrap();
+                let _dgram = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(&dgram_name).unwrap()).unwrap();
                 let abs_probe = [
-                    "import errno, socket, sys",
-                    "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
-                    "try:",
-                    &format!("    s.connect(b'\\x00{abs_name}')"),
-                    "    sys.exit(2)",
-                    "except OSError as e:",
-                    "    assert e.errno in (errno.EPERM, errno.EACCES), e",
+                    "import errno, os, socket, sys",
+                    "for kind, name, fn in [",
+                    &format!("    (socket.SOCK_STREAM, b'\\x00{stream_name}', lambda s, a: s.connect(a)),"),
+                    &format!("    (socket.SOCK_DGRAM, b'\\x00{dgram_name}', lambda s, a: s.sendto(b'x', a)),"),
+                    "]:",
+                    "    s = socket.socket(socket.AF_UNIX, kind)",
+                    "    try:",
+                    "        fn(s, name)",
+                    "        sys.exit(2)",
+                    "    except OSError as e:",
+                    "        assert e.errno in (errno.EPERM, errno.EACCES), (kind, e)",
+                    "    finally:",
+                    "        s.close()",
+                    "os.kill(os.getppid(), 0)",
                     "print('abs-blocked-ok')",
                 ]
                 .join("\n");
-                let res = run_workspace(
-                    &repo,
-                    RunSpec {
-                        rev: pub_c[0].oid.clone(),
-                        command: vec!["python3".into(), "-c".into(), abs_probe],
-                        sandbox: SandboxPolicy { no_network: true, ..Default::default() },
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-                drop(listener);
-                assert_eq!(res.exit_code, 0, "abstract unix probe failed: stdout={} stderr={}", res.stdout, res.stderr);
-                assert_eq!(res.stdout.trim(), "abs-blocked-ok");
+                for enabled in [false, true] {
+                    let res = run_workspace(
+                        &repo,
+                        RunSpec {
+                            rev: pub_c[0].oid.clone(),
+                            command: vec!["python3".into(), "-c".into(), abs_probe.clone()],
+                            sandbox: SandboxPolicy { enabled, no_network: true, ..Default::default() },
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        res.exit_code, 0,
+                        "abstract unix probe (enabled={enabled}) failed: stdout={} stderr={}",
+                        res.stdout, res.stderr
+                    );
+                    assert_eq!(res.stdout.trim(), "abs-blocked-ok");
+                }
+            } else {
+                eprintln!("skipping Landlock ABI v6 abstract-socket probe (kernel ABI={abi})");
             }
         }
 

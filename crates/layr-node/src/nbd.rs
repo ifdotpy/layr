@@ -209,13 +209,20 @@ mod linux_nbd {
         let raw_sock = kernel_sock.as_raw_fd();
 
         let access_flag = if backend.read_only() { NBD_FLAG_READ_ONLY } else { NBD_FLAG_SEND_FLUSH };
-        let _ = nbd_ioctl(raw_nbd, NBD_CLEAR_QUE, 0, "NBD_CLEAR_QUE");
-        let _ = nbd_ioctl(raw_nbd, NBD_CLEAR_SOCK, 0, "NBD_CLEAR_SOCK");
-        nbd_ioctl(raw_nbd, NBD_SET_BLKSIZE, blksize, "NBD_SET_BLKSIZE")?;
-        nbd_ioctl(raw_nbd, NBD_SET_SIZE_BLOCKS, blocks, "NBD_SET_SIZE_BLOCKS")?;
-        let _ = nbd_ioctl(raw_nbd, NBD_SET_FLAGS, NBD_FLAG_HAS_FLAGS | access_flag, "NBD_SET_FLAGS");
-        let _ = nbd_ioctl(raw_nbd, NBD_SET_TIMEOUT, 120, "NBD_SET_TIMEOUT");
-        nbd_ioctl(raw_nbd, NBD_SET_SOCK, raw_sock as u64, "NBD_SET_SOCK")?;
+        for (req, arg, name, required) in [
+            (NBD_CLEAR_QUE, 0, "NBD_CLEAR_QUE", false),
+            (NBD_CLEAR_SOCK, 0, "NBD_CLEAR_SOCK", false),
+            (NBD_SET_BLKSIZE, blksize, "NBD_SET_BLKSIZE", true),
+            (NBD_SET_SIZE_BLOCKS, blocks, "NBD_SET_SIZE_BLOCKS", true),
+            (NBD_SET_FLAGS, NBD_FLAG_HAS_FLAGS | access_flag, "NBD_SET_FLAGS", false),
+            (NBD_SET_TIMEOUT, 120, "NBD_SET_TIMEOUT", false),
+            (NBD_SET_SOCK, raw_sock as u64, "NBD_SET_SOCK", true),
+        ] {
+            let res = nbd_ioctl(raw_nbd, req, arg, name);
+            if required {
+                res?;
+            }
+        }
 
         let server_thread = thread::Builder::new().name(format!("layr-nbd-srv-{}", dev_path.display())).spawn(move || {
             let _ = serve_nbd_stream(user_sock, backend);

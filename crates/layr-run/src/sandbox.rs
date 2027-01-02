@@ -4,9 +4,9 @@
 //!   (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/layr-secrets`, `~/.layr/config.toml`, sibling lines),
 //!   and optionally denying all network access (`--no-net`).
 //! - **Linux**: Native unprivileged **Landlock LSM** (`landlock_create_ruleset` / `landlock_add_rule` /
-//!   `landlock_restrict_self`) plus a minimal **seccomp-BPF** filter (`--no-net`, paired with
-//!   Landlock ABI v4 TCP bind/connect deny) applied via `CommandExt::pre_exec` with zero root and
-//!   zero external dependencies.
+//!   `landlock_restrict_self`, including ABI v4 TCP deny and ABI v6 abstract `AF_UNIX` scoping
+//!   when supported; kernels below ABI v6 skip abstract-socket scoping) plus a minimal **seccomp-BPF**
+//!   filter (`--no-net`) applied via `CommandExt::pre_exec` with zero root and zero external crates.
 
 use anyhow::{Result, bail};
 use layr_objects::fsutil::user_exec_cmd;
@@ -29,9 +29,9 @@ pub struct SandboxPolicy {
     /// Hide private/encrypted layers from the ephemeral workspace (VFS isolation).
     pub no_private: bool,
     /// Block direct network sockets (macOS Seatbelt `(deny network*)`; Linux Landlock ABI v4 TCP +
-    /// ABI v6 abstract `AF_UNIX` socket scoping + seccomp-BPF denying non-`AF_UNIX` sockets and
-    /// `io_uring_setup`, while permitting local path-bound/unnamed `AF_UNIX` IPC—so host filesystem
-    /// Unix-socket brokers reachable inside the sandbox remain accessible).
+    /// ABI v6 abstract `AF_UNIX` socket scoping on kernels >= ABI v6 + seccomp-BPF denying
+    /// non-`AF_UNIX` sockets and `io_uring_setup`, while permitting local unnamed and any host
+    /// path-bound `AF_UNIX` sockets).
     pub no_network: bool,
     /// Additional writable host paths (e.g. native cache directories linked into the workspace).
     pub extra_rw_paths: Vec<PathBuf>,
@@ -294,7 +294,7 @@ fn build_linux_sandbox_command(
             if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                 return Err(Error::last_os_error());
             }
-            if handled_fs != 0 || handled_net != 0 || scoped != 0 {
+            if handled_fs != 0 || handled_net != 0 {
                 let attr = LandlockRulesetAttr { handled_access_fs: handled_fs, handled_access_net: handled_net, scoped };
                 let ruleset_fd =
                     syscall(SYS_landlock_create_ruleset, &attr as *const LandlockRulesetAttr, attr_size, 0u32) as i32;

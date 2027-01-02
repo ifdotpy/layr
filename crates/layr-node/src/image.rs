@@ -175,14 +175,7 @@ fn sha256_digest(bytes: &[u8]) -> String {
 }
 
 fn oci_headers<'a>(ct: Option<&'a str>, auth: Option<&'a str>) -> Vec<(&'a str, &'a str)> {
-    let mut h = Vec::with_capacity(2);
-    if let Some(c) = ct {
-        h.push(("Content-Type", c));
-    }
-    if let Some(a) = auth {
-        h.push(("Authorization", a));
-    }
-    h
+    [ct.map(|c| ("Content-Type", c)), auth.map(|a| ("Authorization", a))].into_iter().flatten().collect()
 }
 
 /// Build a tiny valid empty gzipped tar layer (~120 bytes) + OCI config + 2 KiB OCI v1.1 manifest

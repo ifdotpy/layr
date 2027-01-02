@@ -88,43 +88,30 @@ pub struct NodeDaemonConfig {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MountRequest {
     pub project: String,
     pub pod_id: String,
-    #[serde(default)]
     pub tree_id: Option<String>,
-    #[serde(default)]
     pub cache_name: Option<String>,
-    #[serde(default)]
     pub ancestors: Vec<String>,
-    #[serde(default)]
     pub extra_lower_trees: Vec<String>,
     /// Optional frozen PR `state_id` prepended as highest-priority read-only `lowerdir`.
-    #[serde(default)]
     pub from_state: Option<String>,
-    #[serde(default)]
     pub remote_url: Option<String>,
-    #[serde(default)]
     pub s3_url: Option<String>,
     /// `"erofs-overlay"` (default) or `"cow-block"` (writable 64 KiB CoW `ext4`).
-    #[serde(default = "default_mount_mode")]
     pub mode: String,
-    #[serde(default)]
     pub owner_uid: Option<u32>,
-    #[serde(default)]
     pub owner_gid: Option<u32>,
     /// Optional compatibility/toolchain filter (e.g. `rustc 1.100.0`).
-    #[serde(default)]
     pub toolchain: Option<String>,
     /// Optional content key (e.g. lockfile digest) preferred before fallback to newest image.
-    #[serde(default)]
     pub key: Option<String>,
     /// When true with `key`, fail with cache miss instead of falling back to another key.
-    #[serde(default)]
     pub exact_key: bool,
     /// Opt-in Linux 5.10+ `overlayfs volatile` mode for disposable ephemeral pods (skips fsync/syncfs
     /// on upperdir; cannot be frozen or remounted after host crash).
-    #[serde(default)]
     pub volatile: bool,
 }
 
@@ -170,6 +157,8 @@ pub struct MountLeaseInfo {
     pub baseline_mtime: i64,
     pub mode: String,
     pub mounted_at: i64,
+    #[serde(default)]
+    pub volatile: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -330,7 +319,6 @@ struct PodMount {
     devices: Vec<Arc<ChunkedBlockDevice>>,
     ro_keys: Vec<String>,
     cow_dev: Option<AttachedBlockDevice>,
-    volatile: bool,
 }
 
 const META_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -596,10 +584,16 @@ impl DaemonState {
 
     fn handle_mount(&self, req: MountRequest) -> Result<MountResponse> {
         Self::validate_pod_id(&req.pod_id)?;
+        if req.project.trim().is_empty() {
+            bail!("missing project in mount request");
+        }
         if self.is_draining() {
             bail!("node daemon is draining; refusing new mount for '{}'", req.pod_id);
         }
         let t0 = Instant::now();
+        if req.volatile && req.mode != "erofs-overlay" {
+            bail!("--volatile is only supported for 'erofs-overlay' mounts (got mode '{}')", req.mode);
+        }
         let peer_url = req.remote_url.as_deref().or(self.cfg.peer_url.as_deref());
         let s3_url = req.s3_url.as_deref().or(self.cfg.s3_prefix.as_deref());
         let (tree_id, fallback_baseline, matched_commit) = self.resolve_tree_id(&req)?;
@@ -631,11 +625,12 @@ impl DaemonState {
                 baseline_mtime: baseline,
                 mode: req.mode.clone(),
                 mounted_at: layr_core::now_unix(),
+                volatile: req.volatile,
             };
-            self.pod_mounts.lock().unwrap().insert(
-                req.pod_id.clone(),
-                PodMount { info, merged_path, upper_path, pod_dir, devices, ro_keys, cow_dev, volatile: req.volatile },
-            );
+            self.pod_mounts
+                .lock()
+                .unwrap()
+                .insert(req.pod_id.clone(), PodMount { info, merged_path, upper_path, pod_dir, devices, ro_keys, cow_dev });
             MountResponse {
                 ok: true,
                 pod_id: req.pod_id.clone(),
@@ -721,10 +716,11 @@ impl DaemonState {
             .collect();
 
         let (upper_dir, work_dir) = (pod_dir.join("upper"), pod_dir.join("work"));
-        // Always start from a clean workdir so a crash-left `incompat/volatile` marker never blocks remount.
-        let _ = fs::remove_dir_all(&work_dir);
-        fs::create_dir_all(&upper_dir)?;
-        fs::create_dir_all(&work_dir)?;
+        // Detach any stale mount left by a crashed daemon before inspecting/cleaning pod dirs.
+        detach_stale_mount(&merged_path);
+        // If Linux overlayfs left `work/incompat/volatile` after an unclean shutdown/crash, both
+        // `upper` and `work` must be discarded together; durable non-volatile workdirs stay intact.
+        prepare_overlay_dirs(&upper_dir, &work_dir)?;
 
         let uid = req.owner_uid.unwrap_or(self.cfg.default_uid as u32);
         let gid = req.owner_gid.unwrap_or(self.cfg.default_gid as u32);
@@ -737,14 +733,17 @@ impl DaemonState {
             bail!("overlayfs mount path must not contain ',' or ':'");
         }
         let opts = format!("lowerdir={},upperdir={},workdir={},index=off,metacopy=off", lower_dirs.join(":"), upper_s, work_s);
+        let mount_ovl = |o: &str| mount_fs("overlay", Path::new("overlay"), &merged_path, o);
         if req.volatile {
-            if mount_fs("overlay", Path::new("overlay"), &merged_path, &format!("{opts},volatile")).is_err() {
-                let _ = fs::remove_dir_all(&work_dir);
-                fs::create_dir_all(&work_dir)?;
-                mount_fs("overlay", Path::new("overlay"), &merged_path, &opts)?;
+            if let Err(err) = mount_ovl(&format!("{opts},volatile")) {
+                if !is_unsupported_volatile_option(&err) {
+                    return Err(err);
+                }
+                prepare_overlay_dirs(&upper_dir, &work_dir)?;
+                mount_ovl(&opts)?;
             }
         } else {
-            mount_fs("overlay", Path::new("overlay"), &merged_path, &opts)?;
+            mount_ovl(&opts)?;
         }
 
         Ok(finish_mount(merged_path, Some(upper_dir), pod_dir, devices, ro_keys, None, &base_ro.manifest, ro_hit, prefetched))
@@ -779,7 +778,7 @@ impl DaemonState {
         let (upper, devices, ro_keys) = {
             let guard = self.pods_l();
             let pm = guard.get(&req.pod_id).ok_or_else(|| anyhow!("no overlayfs upperdir mounted for pod '{}'", req.pod_id))?;
-            if pm.volatile {
+            if pm.info.volatile {
                 bail!("cannot freeze volatile disposable pod '{}'; mount without --volatile to freeze", req.pod_id);
             }
             let upper = pm.upper_path.clone().ok_or_else(|| anyhow!("no overlayfs upperdir mounted for pod '{}'", req.pod_id))?;
@@ -859,6 +858,7 @@ impl DaemonState {
                     baseline_mtime: 0,
                     mode: "erofs-ro".into(),
                     mounted_at: 0,
+                    volatile: false,
                 },
                 merged_path: ro_path,
                 upper_path: None,
@@ -866,7 +866,6 @@ impl DaemonState {
                 devices: vec![],
                 ro_keys: vec!["deadbeef".into()],
                 cow_dev: None,
-                volatile: false,
             },
         );
     }
@@ -886,6 +885,7 @@ impl DaemonState {
                     baseline_mtime: 0,
                     mode: "erofs-overlay".into(),
                     mounted_at: 0,
+                    volatile: true,
                 },
                 merged_path: upper.clone(),
                 upper_path: Some(upper),
@@ -893,7 +893,6 @@ impl DaemonState {
                 devices: vec![],
                 ro_keys: vec!["deadbeef".into()],
                 cow_dev: None,
-                volatile: true,
             },
         );
     }
@@ -1058,20 +1057,12 @@ fn json_resp<T: Serialize>(code: StatusCode, val: &T) -> Result<HttpReply> {
     Ok((code, "application/json", serde_json::to_vec(val)?))
 }
 
-fn json_ok<T: Serialize>(val: &T) -> Result<HttpReply> {
-    json_resp(StatusCode::OK, val)
-}
-
 fn json_err(code: StatusCode, msg: &str) -> Result<HttpReply> {
     json_resp(code, &json!({ "error": msg }))
 }
 
 async fn read_json_body<T: serde::de::DeserializeOwned>(req: Request<Incoming>) -> Result<T> {
     Ok(serde_json::from_slice(&req.into_body().collect().await?.to_bytes())?)
-}
-
-async fn run_blocking<T: Send + 'static>(label: &str, f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    spawn_blocking(f).await.map_err(|e| anyhow!("{label} task panicked: {e}"))?
 }
 
 /// `GET /health` and `GET /metrics`, the only routes of the TCP listener; anything else is a 404.
@@ -1088,22 +1079,19 @@ fn observability_reply(method: &Method, path: &str, state: &DaemonState) -> Resu
     }
 }
 
-async fn post_blocking<Req, Resp>(
+async fn post_blocking<Req: serde::de::DeserializeOwned + Send + 'static, Resp: Serialize + Send + 'static>(
     req: Request<Incoming>,
     state: Arc<DaemonState>,
     reject_draining: bool,
     label: &str,
     f: impl FnOnce(Arc<DaemonState>, Req) -> Result<Resp> + Send + 'static,
-) -> Result<HttpReply>
-where
-    Req: serde::de::DeserializeOwned + Send + 'static,
-    Resp: Serialize + Send + 'static,
-{
+) -> Result<HttpReply> {
     if reject_draining && state.is_draining() {
         return json_err(StatusCode::SERVICE_UNAVAILABLE, "node daemon is draining");
     }
     let body: Req = read_json_body(req).await?;
-    json_ok(&run_blocking(label, move || f(state, body)).await?)
+    let resp = spawn_blocking(move || f(state, body)).await.map_err(|e| anyhow!("{label} task panicked: {e}"))??;
+    json_resp(StatusCode::OK, &resp)
 }
 
 async fn handle_http_inner(req: Request<Incoming>, state: Arc<DaemonState>) -> Result<HttpReply> {
@@ -1111,9 +1099,9 @@ async fn handle_http_inner(req: Request<Incoming>, state: Arc<DaemonState>) -> R
     let path = req.uri().path().to_string();
 
     match (method, path.as_str()) {
-        (Method::GET, "/v1/leases") => json_ok(&state.list_leases()),
+        (Method::GET, "/v1/leases") => json_resp(StatusCode::OK, &state.list_leases()),
         (Method::POST, "/v1/lease-info") => match state.find_lease(&read_json_body::<LeaseQueryRequest>(req).await?) {
-            Some(info) => json_ok(&info),
+            Some(info) => json_resp(StatusCode::OK, &info),
             None => json_err(StatusCode::NOT_FOUND, "lease not found"),
         },
         (Method::POST, "/v1/ro-acquire") => {
@@ -1182,6 +1170,39 @@ pub(crate) fn prune_old_state_dirs(states_root: &Path, max_keep: usize) {
     }
 }
 
+fn prepare_overlay_dirs(upper_dir: &Path, work_dir: &Path) -> Result<bool> {
+    let cleaned = work_dir.join("work/incompat/volatile").exists();
+    if cleaned {
+        for dir in [upper_dir, work_dir] {
+            if dir.exists() {
+                fs::remove_dir_all(dir).with_context(|| format!("remove crashed volatile dir {}", dir.display()))?;
+            }
+        }
+    }
+    fs::create_dir_all(upper_dir)?;
+    fs::create_dir_all(work_dir)?;
+    Ok(cleaned)
+}
+
+fn is_unsupported_volatile_option(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    ["unrecognized", "unknown", "bad option", "invalid argument"].iter().any(|s| msg.contains(s))
+}
+
+#[cfg(unix)]
+fn detach_stale_mount(path: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    if let (Ok(m), Some(parent)) = (fs::metadata(path), path.parent())
+        && let Ok(pm) = fs::metadata(parent)
+        && m.dev() != pm.dev()
+    {
+        let _ = umount_lazy(path);
+    }
+}
+
+#[cfg(not(unix))]
+fn detach_stale_mount(_path: &Path) {}
+
 #[cfg(unix)]
 fn chown_path(path: &Path, uid: u32, gid: u32) {
     let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
@@ -1205,7 +1226,9 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use super::DaemonState;
+    use super::{DaemonState, is_unsupported_volatile_option, prepare_overlay_dirs};
+    use anyhow::anyhow;
+    use std::fs;
 
     #[test]
     fn validate_pod_id_rejects_traversal_and_overlay_delimiters() {
@@ -1213,5 +1236,64 @@ mod tests {
             assert!(DaemonState::validate_pod_id(bad).is_err(), "must reject {bad:?}");
         }
         assert!(DaemonState::validate_pod_id("pod-123_a.b").is_ok());
+    }
+
+    #[test]
+    fn volatile_crash_cleanup_wipes_upper_and_work_together_and_keeps_durable_dirs() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("layr-vol-clean-{}-{nanos}", std::process::id()));
+        let upper = root.join("upper");
+        let work = root.join("work");
+        fs::create_dir_all(&upper).unwrap();
+        fs::create_dir_all(work.join("work")).unwrap();
+        fs::write(upper.join("durable.txt"), b"keep").unwrap();
+
+        // Durable overlay (no incompat/volatile marker): existing files stay intact.
+        assert!(!prepare_overlay_dirs(&upper, &work).unwrap());
+        assert!(upper.join("durable.txt").exists());
+        assert!(work.join("work").exists());
+
+        // Crashed volatile overlay (incompat/volatile exists): BOTH upper and work are wiped and recreated empty.
+        fs::create_dir_all(work.join("work/incompat")).unwrap();
+        fs::write(work.join("work/incompat/volatile"), b"").unwrap();
+        assert!(prepare_overlay_dirs(&upper, &work).unwrap());
+        assert!(!upper.join("durable.txt").exists(), "crashed volatile upperdir must be discarded");
+        assert!(!work.join("work/incompat/volatile").exists(), "crashed volatile workdir must be discarded");
+        assert!(upper.is_dir() && work.is_dir());
+
+        assert!(is_unsupported_volatile_option(&anyhow!("mount: bad option volatile")));
+        assert!(is_unsupported_volatile_option(&anyhow!("Unrecognized mount option \"volatile\"")));
+        assert!(!is_unsupported_volatile_option(&anyhow!("Operation not permitted")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mount_rejects_volatile_on_non_overlay_modes_and_empty_project() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("layr-vol-mode-{}-{nanos}", std::process::id()));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let cfg = super::NodeDaemonConfig {
+            socket_path: root.join("api.sock"),
+            data_root: root.join("data"),
+            mount_root: root.join("mounts"),
+            layr_home: root.join("home"),
+            ..Default::default()
+        };
+        let state = DaemonState::new(cfg, rt.handle().clone()).unwrap();
+        for mode in ["erofs-ro", "cow-block"] {
+            let err = state
+                .handle_mount(super::MountRequest {
+                    project: "demo".into(),
+                    pod_id: "pod-1".into(),
+                    mode: mode.into(),
+                    volatile: true,
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert!(err.to_string().contains("--volatile is only supported for 'erofs-overlay'"), "{mode}: {err}");
+        }
+        let err = state.handle_mount(super::MountRequest { pod_id: "pod-1".into(), ..Default::default() }).unwrap_err();
+        assert!(err.to_string().contains("missing project"), "{err}");
+        let _ = fs::remove_dir_all(&root);
     }
 }

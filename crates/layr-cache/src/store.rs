@@ -2295,16 +2295,15 @@ fn check_row(
         }) {
             if evidence == Install
                 && meta.as_ref().is_some_and(|m| {
-                    m.version == ORIGIN_VERSION
-                        && m.graph_path.is_none()
-                        && m.origin().is_some_and(|(c, _)| c == commit)
-                        && platform.known()
-                        && m.platform.as_ref().map(PlatformKey::raw) == Some(platform.raw())
-                        && adapter_for_name(&m.adapter).name() == adapter_for_name(&decl.adapter).name()
+                    m.graph_path.is_none() && m.origin().is_some_and(|(c, _)| c == commit) && platform.known() && {
+                        let mut with_path = m.clone();
+                        with_path.graph_path = Some(rel.to_path_buf());
+                        with_path.selected_for(&decl.adapter, platform, rel)
+                    }
                 })
             {
                 bail!(
-                    "row_mismatch: saved install tree for '{}' has no graph_path; remove stale cache entry from layr.toml or re-save",
+                    "row_mismatch: saved install tree for '{}' has no graph_path; re-save it, or remove the unused `[caches.*]` declaration from layr.toml",
                     decl.path
                 );
             }

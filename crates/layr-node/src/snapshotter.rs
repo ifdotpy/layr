@@ -289,13 +289,10 @@ async fn handle_grpc(
             grpc_res(state.commit(name, key, labels), 13, |()| vec![])
         }
         "Remove" => grpc_res(state.remove(&decode_single_key_req(msg)), 13, |()| vec![]),
-        "Stat" => {
+        "Stat" | "Usage" => {
             let key = decode_single_key_req(msg);
-            grpc_res(state.stat(&key).ok_or_else(|| anyhow!("snapshot {key} not found")), 5, |r| encode_stat_resp(&r))
-        }
-        "Usage" => {
-            let key = decode_single_key_req(msg);
-            grpc_res(state.stat(&key).ok_or_else(|| anyhow!("snapshot {key} not found")), 5, |_| encode_usage_resp(4096, 1))
+            let res = state.stat(&key).ok_or_else(|| anyhow!("snapshot {key} not found"));
+            grpc_res(res, 5, |r| if method == "Stat" { encode_stat_resp(&r) } else { encode_usage_resp(4096, 1) })
         }
         "List" => {
             let recs: Vec<_> = state.store.lock().unwrap().records.values().cloned().collect();
@@ -408,16 +405,14 @@ fn write_pb_varint(out: &mut Vec<u8>, field_num: u32, v: u64) {
     }
 }
 
-fn decode_pb_fields(buf: &[u8]) -> Vec<(u32, Vec<u8>)> {
+fn decode_pb_fields(buf: &[u8]) -> Vec<(u32, &[u8])> {
     let mut out = vec![];
     let mut pos = 0usize;
     while pos < buf.len() {
         let Some(tag) = read_varint(buf, &mut pos) else {
             break;
         };
-        let field = (tag >> 3) as u32;
-        let wire = tag & 7;
-        match wire {
+        match tag & 7 {
             0 => {
                 let _ = read_varint(buf, &mut pos);
             }
@@ -427,7 +422,7 @@ fn decode_pb_fields(buf: &[u8]) -> Vec<(u32, Vec<u8>)> {
                     break;
                 };
                 let end = (pos + len as usize).min(buf.len());
-                out.push((field, buf[pos..end].to_vec()));
+                out.push(((tag >> 3) as u32, &buf[pos..end]));
                 pos = end;
             }
             5 => pos = (pos + 4).min(buf.len()),
@@ -442,29 +437,26 @@ fn pb_string(bytes: &[u8]) -> String {
 }
 
 fn decode_map_entry(entry: &[u8]) -> Option<(String, String)> {
-    let mut k = String::new();
-    let mut v = String::new();
+    let (mut k, mut v) = (String::new(), String::new());
     for (f, bytes) in decode_pb_fields(entry) {
         match f {
-            1 => k = pb_string(&bytes),
-            2 => v = pb_string(&bytes),
+            1 => k = pb_string(bytes),
+            2 => v = pb_string(bytes),
             _ => {}
         }
     }
-    if k.is_empty() { None } else { Some((k, v)) }
+    (!k.is_empty()).then_some((k, v))
 }
 
 /// Prepare/View (`2: key, 3: parent, 4: labels`) and Commit (`2: name, 3: key, 4: labels`) share
 /// identical wire layout.
 fn decode_key_pair_labels_req(buf: &[u8]) -> (String, String, BTreeMap<String, String>) {
-    let mut first = String::new();
-    let mut second = String::new();
-    let mut labels = BTreeMap::new();
+    let (mut first, mut second, mut labels) = (String::new(), String::new(), BTreeMap::new());
     for (f, bytes) in decode_pb_fields(buf) {
         match f {
-            2 => first = pb_string(&bytes),
-            3 => second = pb_string(&bytes),
-            4 => labels.extend(decode_map_entry(&bytes)),
+            2 => first = pb_string(bytes),
+            3 => second = pb_string(bytes),
+            4 => labels.extend(decode_map_entry(bytes)),
             _ => {}
         }
     }
@@ -487,12 +479,16 @@ fn encode_mount(m: &PbMount) -> Vec<u8> {
     out
 }
 
-pub fn encode_mounts_resp(mounts: &[PbMount]) -> Vec<u8> {
+fn encode_repeated<T>(items: &[T], enc: fn(&T) -> Vec<u8>) -> Vec<u8> {
     let mut out = vec![];
-    for m in mounts {
-        write_pb_bytes(&mut out, 1, &encode_mount(m));
+    for item in items {
+        write_pb_bytes(&mut out, 1, &enc(item));
     }
     out
+}
+
+pub fn encode_mounts_resp(mounts: &[PbMount]) -> Vec<u8> {
+    encode_repeated(mounts, encode_mount)
 }
 
 fn encode_info(rec: &SnapshotRecord) -> Vec<u8> {
@@ -516,15 +512,11 @@ fn encode_info(rec: &SnapshotRecord) -> Vec<u8> {
 
 /// Stat (`1: info`) and List (`1: repeated info`) share identical wire layout.
 fn encode_stat_resp(rec: &SnapshotRecord) -> Vec<u8> {
-    encode_list_resp(std::slice::from_ref(rec))
+    encode_repeated(std::slice::from_ref(rec), encode_info)
 }
 
 fn encode_list_resp(recs: &[SnapshotRecord]) -> Vec<u8> {
-    let mut out = vec![];
-    for r in recs {
-        write_pb_bytes(&mut out, 1, &encode_info(r));
-    }
-    out
+    encode_repeated(recs, encode_info)
 }
 
 fn encode_usage_resp(size: i64, inodes: i64) -> Vec<u8> {

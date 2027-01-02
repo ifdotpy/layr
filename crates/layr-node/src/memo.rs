@@ -629,7 +629,7 @@ mod linux_tracer {
     use std::collections::HashSet;
     use std::ffi::CString;
     use std::io::{Error, ErrorKind, Read};
-    use std::os::unix::io::FromRawFd;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
     use std::ptr::null;
     use std::thread;
 
@@ -668,16 +668,14 @@ mod linux_tracer {
     ];
 
     fn build_seccomp_bpf() -> Vec<sock_filter> {
-        let load = |offset: u32| sock_filter { code: (BPF_LD | BPF_W | BPF_ABS) as u16, jt: 0, jf: 0, k: offset };
-        let jump_eq = |k: u32, jt: u8, jf: u8| sock_filter { code: (BPF_JMP | BPF_JEQ | BPF_K) as u16, jt, jf, k };
-        let ret = |k: u32| sock_filter { code: (BPF_RET | BPF_K) as u16, jt: 0, jf: 0, k };
-
+        let bpf = |code: u32, jt: u8, jf: u8, k: u32| sock_filter { code: code as u16, jt, jf, k };
+        let (ld, jeq, ret) = (BPF_LD | BPF_W | BPF_ABS, BPF_JMP | BPF_JEQ | BPF_K, BPF_RET | BPF_K);
         let n = TRACED_SYSCALLS.len();
         // Load seccomp_data.arch (offset 4); if != AUDIT_ARCH, allow. Then load seccomp_data.nr (offset 0).
-        let mut prog = vec![load(4), jump_eq(AUDIT_ARCH, 0, (n + 1) as u8), load(0)];
+        let mut prog = vec![bpf(ld, 0, 0, 4), bpf(jeq, 0, (n + 1) as u8, AUDIT_ARCH), bpf(ld, 0, 0, 0)];
         // Each traced syscall jumps to the TRACE return at the end: (n - 1 - i) + 1 = n - i instructions ahead.
-        prog.extend(TRACED_SYSCALLS.iter().enumerate().map(|(i, &nr)| jump_eq(nr, (n - i) as u8, 0)));
-        prog.extend([ret(SECCOMP_RET_ALLOW), ret(SECCOMP_RET_TRACE)]);
+        prog.extend(TRACED_SYSCALLS.iter().enumerate().map(|(i, &nr)| bpf(jeq, (n - i) as u8, 0, nr)));
+        prog.extend([bpf(ret, 0, 0, SECCOMP_RET_ALLOW), bpf(ret, 0, 0, SECCOMP_RET_TRACE)]);
         prog
     }
 
@@ -695,6 +693,26 @@ mod linux_tracer {
                 .join()
                 .map_err(|_| anyhow::anyhow!("memo tracer thread panicked"))?
         })
+    }
+
+    unsafe fn ptrace_call(req: impl Into<i64>, pid: pid_t, addr: c_long, data: c_long) -> c_long {
+        unsafe { syscall(SYS_ptrace, req.into() as c_long, pid, addr, data) }
+    }
+
+    fn vm_read(pid: pid_t, addr: u64, dst: &mut [u8]) -> isize {
+        let local = iovec { iov_base: dst.as_mut_ptr().cast(), iov_len: dst.len() };
+        let remote = iovec { iov_base: addr as *mut c_void, iov_len: dst.len() };
+        unsafe {
+            syscall(SYS_process_vm_readv, pid, &local as *const iovec, 1usize, &remote as *const iovec, 1usize, 0usize) as isize
+        }
+    }
+
+    fn cloexec_pipe(label: &str) -> Result<(OwnedFd, OwnedFd)> {
+        let mut fds = [0i32; 2];
+        if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
+            bail!("pipe2({label}) failed");
+        }
+        Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
     }
 
     fn waitpid_eintr(pid: pid_t, flags: c_int) -> std::io::Result<(pid_t, c_int)> {
@@ -744,45 +762,25 @@ mod linux_tracer {
         let bpf = build_seccomp_bpf();
 
         // Create CLOEXEC pipes so concurrent tracer forks never inherit each other's write ends.
-        let mut out_pipe = [0i32; 2];
-        let mut err_pipe = [0i32; 2];
-        if unsafe { pipe2(out_pipe.as_mut_ptr(), O_CLOEXEC) } != 0 {
-            bail!("pipe2(stdout) failed");
-        }
-        if unsafe { pipe2(err_pipe.as_mut_ptr(), O_CLOEXEC) } != 0 {
-            unsafe {
-                close(out_pipe[0]);
-                close(out_pipe[1]);
-            }
-            bail!("pipe2(stderr) failed");
-        }
+        let (out_r, out_w) = cloexec_pipe("stdout")?;
+        let (err_r, err_w) = cloexec_pipe("stderr")?;
 
         #[expect(clippy::disallowed_methods)]
         let pid = unsafe { fork() };
         if pid < 0 {
-            let err = Error::last_os_error();
-            unsafe {
-                for fd in [out_pipe[0], out_pipe[1], err_pipe[0], err_pipe[1]] {
-                    close(fd);
-                }
-            }
-            bail!("fork failed: {err}");
+            bail!("fork failed: {}", Error::last_os_error());
         }
 
         if pid == 0 {
-            // Child process: redirect stdout/stderr, chdir, TRACEME, install seccomp filter, execvp.
+            // Child process: redirect stdout/stderr (CLOEXEC originals close on exec), TRACEME, exec.
             unsafe {
-                close(out_pipe[0]);
-                close(err_pipe[0]);
-                dup2(out_pipe[1], STDOUT_FILENO);
-                dup2(err_pipe[1], STDERR_FILENO);
-                close(out_pipe[1]);
-                close(err_pipe[1]);
+                dup2(out_w.as_raw_fd(), STDOUT_FILENO);
+                dup2(err_w.as_raw_fd(), STDERR_FILENO);
 
                 if chdir(c_cwd.as_ptr()) != 0 {
                     _exit(126);
                 }
-                if syscall(SYS_ptrace, PTRACE_TRACEME as c_long, 0, 0, 0) != 0 {
+                if ptrace_call(PTRACE_TRACEME, 0, 0, 0) != 0 {
                     _exit(125);
                 }
                 // Stop so parent can attach PTRACE_O_TRACESECCOMP before we install the filter!
@@ -808,12 +806,9 @@ mod linux_tracer {
 
         // Parent tracer: account for the traced subprocess execution and close write ends.
         layr_objects::cost::inc(layr_objects::cost::Cost::ExecTools);
-        unsafe {
-            close(out_pipe[1]);
-            close(err_pipe[1]);
-        }
-        let out_handle = drain_pipe_fd(out_pipe[0]);
-        let err_handle = drain_pipe_fd(err_pipe[0]);
+        drop((out_w, err_w));
+        let out_handle = drain_pipe_fd(out_r);
+        let err_handle = drain_pipe_fd(err_r);
 
         // Wait for initial SIGSTOP from root child (retrying EINTR).
         let (_, status) = waitpid_eintr(pid, 0).context("initial waitpid failed")?;
@@ -829,7 +824,7 @@ mod linux_tracer {
             | PTRACE_O_TRACEEXEC
             | PTRACE_O_TRACESECCOMP
             | PTRACE_O_EXITKILL) as c_long;
-        if unsafe { syscall(SYS_ptrace, PTRACE_SETOPTIONS as c_long, pid, 0, opts) } != 0 {
+        if unsafe { ptrace_call(PTRACE_SETOPTIONS, pid, 0, opts) } != 0 {
             let err = Error::last_os_error();
             unsafe {
                 kill(pid, SIGKILL);
@@ -844,7 +839,7 @@ mod linux_tracer {
             bail!("PTRACE_SETOPTIONS failed: {err}");
         }
         unsafe {
-            syscall(SYS_ptrace, PTRACE_CONT as c_long, pid, 0, 0);
+            ptrace_call(PTRACE_CONT, pid, 0, 0);
         }
 
         let mut seen = HashSet::from([pid]);
@@ -871,7 +866,7 @@ mod linux_tracer {
                         root_execed = true;
                     }
                     let mut old: c_ulong = 0;
-                    if unsafe { syscall(SYS_ptrace, PTRACE_GETEVENTMSG as c_long, wpid, 0, &mut old as *mut c_ulong) } == 0
+                    if unsafe { ptrace_call(PTRACE_GETEVENTMSG, wpid, 0, (&mut old as *mut c_ulong) as c_long) } == 0
                         && old as pid_t != wpid
                     {
                         seen.remove(&(old as pid_t));
@@ -885,7 +880,7 @@ mod linux_tracer {
                 }
 
                 unsafe {
-                    syscall(SYS_ptrace, PTRACE_CONT as c_long, wpid, 0, deliver_sig);
+                    ptrace_call(PTRACE_CONT, wpid, 0, deliver_sig);
                 }
             }
         }
@@ -899,9 +894,9 @@ mod linux_tracer {
         Ok(res)
     }
 
-    fn drain_pipe_fd(fd: i32) -> thread::JoinHandle<String> {
+    fn drain_pipe_fd(fd: OwnedFd) -> thread::JoinHandle<String> {
         thread::spawn(move || {
-            let mut f = unsafe { fs::File::from_raw_fd(fd) };
+            let mut f = fs::File::from(fd);
             let mut buf = vec![];
             let _ = f.read_to_end(&mut buf);
             lossy(&buf).to_string()
@@ -911,7 +906,7 @@ mod linux_tracer {
     fn inspect_seccomp_syscall(pid: pid_t, workspace: &Path, excludes: &[String], res: &mut TraceResult) {
         let mut regs: user_regs_struct = unsafe { std::mem::zeroed() };
         let mut iov = iovec { iov_base: (&mut regs as *mut user_regs_struct).cast(), iov_len: size_of::<user_regs_struct>() };
-        if unsafe { syscall(SYS_ptrace, PTRACE_GETREGSET as c_long, pid, NT_PRSTATUS as c_long, &mut iov as *mut iovec) } != 0 {
+        if unsafe { ptrace_call(PTRACE_GETREGSET, pid, NT_PRSTATUS as c_long, (&mut iov as *mut iovec) as c_long) } != 0 {
             return;
         }
 
@@ -980,63 +975,41 @@ mod linux_tracer {
     }
 
     fn openat2_write_flags(pid: pid_t, how_ptr: u64) -> (bool, bool) {
-        let mut flags = 0u64;
-        let local = iovec { iov_base: (&mut flags as *mut u64).cast(), iov_len: size_of::<u64>() };
-        let remote = iovec { iov_base: how_ptr as *mut c_void, iov_len: size_of::<u64>() };
-        let n = unsafe {
-            syscall(SYS_process_vm_readv, pid, &local as *const iovec, 1usize, &remote as *const iovec, 1usize, 0usize)
-        };
-        if n == size_of::<u64>() as c_long { open_write_flags(flags) } else { (true, true) }
+        let mut buf = [0u8; 8];
+        if vm_read(pid, how_ptr, &mut buf) == 8 { open_write_flags(u64::from_ne_bytes(buf)) } else { (true, true) }
     }
 
     #[cfg(target_arch = "aarch64")]
     fn extract_syscall_path_args(pid: pid_t, regs: &user_regs_struct) -> Option<(i32, u64, bool, bool)> {
-        match regs.regs[8] as u32 {
-            56 => {
-                let (w, a) = open_write_flags(regs.regs[2]);
-                Some((regs.regs[0] as i32, regs.regs[1], w, a))
-            }
-            437 => {
-                let (w, a) = openat2_write_flags(pid, regs.regs[2]);
-                Some((regs.regs[0] as i32, regs.regs[1], w, a))
-            }
-            79 | 78 | 48 | 439 | 291 => Some((regs.regs[0] as i32, regs.regs[1], false, false)),
-            221 => Some((AT_FDCWD, regs.regs[0], false, false)),
-            _ => None,
-        }
+        let (a0, a1, a2) = (regs.regs[0], regs.regs[1], regs.regs[2]);
+        let (dirfd, path, (w, a)) = match regs.regs[8] as u32 {
+            56 => (a0 as i32, a1, open_write_flags(a2)),
+            437 => (a0 as i32, a1, openat2_write_flags(pid, a2)),
+            79 | 78 | 48 | 439 | 291 => (a0 as i32, a1, (false, false)),
+            221 => (AT_FDCWD, a0, (false, false)),
+            _ => return None,
+        };
+        Some((dirfd, path, w, a))
     }
 
     #[cfg(target_arch = "x86_64")]
     fn extract_syscall_path_args(pid: pid_t, regs: &user_regs_struct) -> Option<(i32, u64, bool, bool)> {
-        match regs.orig_rax as u32 {
-            2 => {
-                let (w, a) = open_write_flags(regs.rsi);
-                Some((AT_FDCWD, regs.rdi, w, a))
-            }
-            4 | 6 | 21 | 59 | 89 => Some((AT_FDCWD, regs.rdi, false, false)),
-            257 => {
-                let (w, a) = open_write_flags(regs.rdx);
-                Some((regs.rdi as i32, regs.rsi, w, a))
-            }
-            437 => {
-                let (w, a) = openat2_write_flags(pid, regs.rdx);
-                Some((regs.rdi as i32, regs.rsi, w, a))
-            }
-            262 | 267 | 269 | 332 | 439 => Some((regs.rdi as i32, regs.rsi, false, false)),
-            _ => None,
-        }
+        let (dirfd, path, (w, a)) = match regs.orig_rax as u32 {
+            2 => (AT_FDCWD, regs.rdi, open_write_flags(regs.rsi)),
+            4 | 6 | 21 | 59 | 89 => (AT_FDCWD, regs.rdi, (false, false)),
+            257 => (regs.rdi as i32, regs.rsi, open_write_flags(regs.rdx)),
+            437 => (regs.rdi as i32, regs.rsi, openat2_write_flags(pid, regs.rdx)),
+            262 | 267 | 269 | 332 | 439 => (regs.rdi as i32, regs.rsi, (false, false)),
+            _ => return None,
+        };
+        Some((dirfd, path, w, a))
     }
 
     fn read_tracee_cstr(pid: pid_t, addr: u64) -> Option<String> {
         let mut buf = [0u8; 4096];
         // Read up to page boundary first so we never fault on an unmapped next page!
-        let page_rem = 4096 - ((addr as usize) & 4095);
-        let first_len = page_rem.min(buf.len());
-        let local_iov = iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: first_len };
-        let remote_iov = iovec { iov_base: addr as *mut c_void, iov_len: first_len };
-        let n = unsafe {
-            syscall(SYS_process_vm_readv, pid, &local_iov as *const iovec, 1usize, &remote_iov as *const iovec, 1usize, 0usize)
-        };
+        let first_len = (4096 - ((addr as usize) & 4095)).min(buf.len());
+        let n = vm_read(pid, addr, &mut buf[..first_len]);
         if n <= 0 {
             return None;
         }

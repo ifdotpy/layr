@@ -6,6 +6,7 @@ pub mod fsutil;
 pub mod git_codec;
 pub mod git_pack;
 pub mod id;
+pub mod lru;
 pub mod mountinfo;
 pub mod pack;
 pub mod pool;
@@ -18,6 +19,7 @@ pub use git_codec::{
     git_tree_entries_with, hash_git_blob_file_with, hash_git_blob_open_with, sha1_digest, sha256_digest,
 };
 pub use id::{GitHashAlgo, GitOid, ObjectId};
+pub use lru::StampedLru;
 pub use pack::{
     DEFAULT_COMPACT_BUDGET_BYTES, DEFAULT_MIN_PACK_BLOBS, PACK_TARGET_BYTES, PackCompactReport, PackGcCandidate, PackGcReport,
     PackStore,

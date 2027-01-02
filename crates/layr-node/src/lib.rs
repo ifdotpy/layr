@@ -1301,4 +1301,118 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// Regression for Tokio blocking-pool deadlock: 512+ concurrent `spawn_block_read` demand reads
+    /// across 4+ devices must never wedge `ChunkIo::fetch_batch` chunk decoding.
+    #[test]
+    fn concurrent_cold_block_reads_across_four_devices_do_not_deadlock_blocking_pool() {
+        use bytes::Bytes;
+        use http::{Response, StatusCode};
+        use http_body_util::{BodyExt, Full};
+        use hyper::{body::Incoming, service::service_fn};
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tmp_dir("ublk-blocking-pool-deadlock");
+        let src = dir.join("src");
+        fs::create_dir_all(&src).unwrap();
+        let chunk_size = 64 * 1024;
+        // 130 chunks (> 8 MiB) so 4 devices x 128 reads = 512 simultaneous cold demand reads.
+        let payload: Vec<u8> = (0..(130 * chunk_size)).map(|i| ((i / 251) ^ (i % 199)) as u8).collect();
+        fs::write(src.join("big.bin"), &payload).unwrap();
+
+        let src_pool = ObjectPool::open(dir.join("src-pool")).unwrap();
+        let rep = build_erofs_tree_to_pool(&src, 1_700_000_000, 1000, 1000, chunk_size, None, &src_pool).unwrap();
+        let tree = Tree::decode(&src_pool.get_blob(&rep.tree_id).unwrap()).unwrap();
+        let img_oid = tree.entries[IMAGE_ENTRY_EROFS].object_id.unwrap();
+        let cm = src_pool.get_chunk_manifest(&img_oid).unwrap();
+        assert!(cm.chunks.len() >= 128);
+
+        let mut frames = HashMap::new();
+        for oid in &cm.chunks {
+            frames.insert(oid.to_hex(), src_pool.get_blob_raw_frame(oid).unwrap());
+        }
+        let frames = Arc::new(frames);
+
+        // Constrain max_blocking_threads to 64 so 4 x 32 = 128 cold reads easily saturate the pool.
+        let rt =
+            tokio::runtime::Builder::new_multi_thread().worker_threads(4).max_blocking_threads(64).enable_all().build().unwrap();
+        let (addr, server) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let frames = frames.clone();
+            let handle = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let frames = frames.clone();
+                    tokio::spawn(async move {
+                        let svc = service_fn(move |req: http::Request<Incoming>| {
+                            let frames = frames.clone();
+                            async move {
+                                let path = req.uri().path().to_string();
+                                let _ = req.into_body().collect().await;
+                                // Slight delay ensures all blocking threads park waiting on fetch_batch.
+                                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                                if let Some(hex) = path.strip_prefix("/v2/objects/blob/")
+                                    && let Some(raw) = frames.get(hex)
+                                {
+                                    return Ok::<_, hyper::Error>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .body(Full::new(Bytes::copy_from_slice(raw)))
+                                            .unwrap(),
+                                    );
+                                }
+                                Ok(Response::builder().status(StatusCode::NOT_FOUND).body(Full::new(Bytes::new())).unwrap())
+                            }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                            .await;
+                    });
+                }
+            });
+            (addr, handle)
+        });
+
+        let client_home = dir.join("home");
+        let completed = Arc::new(AtomicUsize::new(0));
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let total_reads = 4 * 32;
+        for dev_i in 0..4usize {
+            let pool = ObjectPool::open(dir.join(format!("client-pool-{dev_i}"))).unwrap();
+            let fetcher = RemoteChunkFetcher::from_urls(&client_home, Some(&format!("http://{addr}")), None).unwrap();
+            let dev: Arc<dyn BlockBackend> = Arc::new(ChunkedBlockDevice::new(
+                rep.manifest.clone(),
+                cm.chunks.clone(),
+                pool,
+                fetcher,
+                rt.handle().clone(),
+                16,
+                Arc::new(ChunkStats::default()),
+            ));
+            for c in 0..32usize {
+                let d = dev.clone();
+                let done = completed.clone();
+                let tx = done_tx.clone();
+                crate::nbd::spawn_block_read(&dev, move || {
+                    let mut buf = vec![0u8; 4096];
+                    d.read_at(((dev_i * 32 + c) * chunk_size) as u64, &mut buf).unwrap();
+                    if done.fetch_add(1, Ordering::SeqCst) + 1 == total_reads {
+                        let _ = tx.send(());
+                    }
+                });
+            }
+        }
+        drop(done_tx);
+        done_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or_else(|_| {
+            panic!(
+                "blocking-pool deadlock: only {}/{total_reads} concurrent cold reads completed",
+                completed.load(Ordering::SeqCst)
+            )
+        });
+        assert_eq!(completed.load(Ordering::SeqCst), total_reads);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

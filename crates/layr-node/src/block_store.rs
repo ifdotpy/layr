@@ -13,12 +13,12 @@ use crate::erofs::{BlockImageManifest, erofs_file_chunk_ranges};
 use anyhow::{Context, Result, anyhow, bail};
 use layr_core::GlobalConfig;
 use layr_net::{PeerClient, RemoteTransport, S3Store};
-use layr_objects::{DecodedBlobFrame, ObjectId, ObjectPool, decode_and_verify_blob_frame, fsutil::fsync_data};
+use layr_objects::{DecodedBlobFrame, ObjectId, ObjectPool, StampedLru, decode_and_verify_blob_frame, fsutil::fsync_data};
 use rayon::prelude::*;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
     sync::atomic::Ordering::Relaxed,
@@ -245,58 +245,31 @@ fn decode_raw_chunk(oid: &ObjectId, frame: &[u8]) -> Result<Arc<Vec<u8>>> {
 pub struct ChunkLru {
     cap_bytes: usize,
     total_bytes: usize,
-    seq: u64,
-    map: HashMap<ObjectId, (Arc<Vec<u8>>, u64)>,
-    order: VecDeque<(ObjectId, u64)>,
+    lru: StampedLru<ObjectId, Arc<Vec<u8>>>,
 }
 
 impl ChunkLru {
     pub fn with_max_bytes(cap_bytes: usize) -> Self {
         let cap_bytes = cap_bytes.max(4 * 1024 * 1024);
-        let est_chunks = (cap_bytes / (256 * 1024)).clamp(16, 4096);
-        Self {
-            cap_bytes,
-            total_bytes: 0,
-            seq: 0,
-            map: HashMap::with_capacity(est_chunks),
-            order: VecDeque::with_capacity(est_chunks),
-        }
+        Self { cap_bytes, total_bytes: 0, lru: StampedLru::with_capacity((cap_bytes / (256 * 1024)).clamp(16, 4096)) }
     }
 
     pub fn contains(&self, id: &ObjectId) -> bool {
-        self.map.contains_key(id)
+        self.lru.contains_key(id)
     }
 
     fn get(&mut self, id: &ObjectId) -> Option<Arc<Vec<u8>>> {
-        let (data, stamp) = self.map.get_mut(id)?;
-        self.seq = self.seq.wrapping_add(1);
-        *stamp = self.seq;
-        let out = data.clone();
-        self.order.push_back((*id, self.seq));
-        if self.order.len() > self.map.len().saturating_mul(2).max(256) {
-            self.order.retain(|(k, s)| self.map.get(k).is_some_and(|(_, cur)| *cur == *s));
-        }
-        Some(out)
+        self.lru.touch(id).cloned()
     }
 
     fn insert(&mut self, id: ObjectId, data: Arc<Vec<u8>>) {
         let added = data.len();
-        if self.map.contains_key(&id) || added > self.cap_bytes {
+        if self.lru.contains_key(&id) || added > self.cap_bytes {
             return;
         }
-        while self.total_bytes.saturating_add(added) > self.cap_bytes
-            && let Some((evicted, stamp)) = self.order.pop_front()
-        {
-            if self.map.get(&evicted).is_some_and(|(_, cur)| *cur == stamp)
-                && let Some((removed, _)) = self.map.remove(&evicted)
-            {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
-            }
-        }
-        self.seq = self.seq.wrapping_add(1);
         self.total_bytes = self.total_bytes.saturating_add(added);
-        self.map.insert(id, (data, self.seq));
-        self.order.push_back((id, self.seq));
+        self.lru.evict_bytes(&mut self.total_bytes, self.cap_bytes, |v| v.len());
+        self.lru.insert(id, data);
     }
 }
 
@@ -770,15 +743,20 @@ impl ChunkIo {
     async fn fetch_batch(self, batch_ids: Vec<ObjectId>) {
         self.stats.remote_rpcs.fetch_add(1, Relaxed);
         let decoded = match self.fetcher.fetch_batch_with_tier_async(&batch_ids).await {
-            Ok(frames) => spawn_blocking(move || {
-                let frames: Vec<_> = frames.into_iter().collect();
-                frames
-                    .into_par_iter()
-                    .filter_map(|(oid, (frame, tier))| Some((oid, (decode_raw_chunk(&oid, &frame).ok()?, frame, tier))))
-                    .collect::<HashMap<_, _>>()
-            })
-            .await
-            .map_err(|e| anyhow!("decode worker panicked: {e}")),
+            // Decode on `rayon` instead of Tokio's blocking pool so concurrent ublk/NBD demand
+            // readers waiting on `fetch_batch` can never exhaust `spawn_blocking` and deadlock.
+            Ok(frames) => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rayon::spawn(move || {
+                    let frames: Vec<_> = frames.into_iter().collect();
+                    let out = frames
+                        .into_par_iter()
+                        .filter_map(|(oid, (frame, tier))| Some((oid, (decode_raw_chunk(&oid, &frame).ok()?, frame, tier))))
+                        .collect::<HashMap<_, _>>();
+                    let _ = tx.send(out);
+                });
+                rx.await.map_err(|_| anyhow!("decode worker panicked"))
+            }
             Err(e) => Err(e),
         };
         let mut chunks = match decoded {
@@ -1542,7 +1520,7 @@ mod push_closure_tests {
         for _ in 0..500_000u32 {
             assert!(l.get(&id).is_some());
         }
-        assert!(l.order.len() < 1024, "expected bounded order queue, got {}", l.order.len());
+        assert!(l.lru.order_len() < 1024, "expected bounded order queue, got {}", l.lru.order_len());
         // Oversized entry (> cap_bytes) must be skipped without evicting existing entries.
         let huge = ObjectId::hash_tagged(b"RAW1", b"huge");
         l.insert(huge, Arc::new(vec![0u8; (64 << 20) + 1]));

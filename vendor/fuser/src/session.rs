@@ -359,6 +359,12 @@ impl<FS: Filesystem> Session<FS> {
         Ok(session)
     }
 
+    /// Returns true if the kernel negotiated `InitFlags::FUSE_OVER_IO_URING` during `Session::new`.
+    #[cfg(target_os = "linux")]
+    pub fn negotiated_uring(&self) -> bool {
+        self.negotiated.contains(InitFlags::FUSE_OVER_IO_URING)
+    }
+
     /// Run the session loop in a background thread. If the returned handle is dropped,
     /// the filesystem is unmounted and the session is waited for, so that
     /// `Filesystem::destroy` has run when drop returns - except in the cases documented
@@ -391,18 +397,26 @@ impl<FS: Filesystem> Session<FS> {
             kernel_abi,
         };
         // Wait for event loops (and any FUSE-over-io_uring queues) to finish setup before
-        // returning; if setup fails, unmount immediately so partially registered queues unblock.
+        // returning; if setup fails, unmount and verify cleanup succeeded instead of hiding a
+        // still-mounted path.
         match ready_rx.recv() {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
-                let _ = session.umount_and_join();
+                if let Err(cleanup_err) = session.umount_and_join_checked() {
+                    return Err(io::Error::other(format!(
+                        "{err}; FUSE mount cleanup also failed: {cleanup_err}"
+                    )));
+                }
                 return Err(err);
             }
             Err(_) => {
-                let join_res = session.umount_and_join();
-                return Err(join_res
-                    .err()
-                    .unwrap_or_else(|| io::Error::other("FUSE session exited before ready")));
+                return Err(match session.umount_and_join_checked() {
+                    Ok(Err(err)) => err,
+                    Ok(Ok(())) => io::Error::other("FUSE session exited before ready"),
+                    Err(cleanup_err) => io::Error::other(format!(
+                        "FUSE session exited before ready; FUSE mount cleanup also failed: {cleanup_err}"
+                    )),
+                });
             }
         }
         // A mount that completes in the background must be done before the caller uses it.
@@ -478,34 +492,53 @@ impl<FS: Filesystem> Session<FS> {
         }
         channels.push(ch);
 
+        let clone_io_err = |err: &io::Error| {
+            err.raw_os_error().map_or_else(
+                || io::Error::new(err.kind(), err.to_string()),
+                io::Error::from_raw_os_error,
+            )
+        };
+
         let mut threads = Vec::with_capacity(n_threads);
         let session_id = CURRENT_SESSION.get();
         #[cfg(target_os = "linux")]
-        let uring_payload = if negotiated.contains(InitFlags::FUSE_OVER_IO_URING) {
-            crate::uring::PAYLOAD.load(Ordering::Relaxed)
+        let uring_negotiated = negotiated.contains(InitFlags::FUSE_OVER_IO_URING);
+        #[cfg(target_os = "linux")]
+        let uring_payload = if uring_negotiated {
+            if config.uring_payload == 0 {
+                let err = io::Error::other(
+                    "FUSE_OVER_IO_URING negotiated with Config::uring_payload == 0",
+                );
+                drop(channels);
+                if let Some(tx) = ready_tx {
+                    let _ = tx.send(Err(clone_io_err(&err)));
+                }
+                let _ = mount.umount();
+                return Err(err);
+            }
+            config.uring_payload
         } else {
             0
         };
         #[cfg(target_os = "linux")]
-        let uring_cpus = if uring_payload > 0 {
-            match crate::uring::possible_cpus() {
-                Some(cpus) => cpus,
+        let uring_count = if uring_payload > 0 {
+            match crate::uring::possible_cpu_count() {
+                Some(count) => count,
                 None => {
                     let err = io::Error::other(
                         "cannot determine possible CPUs for FUSE io_uring (/sys/devices/system/cpu/possible)",
                     );
+                    drop(channels);
                     if let Some(tx) = ready_tx {
-                        let _ = tx.send(Err(io::Error::new(err.kind(), err.to_string())));
+                        let _ = tx.send(Err(clone_io_err(&err)));
                     }
                     let _ = mount.umount();
                     return Err(err);
                 }
             }
         } else {
-            Vec::new()
+            0
         };
-        #[cfg(target_os = "linux")]
-        let uring_count = uring_cpus.len();
         #[cfg(not(target_os = "linux"))]
         let uring_count = 0usize;
         let in_flight = Arc::new(InFlight::new(
@@ -515,7 +548,7 @@ impl<FS: Filesystem> Session<FS> {
                 .chain((0..uring_count).map(|_| channels[0].sender())),
         ));
 
-        // layr patch: ring threads of FUSE over io_uring, when negotiated (`crate::set_uring`).
+        // layr patch: ring threads of FUSE over io_uring, when negotiated (`Config::uring_payload`).
         #[cfg(target_os = "linux")]
         let uring_threads = if uring_count > 0 {
             match crate::uring::spawn(
@@ -530,19 +563,17 @@ impl<FS: Filesystem> Session<FS> {
                 n_threads,
                 session_id,
                 uring_payload,
-                &uring_cpus,
+                uring_count,
             ) {
                 Ok(t) => t,
-                Err((err, partial)) => {
-                    // Notify `Session::spawn` BEFORE joining partial ring threads so its
-                    // `umount_and_join` detaches the mount and unblocks registered queues.
+                Err(err) => {
+                    // Release cloned `/dev/fuse` FDs before signaling `Session::spawn` so
+                    // `fusermount3` has free descriptors even under tight `RLIMIT_NOFILE`.
+                    drop(channels);
                     if let Some(tx) = ready_tx {
-                        let _ = tx.send(Err(io::Error::new(err.kind(), err.to_string())));
+                        let _ = tx.send(Err(clone_io_err(&err)));
                     }
                     let _ = mount.umount();
-                    for t in partial {
-                        let _ = t.join();
-                    }
                     in_flight.end();
                     filesystem.destroy();
                     return Err(err);
@@ -552,7 +583,8 @@ impl<FS: Filesystem> Session<FS> {
             Vec::new()
         };
 
-        for (i, ch) in channels.into_iter().enumerate() {
+        let mut ch_iter = channels.into_iter().enumerate();
+        while let Some((i, ch)) = ch_iter.next() {
             let thread_name = format!("fuser-{i}");
             let event_loop = SessionEventLoop {
                 thread_name: thread_name.clone(),
@@ -572,8 +604,9 @@ impl<FS: Filesystem> Session<FS> {
             }) {
                 Ok(t) => threads.push(t),
                 Err(err) => {
+                    drop(ch_iter);
                     if let Some(tx) = ready_tx {
-                        let _ = tx.send(Err(io::Error::new(err.kind(), err.to_string())));
+                        let _ = tx.send(Err(clone_io_err(&err)));
                     }
                     let _ = mount.umount();
                     #[cfg(target_os = "linux")]
@@ -952,17 +985,7 @@ impl BackgroundSession {
         self.mounted = false;
     }
 
-    /// Unmount the filesystem and join the background thread, returning the
-    /// session result. `Filesystem::destroy` has run when this returns `Ok`.
-    ///
-    /// # Errors
-    /// Besides the session's own result: the unmount's error if it failed, and
-    /// `EBUSY` if the filesystem is still in use a few seconds after a lazy unmount
-    /// detached it. Either way the session thread is left detached, as waiting for
-    /// it could block indefinitely; a detached filesystem's session ends once it is
-    /// no longer in use. On macOS a filesystem in use is unmounted by force instead,
-    /// as when the session is dropped.
-    pub fn umount_and_join(mut self) -> io::Result<()> {
+    pub(crate) fn umount_and_join_checked(mut self) -> Result<io::Result<()>, io::Error> {
         if self.mounted {
             // Unless a SessionUnmounter got there first
             let mount = self.mount.lock().take();
@@ -991,7 +1014,21 @@ impl BackgroundSession {
             self.guard.take();
             return Err(Self::own_thread_error());
         }
-        self.join_impl()
+        Ok(self.join_impl())
+    }
+
+    /// Unmount the filesystem and join the background thread, returning the
+    /// session result. `Filesystem::destroy` has run when this returns `Ok`.
+    ///
+    /// # Errors
+    /// Besides the session's own result: the unmount's error if it failed, and
+    /// `EBUSY` if the filesystem is still in use a few seconds after a lazy unmount
+    /// detached it. Either way the session thread is left detached, as waiting for
+    /// it could block indefinitely; a detached filesystem's session ends once it is
+    /// no longer in use. On macOS a filesystem in use is unmounted by force instead,
+    /// as when the session is dropped.
+    pub fn umount_and_join(self) -> io::Result<()> {
+        self.umount_and_join_checked()?
     }
 
     /// Returns an object that can be used to send notifications to the kernel

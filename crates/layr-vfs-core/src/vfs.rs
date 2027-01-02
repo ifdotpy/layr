@@ -863,20 +863,33 @@ impl LineVfs {
 
         // Fast path: upper file served via bounded LRU FdCache (pread outside locks).
         if node.is_upper() {
-            let file_size = node.get_size();
-            let want = dst.len().min(file_size.saturating_sub(offset) as usize);
-            if want == 0 {
-                return Ok((0, self.attr(&node)));
+            let clamp = |sz: u64| usize::try_from(sz.saturating_sub(offset)).map_or(dst.len(), |rem| dst.len().min(rem));
+            for _ in 0..4 {
+                let read_gen = self.fd_cache.inval_gen();
+                let (upper_abs, file_size) = {
+                    let st = node.lock_state();
+                    let rel = st.upper_rel_path.as_deref().ok_or_else(|| Io("upper inode missing backing path".into()))?;
+                    (self.epochs_r().resolve_upper_path(rel), node.get_size())
+                };
+                if clamp(file_size) == 0 {
+                    return Ok((0, self.attr(&node)));
+                }
+                let file = self.fd_cache.get_or_open_read_checked(ino, &upper_abs, read_gen)?;
+                // Revalidate backing path and committed size after opening so a concurrent CoW
+                // truncate cannot pair an older larger size with a newly installed backing file.
+                if self.fd_cache.inval_gen() != read_gen {
+                    let st = node.lock_state();
+                    if !st.upper_rel_path.as_deref().is_some_and(|rel| self.epochs_r().resolve_upper_path(rel) == upper_abs) {
+                        continue;
+                    }
+                }
+                let want = clamp(node.get_size());
+                if want == 0 {
+                    return Ok((0, self.attr(&node)));
+                }
+                return Ok((pread_into(&file, offset, &mut dst[..want])?, self.attr(&node)));
             }
-            let read_gen = self.fd_cache.inval_gen();
-            let upper_abs = {
-                let st = node.lock_state();
-                let rel = st.upper_rel_path.as_deref().ok_or_else(|| Io("upper inode missing backing path".into()))?;
-                self.epochs_r().resolve_upper_path(rel)
-            };
-            let file = self.fd_cache.get_or_open_read_checked(ino, &upper_abs, read_gen)?;
-            let n = pread_into(&file, offset, &mut dst[..want])?;
-            return Ok((n, self.attr(&node)));
+            return Err(Io("concurrent upper-file replacement during read".into()));
         }
 
         // Lower read-only blob path (hits process-wide LRU ChunkCache on repeated reads).

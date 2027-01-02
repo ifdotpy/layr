@@ -66,14 +66,6 @@ pub use crate::open_flags::OpenAccMode;
 pub use crate::open_flags::OpenFlags;
 pub use crate::passthrough::BackingId;
 
-/// Serve requests through FUSE over io_uring as well, with ring entries of `payload` bytes (at
-/// least the negotiated max_write). The kernel needs `fuse.enable_uring=1`, and the filesystem
-/// must ask for `InitFlags::FUSE_OVER_IO_URING` in `init`. (layr patch)
-#[cfg(target_os = "linux")]
-pub fn set_uring(payload: usize) {
-    uring::PAYLOAD.store(payload, std::sync::atomic::Ordering::Relaxed);
-}
-
 #[doc(hidden)]
 #[cfg(target_os = "linux")]
 pub fn dispatch_captured_tracked<FS: Filesystem>(fs: FS, raw_req: &[u8]) -> io::Result<Vec<u8>> {
@@ -82,8 +74,8 @@ pub fn dispatch_captured_tracked<FS: Filesystem>(fs: FS, raw_req: &[u8]) -> io::
 
 #[doc(hidden)]
 #[cfg(target_os = "linux")]
-pub fn parse_uring_cpu_list(raw: &str) -> Option<Vec<usize>> {
-    uring::parse_cpu_list(raw)
+pub fn parse_uring_cpu_count(raw: &str) -> Option<usize> {
+    uring::parse_cpu_count(raw)
 }
 
 pub use crate::poll_events::PollEvents;

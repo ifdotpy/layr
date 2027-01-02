@@ -316,7 +316,7 @@ pub struct UblkServer {
     pub dev_id: u32,
     pub dev_path: PathBuf,
     #[cfg(target_os = "linux")]
-    inner: Option<linux_ublk::LinuxUblkInner>,
+    inner: std::sync::Mutex<Option<linux_ublk::LinuxUblkInner>>,
 }
 
 impl UblkServer {
@@ -335,7 +335,7 @@ mod linux_ublk {
     use rustix::io::Errno;
     use rustix::io_uring::{
         self as ruring, IoringEnterFlags, IoringOp, IoringSetupFlags, io_cqring_offsets, io_sqring_offsets, io_uring_cqe,
-        io_uring_params, io_uring_ptr, io_uring_sqe, io_uring_user_data,
+        io_uring_params, io_uring_sqe, io_uring_user_data,
     };
     use std::fs::{self, File, OpenOptions};
     use std::io::Error;
@@ -344,7 +344,7 @@ mod linux_ublk {
     use std::ptr;
     use std::slice;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
-    use std::sync::mpsc;
+    use std::sync::{Condvar, Mutex, mpsc};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
@@ -359,9 +359,9 @@ mod linux_ublk {
         len: usize,
     }
 
-    // A Mapping exclusively owns its kernel ring pages; every mutation goes through `&mut RawRing`.
+    // SAFETY: `Mapping` exclusively owns its kernel ring pages; non-single-issuer rings may be
+    // moved between threads (`CtrlRing`) while `RawRing` itself stays `!Send + !Sync`.
     unsafe impl Send for Mapping {}
-    unsafe impl Sync for Mapping {}
 
     impl Mapping {
         fn new(fd: &impl AsRawFd, len: usize, prot: c_int, off: off_t, what: &'static str) -> Result<Self> {
@@ -387,6 +387,8 @@ mod linux_ublk {
     }
 
     // Fields drop in declaration order: the mappings go before the ring descriptor closes.
+    // Intentionally `!Send` and `!Sync`: `SINGLE_ISSUER | DEFER_TASKRUN` rings must stay on the
+    // thread that created them. Control rings created without `SINGLE_ISSUER` wrap this in `CtrlRing`.
     struct RawRing {
         sqes: Mapping,
         cq: Mapping,
@@ -398,10 +400,12 @@ mod linux_ublk {
         cqe_stride: usize,
     }
 
-    // SAFETY: `RawRing` exclusively owns its ring fd and mappings and mutates only via `&mut self`;
-    // `sq_off`/`cq_off` are plain offset tables whose `user_addr` pointer field is never dereferenced.
-    unsafe impl Send for RawRing {}
-    unsafe impl Sync for RawRing {}
+    /// Cross-thread-movable `io_uring` control ring (created with `single_thread = false`).
+    struct CtrlRing(RawRing);
+
+    // SAFETY: `CtrlRing` is created without `IORING_SETUP_SINGLE_ISSUER`, exclusively owns its ring
+    // fd and mappings, and mutates only via `&mut self`.
+    unsafe impl Send for CtrlRing {}
 
     impl RawRing {
         /// `big_entries` selects the 128-byte SQE / 32-byte CQE layout required by control commands.
@@ -439,7 +443,7 @@ mod linux_ublk {
             Ok(Self { sqes, cq, sq, fd, sq_off: params.sq_off, cq_off: params.cq_off, sqe_stride, cqe_stride })
         }
 
-        fn push_sqe(&mut self, fill: impl FnOnce(*mut u8, &mut io_uring_sqe)) -> Result<()> {
+        fn push_sqe(&mut self, fill: impl FnOnce(*mut u8)) -> Result<()> {
             let tail_ptr = self.sq.at::<AtomicU32>(self.sq_off.tail as usize);
             let head_ptr = self.sq.at::<AtomicU32>(self.sq_off.head as usize);
             let mask = unsafe { *self.sq.at::<u32>(self.sq_off.ring_mask as usize) };
@@ -453,7 +457,7 @@ mod linux_ublk {
             let sqe_slot = self.sqes.at::<u8>(idx * self.sqe_stride);
             unsafe {
                 ptr::write_bytes(sqe_slot, 0, self.sqe_stride);
-                fill(sqe_slot, &mut *(sqe_slot as *mut io_uring_sqe));
+                fill(sqe_slot);
                 *self.sq.at::<u32>(self.sq_off.array as usize).add(idx) = idx as u32;
                 (*tail_ptr).store(tail.wrapping_add(1), Release);
             }
@@ -462,28 +466,30 @@ mod linux_ublk {
 
         fn push_uring_cmd(&mut self, fd: i32, cmd_op: u32, user_data: u64, cmd_bytes: &[u8]) -> Result<()> {
             let max_cmd = self.sqe_stride.saturating_sub(48);
-            self.push_sqe(|slot, base| {
-                base.opcode = IoringOp::UringCmd;
-                base.fd = fd;
-                base.off_or_addr2.cmd_op.cmd_op = cmd_op;
-                base.user_data = io_uring_user_data::from_u64(user_data);
-                unsafe {
-                    ptr::copy_nonoverlapping(cmd_bytes.as_ptr(), slot.add(48), cmd_bytes.len().min(max_cmd));
+            self.push_sqe(|slot| unsafe {
+                // End the typed `&mut io_uring_sqe` borrow before copying command bytes at offset 48.
+                {
+                    let base = &mut *(slot as *mut io_uring_sqe);
+                    base.opcode = IoringOp::UringCmd;
+                    base.fd = fd;
+                    base.off_or_addr2.cmd_op.cmd_op = cmd_op;
+                    base.user_data = io_uring_user_data::from_u64(user_data);
                 }
+                ptr::copy_nonoverlapping(cmd_bytes.as_ptr(), slot.add(48), cmd_bytes.len().min(max_cmd));
             })
         }
 
-        fn push_read(&mut self, fd: i32, buf: *mut u8, len: u32, user_data: u64) -> Result<()> {
-            self.push_sqe(|_, base| {
-                base.opcode = IoringOp::Read;
+        fn push_poll_in(&mut self, fd: i32, user_data: u64) -> Result<()> {
+            self.push_sqe(|slot| unsafe {
+                let base = &mut *(slot as *mut io_uring_sqe);
+                base.opcode = IoringOp::PollAdd;
                 base.fd = fd;
-                base.addr_or_splice_off_in.addr = io_uring_ptr::new(buf.cast());
-                base.len.len = len;
+                base.op_flags.poll32_events = (POLLIN as u32).to_le();
                 base.user_data = io_uring_user_data::from_u64(user_data);
             })
         }
 
-        fn enter(&self, to_submit: u32, min_complete: u32, flags: IoringEnterFlags) -> Result<u32> {
+        fn enter(&mut self, to_submit: u32, min_complete: u32, flags: IoringEnterFlags) -> Result<u32> {
             loop {
                 match unsafe { ruring::io_uring_enter(&self.fd, to_submit, min_complete, flags) } {
                     Ok(n) => return Ok(n),
@@ -555,7 +561,7 @@ mod linux_ublk {
     /// `/dev/ublk-control` handle bound to one device id.
     struct UblkCtrl {
         file: File,
-        ring: RawRing,
+        ring: CtrlRing,
         ops: UblkOps,
         dev_id: u32,
     }
@@ -564,9 +570,9 @@ mod linux_ublk {
         /// Send `op` for this device; `cmd` carries only the operation-specific payload fields.
         fn send(&mut self, op: u32, cmd: UblksrvCtrlCmd) -> Result<()> {
             let cmd = UblksrvCtrlCmd { dev_id: self.dev_id, queue_id: u16::MAX, ..cmd };
-            self.ring.push_uring_cmd(self.file.as_raw_fd(), op, 1, pod_bytes(&cmd))?;
-            self.ring.enter(1, 1, IoringEnterFlags::GETEVENTS)?;
-            let (_, res) = self.ring.pop_cqe().ok_or_else(|| anyhow!("missing io_uring CQE for ublk control command"))?;
+            self.ring.0.push_uring_cmd(self.file.as_raw_fd(), op, 1, pod_bytes(&cmd))?;
+            self.ring.0.enter(1, 1, IoringEnterFlags::GETEVENTS)?;
+            let (_, res) = self.ring.0.pop_cqe().ok_or_else(|| anyhow!("missing io_uring CQE for ublk control command"))?;
             if res < 0 {
                 return Err(Error::from_raw_os_error(-res)).with_context(|| format!("ublk control cmd {op:#x} failed"));
             }
@@ -576,7 +582,7 @@ mod linux_ublk {
         /// Register a device and learn its id, retrying with raw opcodes when the driver answers `EINVAL`.
         fn add_device() -> Result<Self> {
             let file = open_rw(UBLK_CTRL_DEV)?;
-            let mut ctrl = Self { file, ring: RawRing::new(8, true, false)?, ops: IOCTL_OPS, dev_id: u32::MAX };
+            let mut ctrl = Self { file, ring: CtrlRing(RawRing::new(8, true, false)?), ops: IOCTL_OPS, dev_id: u32::MAX };
             let mut info = UblksrvCtrlDevInfo {
                 nr_hw_queues: 1,
                 queue_depth: DEFAULT_QUEUE_DEPTH,
@@ -614,14 +620,36 @@ mod linux_ublk {
         OpenOptions::new().read(true).write(true).open(path).with_context(|| format!("open {path}"))
     }
 
-    /// Queue 0 of a `ublk` device. Fields drop in declaration order: the kernel copies into
-    /// `bufs` and `efd_val` until the ring and `/dev/ublkcN` are closed, so they must stay last.
+    fn wake_eventfd(fd: i32) -> bool {
+        let one = 1u64;
+        loop {
+            if unsafe { write(fd, (&one as *const u64).cast(), 8) } == 8 {
+                return true;
+            }
+            match Error::last_os_error().raw_os_error() {
+                Some(EINTR) => {}
+                Some(EAGAIN) => return true, // counter saturated -> already readable
+                _ => return false,
+            }
+        }
+    }
+
+    fn run_ublk_io(backend: &dyn BlockBackend, desc: &UblksrvIoDesc, buf: &mut [u8]) -> i32 {
+        catch_unwind(AssertUnwindSafe(|| handle_ublk_io_request(backend, desc, buf))).unwrap_or(-EIO)
+    }
+
+    fn drain_eventfd(fd: i32) {
+        let mut val = 0u64;
+        while unsafe { read(fd, (&mut val as *mut u64).cast(), 8) } < 0 && Error::last_os_error().raw_os_error() == Some(EINTR) {}
+    }
+
+    /// Queue 0 of a `ublk` device. Fields drop in declaration order: the kernel accesses `bufs`
+    /// until the ring and `/dev/ublkcN` are closed, so `bufs` must stay last.
     struct IoQueue {
         ring: RawRing,
         descs: Mapping,
         char_file: File,
-        bufs: Vec<Vec<u8>>,
-        efd_val: Box<u64>,
+        bufs: Vec<Option<Vec<u8>>>,
     }
 
     impl IoQueue {
@@ -634,24 +662,21 @@ mod linux_ublk {
                 Mapping::new(&char_file, desc_len, PROT_READ, UBLKSRV_CMD_BUF_OFFSET as off_t, "mmap ublkc io descriptors")?;
             let ring = RawRing::new((depth as u32) * 2, false, true)?;
             // One zeroed allocation per tag keeps the pages untouched until the first request uses them.
-            let bufs = (0..depth).map(|_| vec![0u8; DEFAULT_MAX_IO_BUF_BYTES as usize]).collect();
-            let mut queue = Self { ring, descs, char_file, bufs, efd_val: Box::new(0u64) };
+            let bufs = (0..depth).map(|_| Some(vec![0u8; DEFAULT_MAX_IO_BUF_BYTES as usize])).collect();
+            let mut queue = Self { ring, descs, char_file, bufs };
             for tag in 0..depth {
                 queue.push(fetch_op, tag, 0)?;
             }
             let mut rem = depth as u32;
-            while rem > 0 {
-                let submitted = queue.ring.enter(rem, 0, IoringEnterFlags::empty())?;
-                if submitted == 0 {
-                    bail!("io_uring_enter made no progress submitting ublk fetch queue");
-                }
-                rem = rem.saturating_sub(submitted);
+            if !queue.submit_all(&mut rem) {
+                bail!("io_uring_enter made no progress submitting ublk fetch queue");
             }
             Ok(queue)
         }
 
         fn push(&mut self, op: u32, tag: usize, result: i32) -> Result<()> {
-            let io_cmd = UblksrvIoCmd { q_id: 0, tag: tag as u16, result, addr: self.bufs[tag].as_mut_ptr() as u64 };
+            let buf = self.bufs[tag].as_mut().ok_or_else(|| anyhow!("missing ublk buffer for tag {tag}"))?;
+            let io_cmd = UblksrvIoCmd { q_id: 0, tag: tag as u16, result, addr: buf.as_mut_ptr() as u64 };
             self.ring.push_uring_cmd(self.char_file.as_raw_fd(), op, tag as u64, pod_bytes(&io_cmd))
         }
 
@@ -666,34 +691,54 @@ mod linux_ublk {
         }
 
         fn serve(&mut self, backend: &Arc<dyn BlockBackend>, commit_op: u32, stop: &AtomicBool) {
-            use std::sync::{Condvar, Mutex};
-            let (mut to_submit, mut worker_inflight) = (0u32, 0usize);
-            let efd_ptr = (&mut *self.efd_val as *mut u64).cast();
-            let efd_raw = unsafe { eventfd(0, EFD_CLOEXEC) };
+            let mut to_submit = 0u32;
+            // Use `POLL_ADD` on a nonblocking eventfd + synchronous `read` so the kernel never
+            // holds a pointer into a userspace stack/heap buffer across async ring teardown.
+            let efd_raw = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
             let efd = (efd_raw >= 0).then(|| Arc::new(unsafe { OwnedFd::from_raw_fd(efd_raw) }));
-            let done = Arc::new((Mutex::new(Vec::<(usize, i32)>::new()), Condvar::new()));
+            let done = Arc::new((Mutex::new(Vec::<(usize, i32, Vec<u8>)>::new()), Condvar::new(), AtomicBool::new(false)));
+            // Unwind-safe drain guard: even if task submission panics, wait for all dispatched
+            // workers to finish before leaving `serve()`. Each worker also owns its `Vec<u8>`.
+            let mut inflight = std::mem::DropGuard::new((0usize, done.clone()), |(mut n, d)| {
+                let mut g = unpoison(d.0.lock());
+                while n > 0 {
+                    if g.is_empty() {
+                        g = unpoison(d.1.wait(g));
+                    }
+                    n = n.saturating_sub(g.len());
+                    g.clear();
+                }
+            });
             let mut efd_armed = false;
             if let Some(ref e) = efd
-                && self.ring.push_read(e.as_raw_fd(), efd_ptr, 8, EVENTFD_TAG).is_ok()
+                && self.ring.push_poll_in(e.as_raw_fd(), EVENTFD_TAG).is_ok()
             {
                 to_submit += 1;
                 efd_armed = true;
             }
             let drain_done = |s: &mut Self, inf: &mut usize, sub: &mut u32, wait: bool| {
-                let mut g = unpoison(done.0.lock());
-                if wait {
-                    while g.is_empty() {
+                while !wait || *inf > 0 {
+                    let mut g = unpoison(done.0.lock());
+                    if wait && g.is_empty() {
                         g = unpoison(done.1.wait(g));
                     }
-                }
-                for (dt, res) in std::mem::take(&mut *g) {
-                    *inf = inf.saturating_sub(1);
-                    if s.push(commit_op, dt, res).is_ok() {
-                        *sub += 1;
+                    for (dt, res, buf) in std::mem::take(&mut *g) {
+                        *inf = inf.saturating_sub(1);
+                        s.bufs[dt] = Some(buf);
+                        if s.push(commit_op, dt, res).is_ok() {
+                            *sub += 1;
+                        }
+                    }
+                    if !wait {
+                        break;
                     }
                 }
             };
             loop {
+                if done.2.load(Acquire) {
+                    efd_armed = false;
+                    drain_done(self, &mut inflight.0, &mut to_submit, true);
+                }
                 let Ok(submitted) = self.ring.enter(to_submit, 1, IoringEnterFlags::GETEVENTS) else { break };
                 if to_submit > 0 && submitted == 0 {
                     break;
@@ -703,18 +748,21 @@ mod linux_ublk {
                 while let Some((user_data, cqe_res)) = self.ring.pop_cqe() {
                     if user_data == EVENTFD_TAG {
                         efd_armed = false;
-                        drain_done(self, &mut worker_inflight, &mut to_submit, false);
+                        // Drain eventfd BEFORE `done` so concurrent completions re-raise POLLIN.
+                        if let Some(ref e) = efd {
+                            drain_eventfd(e.as_raw_fd());
+                        }
+                        drain_done(self, &mut inflight.0, &mut to_submit, false);
                         if let Some(ref e) = efd
+                            && !done.2.load(Acquire)
                             && (cqe_res >= 0 || cqe_res == -EINTR)
-                            && (worker_inflight > 0 || !stop.load(Relaxed))
-                            && self.ring.push_read(e.as_raw_fd(), efd_ptr, 8, EVENTFD_TAG).is_ok()
+                            && (inflight.0 > 0 || !stop.load(Relaxed))
+                            && self.ring.push_poll_in(e.as_raw_fd(), EVENTFD_TAG).is_ok()
                         {
                             to_submit += 1;
                             efd_armed = true;
-                        } else if worker_inflight > 0 {
-                            while worker_inflight > 0 {
-                                drain_done(self, &mut worker_inflight, &mut to_submit, true);
-                            }
+                        } else {
+                            drain_done(self, &mut inflight.0, &mut to_submit, true);
                         }
                         continue;
                     }
@@ -728,60 +776,41 @@ mod linux_ublk {
                     }
                     let desc = unsafe { *self.descs.at::<UblksrvIoDesc>(0).add(tag) };
                     if efd_armed
+                        && !done.2.load(Acquire)
                         && desc.op() == UBLK_IO_OP_READ
                         && let Some(ref e) = efd
+                        && let Some(buf) = self.bufs[tag].take()
                     {
                         let (b, d, wfd) = (backend.clone(), done.clone(), e.clone());
-                        let (addr, len) = (self.bufs[tag].as_mut_ptr() as usize, self.bufs[tag].len());
-                        worker_inflight += 1;
-                        // Guarantee `(tag, -EIO)` is reported even if the runtime drops the task unrun.
-                        let mut guard = std::mem::DropGuard::new((d, wfd, -EIO), move |(d, wfd, res)| {
-                            unpoison(d.0.lock()).push((tag, res));
-                            d.1.notify_all();
-                            let one = 1u64;
-                            unsafe {
-                                write(wfd.as_raw_fd(), (&one as *const u64).cast(), 8);
+                        inflight.0 += 1;
+                        // Move buffer ownership into the task; DropGuard returns `(tag, res, buf)`
+                        // even if the runtime drops the task unrun or panics during submission.
+                        let mut guard = std::mem::DropGuard::new((d, wfd, -EIO, Some(buf)), move |(d, wfd, res, mut buf)| {
+                            if let Some(buf) = buf.take() {
+                                unpoison(d.0.lock()).push((tag, res, buf));
+                                d.1.notify_all();
+                            }
+                            if !wake_eventfd(wfd.as_raw_fd()) {
+                                d.2.store(true, Release);
                             }
                         });
                         spawn_block_read(backend, move || {
-                            // SAFETY: `tag` owns its buffer until `drain_done` observes this completion.
-                            guard.2 = catch_unwind(AssertUnwindSafe(|| {
-                                handle_ublk_io_request(b.as_ref(), &desc, unsafe {
-                                    slice::from_raw_parts_mut(addr as *mut u8, len)
-                                })
-                            }))
-                            .unwrap_or(-EIO);
+                            guard.2 = run_ublk_io(b.as_ref(), &desc, guard.3.as_mut().expect("ublk read buffer"));
                         });
                         continue;
                     }
-                    while worker_inflight > 0 {
-                        drain_done(self, &mut worker_inflight, &mut to_submit, true);
-                    }
-                    let result =
-                        catch_unwind(AssertUnwindSafe(|| handle_ublk_io_request(backend.as_ref(), &desc, &mut self.bufs[tag])))
-                            .unwrap_or(-EIO);
+                    drain_done(self, &mut inflight.0, &mut to_submit, true);
+                    let result = self.bufs[tag].as_mut().map_or(-EIO, |buf| run_ublk_io(backend.as_ref(), &desc, buf));
                     if self.push(commit_op, tag, result).is_ok() {
                         to_submit += 1;
                     }
                 }
                 if aborted {
-                    let mut can_submit = true;
-                    while worker_inflight > 0 {
-                        drain_done(self, &mut worker_inflight, &mut to_submit, true);
-                        if can_submit {
-                            can_submit = self.submit_all(&mut to_submit);
-                        }
-                    }
-                    if can_submit {
-                        let _ = self.submit_all(&mut to_submit);
-                    }
                     break;
                 }
             }
-            // Never return while any spawned read still holds a pointer into `self.bufs`.
-            while worker_inflight > 0 {
-                drain_done(self, &mut worker_inflight, &mut to_submit, true);
-            }
+            drain_done(self, &mut inflight.0, &mut to_submit, true);
+            let _ = self.submit_all(&mut to_submit);
         }
     }
 
@@ -846,7 +875,6 @@ mod linux_ublk {
             inner.abort_start();
             return Err(e);
         }
-
         let dev_id = inner.ctrl.dev_id;
         let dev_path = PathBuf::from(format!("/dev/ublkb{dev_id}"));
         for _ in 0..50 {
@@ -856,7 +884,7 @@ mod linux_ublk {
             thread::sleep(Duration::from_millis(5));
         }
         let _ = fs::write(format!("/sys/block/ublkb{dev_id}/queue/read_ahead_kb"), "1024\n");
-        Ok(UblkServer { dev_id, dev_path, inner: Some(inner) })
+        Ok(UblkServer { dev_id, dev_path, inner: Mutex::new(Some(inner)) })
     }
 
     impl UblkServer {
@@ -865,7 +893,7 @@ mod linux_ublk {
         }
 
         pub fn stop(&mut self) {
-            if let Some(mut inner) = self.inner.take() {
+            if let Some(mut inner) = unpoison(self.inner.lock()).take() {
                 inner.stop();
             }
         }
@@ -919,13 +947,14 @@ mod linux_ublk {
             let (tx, rx) = mpsc::channel();
             thread::spawn(move || {
                 let mut ring = RawRing::new(8, false, true).expect("io_uring");
-                ring.push_sqe(|_, b| {
+                ring.push_sqe(|slot| unsafe {
+                    let b = &mut *(slot as *mut io_uring_sqe);
                     b.opcode = IoringOp::Nop;
                     b.user_data = io_uring_user_data::from_u64(0);
                 })
                 .unwrap();
                 ring.enter(1, 0, IoringEnterFlags::empty()).unwrap();
-                let mut q = IoQueue { ring, descs, char_file: f, bufs: vec![vec![0u8; 4096]], efd_val: Box::new(0u64) };
+                let mut q = IoQueue { ring, descs, char_file: f, bufs: vec![Some(vec![0u8; 4096])] };
                 let stop = AtomicBool::new(false);
                 let backend: Arc<dyn BlockBackend> = Arc::new(PanicBackend(panic_on_read));
                 let res = catch_unwind(AssertUnwindSafe(|| q.serve(&backend, UBLK_U_IO_COMMIT_AND_FETCH_REQ, &stop)));

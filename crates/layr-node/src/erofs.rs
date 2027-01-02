@@ -363,16 +363,7 @@ pub(crate) fn build_mapped_tree(
                 emitted_blk += nodes[idx].blocks_needed();
             }
             File { src_path, size } if *size > 0 => {
-                let mut f = fs::File::open(src_path).with_context(|| format!("open {} for EROFS stream", src_path.display()))?;
-                let mut remaining = *size;
-                while remaining > 0 {
-                    let to_read = (remaining as usize).min(copy_buf.len());
-                    read_exact_or_zero(&mut f, &mut copy_buf[..to_read])?;
-                    remaining -= to_read as u64;
-                    let padded_len = to_read.next_multiple_of(EROFS_BLOCK_SIZE);
-                    copy_buf[to_read..padded_len].fill(0);
-                    chunker.write_aligned(&copy_buf[..padded_len])?;
-                }
+                stream_file_to_chunker(src_path, *size, &mut copy_buf, &mut chunker)?;
                 emitted_blk += nodes[idx].blocks_needed();
             }
             _ => {}
@@ -415,14 +406,8 @@ pub fn build_raw_ext4_tree_to_pool(
     validate_chunk_size(chunk_size)?;
     let total_bytes = fs::metadata(img_path)?.len().div_ceil(EROFS_BLOCK_SIZE as u64) * (EROFS_BLOCK_SIZE as u64);
 
-    let (mut f, mut chunker, mut buf, mut remaining) =
-        (fs::File::open(img_path)?, ParallelChunkWriter::new(pool, chunk_size), vec![0u8; chunk_size], total_bytes);
-    while remaining > 0 {
-        let to_read = (remaining as usize).min(buf.len());
-        read_exact_or_zero(&mut f, &mut buf[..to_read])?;
-        chunker.write_aligned(&buf[..to_read])?;
-        remaining -= to_read as u64;
-    }
+    let (mut chunker, mut buf) = (ParallelChunkWriter::new(pool, chunk_size), vec![0u8; chunk_size]);
+    stream_file_to_chunker(img_path, total_bytes, &mut buf, &mut chunker)?;
 
     let (chunks, bytes_emitted) = chunker.finish()?;
     let hot = 16.min(chunks.len());
@@ -439,6 +424,19 @@ pub fn build_raw_ext4_tree_to_pool(
         origin_root: None,
     };
     finalize_block_image_tree(pool, IMAGE_ENTRY_EXT4, chunks, manifest)
+}
+
+fn stream_file_to_chunker(path: &Path, mut remaining: u64, buf: &mut [u8], chunker: &mut ParallelChunkWriter<'_>) -> Result<()> {
+    let mut f = fs::File::open(path).with_context(|| format!("open {} for image stream", path.display()))?;
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        read_exact_or_zero(&mut f, &mut buf[..to_read])?;
+        remaining -= to_read as u64;
+        let padded = to_read.next_multiple_of(EROFS_BLOCK_SIZE);
+        buf[to_read..padded].fill(0);
+        chunker.write_aligned(&buf[..padded])?;
+    }
+    Ok(())
 }
 
 fn finalize_block_image_tree(
@@ -585,6 +583,10 @@ fn walk_dir_recursive(
     Ok(())
 }
 
+fn put_le<const N: usize>(buf: &mut [u8], off: usize, bytes: [u8; N]) {
+    buf[off..off + N].copy_from_slice(&bytes);
+}
+
 fn encode_erofs_dir_blocks(entries: &[(&[u8], u64, u8)]) -> Result<(Vec<Vec<u8>>, u64)> {
     let mut blocks: Vec<Vec<u8>> = vec![];
     let mut cur_entries = vec![];
@@ -595,8 +597,8 @@ fn encode_erofs_dir_blocks(entries: &[(&[u8], u64, u8)]) -> Result<(Vec<Vec<u8>>
         let mut name_off = items.len() * EROFS_DIRENT_SIZE;
         for (dirent, (name, nid, ftype)) in items.iter().enumerate() {
             let off = dirent * EROFS_DIRENT_SIZE;
-            blk[off..off + 8].copy_from_slice(&nid.to_le_bytes());
-            blk[off + 8..off + 10].copy_from_slice(&(name_off as u16).to_le_bytes());
+            put_le(&mut blk, off, nid.to_le_bytes());
+            put_le(&mut blk, off + 8, (name_off as u16).to_le_bytes());
             blk[off + 10] = *ftype;
             blk[name_off..name_off + name.len()].copy_from_slice(name);
             name_off += name.len();
@@ -630,16 +632,15 @@ fn encode_superblock(out: &mut [u8], inos: u64, build_time: u64, blocks: u32, me
     // Every field not written below is zero: checksum, feature_compat, sb_extslots, root_nid,
     // build_time_nsec, xattr_blkaddr and feature_incompat.
     out.fill(0);
-    out[0..4].copy_from_slice(&EROFS_SUPER_MAGIC_V1.to_le_bytes());
+    put_le(out, 0, EROFS_SUPER_MAGIC_V1.to_le_bytes());
     out[12] = EROFS_BLKSZ_BITS;
-    out[16..24].copy_from_slice(&inos.to_le_bytes());
-    out[24..32].copy_from_slice(&build_time.to_le_bytes());
-    out[36..40].copy_from_slice(&blocks.to_le_bytes());
-    out[40..44].copy_from_slice(&meta_blkaddr.to_le_bytes());
+    put_le(out, 16, inos.to_le_bytes());
+    put_le(out, 24, build_time.to_le_bytes());
+    put_le(out, 36, blocks.to_le_bytes());
+    put_le(out, 40, meta_blkaddr.to_le_bytes());
     let uuid = blake3::hash(&[inos.to_le_bytes(), build_time.to_le_bytes()].concat());
     out[48..64].copy_from_slice(&uuid.as_bytes()[..16]);
-    let vol = b"layr-erofs";
-    out[64..64 + vol.len()].copy_from_slice(vol);
+    put_le(out, 64, *b"layr-erofs");
 }
 
 fn encode_inode(node: &FsNode, baseline_mtime: u64, out: &mut Vec<u8>) {
@@ -649,22 +650,22 @@ fn encode_inode(node: &FsNode, baseline_mtime: u64, out: &mut Vec<u8>) {
     };
     // Fields shared by both layouts; i_xattr_icount and the FLAT_PLAIN layout bits of i_format stay zero.
     let mut buf = [0u8; 64];
-    buf[4..6].copy_from_slice(&node.mode.to_le_bytes());
-    buf[16..20].copy_from_slice(&node.data_blkaddr.to_le_bytes());
-    buf[20..24].copy_from_slice(&node.ino.to_le_bytes());
+    put_le(&mut buf, 4, node.mode.to_le_bytes());
+    put_le(&mut buf, 16, node.data_blkaddr.to_le_bytes());
+    put_le(&mut buf, 20, node.ino.to_le_bytes());
     if node.extended {
-        buf[0..2].copy_from_slice(&1u16.to_le_bytes()); // i_format = extended version 1
-        buf[8..16].copy_from_slice(&node.size().to_le_bytes());
-        buf[24..28].copy_from_slice(&node.uid.to_le_bytes());
-        buf[28..32].copy_from_slice(&node.gid.to_le_bytes());
-        buf[32..40].copy_from_slice(&baseline_mtime.to_le_bytes());
-        buf[44..48].copy_from_slice(&nlink.to_le_bytes());
+        put_le(&mut buf, 0, 1u16.to_le_bytes()); // i_format = extended version 1
+        put_le(&mut buf, 8, node.size().to_le_bytes());
+        put_le(&mut buf, 24, node.uid.to_le_bytes());
+        put_le(&mut buf, 28, node.gid.to_le_bytes());
+        put_le(&mut buf, 32, baseline_mtime.to_le_bytes());
+        put_le(&mut buf, 44, nlink.to_le_bytes());
         out.extend_from_slice(&buf);
     } else {
-        buf[6..8].copy_from_slice(&(nlink.min(u16::MAX as u32) as u16).to_le_bytes());
-        buf[8..12].copy_from_slice(&(node.size() as u32).to_le_bytes());
-        buf[24..26].copy_from_slice(&(node.uid as u16).to_le_bytes());
-        buf[26..28].copy_from_slice(&(node.gid as u16).to_le_bytes());
+        put_le(&mut buf, 6, (nlink.min(u16::MAX as u32) as u16).to_le_bytes());
+        put_le(&mut buf, 8, (node.size() as u32).to_le_bytes());
+        put_le(&mut buf, 24, (node.uid as u16).to_le_bytes());
+        put_le(&mut buf, 26, (node.gid as u16).to_le_bytes());
         out.extend_from_slice(&buf[..32]);
     }
 }

@@ -24,7 +24,6 @@ use layr_core::{
     git::{LocalGitSubcmd, local_git_cmd},
     now_unix, verify_peer_signature,
 };
-use layr_net::PeerClient;
 use layr_objects::{ObjectId, ObjectPool, Tree};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, to_vec, to_vec_pretty};
@@ -277,21 +276,28 @@ pub fn debug_restore(
         }
 
         if mounted_path.is_none() {
-            let tree_oid = ObjectId::from_hex(tree_hex)?;
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             let fetcher = client.clone().map_or(RemoteChunkFetcher::None, RemoteChunkFetcher::Peer);
-            let ensure_blob = |oid: &ObjectId| ensure_blob_with_peer(pool, oid, client.as_deref(), &rt);
+            let ensure_blob = |oid: &ObjectId| -> Result<()> {
+                if !pool.has_blob(oid) {
+                    let c = client.as_deref().ok_or_else(|| anyhow!("blob {oid} missing locally and no --remote given"))?;
+                    let raw = rt.block_on(c.get_blob(oid))?.ok_or_else(|| anyhow!("blob {oid} not found on peer"))?;
+                    pool.put_blob_raw_frame(oid, &raw, false)?;
+                }
+                Ok(())
+            };
+            let tree_oid = ObjectId::from_hex(tree_hex)?;
             ensure_blob(&tree_oid)?;
             let tree = Tree::decode(&pool.get_blob(&tree_oid)?)?;
             let entry_oid = |name: &str| {
                 tree.entries.get(name).and_then(|e| e.object_id).ok_or_else(|| anyhow!("snapshot tree {tree_hex} missing {name}"))
             };
-            let (img_oid, man_oid) = (entry_oid(IMAGE_ENTRY_EROFS)?, entry_oid(IMAGE_ENTRY_MANIFEST)?);
+            let (man_oid, img_oid) = (entry_oid(IMAGE_ENTRY_MANIFEST)?, entry_oid(IMAGE_ENTRY_EROFS)?);
             ensure_blob(&man_oid)?;
             let img_manifest: BlockImageManifest = from_slice(&pool.get_blob(&man_oid)?)?;
             ensure_blob(&img_oid)?;
             let cm = pool.get_chunk_manifest(&img_oid)?;
-            let dev = Arc::new(ChunkedBlockDevice::new(
+            let dev = ChunkedBlockDevice::new(
                 img_manifest.clone(),
                 cm.chunks,
                 pool.clone(),
@@ -299,7 +305,7 @@ pub fn debug_restore(
                 rt.handle().clone(),
                 64,
                 Arc::new(ChunkStats::default()),
-            ));
+            );
             let mut full = vec![0u8; img_manifest.total_bytes as usize];
             dev.read_at(0, &mut full)?;
             extracted_files = extract_erofs_bytes(&full, &out_dir.join("state"))?;
@@ -315,20 +321,4 @@ pub fn debug_restore(
         elapsed_ms: t0.elapsed().as_millis() as u64,
         metadata: manifest.body,
     })
-}
-
-/// Make `oid` available in `pool`, pulling its verified frame from `peer` when it is missing locally.
-fn ensure_blob_with_peer(
-    pool: &ObjectPool,
-    oid: &ObjectId,
-    peer: Option<&PeerClient>,
-    rt: &tokio::runtime::Runtime,
-) -> Result<()> {
-    if pool.has_blob(oid) {
-        return Ok(());
-    }
-    let c = peer.ok_or_else(|| anyhow!("blob {} missing locally and no --remote given", oid.to_hex()))?;
-    let raw = rt.block_on(c.get_blob(oid))?.ok_or_else(|| anyhow!("blob {} not found on peer", oid.to_hex()))?;
-    pool.put_blob_raw_frame(oid, &raw, false)?;
-    Ok(())
 }
