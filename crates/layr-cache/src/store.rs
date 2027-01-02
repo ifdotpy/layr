@@ -2293,6 +2293,21 @@ fn check_row(
         if !meta.as_ref().is_some_and(|m| {
             m.origin().is_some_and(|(c, _)| c == commit) && platform.known() && m.selected_for(&decl.adapter, platform, rel)
         }) {
+            if evidence == Install
+                && meta.as_ref().is_some_and(|m| {
+                    m.version == ORIGIN_VERSION
+                        && m.graph_path.is_none()
+                        && m.origin().is_some_and(|(c, _)| c == commit)
+                        && platform.known()
+                        && m.platform.as_ref().map(PlatformKey::raw) == Some(platform.raw())
+                        && adapter_for_name(&m.adapter).name() == adapter_for_name(&decl.adapter).name()
+                })
+            {
+                bail!(
+                    "row_mismatch: saved install tree for '{}' has no graph_path; remove stale cache entry from layr.toml or re-save",
+                    decl.path
+                );
+            }
             bail!("row_mismatch: the saved tree is not the build its row names");
         }
     } else {

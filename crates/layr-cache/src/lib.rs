@@ -2337,5 +2337,54 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             std::os::unix::fs::symlink(&evil, ws.join("target")).unwrap();
             assert!(CacheManager::declared_dir(&repo, &ws, None, "target", &decl).is_err());
         }
+
+        #[test]
+        fn install_row_missing_graph_path_in_subdir_emits_actionable_row_mismatch() {
+            let home = tmp_dir("subdir-missing-graph-path");
+            let repo = Repo::init(&home, "app").unwrap();
+            let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+            write_file_all(
+                &main_dir.join("layr.toml"),
+                b"[caches.npm_sub]\npath = \"packages/sub/node_modules\"\nadapter = \"node\"\n",
+            );
+            write_file_all(&main_dir.join("packages/sub/package.json"), b"{\"name\":\"sub\"}\n");
+            let c1 = repo.commit("main", CommitOptions { message: "c1".into(), ..Default::default() }).unwrap()[0].oid.clone();
+            let platform = PlatformKey::for_workspace("node", &main_dir);
+            // Record a v3 sidecar with `graph_path: None` (legacy empty install row in a subdirectory).
+            let src = home.join("stale-nm");
+            fs::create_dir_all(&src).unwrap();
+            let mut meta = CacheOriginMeta::verified(&c1, "node", &platform, Path::new("packages/sub/node_modules"));
+            meta.graph_path = None;
+            meta.lockfile_hash = Some("none".into());
+            meta.save(&src).unwrap();
+            let (tree_id, _) = repo.pool.ingest_dir_as_cache_tree(&src).unwrap();
+            CacheManager::record_entry(
+                &repo,
+                &CacheEntryRecord {
+                    commit_oid: c1.clone(),
+                    cache_name: "npm_sub".into(),
+                    os: platform.os.clone(),
+                    arch: platform.arch.clone(),
+                    toolchain: format!("v3/{}", platform.toolchain),
+                    format: "tree".into(),
+                    tree_id,
+                    baseline_mtime: 1_700_000_000,
+                    bytes: 0,
+                    created_at: 1_700_000_000,
+                    last_used_at: 1_700_000_000,
+                },
+            )
+            .unwrap();
+
+            let mut warm = prepare_fuse_caches(&repo, "run-1", &main_dir, Some(&c1), 0, &[], None).unwrap();
+            warm.finish_mount(&repo, "run-1", &main_dir, Some(&c1), None).unwrap();
+            let rep = &warm.reports[0];
+            assert!(rep.cold_fallback, "missing graph_path in subdir must degrade cleanly: {rep:?}");
+            let diag = rep.diagnostic.as_deref().unwrap_or("");
+            assert!(
+                diag.contains("row_mismatch") && diag.contains("has no graph_path") && diag.contains("packages/sub/node_modules"),
+                "expected actionable graph_path diagnostic, got: {diag:?}"
+            );
+        }
     }
 }

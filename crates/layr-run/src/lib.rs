@@ -663,9 +663,13 @@ fn run_local(
     let mut effective_sandbox = spec.sandbox.clone();
     #[cfg(unix)]
     let mut mount_dev = None;
-    let warn_restore = |report: &MaterializeReport| {
+    let mut cold_caches = BTreeSet::new();
+    let mut warn_restore = |report: &MaterializeReport| {
         if let Some(reason) = &report.diagnostic {
             cache_warning(job, format!("cache '{}': {reason}", report.cache_name));
+        }
+        if !report.warm_hit && !report.preserved {
+            cold_caches.insert(report.cache_name.clone());
         }
     };
     // Slots belong to the line instance the input was captured from, even after a queue wait.
@@ -713,7 +717,9 @@ fn run_local(
             warm.bump_paths.extend(input.dirty_paths.iter().cloned());
         }
         warm.finish_mount(repo, &run_id, &run_root, Some(commit_oid), slots.as_mut())?;
-        warm.reports.iter().for_each(warn_restore);
+        for report in &warm.reports {
+            warn_restore(report);
+        }
         let origin = |name: &str| warm.reports.iter().find(|r| r.cache_name == name).and_then(|r| r.origin.clone());
         warm.cache_dirs.iter().map(|(name, decl, dir)| (name.clone(), decl.clone(), dir.clone(), origin(name))).collect()
     } else {
@@ -948,6 +954,31 @@ fn run_local(
             }
             cache_failed = true;
             cache_warning(job, format!("cache save failed: {err:#}"));
+        }
+    } else if exit_code == 0
+        && !spec.save_caches
+        && !spec.work
+        && let Some(check_name) = &spec.check_name
+        && declared_check.is_some_and(|d| !d.save_caches)
+    {
+        let discarded: Vec<_> = materialized_caches
+            .iter()
+            .filter(|(name, decl, _, _)| {
+                cold_caches.contains(name)
+                    && layr_cache::adapter_evidence(&decl.adapter) != layr_cache::Evidence::None
+                    && CacheManager::declared_dir(repo, &run_root, Some(&run_id), name, decl)
+                        .is_ok_and(|dir| dir.exists() && !dir_is_empty(&decl.adapter, &dir))
+            })
+            .map(|(name, ..)| name.as_str())
+            .collect();
+        if !discarded.is_empty() {
+            cache_warning(
+                job,
+                format!(
+                    "cold cache(s) [{}] populated during check '{check_name}' but not saved (save_caches = false); seed once with --save-caches",
+                    discarded.join(", ")
+                ),
+            );
         }
     }
 
@@ -2286,5 +2317,44 @@ mod tests {
         assert!(err.to_string().contains("sentinel-host-invoked"), "{err:#}");
         assert!(host.0.load(std::sync::atomic::Ordering::Relaxed) >= 1, "bisect_with_host must call RunHost::mount");
         let _ = fs::remove_dir_all(&hb_dir);
+    }
+
+    #[test]
+    fn cold_build_cache_populated_under_save_caches_false_emits_diagnostic() {
+        let dir = env::temp_dir().join(format!("layr2-run-cold-warn-{}-{}", std::process::id(), uuid::Uuid::now_v7()));
+        let repo = Repo::init(&dir, "demo").unwrap();
+        let main_dir = PathBuf::from(repo.get_line("main").unwrap().unwrap().path);
+        fs::write(
+            main_dir.join("layr.toml"),
+            "[caches.cargo]\npath = \"target\"\nadapter = \"cargo\"\n\
+             [caches.unused]\npath = \"unused_target\"\nadapter = \"cargo\"\n\
+             [caches.raw]\npath = \"raw_out\"\nadapter = \"none\"\n\
+             [checks.fast]\ncommand = \"mkdir -p target/debug raw_out && printf x > target/debug/a.rlib && printf y > raw_out/z\"\nsave_caches = false\n",
+        )
+        .unwrap();
+        repo.commit("main", CommitOptions { message: "seed".into(), ..Default::default() }).unwrap();
+
+        let job = Arc::new(Job::new(&repo, None).unwrap());
+        let res = run_workspace(
+            &repo,
+            RunSpec {
+                job: Some(job.clone()),
+                rev: "main".into(),
+                check_name: Some("fast".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.exit_code, 0);
+        let warnings = job.cache_warnings.lock().unwrap().clone();
+        assert!(
+            warnings.iter().any(|w| w.contains("cold cache(s) [cargo]") && w.contains("save_caches = false")),
+            "expected cold cargo cache diagnostic (without empty unused or raw adapter): {warnings:?}"
+        );
+        assert!(
+            !warnings.iter().any(|w| w.contains("unused") || w.contains("raw")),
+            "must not warn on untouched or adapter=none caches: {warnings:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
