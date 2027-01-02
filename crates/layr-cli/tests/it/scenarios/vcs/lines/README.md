@@ -26,34 +26,14 @@
 | `archive` | `tracked_layr_toml_cannot_set_the_archive_policy` | `[lines]` is project-local: a tracked layr.toml cannot set it, even with no local file. |
 | `archive` | `undo_is_refused_while_archived_and_works_after_restore` | `undo` refuses while the line it would bring back is archived and works again after restore. |
 | `case_rename` | `case_only_rename_is_reported_and_committed` | case only rename is reported and committed |
-| `cost_contracts` | `clean_merge_scales_as_o_changed_not_o_tree` | Clean 3-way `merge` scales in O(changed) objects and transactions, independent of tree size |
-| `cost_contracts` | `clean_status_reads_zero_file_contents_after_stat_cache_warm` | Clean `status` on a warmed workspace reads zero file contents and writes zero objects or txns. |
-| `cost_contracts` | `diff_working_and_rev_scale_as_o_changed_not_o_tree` | Clean `diff`, 1-file dirty `diff`, and revision `diff @^..@` scale as O(dirty/changed), not O(tree). |
-| `cost_contracts` | `directory_to_symlink_swap_undo_obeys_cost_contract` | Directory-to-symlink swap followed by `undo` restores the tracked directory cleanly even when |
-| `cost_contracts` | `dirty_status_scales_as_o_dirty_not_o_tree` | Dirty `status` with 1 modified file hashes O(1) files as tree size doubles (100 -> 200). |
-| `cost_contracts` | `feature_line_layer_reroute_isolates_siblings_and_undo_restores_layers` | Widening an encrypted layer in `layr.toml` on a feature line isolates sibling lines until |
-| `cost_contracts` | `fork_and_close_scale_as_o_1_db_work_with_zero_hashing` | `fork` and `close` do zero content hashing on a warmed workspace, O(1) SQL write transactions, |
-| `cost_contracts` | `fork_and_land_preserve_warm_build_cache_and_seeded_stat_cache` | Cache warmth contract: `fork` adopts a warm build cache + seeded `stat_cache` with zero |
-| `cost_contracts` | `fork_from_line_reuses_warm_stat_cache` | `fork --from-line` reuses the source line's warm `stat_cache` for pre/post source checks and |
-| `cost_contracts` | `fork_seeds_the_new_line_stat_cache` | `fork --from-line` hashes the copy to verify it and seeds the new line's stat cache with those |
-| `cost_contracts` | `layer_review_release_trust_daemon_and_sys_obey_cost_contracts` | `layer`, `review`, `release`, `trust`, `daemon`, and `sys` commands obey zero-write read and bounded write budgets. |
-| `cost_contracts` | `log_why_and_git_commands_scale_as_o_1_db_opens` | `log` (default, `--path`, `-S`), `why`, and `git` (`show`, `blame`, `stash`, `revert`, `cherry-pick`) scale in O(1) DB opens. |
-| `cost_contracts` | `mcp_serve_readonly_session_obeys_zero_write_cost_contract` | `mcp serve` read-only JSON-RPC session executes with zero hashing, zero object writes, and zero SQL write txns. |
-| `cost_contracts` | `measure_places_cost_out_before_double_dash_and_rejects_non_layr_cmd` | `--cost-out` is injected before subcommands and `--` so child arguments never swallow it, |
-| `cost_contracts` | `nested_cargo_workspace_glob_cache_promotion_rebuilds_zero_units` | Multi-level Cargo workspace globs (`members = ["crates/*/*"]`) keep per-unit input floors so |
-| `cost_contracts` | `new_checkpoint_snap_and_status_path_obey_cost_contracts` | `new`, checkpoint `snap` (no `-m`), and `status <path>` obey bounded zero-leak cost contracts. |
-| `cost_contracts` | `noop_snap_and_amend_obey_cost_contracts_and_golden` | Clean no-op `snap` writes zero objects/txns, and `snap --amend` after 1 edit hashes O(1) files. |
-| `cost_contracts` | `push_and_pull_incremental_scale_as_o_1_db_opens` | Incremental `push` and no-op `pull` against a local bare Git remote scale in O(1) DB opens. |
-| `cost_contracts` | `same_heads_checkpoint_rollback_preserves_rerouted_files_and_private_perms` | Same-head checkpoint rollback must survive dirty `layr.toml` re-routing, preserve private |
-| `cost_contracts` | `single_file_snap_scales_as_o_dirty_not_o_tree` | Single-file `snap` hashes O(1) files and runs O(1) write transactions as tree size doubles (100 -> 200). |
-| `cost_contracts` | `stat_cache_detects_immediate_changes_that_keep_size_and_mtime` | A cached stat never hides a change made right after the scan that cached it: an edit in the |
-| `cost_contracts` | `status_radar_fork_and_snap_db_opens_are_constant` | `status`, the overlap radar, `fork` and `snap` open SQLite a fixed number of times: one |
-| `cost_contracts` | `status_right_after_writes_hashes_only_dirty_files` | Files written just now are cached by the first scan: the stat cache fences on the filesystem |
-| `cost_contracts` | `sys_gc_db_opens_stay_constant_across_history_depth` | `sys gc` opens the SQLite DB a bounded constant number of times independent of commit history |
-| `cost_contracts` | `undo_land_and_warm_run_work_obey_cost_contracts` | `undo`, `land` (`--preview` and `--rebase --close`), and warm `run --work` obey bounded cost contracts. |
 | `db_concurrency` | `parallel_snap_status_and_radar_never_lock_or_lose_commits` | Parallel `snap`, `status` and radar queries on four lines: every snap lands, each line's |
 | `lifecycle` | `native_line_fork_and_close_enforce_dirty_guard_and_cleanup` | `fork` and legacy `line fork` inherit exact head & content; `close` and legacy `line delete` |
 | `path_snap` | `e2e_p2_path_snap_private_layer_rebase_and_readonly_gate_inspect` | e2e p2 path snap private layer rebase and readonly gate inspect |
+| `safety_invariants` | `directory_to_symlink_swap_undo_restores_directory_and_refuses_untracked_ancestor` | Directory-to-symlink swap followed by `undo` restores the tracked directory while refusing untracked symlink ancestors. |
+| `safety_invariants` | `feature_line_layer_reroute_isolates_siblings_and_undo_restores_layers` | Widening an encrypted layer on a feature line isolates siblings until landed, and `undo` restores routing safely. |
+| `safety_invariants` | `nested_cargo_workspace_glob_cache_promotion_rebuilds_zero_units` | Multi-level Cargo workspace globs promote warm caches across `land` -> `fork` with 0 rebuilt units. |
+| `safety_invariants` | `same_heads_checkpoint_rollback_preserves_rerouted_files_and_private_perms` | Same-head checkpoint rollback survives dirty `layr.toml` re-routing and preserves `0600` perms. |
+| `safety_invariants` | `stat_cache_detects_immediate_changes_that_keep_size_and_mtime` | A cached stat never hides a change made right after the scan that cached it: an edit in the |
 | `undo_scope` | `bare_undo_takes_only_an_op_of_the_current_line` | Bare `layr undo` and MCP `layr_undo` undo only an op of the current line; the op of another line needs its op id. A bare undo keeps its cost contract. |
 | `undo_scope` | `stash_ops_are_owned_and_shared_ops_need_an_op_id` | A stash that its own line pushed or popped belongs to that line. Tags, layer routing, a pop into another line and ops that change two lines are shared: they always need `--op`. |
 | `undo_scope` | `undo_does_not_blame_an_op_for_a_restored_line` | A line that came back from the archive after an op was not created by it. Undo reports that the lines changed since, and keeps the line. |

@@ -326,6 +326,7 @@ pub fn load_compdb_from_ninja(ninja_dir: &Path, ninja_bin: Option<&Path>) -> Res
         bail!("ninja build directory does not exist: {}", ninja_dir.display());
     }
     let bin = resolve_ninja_binary(ninja_dir, ninja_bin);
+    #[expect(clippy::disallowed_methods)]
     let out = user_exec_cmd(&bin)
         .arg("-C")
         .arg(ninja_dir)

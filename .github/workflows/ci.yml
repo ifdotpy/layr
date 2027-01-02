@@ -81,6 +81,58 @@ jobs:
           mkdir -p "$MNT/tmp"
           TMPDIR="$(realpath "$MNT/tmp")" cargo nextest run --locked --profile ci-btrfs \
             --target-dir "${GITHUB_WORKSPACE}/target" --workspace
+          # Re-run the unified cost/net contract tables inside a loopback-only network namespace
+          # while dropping back to the unprivileged runner user (tests never run as root).
+          TMPDIR_ABS="$(realpath "$MNT/tmp")"
+          sudo unshare --net -- sh -c "ip link set lo up && exec su -s /bin/sh '$USER' -c 'export PATH=\"$PATH\" TMPDIR=\"$TMPDIR_ABS\" LAYR_NETNS_CAGE=1; cd \"$GITHUB_WORKSPACE\" && cargo nextest run --locked --profile ci-btrfs --target-dir \"$GITHUB_WORKSPACE/target\" -p layr-cli --test it contracts::'"
+  v2-tmpfs:
+    name: Layr tmpfs fail-closed & cold-path tests (ci-tmpfs)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
+        with:
+          tool: cargo-nextest@0.9.155
+          fallback: none
+      - name: Install native build tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build clang
+      - name: Run tmpfs cold-path contracts & replay/probe tests on tmpfs
+        run: |
+          TMPMNT="$(mktemp -d /dev/shm/layr-tmpfs-XXXXXX)"
+          trap 'rm -rf "$TMPMNT"' EXIT
+          TMPDIR="$TMPMNT" cargo nextest run --locked -p layr-objects fsutil::tests::lease_writer_check_and_read_first_mmap_probe_match_kernel_semantics
+          TMPDIR="$TMPMNT" cargo nextest run --locked --profile ci-tmpfs -p layr-cli --test it -E 'test(/^contracts::/) | test(/::replay::/)'
+  v2-node:
+    name: Layr Linux NodeDaemon real-mount contracts (ci-node)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
+        with:
+          tool: cargo-nextest@0.9.155
+          fallback: none
+      - name: Install EROFS/FUSE tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq erofs-utils fuse3
+      - name: Run real-mount node contracts (privileged daemon, unprivileged nextest)
+        run: |
+          cargo build --locked --bin layr
+          NODE_ROOT="$(mktemp -d /tmp/layr-node-ci-XXXXXX)"
+          SOCK="$NODE_ROOT/node.sock"
+          sudo ./target/debug/layr --home "$NODE_ROOT/home" daemon start --role node \
+            --socket "$SOCK" --data-root "$NODE_ROOT/data" --mount-root "$NODE_ROOT/mounts" &
+          DAEMON_PID=$!
+          cleanup() { sudo kill -TERM "$DAEMON_PID" 2>/dev/null || true; wait "$DAEMON_PID" 2>/dev/null || true; sudo rm -rf "$NODE_ROOT" || true; }
+          trap cleanup EXIT
+          for _ in $(seq 1 50); do [ -S "$SOCK" ] && break; sleep 0.1; done
+          test -S "$SOCK"
+          sudo chmod 0666 "$SOCK"
+          LAYR_NODE_SOCKET="$SOCK" cargo nextest run --locked --profile ci-node -p layr-cli --test it -E 'test(/^contracts::/)'
   v2-test:
     name: Layr workspace tests
     timeout-minutes: 30
@@ -120,6 +172,9 @@ jobs:
       - name: Install native build tools for strict canary adapter tests (macOS)
         if: runner.os == 'macOS'
         run: brew install ninja
+      - name: Run cargo clippy (-D warnings) on macOS
+        if: runner.os == 'macOS'
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test Layr workspace (strict CI nextest profile + doctests)
         run: |
           cargo nextest run --locked --profile ${{ matrix.profile }} --workspace

@@ -216,6 +216,7 @@ pub(crate) fn workspace_binary_at(bin: &str, root: &Path, path: &Path) -> Option
 }
 
 pub(crate) fn workspace_version(bin: &str, root: &Path) -> Option<String> {
+    #[expect(clippy::disallowed_methods)]
     let mut command = layr_objects::fsutil::user_exec_cmd(bin);
     command.current_dir(root);
     version(command)

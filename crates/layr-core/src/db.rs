@@ -599,11 +599,13 @@ impl ProjectDb {
             bail!("cannot read {} while rollback journal is present", path.display());
         }
         if !has_nonempty_sidecar(&real, "-wal") {
+            #[expect(clippy::disallowed_methods)]
             let mut conn = Connection::open_with_flags(ro_uri(&real, "immutable=1")?, RO_URI_FLAGS)
                 .with_context(|| format!("open sqlite read-only {}", path.display()))?;
             configure_conn(&mut conn, BUSY_TIMEOUT, false)?;
             return Ok(conn);
         }
+        #[expect(clippy::disallowed_methods)]
         if allow_recover
             && missing_sidecar(&real, "-shm")
             && Self::is_unrecovered_layr_wal(&real)
@@ -634,6 +636,7 @@ impl ProjectDb {
         {
             return None;
         }
+        #[expect(clippy::disallowed_methods)]
         let mut src = Connection::open_with_flags(ro_uri(path, "immutable=1").ok()?, RO_URI_FLAGS).ok()?;
         configure_conn(&mut src, Duration::from_millis(50), false).ok()?;
         let tmp = temp_dir().join(format!("layr-wal-probe-{}-{}", id(), SEQ.fetch_add(1, Relaxed)));
@@ -653,6 +656,7 @@ impl ProjectDb {
             let dst = tmp.join("db.sqlite");
             drop(new_0600(&dst).ok()?);
             {
+                #[expect(clippy::disallowed_methods)]
                 let mut dc = Connection::open_with_flags(&dst, RW_EXISTING_FLAGS).ok()?;
                 attach_cost_trace(&mut dc);
                 Backup::new(&src, &mut dc).ok()?.run_to_completion(256, Duration::ZERO, None).ok()?;
@@ -666,6 +670,7 @@ impl ProjectDb {
                 }
             }
             copy(&mut File::open(&wal).ok()?, &mut new_0600(&sidecar_path_for(&dst, "-wal")).ok()?).ok()?;
+            #[expect(clippy::disallowed_methods)]
             let mut conn = Connection::open_with_flags(&dst, RW_EXISTING_FLAGS).ok()?;
             configure_conn(&mut conn, Duration::from_millis(50), false).ok()?;
             Self::layr_schema_info(&conn).ok().map(|(c, v, _)| (c, v))
@@ -804,6 +809,7 @@ impl ProjectDb {
         };
         // Once the 16-byte SQLite header matched, ANY open/query error (including NotADatabase on
         // corrupted header bytes like byte 21, DatabaseCorrupt, Busy, or Locked) fails closed (`None`).
+        #[expect(clippy::disallowed_methods)]
         let mut conn = Connection::open_with_flags(ro_uri(path, mode).ok()?, RO_URI_FLAGS).ok()?;
         configure_conn(&mut conn, Duration::from_millis(50), false).ok()?;
         Some(conn)
@@ -891,6 +897,7 @@ impl ProjectDb {
         let real = canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let wal_existed = sidecar_path_for(&real, "-wal").symlink_metadata().is_ok();
         let before_ids = db_ids(path);
+        #[expect(clippy::disallowed_methods)]
         let mut conn = Connection::open_with_flags(path, RW_EXISTING_FLAGS)
             .with_context(|| format!("open existing sqlite {}", path.display()))?;
         let _ = conn.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
@@ -979,6 +986,7 @@ impl ProjectDb {
                 shared
             }
             None if self.sweep_pin.is_some() => {
+                #[expect(clippy::disallowed_methods)]
                 let mut conn = Connection::open_with_flags(&self.path, RW_EXISTING_FLAGS)
                     .with_context(|| format!("open sqlite {}", self.path.display()))?;
                 let _ = conn.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
@@ -1151,6 +1159,7 @@ impl ProjectDb {
     }
 
     pub fn connect(&self) -> Result<Connection> {
+        #[expect(clippy::disallowed_methods)]
         let mut conn = Connection::open(&self.path).with_context(|| format!("open sqlite {}", self.path.display()))?;
         configure_conn(&mut conn, BUSY_TIMEOUT, true)?;
         Ok(conn)

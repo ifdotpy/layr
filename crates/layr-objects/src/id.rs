@@ -146,10 +146,6 @@ impl GitOid {
     pub const ZERO: Self = Self::Sha1([0u8; 20]);
     pub const ZERO_SHA256: Self = Self::Sha256([0u8; 32]);
 
-    pub const fn zero_for(algo: GitHashAlgo) -> Self {
-        algo.zero()
-    }
-
     pub const fn algo(&self) -> GitHashAlgo {
         match self {
             Self::Sha1(_) => GitHashAlgo::Sha1,

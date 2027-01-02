@@ -1580,8 +1580,8 @@ pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }
             let ra1 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_aged).unwrap();
             assert!(matches!(ra1, ActionExecOutcome::Miss { exit_code: 0, .. }));
             assert!(
-                repo.db.path().with_file_name("profile_digests.json").is_file(),
-                "aged profdata must populate profile_digests.json memo"
+                repo.db.path().with_file_name("profile_digests_v2.json").is_file(),
+                "aged profdata must populate profile_digests_v2.json memo"
             );
             let ra2 = ActionCache::exec_compiler_detailed(&repo.pool, &repo.db, &args_aged).unwrap();
             assert!(matches!(ra2, ActionExecOutcome::Hit { .. }));

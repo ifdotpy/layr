@@ -177,7 +177,7 @@ mod win_acl {
                 bail!("set owner-only DACL failed");
             }
             f.write_all(bytes)?;
-            f.sync_all()?;
+            layr_objects::fsutil::fsync_file(&f)?;
             Ok(())
         })();
         drop(f);
@@ -313,66 +313,23 @@ pub fn spawn_cc_loopback_server(home: PathBuf) -> Result<(PathBuf, oneshot::Send
     Ok((ret, tx))
 }
 
-fn remaining(deadline: Instant) -> Option<Duration> {
-    deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
-}
-
-fn write_all_deadline(s: &mut TcpStream, mut buf: &[u8], deadline: Instant) -> bool {
-    while !buf.is_empty() {
-        let Some(rem) = remaining(deadline) else { return false };
-        if s.set_write_timeout(Some(rem)).is_err() {
-            return false;
-        }
-        match s.write(buf) {
-            Ok(0) => return false,
-            Ok(n) => buf = &buf[n..],
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return false,
-        }
-    }
-    let Some(rem) = remaining(deadline) else { return false };
-    s.set_write_timeout(Some(rem)).is_ok() && s.flush().is_ok()
-}
-
-fn read_line_deadline(r: &mut BufReader<TcpStream>, max: usize, deadline: Instant) -> Option<String> {
-    let mut out = Vec::new();
-    loop {
-        let rem = remaining(deadline)?;
-        r.get_ref().set_read_timeout(Some(rem)).ok()?;
-        let avail = match r.fill_buf() {
-            Ok([]) => return (!out.is_empty()).then(|| String::from_utf8(out).ok()).flatten(),
-            Ok(b) => b,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        };
-        let (take, done) = match avail.iter().position(|&b| b == b'\n') {
-            Some(i) => (i + 1, true),
-            None => (avail.len(), false),
-        };
-        if out.len() + take > max {
-            return None;
-        }
-        out.extend_from_slice(&avail[..take]);
-        r.consume(take);
-        if done {
-            return String::from_utf8(out).ok();
-        }
-    }
-}
-
-fn client_handshake(s: &mut TcpStream, r: &mut BufReader<TcpStream>, token: &str) -> bool {
+fn client_handshake(s: TcpStream, token: &str) -> Option<TcpStream> {
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let nonce = hex32()[..NONCE_HEX_LEN].to_string();
-    let Ok(mut payload) = to_vec(&AuthReq { auth: proof(b"layr-cc-c2s\0", token, &nonce), nonce: nonce.clone() }) else {
-        return false;
-    };
+    let mut payload = to_vec(&AuthReq { auth: proof(b"layr-cc-c2s\0", token, &nonce), nonce: nonce.clone() }).ok()?;
     payload.push(b'\n');
-    if !write_all_deadline(s, &payload, deadline) {
-        return false;
+    let mut ds = layr_net::http_client::DeadlineStream::new(s, deadline);
+    ds.write_all(&payload).and_then(|()| ds.flush()).ok()?;
+    let mut buf = Vec::new();
+    let mut r = BufReader::new(ds);
+    let n = r.by_ref().take(MAX_AUTH_LINE as u64 + 1).read_until(b'\n', &mut buf).ok()?;
+    if n == 0 || n > MAX_AUTH_LINE {
+        return None;
     }
-    let Some(line) = read_line_deadline(r, MAX_AUTH_LINE, deadline) else { return false };
-    from_str::<AuthResp>(line.trim())
-        .is_ok_and(|resp| constant_time_eq(resp.auth.as_bytes(), proof(b"layr-cc-s2c\0", token, &nonce).as_bytes()))
+    let line = std::str::from_utf8(&buf).ok()?;
+    let ok = from_str::<AuthResp>(line.trim())
+        .is_ok_and(|resp| constant_time_eq(resp.auth.as_bytes(), proof(b"layr-cc-s2c\0", token, &nonce).as_bytes()));
+    ok.then(|| r.into_inner().into_inner())
 }
 
 pub fn try_exec_via_cc_loopback(home: &Path, project: &str, args: &[String]) -> Option<i32> {
@@ -380,11 +337,9 @@ pub fn try_exec_via_cc_loopback(home: &Path, project: &str, args: &[String]) -> 
         return None;
     }
     let st = read_addr_state(&cc_addr_path(home))?;
-    let mut s = LocalLoopbackClient::new(HANDSHAKE_TIMEOUT, HANDSHAKE_TIMEOUT).ok()?.connect_stream(&st.addr).ok()?;
+    let s = LocalLoopbackClient::new(HANDSHAKE_TIMEOUT, HANDSHAKE_TIMEOUT).ok()?.connect_stream(&st.addr).ok()?;
+    let mut s = client_handshake(s, &st.token)?;
     let mut r = BufReader::new(s.try_clone().ok()?);
-    if !client_handshake(&mut s, &mut r, &st.token) {
-        return None;
-    }
     let _ = (
         s.set_read_timeout(Some(CLIENT_IO_TIMEOUT)),
         s.set_write_timeout(Some(CLIENT_IO_TIMEOUT)),

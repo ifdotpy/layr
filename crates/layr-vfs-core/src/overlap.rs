@@ -9,7 +9,6 @@
 use Ordering::*;
 use std::{
     collections::{BTreeMap, HashMap},
-    fmt,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     sync::{Arc, Mutex, RwLock},
     time,
@@ -27,11 +26,7 @@ pub struct OverlapRegistry {
     listener: RwLock<Option<DirtyEventCallback>>,
 }
 
-impl fmt::Debug for OverlapRegistry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OverlapRegistry").field("listening", &self.has_listener()).field("seq", &self.dirty_seq()).finish()
-    }
-}
+crate::impl_debug_fields!(OverlapRegistry, |s| "listening" => &s.has_listener(), "seq" => &s.dirty_seq());
 
 impl OverlapRegistry {
     pub fn new() -> Self {
@@ -93,11 +88,7 @@ fn next_fsmonitor_generation() -> u64 {
     (nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (seq << 1)) | 1
 }
 
-impl fmt::Debug for FsMonitorLog {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FsMonitorLog").field("clock", &self.current_token()).finish()
-    }
-}
+crate::impl_debug_fields!(FsMonitorLog, |s| "clock" => &s.current_token());
 
 impl Default for FsMonitorLog {
     fn default() -> Self {

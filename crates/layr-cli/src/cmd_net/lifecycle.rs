@@ -3,6 +3,8 @@
 //! to finish serving its remaining lines. At most one replacement may wait.
 use super::*;
 use crate::context::open_lock_file;
+use layr_objects::fsutil::layr_self_cmd;
+#[cfg(unix)]
 use layr_objects::fsutil::user_exec_cmd;
 #[cfg(target_os = "macos")]
 use layr_objects::fsutil::{LocalTool, local_tool_cmd};
@@ -329,7 +331,7 @@ pub(super) fn stop(home: &Path, st: &HostStateFile) -> Result<()> {
 
 pub fn restart(ctx: &CliCtx) -> Result<()> {
     let st = verified_host(&ctx.home)?;
-    let mut command = user_exec_cmd(env::current_exe()?);
+    let mut command = layr_self_cmd()?;
     command
         .current_dir(&ctx.home)
         .arg("--home")
@@ -582,6 +584,7 @@ pub(super) fn exec_in_place(exe: &Path) -> Result<()> {
     {
         use std::os::unix::process::CommandExt;
         let raw_args: Vec<_> = env::args_os().skip(1).collect();
+        #[expect(clippy::disallowed_methods)]
         Err(user_exec_cmd(exe).args(restart_args(&raw_args)).exec())
             .with_context(|| format!("re-execing updated layr binary {}", exe.display()))
     }

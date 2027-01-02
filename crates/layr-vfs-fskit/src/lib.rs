@@ -669,71 +669,48 @@ pub unsafe extern "C" fn layr_vfs_write_v2(
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_create_v2(
-    handle: *mut LayrProjectVfsHandle,
-    parent_ino: u64,
-    name: *const c_char,
-    name_len: usize,
-    mode: u32,
-    out_attr: *mut LayrVfsAttr,
-    out_dir_attr: *mut LayrVfsAttr,
-) -> c_int {
-    unsafe {
-        with_state(handle, |h| {
-            write_attrs([out_attr, out_dir_attr], h.project.create_with_parent(parent_ino, bytes_to_str(name, name_len)?, mode)?)
-        })
-    }
+macro_rules! ffi_entry_pair {
+    ($fn_name:ident, $method:ident, mode) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $fn_name(
+            handle: *mut LayrProjectVfsHandle,
+            parent_ino: u64,
+            name: *const c_char,
+            name_len: usize,
+            mode: u32,
+            out_attr: *mut LayrVfsAttr,
+            out_dir_attr: *mut LayrVfsAttr,
+        ) -> c_int {
+            unsafe {
+                with_state(handle, |h| {
+                    write_attrs([out_attr, out_dir_attr], h.project.$method(parent_ino, bytes_to_str(name, name_len)?, mode)?)
+                })
+            }
+        }
+    };
+    ($fn_name:ident, $method:ident) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $fn_name(
+            handle: *mut LayrProjectVfsHandle,
+            parent_ino: u64,
+            name: *const c_char,
+            name_len: usize,
+            out_removed_attr: *mut LayrVfsAttr,
+            out_dir_attr: *mut LayrVfsAttr,
+        ) -> c_int {
+            unsafe {
+                with_state(handle, |h| {
+                    write_attrs([out_removed_attr, out_dir_attr], h.project.$method(parent_ino, bytes_to_str(name, name_len)?)?)
+                })
+            }
+        }
+    };
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_mkdir_v2(
-    handle: *mut LayrProjectVfsHandle,
-    parent_ino: u64,
-    name: *const c_char,
-    name_len: usize,
-    mode: u32,
-    out_attr: *mut LayrVfsAttr,
-    out_dir_attr: *mut LayrVfsAttr,
-) -> c_int {
-    unsafe {
-        with_state(handle, |h| {
-            write_attrs([out_attr, out_dir_attr], h.project.mkdir_with_parent(parent_ino, bytes_to_str(name, name_len)?, mode)?)
-        })
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_unlink_v2(
-    handle: *mut LayrProjectVfsHandle,
-    parent_ino: u64,
-    name: *const c_char,
-    name_len: usize,
-    out_removed_attr: *mut LayrVfsAttr,
-    out_dir_attr: *mut LayrVfsAttr,
-) -> c_int {
-    unsafe {
-        with_state(handle, |h| {
-            write_attrs([out_removed_attr, out_dir_attr], h.project.unlink_with_attrs(parent_ino, bytes_to_str(name, name_len)?)?)
-        })
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layr_vfs_rmdir_v2(
-    handle: *mut LayrProjectVfsHandle,
-    parent_ino: u64,
-    name: *const c_char,
-    name_len: usize,
-    out_removed_attr: *mut LayrVfsAttr,
-    out_dir_attr: *mut LayrVfsAttr,
-) -> c_int {
-    unsafe {
-        with_state(handle, |h| {
-            write_attrs([out_removed_attr, out_dir_attr], h.project.rmdir_with_attrs(parent_ino, bytes_to_str(name, name_len)?)?)
-        })
-    }
-}
+ffi_entry_pair!(layr_vfs_create_v2, create_with_parent, mode);
+ffi_entry_pair!(layr_vfs_mkdir_v2, mkdir_with_parent, mode);
+ffi_entry_pair!(layr_vfs_unlink_v2, unlink_with_attrs);
+ffi_entry_pair!(layr_vfs_rmdir_v2, rmdir_with_attrs);
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn layr_vfs_rename(
@@ -1649,6 +1626,7 @@ mod tests {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixStream;
 
+        #[expect(clippy::disallowed_methods)]
         let mut stream = UnixStream::connect(sock_path).expect("connect to control socket");
         let payload = body.map(|v| serde_json::to_vec(v).unwrap()).unwrap_or_default();
         let req = format!(

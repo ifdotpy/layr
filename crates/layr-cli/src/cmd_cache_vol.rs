@@ -570,6 +570,7 @@ mod tests {
             explicit_line: None,
             cwd: root.clone(),
             json: false,
+            ..Default::default()
         };
 
         // 1. First publish creates an EROFS entry keyed by deps.lock digest.

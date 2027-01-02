@@ -60,70 +60,31 @@ pub use layr_net::PROMETHEUS_CONTENT_TYPE;
 use layr_objects::fsutil::{LocalTool, local_tool_cmd};
 use serde_json::json;
 
-fn default_drain_timeout_secs() -> u64 {
-    30
-}
-fn default_max_ro_trees() -> usize {
-    MAX_IDLE_RO_MOUNTS
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct NodeDaemonConfig {
     pub socket_path: PathBuf,
     pub data_root: PathBuf,
     pub mount_root: PathBuf,
     pub layr_home: PathBuf,
-    #[serde(default)]
     pub peer_url: Option<String>,
-    #[serde(default)]
     pub s3_prefix: Option<String>,
     pub mem_cache_mb: usize,
     pub default_uid: u16,
     pub default_gid: u16,
     /// Optional TCP bind address (e.g. `"0.0.0.0:9420"`) serving `GET /metrics` and `GET /health`.
-    #[serde(default)]
     pub metrics_listen: Option<String>,
     /// Block device backend (`auto` | `ublk` | `nbd`; defaults to `auto`).
-    #[serde(default)]
     pub block_backend: BlockBackendMode,
     /// Optional Unix socket to also serve `containerd` Snapshots v1 in-process on the shared engine.
-    #[serde(default)]
     pub snapshotter_socket: Option<PathBuf>,
     /// Snapshotter metadata root when `snapshotter_socket` is enabled.
-    #[serde(default)]
     pub snapshotter_root: Option<PathBuf>,
     /// Graceful drain window on SIGTERM before force-unmounting active leases (default 30s).
-    #[serde(default = "default_drain_timeout_secs")]
     pub drain_timeout_secs: u64,
     /// Maximum idle read-only EROFS mounts retained on the node before LRU eviction (default 8).
-    #[serde(default = "default_max_ro_trees")]
     pub max_ro_trees: usize,
     /// Maximum local NVMe chunk cache size in GiB before LRU eviction (0 = unlimited).
-    #[serde(default)]
     pub max_nvme_gb: u64,
-}
-
-impl Default for NodeDaemonConfig {
-    fn default() -> Self {
-        Self {
-            socket_path: PathBuf::from(DEFAULT_NODE_SOCKET),
-            data_root: PathBuf::from("/var/lib/layr/node"),
-            mount_root: PathBuf::from("/run/layr/mounts"),
-            layr_home: PathBuf::from("/var/lib/layr"),
-            peer_url: None,
-            s3_prefix: None,
-            mem_cache_mb: 512,
-            default_uid: 1000,
-            default_gid: 1000,
-            metrics_listen: None,
-            block_backend: BlockBackendMode::Auto,
-            snapshotter_socket: None,
-            snapshotter_root: None,
-            drain_timeout_secs: default_drain_timeout_secs(),
-            max_ro_trees: default_max_ro_trees(),
-            max_nvme_gb: 0,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -163,32 +124,6 @@ pub struct MountRequest {
     pub exact_key: bool,
 }
 
-impl Default for MountRequest {
-    fn default() -> Self {
-        Self {
-            project: String::new(),
-            pod_id: String::new(),
-            tree_id: None,
-            cache_name: None,
-            ancestors: vec![],
-            extra_lower_trees: vec![],
-            from_state: None,
-            remote_url: None,
-            s3_url: None,
-            mode: default_mount_mode(),
-            owner_uid: None,
-            owner_gid: None,
-            toolchain: None,
-            key: None,
-            exact_key: false,
-        }
-    }
-}
-
-fn default_mount_mode() -> String {
-    "erofs-overlay".to_string()
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MountResponse {
     pub ok: bool,
@@ -210,11 +145,10 @@ pub struct UnmountRequest {
     pub pod_id: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LeaseQueryRequest {
-    #[serde(default)]
     pub pod_id: Option<String>,
-    #[serde(default)]
     pub path: Option<String>,
 }
 
@@ -254,10 +188,6 @@ pub struct FreezeResponse {
     pub freeze_ms: u64,
 }
 
-fn default_health_block_backend() -> String {
-    BlockBackendMode::Nbd.as_str().to_string()
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeHealthResponse {
     pub status: String,
@@ -282,6 +212,59 @@ pub struct NodeHealthResponse {
     pub draining: bool,
     #[serde(default)]
     pub active_ro_leases: usize,
+}
+
+impl Default for NodeDaemonConfig {
+    fn default() -> Self {
+        Self {
+            socket_path: PathBuf::from(DEFAULT_NODE_SOCKET),
+            data_root: PathBuf::from("/var/lib/layr/node"),
+            mount_root: PathBuf::from("/run/layr/mounts"),
+            layr_home: PathBuf::from("/var/lib/layr"),
+            peer_url: None,
+            s3_prefix: None,
+            mem_cache_mb: 512,
+            default_uid: 1000,
+            default_gid: 1000,
+            metrics_listen: None,
+            block_backend: BlockBackendMode::Auto,
+            snapshotter_socket: None,
+            snapshotter_root: None,
+            drain_timeout_secs: 30,
+            max_ro_trees: MAX_IDLE_RO_MOUNTS,
+            max_nvme_gb: 0,
+        }
+    }
+}
+
+impl Default for MountRequest {
+    fn default() -> Self {
+        Self {
+            project: String::new(),
+            pod_id: String::new(),
+            tree_id: None,
+            cache_name: None,
+            ancestors: vec![],
+            extra_lower_trees: vec![],
+            from_state: None,
+            remote_url: None,
+            s3_url: None,
+            mode: default_mount_mode(),
+            owner_uid: None,
+            owner_gid: None,
+            toolchain: None,
+            key: None,
+            exact_key: false,
+        }
+    }
+}
+
+fn default_mount_mode() -> String {
+    "erofs-overlay".to_string()
+}
+
+fn default_health_block_backend() -> String {
+    BlockBackendMode::Nbd.as_str().to_string()
 }
 
 /// Compose overlayfs `lowerdir` paths in exact highest-to-lowest precedence order:
@@ -1054,6 +1037,24 @@ fn observability_reply(method: &Method, path: &str, state: &DaemonState) -> Resu
     }
 }
 
+async fn post_blocking<Req, Resp>(
+    req: Request<Incoming>,
+    state: Arc<DaemonState>,
+    reject_draining: bool,
+    label: &str,
+    f: impl FnOnce(Arc<DaemonState>, Req) -> Result<Resp> + Send + 'static,
+) -> Result<HttpReply>
+where
+    Req: serde::de::DeserializeOwned + Send + 'static,
+    Resp: Serialize + Send + 'static,
+{
+    if reject_draining && state.is_draining() {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, "node daemon is draining");
+    }
+    let body: Req = read_json_body(req).await?;
+    json_ok(&run_blocking(label, move || f(state, body)).await?)
+}
+
 async fn handle_http_inner(req: Request<Incoming>, state: Arc<DaemonState>) -> Result<HttpReply> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -1065,38 +1066,23 @@ async fn handle_http_inner(req: Request<Incoming>, state: Arc<DaemonState>) -> R
             None => json_err(StatusCode::NOT_FOUND, "lease not found"),
         },
         (Method::POST, "/v1/ro-acquire") => {
-            if state.is_draining() {
-                return json_err(StatusCode::SERVICE_UNAVAILABLE, "node daemon is draining");
-            }
-            let rreq: RoLeaseRequest = read_json_body(req).await?;
-            let eng = state.engine().clone();
-            json_ok(&run_blocking("ro-acquire", move || eng.acquire_ro_lease(&rreq)).await?)
+            post_blocking(req, state, true, "ro-acquire", |st, r: RoLeaseRequest| st.engine().acquire_ro_lease(&r)).await
         }
         (Method::POST, "/v1/ro-release") => {
-            let rreq: RoReleaseRequest = read_json_body(req).await?;
-            let eng = state.engine().clone();
-            let released =
-                run_blocking("ro-release", move || Ok(eng.release_ro_lease(&rreq.holder_id, rreq.tree_id.as_deref()))).await?;
-            json_ok(&json!({ "ok": true, "released": released }))
+            post_blocking(req, state, false, "ro-release", |st, r: RoReleaseRequest| {
+                Ok(json!({ "ok": true, "released": st.engine().release_ro_lease(&r.holder_id, r.tree_id.as_deref()) }))
+            })
+            .await
         }
-        (Method::POST, "/v1/mount") => {
-            if state.is_draining() {
-                return json_err(StatusCode::SERVICE_UNAVAILABLE, "node daemon is draining");
-            }
-            let mreq: MountRequest = read_json_body(req).await?;
-            let st = state.clone();
-            json_ok(&run_blocking("mount", move || st.handle_mount(mreq)).await?)
-        }
+        (Method::POST, "/v1/mount") => post_blocking(req, state, true, "mount", |st, r: MountRequest| st.handle_mount(r)).await,
         (Method::POST, "/v1/unmount") => {
-            let ureq: UnmountRequest = read_json_body(req).await?;
-            let st = state.clone();
-            let removed = run_blocking("unmount", move || st.handle_unmount(&ureq.pod_id)).await?;
-            json_ok(&json!({ "ok": true, "unmounted": removed }))
+            post_blocking(req, state, false, "unmount", |st, r: UnmountRequest| {
+                Ok(json!({ "ok": true, "unmounted": st.handle_unmount(&r.pod_id)? }))
+            })
+            .await
         }
         (Method::POST, "/v1/freeze") => {
-            let freq: FreezeRequest = read_json_body(req).await?;
-            let st = state.clone();
-            json_ok(&run_blocking("freeze", move || st.handle_freeze(freq)).await?)
+            post_blocking(req, state, false, "freeze", |st, r: FreezeRequest| st.handle_freeze(r)).await
         }
         (method, path) => observability_reply(&method, path, &state),
     }
@@ -1113,6 +1099,7 @@ pub(crate) async fn handle_http(
     req: Request<Incoming>,
     state: Arc<DaemonState>,
 ) -> std::result::Result<Response<Full<Bytes>>, hyper::Error> {
+    layr_objects::cost::inc(layr_objects::cost::Cost::Served);
     Ok(build_http_resp(handle_http_inner(req, state).await))
 }
 

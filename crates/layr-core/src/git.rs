@@ -10,7 +10,7 @@ use GitPushOutcome::*;
 use anyhow::{Context, Result, anyhow, bail};
 use layr_objects::{
     GitHashAlgo, GitObjKind, GitOid, ObjectPool,
-    cost::{self, NetOp, net_op},
+    cost::{self, Cost, NetOp},
     fsutil::{LstatExt, lossy, opt_io, strip_win_verbatim, write_file_atomic},
 };
 use rayon::prelude::*;
@@ -25,11 +25,6 @@ use std::{
 
 pub(crate) fn parse_oid(hex: &str) -> Result<GitOid> {
     GitOid::from_hex(hex)
-}
-
-#[allow(dead_code)]
-pub(crate) fn parse_obj(hex: &str) -> Result<layr_objects::ObjectId> {
-    layr_objects::ObjectId::from_hex(hex)
 }
 
 pub(crate) fn new_v7() -> uuid::Uuid {
@@ -64,9 +59,14 @@ impl LocalGitSubcmd {
     }
 }
 
-pub(crate) fn clean_git_cmd() -> Command {
+fn git_cmd() -> Command {
+    cost::inc(Cost::ExecTools);
     #[expect(clippy::disallowed_methods)]
-    let mut cmd = Command::new("git");
+    Command::new("git")
+}
+
+pub(crate) fn clean_git_cmd() -> Command {
+    let mut cmd = git_cmd();
     cmd.args(["-c", "core.fsmonitor=false"]);
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("GIT_") {
@@ -87,15 +87,14 @@ pub fn local_git_cmd(dir: Option<&Path>, sub: LocalGitSubcmd) -> Command {
 }
 
 fn git_in(git_dir: &Path) -> Command {
-    #[expect(clippy::disallowed_methods)]
-    let mut cmd = Command::new("git");
+    let mut cmd = git_cmd();
     cmd.arg("--git-dir").arg(strip_win_verbatim(git_dir).as_ref());
     cmd
 }
 
 fn git_net_cmd(git_dir: &Path, op: NetOp, remote_url: &str) -> Command {
     if is_network_git_url(remote_url) {
-        cost::record_net_subprocess(op, remote_url.len() as u64, 0);
+        cost::record_net_op(op);
     }
     let mut cmd = git_in(git_dir);
     cmd.args(["-c", "protocol.ext.allow=never"]);
@@ -993,7 +992,7 @@ pub fn git_ls_remote_oid(_pool: &ObjectPool, remote_url: &str, remote_ref: &str)
 fn git_ls_remote_oid_in_bridge(git_dir: &Path, remote_url: &str, remote_ref: &str) -> Result<Option<GitOid>> {
     validate_git_remote_args(remote_url, remote_ref)?;
     let stdout = git_output_checked(
-        git_net_cmd(git_dir, net_op::git::LS_REMOTE, remote_url).args(["ls-remote", "--refs", "--", remote_url, remote_ref]),
+        git_net_cmd(git_dir, NetOp::GitLsRemote, remote_url).args(["ls-remote", "--refs", "--", remote_url, remote_ref]),
         &format!("git ls-remote {remote_url} {remote_ref}"),
     )?;
     for line in lossy(&stdout).lines() {
@@ -1116,7 +1115,7 @@ pub(crate) fn push_ref(
     }
 
     if is_network_git_url(remote_url) {
-        cost::record_net_subprocess(net_op::git::PUSH, remote_url.len() as u64, 0);
+        cost::record_net_op(NetOp::GitPush);
     }
     let status = cmd
         .env("LC_ALL", "C")
@@ -1234,7 +1233,7 @@ pub fn git_fetch_public_with_have(
     }
 
     git_output_checked(
-        git_net_cmd(&tmp, net_op::git::FETCH, remote_url).args([
+        git_net_cmd(&tmp, NetOp::GitFetch, remote_url).args([
             "fetch",
             "--no-tags",
             "--",

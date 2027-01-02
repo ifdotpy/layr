@@ -295,30 +295,31 @@ fn cache_gc_reachable_preserves_open_lines_and_keeps_max_gb_compat() -> Result<(
 
 /// Saving external `--workspace` caches across commits and running reachability GC preserves aged entries.
 #[cfg(unix)]
+fn git_in(sb: &layr_testkit::Sandbox, dir: &std::path::Path, args: &[&str]) -> Result<String> {
+    Ok(sb
+        .cmd("git", Some(dir), args)
+        .env("GIT_AUTHOR_NAME", "T")
+        .env("GIT_AUTHOR_EMAIL", "t@e")
+        .env("GIT_COMMITTER_NAME", "T")
+        .env("GIT_COMMITTER_EMAIL", "t@e")
+        .ok()?
+        .stdout)
+}
+
+#[cfg(unix)]
 #[test]
 fn external_workspace_caches_survive_reachability_gc() -> Result<()> {
     let sb = layr_testkit::Sandbox::new("ext-ws-gc")?;
     let ws = sb.dir().join("extapp");
     fs::create_dir_all(ws.join("out"))?;
     fs::write(ws.join("layr.toml"), "[caches.build]\npath = \"out\"\nadapter = \"none\"\n")?;
-    let git = |args: &[&str]| {
-        sb.cmd("git", Some(&ws), args)
-            .env("GIT_AUTHOR_NAME", "T")
-            .env("GIT_AUTHOR_EMAIL", "t@example.com")
-            .env("GIT_COMMITTER_NAME", "T")
-            .env("GIT_COMMITTER_EMAIL", "t@example.com")
-            .ok()
-            .unwrap()
-            .stdout
-    };
-    git(&["init", "-q"]);
+    git_in(&sb, &ws, &["init", "-q"])?;
     fs::write(ws.join("out/a.bin"), b"commit-a")?;
-    git(&["add", "layr.toml"]);
-    git(&["commit", "-qm", "A"]);
-    let sha_a = git(&["rev-parse", "HEAD"]).trim().to_string();
+    git_in(&sb, &ws, &["add", "layr.toml"])?;
+    git_in(&sb, &ws, &["commit", "-qm", "A"])?;
+    let sha_a = git_in(&sb, &ws, &["rev-parse", "HEAD"])?.trim().to_string();
     sb.layr(crate::support::layr_bin(), Some(&ws), ["cache", "save", "build", "--workspace", "."]).ok()?;
 
-    // Age commit A past EVICT_PROTECT_RECENT_SECS.
     let repo = layr_core::Repo::open(sb.home(), "extapp")?;
     let old_ts = layr_core::now_unix() - layr_cache::EVICT_PROTECT_RECENT_SECS - 120;
     repo.db.write(|tx| {
@@ -328,9 +329,9 @@ fn external_workspace_caches_survive_reachability_gc() -> Result<()> {
 
     fs::write(ws.join("file.txt"), b"b")?;
     fs::write(ws.join("out/a.bin"), b"commit-b")?;
-    git(&["add", "file.txt"]);
-    git(&["commit", "-qm", "B"]);
-    let sha_b = git(&["rev-parse", "HEAD"]).trim().to_string();
+    git_in(&sb, &ws, &["add", "file.txt"])?;
+    git_in(&sb, &ws, &["commit", "-qm", "B"])?;
+    let sha_b = git_in(&sb, &ws, &["rev-parse", "HEAD"])?.trim().to_string();
     sb.layr(crate::support::layr_bin(), Some(&ws), ["cache", "save", "build", "--workspace", "."]).ok()?;
     sb.layr(crate::support::layr_bin(), Some(&ws), ["-p", "extapp", "cache", "gc", "--json"]).ok()?;
     sb.layr(crate::support::layr_bin(), Some(&ws), ["sys", "gc", "--grace-secs", "0", "--json"]).ok()?;
@@ -338,5 +339,97 @@ fn external_workspace_caches_survive_reachability_gc() -> Result<()> {
     let commits: std::collections::BTreeSet<String> =
         layr_cache::CacheManager::stats(&repo)?.entries.into_iter().map(|e| e.commit_oid).collect();
     assert!(commits.contains(&sha_a) && commits.contains(&sha_b), "external caches must survive GC: {commits:?}");
+    Ok(())
+}
+
+/// `layr cache save --workspace <line_dir>` invoked from outside recognizes registered Layr lines and managed symlinks.
+#[cfg(unix)]
+#[test]
+fn workspace_flag_on_registered_line_saves_managed_symlink_cache() -> Result<()> {
+    let sb = layr_testkit::Sandbox::new("ws-reg-line")?;
+    let bin = crate::support::layr_bin();
+    sb.layr(&bin, Some(sb.dir()), ["new", "demo"]).ok()?;
+    let main_dir = sb.home().join("projects/demo/lines/main");
+    fs::write(main_dir.join("layr.toml"), "[caches.build]\npath = \"out\"\nadapter = \"none\"\n")?;
+    fs::create_dir_all(main_dir.join("sub"))?;
+    fs::write(main_dir.join("sub/a.txt"), "v1")?;
+    sb.layr(&bin, Some(&main_dir), ["snap", "-m", "init"]).ok()?;
+    sb.layr(&bin, Some(&main_dir), ["fork", "feat", "--from", "main"]).ok()?;
+    let feat_dir = sb.home().join("projects/demo/lines/feat");
+    assert!(feat_dir.join("out").symlink_metadata()?.file_type().is_symlink(), "fork should link managed cache dir");
+    fs::write(feat_dir.join("out/artifact.bin"), b"ok-bytes")?;
+
+    // Invoked from outside without -p: recognizes project `demo` and line `feat` (managed symlink + save-ext4).
+    let feat_s = feat_dir.to_str().unwrap();
+    let saved = sb.layr(&bin, Some(sb.dir()), ["cache", "save", "build", "--workspace", feat_s, "--json"]).ok()?;
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&saved.stdout)?["saved"].as_array().map(Vec::len), Some(1));
+    let img = sb.dir().join("pg.ext4");
+    fs::write(&img, vec![0u8; 4096])?;
+    sb.layr(&bin, Some(sb.dir()), ["cache", "save-ext4", "pg", img.to_str().unwrap(), "--workspace", feat_s]).ok()?;
+    assert_eq!(layr_core::Repo::list_projects(sb.home())?, vec!["demo".to_string()]);
+    for (args, needle) in [
+        (vec!["cache", "save", "build", "--workspace", feat_dir.join("sub").to_str().unwrap()], "line root"),
+        (vec!["-p", "other", "cache", "save", "build", "--workspace", feat_s], "belongs to project 'demo'"),
+        (vec!["-l", "main", "cache", "save", "build", "--workspace", feat_s], "belongs to line 'feat'"),
+    ] {
+        let out = sb.layr(&bin, Some(sb.dir()), args).run()?;
+        assert!(!out.success && out.stderr.contains(needle), "expected {needle:?}, got: {}", out.stderr);
+    }
+    // Nested independent Git repo inside a line and standalone external checkout with `.layr-project` both use external path.
+    for (dir, args) in [
+        (feat_dir.join("vendor/nested"), vec!["-p", "nest", "cache", "save", "build", "--workspace"]),
+        (sb.dir().join("ext-marked"), vec!["cache", "save", "build", "--workspace"]),
+    ] {
+        fs::create_dir_all(dir.join("out"))?;
+        fs::write(dir.join("layr.toml"), "[caches.build]\npath = \"out\"\nadapter = \"none\"\n")?;
+        fs::write(dir.join("out/n.bin"), b"ext")?;
+        for a in [&["init", "-q"][..], &["add", "layr.toml"], &["commit", "-qm", "init"]] {
+            git_in(&sb, &dir, a)?;
+        }
+        if dir.ends_with("ext-marked") {
+            fs::write(dir.join(".layr-project"), "markerproj:main\n")?;
+        }
+        let mut full = args;
+        full.push(dir.to_str().unwrap());
+        sb.layr(&bin, Some(if dir.ends_with("ext-marked") { &dir } else { sb.dir() }), full).ok()?;
+    }
+    assert!(layr_core::Repo::list_projects(sb.home())?.iter().any(|p| p == "markerproj"));
+    // Explicit `--home` isolation, implicit Cargo fallback without `.gitignore`, tracked cache-dir dirtiness, & `-p` guard.
+    sb.layr(&bin, Some(sb.dir()), ["new", "plain"]).ok()?;
+    let plain_main = sb.home().join("projects/plain/lines/main");
+    let plain_s = plain_main.to_str().unwrap();
+    fs::create_dir_all(plain_main.join("target/debug"))?;
+    fs::write(plain_main.join("target/lib.rs"), "pub fn v() -> u8 { 1 }\n")?;
+    sb.layr(&bin, Some(&plain_main), ["snap", "-m", "init"]).ok()?;
+    fs::write(plain_main.join("target/debug/out.o"), b"obj")?;
+    let (other_home, fake_user) = (sb.dir().join("home-b"), sb.dir().join("user-home"));
+    fs::create_dir_all(&other_home)?;
+    fs::create_dir_all(&fake_user)?;
+    layr_core::GlobalConfig::load_or_init(sb.home())?;
+    sb.cmd(&bin, Some(sb.dir()), ["--home", other_home.to_str().unwrap(), "cache", "save", "target", "--workspace", plain_s])
+        .env("HOME", &fake_user)
+        .env_remove("LAYR_HOME")
+        .ok()?;
+    assert_eq!(layr_core::Repo::list_projects(&other_home)?, vec!["main".to_string()]);
+    assert!(layr_cache::CacheManager::stats(&layr_core::Repo::open(sb.home(), "plain")?)?.entries.is_empty());
+    sb.layr(&bin, Some(sb.dir()), ["cache", "save", "target", "--workspace", plain_s]).ok()?;
+    // Modifying or deleting a tracked file inside a cache dir must still be refused as unsaved changes.
+    fs::write(plain_main.join("target/lib.rs"), "pub fn v() -> u8 { 2 }\n")?;
+    let mod_err = sb.layr(&bin, Some(sb.dir()), ["cache", "save", "target", "--workspace", plain_s]).run()?;
+    assert!(!mod_err.success && mod_err.stderr.contains("unsaved changes"), "mod: {}", mod_err.stderr);
+    fs::remove_file(plain_main.join("target/lib.rs"))?;
+    let del_err = sb.layr(&bin, Some(sb.dir()), ["cache", "save", "target", "--workspace", plain_s]).run()?;
+    assert!(!del_err.success && del_err.stderr.contains("unsaved changes"), "del: {}", del_err.stderr);
+    let mismatch = sb
+        .cmd(&bin, Some(sb.dir()), ["-p", "foreign", "cache", "save", "build", "--workspace", feat_s])
+        .env("HOME", &fake_user)
+        .env_remove("LAYR_HOME")
+        .run()?;
+    assert!(!mismatch.success && mismatch.stderr.contains("belongs to project 'demo'"), "mismatch: {}", mismatch.stderr);
+    fs::write(feat_dir.join("sub/a.txt"), "v2")?;
+    for a in [&["add", "sub/a.txt"][..], &["commit", "-qm", "native"]] {
+        git_in(&sb, &feat_dir, a)?;
+    }
+    assert!(!sb.layr(&bin, Some(sb.dir()), ["cache", "save", "build", "--workspace", feat_s]).run()?.success);
     Ok(())
 }

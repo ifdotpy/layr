@@ -95,7 +95,7 @@ fn touched_paths_are_not_overlaps(backend: Backend) {
         let st: Value = serde_json::from_str(&raw).expect("host-state json");
         let addr = st["control_addr"].as_str().expect("control_addr");
         let req = |path: &str| {
-            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            let mut s = std::os::unix::net::UnixStream::connect(addr).unwrap();
             write!(s, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
             let mut buf = String::new();
             s.read_to_string(&mut buf).unwrap();

@@ -8,7 +8,7 @@ use anyhow::{Result, anyhow, bail};
 use layr_cache::{adapters, store::RestoreBatch, *};
 use layr_collab::*;
 use layr_core::{
-    LineRecord, MAIN_LAYER, ProtectDecl, Repo, RepoConfig, RunStateSweep,
+    FileChangeKind, LineRecord, MAIN_LAYER, ProtectDecl, Repo, RepoConfig, RunStateSweep,
     git::{LocalGitSubcmd, local_git_cmd},
     normalize_repo_path, short_oid,
 };
@@ -397,7 +397,19 @@ pub(crate) fn check_cache_source(
         return Ok(());
     }
     if let Some(line) = scope {
-        let dirty: Vec<_> = repo.workspace_changes(line)?.into_values().flatten().map(|c| format!("{:?}", c.path)).collect();
+        let in_cache = |p: &str| {
+            cfg.caches.values().any(|d| {
+                let dp = d.path.trim_end_matches('/');
+                !dp.is_empty() && p.strip_prefix(dp).is_some_and(|r| r.is_empty() || r.starts_with('/'))
+            })
+        };
+        let dirty: Vec<_> = repo
+            .workspace_changes(line)?
+            .into_values()
+            .flatten()
+            .filter(|c| !(c.kind == FileChangeKind::Added && in_cache(&c.path)))
+            .map(|c| format!("{:?}", c.path))
+            .collect();
         if !dirty.is_empty() {
             bail!(
                 "cannot save a build for HEAD with unsaved changes ({}); run `layr snap -m \"<message>\"`, then rebuild and save",
@@ -428,7 +440,6 @@ pub(crate) fn check_cache_source(
 /// The project of a Git checkout outside Layr, created on first use, and the checkout's HEAD.
 pub(crate) fn open_external_workspace(ctx: &CliCtx, root: &Path) -> Result<(Repo, String)> {
     let project = ctx.project_for_workspace(Some(root))?;
-    let repo = Repo::open(&ctx.home, &project).or_else(|_| Repo::init(&ctx.home, &project))?;
     let rev = local_git_cmd(Some(root), LocalGitSubcmd::RevParse)
         .arg("HEAD")
         .output()
@@ -436,7 +447,64 @@ pub(crate) fn open_external_workspace(ctx: &CliCtx, root: &Path) -> Result<(Repo
     if !rev.status.success() {
         bail!("git rev-parse HEAD failed in {}: {}", root.display(), lossy(&rev.stderr).trim());
     }
+    let repo = Repo::open(&ctx.home, &project).or_else(|_| Repo::init(&ctx.home, &project))?;
     Ok((repo, lossy(&rev.stdout).trim().to_string()))
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            return (ma.dev(), ma.ino()) == (mb.dev(), mb.ino());
+        }
+    }
+    fs::canonicalize(a).ok() == fs::canonicalize(b).ok()
+}
+
+/// Resolve `--workspace <ws>` to `(repo, root, head, registered_line_scope)`.
+/// Exact registered Layr line roots (including inferred non-default homes) use managed line state;
+/// nested independent Git repos and unregistered checkouts stay on the external Git path.
+pub(crate) fn resolve_workspace_target(ctx: &CliCtx, ws: &Path) -> Result<(Repo, PathBuf, String, Option<String>)> {
+    let resolved = ctx.resolve_cwd_path(ws);
+    let root = fs::canonicalize(&resolved).map_err(|e| anyhow!("canonicalize workspace {}: {e}", ws.display()))?;
+    let detected = if ctx.explicit_project.is_none()
+        && ctx.explicit_line.is_none()
+        && same_dir(&ctx.cwd, &root)
+        && let (Some(p), Some(l)) = (&ctx.project, &ctx.line)
+    {
+        Some((ctx.home.clone(), p.clone(), Some(l.clone())))
+    } else if let Some((p, l)) = crate::context::detect_from_cwd(&ctx.home, &root) {
+        Some((ctx.home.clone(), p, l))
+    } else if ctx.allow_home_infer {
+        crate::context::infer_home_from_cwd(&ctx.home, &root, None)?
+    } else {
+        None
+    };
+    if let Some((home, proj, Some(line_name))) = detected
+        && home.join("projects").join(&proj).join("meta.sqlite").exists()
+    {
+        let repo = CliCtx::open_repo_with_cascade(&home, &proj)?;
+        if let Some(line) = repo.get_line(&line_name)? {
+            if same_dir(Path::new(&line.path), &root) {
+                if let Some(exp) = ctx.explicit_project.as_deref().filter(|&e| e != proj) {
+                    bail!("--workspace '{}' belongs to project '{proj}', not '{exp}'", root.display());
+                }
+                if let Some(exp_l) = ctx.explicit_line.as_deref().filter(|&e| e != line_name) {
+                    bail!("--workspace '{}' belongs to line '{line_name}', not '{exp_l}'", root.display());
+                }
+                repo.check_line_git_head_synced(&line)?;
+                let head =
+                    line.layer_heads.get("main").cloned().ok_or_else(|| anyhow!("line '{line_name}' has no main commit yet"))?;
+                return Ok((repo, PathBuf::from(&line.path), head, Some(line_name)));
+            }
+            if !root.join(".git").exists() {
+                bail!("pass the line root ({}) to --workspace, not a subdirectory", line.path);
+            }
+        }
+    }
+    let (repo, head) = open_external_workspace(ctx, &root)?;
+    Ok((repo, root, head, None))
 }
 
 pub fn cmd_cache_save(
@@ -446,19 +514,20 @@ pub fn cmd_cache_save(
     erofs: bool,
     erofs_only: bool,
 ) -> Result<i32> {
-    let external = workspace.is_some();
-    let (repo, root, head) = if let Some(ws) = workspace {
-        let root = fs::canonicalize(&ws).map_err(|e| anyhow!("canonicalize workspace {}: {e}", ws.display()))?;
-        let (repo, head) = open_external_workspace(ctx, &root)?;
-        (repo, root, head)
+    let has_ws_arg = workspace.is_some();
+    let (repo, root, head, scope, external) = if let Some(ws) = workspace {
+        let (repo, root, head, scope) = resolve_workspace_target(ctx, &ws)?;
+        let external = scope.is_none();
+        (repo, root, head, scope, external)
     } else {
         let (repo, line_name, line) = ctx.open_line()?;
+        repo.check_line_git_head_synced(&line)?;
         let head = line.layer_heads.get("main").cloned().ok_or_else(|| anyhow!("line '{line_name}' has no main commit yet"))?;
-        (repo, PathBuf::from(&line.path), head)
+        (repo, PathBuf::from(&line.path), head, Some(line_name), false)
     };
 
     let mut rcfg = repo.load_effective_config(Some(&root))?;
-    if rcfg.caches.is_empty() && external {
+    if rcfg.caches.is_empty() && has_ws_arg {
         let decl = adapters::workspace_cache(name.as_deref());
         rcfg.caches.insert(decl.path.clone(), decl);
     }
@@ -468,7 +537,6 @@ pub fn cmd_cache_save(
         bail!("no cache named '{n}' declared in layr.toml");
     }
 
-    let scope = (!external).then(|| ctx.active_line());
     check_cache_source(&repo, &root, scope.as_deref(), &rcfg, name.as_deref())?;
     let (mut results, mut skipped, mut missing, mut checks) = (vec![], vec![], vec![], InstallChecks::default());
     let mut any_saved_unlimited = false;

@@ -25,6 +25,29 @@ fn try_clonefile(src: &Path, dst: &Path) -> io::Result<bool> {
     if unsafe { libc::clonefile(csrc.as_ptr(), cdst.as_ptr(), 0) } == 0 { Ok(true) } else { Err(io::Error::last_os_error()) }
 }
 
+/// Probe whether `dir`'s filesystem supports instant copy-on-write reflinks (`FICLONE` on Linux,
+/// `clonefile` on macOS) without mutating any `Cost` counters.
+pub fn supports_reflink(dir: &Path) -> bool {
+    let pid = std::process::id();
+    let (src, dst) = (dir.join(format!(".layr-cow-src-{pid}")), dir.join(format!(".layr-cow-dst-{pid}")));
+    let ok = fs::write(&src, b"probe").is_ok() && {
+        #[cfg(target_os = "macos")]
+        {
+            matches!(try_clonefile(&src, &dst), Ok(true))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            File::open(&src).ok().zip(File::create(&dst).ok()).and_then(|(s, d)| try_ficlone_fd(&s, &d).ok()).unwrap_or(false)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            false
+        }
+    };
+    let _ = (remove_file(&src), remove_file(&dst));
+    ok
+}
+
 /// Clone a single file using OS copy-on-write reflink when available, falling back to copy.
 /// Preserves permissions and best-effort modification time (`mtime`) across all platforms/filesystems.
 pub fn reflink_file(src: &Path, dst: &Path) -> Result<()> {

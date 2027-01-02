@@ -58,6 +58,7 @@ pub struct CliCtx {
     pub explicit_line: Option<String>,
     pub json: bool,
     pub cwd: PathBuf,
+    pub allow_home_infer: bool,
 }
 
 impl CliCtx {
@@ -111,9 +112,8 @@ impl CliCtx {
         json: bool,
         cwd: PathBuf,
     ) -> Result<Self> {
-        let allow_infer = home_flag.is_none() && layr_home_env().is_none();
         let mut ctx = Self::explicit(home_flag, project_flag, line_flag, json, cwd)?;
-        ctx.discover_from_cwd(allow_infer)?;
+        ctx.discover_from_cwd(ctx.allow_home_infer)?;
         Ok(ctx)
     }
 
@@ -125,10 +125,20 @@ impl CliCtx {
         json: bool,
         cwd: PathBuf,
     ) -> Result<Self> {
+        let allow_home_infer = home.is_none() && layr_home_env().is_none();
         let home = Repo::abs_path_at(&cwd, &home.unwrap_or_else(layr_home))?;
         let project = project.or_else(|| env::var("LAYR_PROJECT").ok());
         let line = line.or_else(|| env::var("LAYR_LINE").ok());
-        Ok(Self { home, explicit_project: project.clone(), explicit_line: line.clone(), project, line, json, cwd })
+        Ok(Self {
+            home,
+            explicit_project: project.clone(),
+            explicit_line: line.clone(),
+            project,
+            line,
+            json,
+            cwd,
+            allow_home_infer,
+        })
     }
 
     /// Resolve a request-scoped context for an optional `cwd` override (used by `layr mcp serve`).
@@ -387,7 +397,7 @@ fn best_line(home: &Path, projects: &[String], canon_cwd: &Path) -> Option<(usiz
     best
 }
 
-fn detect_from_cwd(home: &Path, cwd: &Path) -> Option<(String, Option<String>)> {
+pub(crate) fn detect_from_cwd(home: &Path, cwd: &Path) -> Option<(String, Option<String>)> {
     let canon_cwd = canon_or(cwd);
     // Lines of different projects never nest (attaching refuses overlaps, and a LayrFS mount
     // holds the lines of one project), so a line of the hinted project that holds the cwd is
@@ -440,7 +450,7 @@ fn owned_by_euid(_path: &Path, _regular: bool) -> bool {
 /// `<H>`, `projects`, `<P>`, `config.toml`, and `meta.sqlite` are owned by the current user (not
 /// symlinks), neither `<H>` (nor any ancestor), `projects`, nor `<P>` is a Git checkout or Layr
 /// project DB, and `detect_from_cwd` confirms.
-fn infer_home_from_cwd(
+pub(crate) fn infer_home_from_cwd(
     default_home: &Path,
     cwd: &Path,
     explicit_project: Option<&str>,

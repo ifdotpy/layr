@@ -4,7 +4,7 @@
 use crate::git::{import_git_dir_objects, import_git_objects_batch, resolve_git_head_checked};
 use crate::{
     db::{CURRENT_SCHEMA_VERSION, ProjectDb},
-    git::{clean_git_cmd, parse_obj, parse_oid},
+    git::{clean_git_cmd, parse_oid},
     layer::MAIN_LAYER,
     model::{LineRecord, WriteActivity},
     repo::{LayerHeads, Repo},
@@ -235,7 +235,7 @@ impl Repo {
                 })
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|(_, _, _, hex)| match parse_obj(hex) {
+                .filter(|(_, _, _, hex)| match ObjectId::from_hex(hex) {
                     Ok(tid) => {
                         !pinned_blobs.contains(&tid)
                             && pool.has_blob(&tid)
@@ -748,7 +748,7 @@ fn mark_hex_blob(
     ok: &mut bool,
     keep: impl FnOnce(&ObjectId) -> bool,
 ) -> Option<ObjectId> {
-    match parse_obj(hex) {
+    match ObjectId::from_hex(hex) {
         Ok(id) => {
             if keep(&id) {
                 live.insert(id);
@@ -1613,7 +1613,7 @@ fn collect_debug_snapshot_blobs(dir: &Path, pool: &ObjectPool, live_blobs: &mut 
         if path.extension().is_none_or(|s| s != "json") {
             return true;
         }
-        let Some(state) = path.file_stem().and_then(|s| parse_obj(s.to_str()?).ok()) else {
+        let Some(state) = path.file_stem().and_then(|s| ObjectId::from_hex(s.to_str()?).ok()) else {
             return false;
         };
         let Some(manifest) = entry
@@ -1636,7 +1636,7 @@ fn collect_debug_snapshot_blobs(dir: &Path, pool: &ObjectPool, live_blobs: &mut 
             };
             value
                 .as_str()
-                .and_then(|s| parse_obj(s).ok())
+                .and_then(|s| ObjectId::from_hex(s).ok())
                 .is_some_and(|id| !pool.has_blob(&id) || collect_cache_tree_oids(pool, &id, live_blobs, &mut visited))
         })
     })
@@ -2333,7 +2333,7 @@ fn gc_root_matrix_and_fail_closed_invariants() {
     assert!(!repo.pool.has_blob(&dead_blob) && !repo.pool.has_git(&dead_git));
     assert!(repo.pool.has_blob(&pinned_blob) && repo.pool.has_blob(&snap_blob) && repo.pool.has_blob(&leaf_blob));
     assert!(repo.pool.has_git(&pinned_git) && repo.pool.has_git(&only_db_blob) && repo.pool.has_git(&chg_blob));
-    assert!(repo.pool.has_blob(&parse_obj(&priv_c[0].oid).unwrap()));
+    assert!(repo.pool.has_blob(&ObjectId::from_hex(&priv_c[0].oid).unwrap()));
 
     // Non-dir checkpoints/debug_snapshots fail closed.
     let bad_file = home.join("not-a-dir");

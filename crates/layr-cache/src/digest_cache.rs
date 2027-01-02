@@ -103,36 +103,63 @@ impl HeaderFlags {
     }
 }
 
-/// Open `path` once and return `(blake3_hex, stat_key, content_flags)` with a racy-safe
-/// process-local memo on trusted local filesystems. Bails if `fstat` changes mid-read.
-pub(crate) fn hash_and_scan_file_cached(path: &Path) -> Result<(String, FileStatKey, HeaderFlags)> {
-    static CACHE: OnceLock<MemoMap<(String, HeaderFlags)>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    if let Ok(m) = std::fs::metadata(path)
+fn memoize_regular_file<V: Clone>(
+    cache: &MemoMap<V>,
+    path: &Path,
+    stat_fast: bool,
+    on_miss: impl FnOnce(&FileStatKey) -> Option<V>,
+    compute: impl FnOnce(&mut File) -> Result<V>,
+    on_store: impl FnOnce(&FileStatKey, &V),
+) -> Result<(V, FileStatKey)> {
+    if stat_fast
+        && let Ok(m) = std::fs::metadata(path)
         && m.is_file()
     {
         let k = FileStatKey::of(&m);
         if k.settled(now_unix())
-            && let Some((hex, flags)) = memo_get(cache, path, &k)
+            && let Some(v) = memo_get(cache, path, &k)
         {
-            return Ok((hex, k, flags));
+            return Ok((v, k));
         }
     }
     let (mut file, key_before, safe_before) = open_regular_stat(path)?;
-    if safe_before && let Some((hex, flags)) = memo_get(cache, path, &key_before) {
-        return Ok((hex, key_before, flags));
+    if safe_before {
+        if let Some(v) = memo_get(cache, path, &key_before) {
+            return Ok((v, key_before));
+        }
+        if let Some(v) = on_miss(&key_before) {
+            memo_put(cache, path, &key_before, v.clone());
+            return Ok((v, key_before));
+        }
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    let v = compute(&mut file)?;
     if !file.metadata().is_ok_and(|m| FileStatKey::of(&m) == key_before) {
         bail!("file changed during read: {}", path.display());
     }
-    let hex = blake3::hash(&bytes).to_hex().to_string();
-    let flags = HeaderFlags::scan(&bytes);
     if safe_before {
-        memo_put(cache, path, &key_before, (hex.clone(), flags));
+        memo_put(cache, path, &key_before, v.clone());
+        on_store(&key_before, &v);
     }
-    Ok((hex, key_before, flags))
+    Ok((v, key_before))
+}
+
+/// Open `path` once and return `(blake3_hex, stat_key, content_flags)` with a racy-safe
+/// process-local memo on trusted local filesystems. Bails if `fstat` changes mid-read.
+pub(crate) fn hash_and_scan_file_cached(path: &Path) -> Result<(String, FileStatKey, HeaderFlags)> {
+    static CACHE: OnceLock<MemoMap<(String, HeaderFlags)>> = OnceLock::new();
+    let ((hex, flags), key) = memoize_regular_file(
+        CACHE.get_or_init(Default::default),
+        path,
+        true,
+        |_| None,
+        |file| {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok((blake3::hash(&bytes).to_hex().to_string(), HeaderFlags::scan(&bytes)))
+        },
+        |_, _| {},
+    )?;
+    Ok((hex, key, flags))
 }
 
 pub(crate) fn stat_and_hash_file(path: &Path) -> Result<(String, FileStatKey)> {
@@ -147,24 +174,9 @@ pub(crate) fn hash_file_blake3_with_memo(
     on_store: impl FnOnce(&FileStatKey, &str),
 ) -> Result<(String, FileStatKey)> {
     static CACHE: OnceLock<MemoMap<String>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    let (mut file, key_before, safe_before) = open_regular_stat(path)?;
-    if safe_before && let Some(hex) = memo_get(cache, path, &key_before) {
-        return Ok((hex, key_before));
-    }
-    if safe_before && let Some(hex) = on_miss(&key_before) {
-        memo_put(cache, path, &key_before, hex.clone());
-        return Ok((hex, key_before));
-    }
-    let hex = hash_open_file_blake3(&mut file)?;
-    if !file.metadata().is_ok_and(|m| FileStatKey::of(&m) == key_before) {
-        bail!("file changed during read: {}", path.display());
-    }
-    if safe_before {
-        memo_put(cache, path, &key_before, hex.clone());
-        on_store(&key_before, &hex);
-    }
-    Ok((hex, key_before))
+    memoize_regular_file(CACHE.get_or_init(Default::default), path, false, on_miss, hash_open_file_blake3, |k, hex| {
+        on_store(k, hex)
+    })
 }
 
 /// Hash a file's contents using BLAKE3 with a process-local, racy-safe stat memo on trusted

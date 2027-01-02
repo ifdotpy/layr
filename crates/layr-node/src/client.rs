@@ -22,6 +22,7 @@ pub const DEFAULT_CACHE_NAME: &str = "target-erofs";
 
 #[cfg(unix)]
 fn unix_http_raw(socket_path: &Path, method: &str, path: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>)> {
+    #[expect(clippy::disallowed_methods)]
     let mut stream =
         UnixStream::connect(socket_path).with_context(|| format!("connect to Layr NodeDaemon at {}", socket_path.display()))?;
     stream.set_read_timeout(Some(Duration::from_secs(120)))?;
@@ -49,38 +50,33 @@ fn node_post(socket_path: &Path, path: &str, req: &impl Serialize) -> Result<Vec
     ok_body(path, unix_http_raw(socket_path, "POST", path, Some(&serde_json::to_vec(req)?))?)
 }
 
+fn node_post_json<T: DeserializeOwned>(socket_path: &Path, path: &str, req: &impl Serialize) -> Result<T> {
+    Ok(from_slice(&node_post(socket_path, path, req)?)?)
+}
+
 pub fn node_health(socket_path: &Path) -> Result<NodeHealthResponse> {
     node_get(socket_path, "/v1/health")
 }
 pub fn node_leases(socket_path: &Path) -> Result<Vec<MountLeaseInfo>> {
     node_get(socket_path, "/v1/leases")
 }
-
 pub fn node_mount(socket_path: &Path, req: &MountRequest) -> Result<MountResponse> {
-    Ok(from_slice(&node_post(socket_path, "/v1/mount", req)?)?)
+    node_post_json(socket_path, "/v1/mount", req)
 }
-
 pub fn node_unmount(socket_path: &Path, pod_id: &str) -> Result<()> {
     node_post(socket_path, "/v1/unmount", &UnmountRequest { pod_id: pod_id.to_string() }).map(drop)
 }
-
 pub fn node_freeze(socket_path: &Path, req: &FreezeRequest) -> Result<FreezeResponse> {
-    Ok(from_slice(&node_post(socket_path, "/v1/freeze", req)?)?)
+    node_post_json(socket_path, "/v1/freeze", req)
 }
-
 pub fn node_lease_info(socket_path: &Path, req: &LeaseQueryRequest) -> Result<Option<MountLeaseInfo>> {
     let path = "/v1/lease-info";
     let reply = unix_http_raw(socket_path, "POST", path, Some(&serde_json::to_vec(req)?))?;
-    if reply.0 == 404 {
-        return Ok(None);
-    }
-    Ok(Some(from_slice(&ok_body(path, reply)?)?))
+    Ok(if reply.0 == 404 { None } else { Some(from_slice(&ok_body(path, reply)?)?) })
 }
-
 pub fn node_ro_acquire(socket_path: &Path, req: &RoLeaseRequest) -> Result<RoLeaseResponse> {
-    Ok(from_slice(&node_post(socket_path, "/v1/ro-acquire", req)?)?)
+    node_post_json(socket_path, "/v1/ro-acquire", req)
 }
-
 pub fn node_ro_release(socket_path: &Path, req: &RoReleaseRequest) -> Result<()> {
     node_post(socket_path, "/v1/ro-release", req).map(drop)
 }

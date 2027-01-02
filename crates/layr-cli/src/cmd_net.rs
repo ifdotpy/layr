@@ -1216,7 +1216,7 @@ pub fn cmd_host_start(
 
         ctx.emit_or(&state_file, || {
             println!(
-                "Layr v2 Host started (zero SQLite write locks)\n  peer:    {} ({}) on http://{peer_addr}\n  control: http://{control_addr}",
+                "Layr v2 Host started (zero SQLite write locks)\n  peer:    {} ({}) on http://{peer_addr}\n  control: {control_addr}",
                 cfg.peer.name, cfg.peer.id
             );
             if let Some((ref sock, _)) = cc_uds {
@@ -1300,7 +1300,7 @@ pub fn cmd_host_status(ctx: &CliCtx) -> Result<()> {
                 )
             });
             println!(
-                "layr-host: RUNNING pid={} version={} peer=http://{} control=http://{} vfs={} uring={} mounted={:?}{sync_suffix}",
+                "layr-host: RUNNING pid={} version={} peer=http://{} control={} vfs={} uring={} mounted={:?}{sync_suffix}",
                 h.pid, ver(h.version.as_deref()), st.listen_addr, st.control_addr, h.vfs_backend, h.uring_available, h.mounted_lines
             );
         } else if running {
@@ -1686,6 +1686,7 @@ mod tests {
             explicit_line: None,
             json: false,
             cwd: home.clone(),
+            ..Default::default()
         };
         cmd_gc(&ctx_foreign, true, 0, None).unwrap();
         {

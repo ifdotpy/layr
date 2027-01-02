@@ -13,14 +13,19 @@ pub mod config;
 pub mod cost;
 pub mod fixtures;
 pub mod proc;
+pub mod relay;
 pub mod sandbox;
 pub mod template;
 
 pub use backend::{Backend, Caps};
 pub use config::TestConfig;
-pub use cost::{Cost, CostSnapshot, MeasuredCost, Scaling, assert_cost_golden};
+pub use cost::{
+    Bank, Cell, Cost, CostKind, CostSnapshot, HomeSnapshot, LedgerHandle, NetOp, NetOpCell, Requires, Want, WireCell, WireMetric,
+    Witness,
+};
 pub use layr_api as api;
 pub use proc::ChildGuard;
+pub use relay::{CountingRelay, SubreaperGuard, WireStats};
 pub use sandbox::{Cmd, Outcome, Sandbox};
 pub use template::Template;
 

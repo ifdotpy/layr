@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use layr_testkit::assert_cost;
+use layr_testkit::Cost;
 use serde_json::{Value, json};
 
 use crate::support::RepoFixture;
@@ -64,7 +64,8 @@ fn bare_undo_takes_only_an_op_of_the_current_line() {
     let op = assert_refused(&fx, "b", "belongs to line 'a'");
     assert_refused(&fx, "main", "belongs to line 'a'");
     let (_, cost) = fx.layr(&fx.line("a"), ["undo", "--json"]).measure().unwrap();
-    assert_cost!(cost, { ObjectsWritten == 0, DbOpens <= 6, ObjectReads <= 12 });
+    assert_eq!(cost.get(Cost::ObjectsWritten), 0);
+    assert!(cost.get(Cost::DbOpens) <= 6 && cost.get(Cost::ObjectReads) <= 12, "{cost:?}");
     assert!(!fx.line("a").join("two.txt").exists());
 
     // With its op id, the op of line `a` can be undone from line `b`. A stale id is refused.

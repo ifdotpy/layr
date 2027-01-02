@@ -85,11 +85,14 @@ pub struct ProjectVfs {
 
 impl std::fmt::Debug for ProjectVfs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let g = self.mounts_r();
+        let (lines, runs) = {
+            let m = self.mounts_r();
+            (m.lines.len(), m.runs.len())
+        };
         f.debug_struct("ProjectVfs")
             .field("project_name", &self.project_name)
-            .field("lines", &g.lines.len())
-            .field("runs", &g.runs.len())
+            .field("lines", &lines)
+            .field("runs", &runs)
             .finish()
     }
 }
@@ -261,16 +264,26 @@ impl ProjectVfs {
         Ok((mount_id, local_ino, self.get_mount(mount_id)?))
     }
 
+    fn route<T>(
+        &self,
+        global_ino: u64,
+        root_err: VfsError,
+        op: impl FnOnce(&LineVfs, u64) -> VfsResult<T>,
+        fix: impl FnOnce(u32, &mut T),
+    ) -> VfsResult<T> {
+        let (mount_id, local_ino, vfs) = self.route_mount(global_ino, root_err)?;
+        let mut out = op(&vfs, local_ino)?;
+        fix(mount_id, &mut out);
+        Ok(out)
+    }
+
     fn route_attr(
         &self,
         global_ino: u64,
         root_err: VfsError,
         op: impl FnOnce(&LineVfs, u64) -> VfsResult<FileAttr>,
     ) -> VfsResult<FileAttr> {
-        let (mount_id, local_ino, vfs) = self.route_mount(global_ino, root_err)?;
-        let mut attr = op(&vfs, local_ino)?;
-        attr.ino = encode_global_ino(mount_id, attr.ino);
-        Ok(attr)
+        self.route(global_ino, root_err, op, |m, a| a.ino = encode_global_ino(m, a.ino))
     }
 
     fn route_attr_pair(
@@ -279,11 +292,10 @@ impl ProjectVfs {
         root_err: VfsError,
         op: impl FnOnce(&LineVfs, u64) -> VfsResult<(FileAttr, FileAttr)>,
     ) -> VfsResult<(FileAttr, FileAttr)> {
-        let (mount_id, local_ino, vfs) = self.route_mount(global_ino, root_err)?;
-        let (mut a, mut b) = op(&vfs, local_ino)?;
-        a.ino = encode_global_ino(mount_id, a.ino);
-        b.ino = encode_global_ino(mount_id, b.ino);
-        Ok((a, b))
+        self.route(global_ino, root_err, op, |m, (a, b)| {
+            a.ino = encode_global_ino(m, a.ino);
+            b.ino = encode_global_ino(m, b.ino);
+        })
     }
 
     fn lookup_mounted_root(map: &MountedChildren, name: &str) -> VfsResult<FileAttr> {
@@ -333,6 +345,21 @@ impl ProjectVfs {
         self.route_attr(ino, ReadOnly, |vfs, l| vfs.setattr(l, attr))
     }
 
+    fn encode_page_inos(mount_id: u32, page: &mut ReaddirPage) {
+        for entry in &mut page.entries {
+            entry.ino = encode_global_ino(mount_id, entry.ino);
+        }
+    }
+
+    fn route_io(
+        &self,
+        ino: u64,
+        root_err: VfsError,
+        op: impl FnOnce(&LineVfs, u64) -> VfsResult<(usize, FileAttr)>,
+    ) -> VfsResult<(usize, FileAttr)> {
+        self.route(ino, root_err, op, |m, (_, a)| a.ino = encode_global_ino(m, a.ino))
+    }
+
     pub fn readdir(&self, dir_ino: u64, cookie: u64, max_entries: usize) -> VfsResult<ReaddirPage> {
         let (mount_id, local_dir) = decode_global_ino(dir_ino);
         if mount_id == 0 {
@@ -352,9 +379,7 @@ impl ProjectVfs {
         }
 
         let mut page = self.get_mount(mount_id)?.readdir(local_dir, cookie, max_entries)?;
-        for entry in &mut page.entries {
-            entry.ino = encode_global_ino(mount_id, entry.ino);
-        }
+        Self::encode_page_inos(mount_id, &mut page);
         Ok(page)
     }
 
@@ -371,9 +396,7 @@ impl ProjectVfs {
             return Ok((page, attrs));
         }
         let (mut page, mut attrs) = self.get_mount(mount_id)?.readdir_with_attrs(local_dir, cookie, max_entries)?;
-        for entry in &mut page.entries {
-            entry.ino = encode_global_ino(mount_id, entry.ino);
-        }
+        Self::encode_page_inos(mount_id, &mut page);
         for attr in attrs.iter_mut().flatten() {
             attr.ino = encode_global_ino(mount_id, attr.ino);
         }
@@ -381,17 +404,11 @@ impl ProjectVfs {
     }
 
     pub fn read_into(&self, ino: u64, offset: u64, dst: &mut [std::mem::MaybeUninit<u8>]) -> VfsResult<(usize, FileAttr)> {
-        let (mount_id, local_ino, vfs) = self.route_mount(ino, IsDir)?;
-        let (n, mut attr) = vfs.read_into(local_ino, offset, dst)?;
-        attr.ino = encode_global_ino(mount_id, attr.ino);
-        Ok((n, attr))
+        self.route_io(ino, IsDir, |vfs, l| vfs.read_into(l, offset, dst))
     }
 
     pub fn write_with_attr(&self, ino: u64, offset: u64, data: &[u8]) -> VfsResult<(usize, FileAttr)> {
-        let (mount_id, local_ino, vfs) = self.route_mount(ino, ReadOnly)?;
-        let (n, mut attr) = vfs.write_with_attr(local_ino, offset, data)?;
-        attr.ino = encode_global_ino(mount_id, attr.ino);
-        Ok((n, attr))
+        self.route_io(ino, ReadOnly, |vfs, l| vfs.write_with_attr(l, offset, data))
     }
 
     pub fn create_with_parent(&self, parent: u64, name: &str, mode: u32) -> VfsResult<(FileAttr, FileAttr)> {

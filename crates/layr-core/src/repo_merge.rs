@@ -20,14 +20,14 @@ use layr_objects::{
     fsutil::{lstat_opt, opt_io},
     git_hash_with, git_tree_entries_with, hash_git_blob_file_with,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 use std::io::{Error as IoError, ErrorKind::*};
 use std::{
     borrow::Cow,
     cell::OnceCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     str,
     time::UNIX_EPOCH,
 };
@@ -276,13 +276,7 @@ impl WorkspaceProbe {
             let stat = StatEntry::from_meta(&meta, String::new());
             // No clock reading here: probing a sibling never writes into its workspace.
             if self.device.get_or_init(|| trusted_device(root)).is_some_and(|dev| stat.settled(&StatFence::coarse(dev)))
-                && let Some((_, entry)) = conn
-                    .prepare_cached(
-                        "SELECT path, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, mode, git_oid
-                     FROM stat_cache WHERE line_name = ?1 AND path = ?2",
-                    )?
-                    .query_row(params![line.name, rel], StatEntry::from_row)
-                    .optional()?
+                && let Some(entry) = Repo::lookup_stat_entry_conn(conn, &line.name, rel)?
                 && entry.matches(&stat)
             {
                 let dirty = entry.git_oid != leaf.oid.to_hex() || GitTreeLeaf::from_git_mode(stat.mode(), leaf.oid) != *leaf;
@@ -1088,9 +1082,7 @@ impl Repo {
         } else {
             walk_workspace_dir(root, root, &filter, &router, &mut record)?
         }
-        fn above(p: &str) -> impl Iterator<Item = &str> {
-            std::iter::successors(p.rsplit_once('/').map(|(d, _)| d), |d| d.rsplit_once('/').map(|(d, _)| d))
-        }
+        use layr_objects::fsutil::path_ancestors as above;
         let unseen: HashSet<_> = tracked_files
             .iter()
             .filter(|p| !visited.contains(*p) && !filter.skip_dirs.contains(*p))
@@ -1226,6 +1218,8 @@ impl Repo {
         // the heads', only those paths are walked: the others are their head entries, not even stat.
         let only = live_dirty
             .filter(|d| layers.iter().all(|l| l.name == MAIN_LAYER) && !d.contains(".gitignore") && !d.contains("layr.toml"));
+        let algo = self.git_hash_algo();
+        let mut to_hash: Vec<(String, String, PathBuf, fs::Metadata)> = Vec::new();
         let (links, sparse) = self.walk_workspace(line, layers, &[], only, Some(&heads), |rel, owner, path, meta| {
             cost::inc(cost::Cost::FilesStat);
             let Some(files) = scan.git.get_mut(&owner) else {
@@ -1240,14 +1234,39 @@ impl Repo {
                 files.insert(rel, (leaf.clone(), None));
                 return Ok(());
             }
-            let (mode, oid, bytes, update) =
-                Self::stat_hash_file_with(self.git_hash_algo(), path, meta, &rel, &stat_map, fence, keep_bytes)?;
+            if let Some((mode, oid)) = Self::stat_cache_hit(algo, meta, &rel, &stat_map, fence) {
+                files.insert(rel, (GitTreeLeaf::from_git_mode(mode, oid), None));
+                return Ok(());
+            }
+            to_hash.push((rel, owner, path.to_path_buf(), meta.clone()));
+            Ok(())
+        })?;
+        // Hash cache misses in parallel on multi-file cold/tmpfs scans (keeps 0–1 file edits serial
+        // with zero rayon wake overhead; cuts 20k-file tmpfs scan from ~250ms to ~62ms).
+        // Skip files deleted between directory walk and open (`NotFound`) cleanly.
+        let hash_one = |(rel, owner, path, meta): (String, String, PathBuf, fs::Metadata)| match Self::hash_workspace_file_with(
+            algo, &path, &meta, fence, keep_bytes,
+        ) {
+            Ok(h) => Ok::<_, anyhow::Error>(Some((rel, owner, h))),
+            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) => {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        };
+        let hashed: Vec<_> = if to_hash.len() <= 1 {
+            to_hash.into_iter().map(hash_one).collect::<Result<_>>()?
+        } else {
+            use rayon::prelude::*;
+            to_hash.into_par_iter().map(hash_one).collect::<Result<_>>()?
+        };
+        for (rel, owner, (mode, oid, bytes, update)) in hashed.into_iter().flatten() {
             if let Some(u) = update {
                 stat_updates.push((rel.clone(), u));
             }
-            files.insert(rel, (GitTreeLeaf::from_git_mode(mode, oid), bytes));
-            Ok(())
-        })?;
+            if let Some(files) = scan.git.get_mut(&owner) {
+                files.insert(rel, (GitTreeLeaf::from_git_mode(mode, oid), bytes));
+            }
+        }
 
         if let Some(main) = scan.git.get_mut(MAIN_LAYER) {
             // A sparse walk left every other path at its head entry.

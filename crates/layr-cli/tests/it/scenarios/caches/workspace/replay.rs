@@ -10,10 +10,9 @@ fn available(bin: &str) -> bool {
     Command::new(bin).arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
-/// Whether the main line keeps `ctime` across commands, so a manual save can continue the
-/// history of its restored graph.
-fn durable(fx: &RepoFixture) -> bool {
-    layr_objects::fsutil::path_has_trusted_ctime(&fx.main)
+/// Whether the main line's filesystem tracks mapped writes via `ctime` (matching `store.rs` manual save).
+fn tracks_mapped_writes(fx: &RepoFixture) -> bool {
+    layr_objects::fsutil::dir_tracks_mapped_writes(&fx.main)
 }
 
 /// Cargo checks a program edited to print B after a build of A. The graph is published for B with
@@ -35,15 +34,16 @@ fn a_check_after_an_edit_stays_warm_and_a_build_takes_the_edit() -> Result<()> {
     fx.layr(&fx.main, ["snap", "-m", "A"]).ok()?;
     fx.layr(&fx.main, ["cache", "warm", "target"]).ok()?;
     cargo(&fx.main, &["build"]);
-    fx.layr(&fx.main, ["cache", "save", "target"]).ok()?;
+    let first_save = fx.layr(&fx.main, ["cache", "save", "target"]).run()?;
+    if !tracks_mapped_writes(&fx) {
+        assert!(!first_save.success && first_save.stdout.contains("Skipped"), "{}", first_save.stdout);
+        return Ok(());
+    }
+    first_save.ensure_success()?;
     print("B")?;
     fx.layr(&fx.main, ["snap", "-m", "B"]).ok()?;
     cargo(&fx.main, &["check"]);
     let save = fx.layr(&fx.main, ["cache", "save", "target"]).ok()?;
-    if !durable(&fx) {
-        assert!(save.stdout.contains("Skipped"), "{}", save.stdout);
-        return Ok(());
-    }
     assert!(save.stdout.contains("Saved"), "{}", save.stdout);
     fs::remove_dir_all(fx.main.join("target"))?;
     let fork = fx.layr(&fx.main, ["fork", "next", "--mount", "target", "--json"]).ok()?;
@@ -82,14 +82,16 @@ fn a_partial_ninja_build_keeps_its_order_and_a_reverted_input_rebuilds() -> Resu
         rule consume\n  command = cp $in $out\nbuild gen: gen ../input\nbuild result: consume gen\n",
     )?;
     ninja(&fx.main, &[]);
-    fx.layr(&fx.main, ["cache", "save", "graph"]).ok()?;
+    let first_save = fx.layr(&fx.main, ["cache", "save", "graph"]).run()?;
+    if !tracks_mapped_writes(&fx) {
+        assert!(!first_save.success && first_save.stdout.contains("Skipped"), "{}", first_save.stdout);
+        return Ok(());
+    }
+    first_save.ensure_success()?;
     input("B")?;
     fx.layr(&fx.main, ["snap", "-m", "B"]).ok()?;
     ninja(&fx.main, &["gen"]);
     let save = fx.layr(&fx.main, ["cache", "save", "graph"]).ok()?;
-    if !durable(&fx) {
-        return Ok(());
-    }
     assert!(save.stdout.contains("Saved"), "{}", save.stdout);
     fs::remove_dir_all(fx.main.join("out"))?;
     fx.layr(&fx.main, ["fork", "next", "--mount", "graph"]).ok()?;
@@ -121,7 +123,7 @@ fn two_graphs_keep_partial_obligations_in_either_restore_order() -> Result<()> {
 
 fn two_graphs_in_order(anc: &str, part: &str) -> Result<()> {
     let fx = RepoFixture::init(&format!("replay-order-{anc}"), "replay");
-    if !durable(&fx) {
+    if !tracks_mapped_writes(&fx) {
         return Ok(());
     }
     fs::write(

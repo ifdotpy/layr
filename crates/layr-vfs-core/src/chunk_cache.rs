@@ -174,11 +174,7 @@ pub struct ChunkCache {
     bytes_used: AtomicUsize,
 }
 
-impl std::fmt::Debug for ChunkCache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ChunkCache").field("stats", &self.stats()).finish()
-    }
-}
+crate::impl_debug_fields!(ChunkCache, |s| "stats" => &s.stats());
 
 impl Default for ChunkCache {
     fn default() -> Self {

@@ -31,6 +31,12 @@ pub struct TestConfig {
     /// Controlled exclusively via `UPDATE_EXPECT=1` (cannot be committed in `testkit.toml`).
     #[serde(skip)]
     pub update_expect: bool,
+    /// Active when running under `NEXTEST_PROFILE=ci-tmpfs` (requires untrusted-ctime `$TMPDIR`).
+    #[serde(skip)]
+    pub tmpfs_lane: bool,
+    /// Active when running under `NEXTEST_PROFILE=ci-node` (requires privileged `layr-node-daemon`).
+    #[serde(skip)]
+    pub node_lane: bool,
 }
 
 static CACHED_CONFIG: OnceLock<TestConfig> = OnceLock::new();
@@ -46,6 +52,12 @@ impl TestConfig {
         if let Ok(profile) = std::env::var("NEXTEST_PROFILE") {
             if profile == "ci" {
                 cfg.strict = true;
+            } else if profile == "ci-tmpfs" {
+                cfg.strict = true;
+                cfg.tmpfs_lane = true;
+            } else if profile == "ci-node" {
+                cfg.strict = true;
+                cfg.node_lane = true;
             } else if let Some(b_name) = profile.strip_prefix("ci-")
                 && let Some(b) = Backend::from_name(b_name)
             {

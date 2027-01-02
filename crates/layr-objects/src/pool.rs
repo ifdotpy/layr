@@ -36,8 +36,7 @@ use std::{
     path::{Path, PathBuf},
     process, str,
     sync::{Arc, MutexGuard, OnceLock, atomic::Ordering::Relaxed},
-    thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use zstd_safe::{CCtx, DCtx, InBuffer, OutBuffer, ResetDirective, WriteBuf, compress_bound, get_error_name};
 
@@ -56,8 +55,8 @@ pub const MAX_BLOB_FRAME_RAW_LEN: u64 = 64 * 1024 * 1024;
 pub(crate) const MIN_BLOB_FRAME_LEN: u64 = 16;
 /// Minimum byte length of a valid zlib-compressed loose Git object (2-byte header + payload + 4-byte adler32).
 const MIN_GIT_OBJECT_LEN: u64 = 8;
-/// `stat_index/*.tsv`: `dev ino size mtime mtime_ns ctime ctime_ns oid path` per trusted file.
-const STAT_INDEX_HEADER: &str = "#v3";
+/// `stat_index/*.tsv`: `dev ino size mtime mtime_ns ctime ctime_ns oid path` per lease-verified file.
+const STAT_INDEX_HEADER: &str = "#v4";
 const RAW_LEAF_INDEX_MAGIC: &[u8; 8] = b"RAWIDX1\0";
 const RAW_LEAF_INDEX_NAME: &str = ".gc-raw-index";
 
@@ -349,9 +348,9 @@ impl ObjectPool {
 
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
-        create_dir_all(root.join("blobs"))?;
-        create_dir_all(root.join("git"))?;
-        create_dir_all(root.join("tmp"))?;
+        for sub in ["blobs", "git", "tmp"] {
+            create_dir_all(root.join(sub))?;
+        }
         let packs = PackStore::open(root.join("packs"), root.join("tmp"))?;
         Ok(Self::from_parts(root, packs))
     }
@@ -479,13 +478,19 @@ impl ObjectPool {
         };
         let t0 = sample()?;
         if grace.is_zero() {
-            let deadline = Instant::now() + Duration::from_millis(25);
-            while Instant::now() < deadline {
-                let t1 = sample()?;
-                if t1 > t0 {
-                    return Ok(t1);
+            let mut err = None;
+            let advanced = crate::fsutil::poll_clock_advance(t0, || match sample() {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    err = Some(e);
+                    None
                 }
-                thread::sleep(Duration::from_millis(1));
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+            if let Some(t1) = advanced {
+                return Ok(t1);
             }
         }
         Ok(t0)
@@ -833,16 +838,18 @@ impl ObjectPool {
         Ok(())
     }
 
+    fn fold_blob_frames(data: &[u8], mut emit: impl FnMut(&[u8; 4], &[u8]) -> Result<ObjectId>) -> Result<ObjectId> {
+        if data.len() > CHUNK_THRESHOLD {
+            let chunks = data.chunks(CHUNK_SIZE).map(|c| emit(b"RAW1", c)).collect::<Result<_>>()?;
+            let manifest = to_vec(&ChunkManifest { total_len: data.len() as u64, chunks, chunk_lens: vec![] })?;
+            return emit(b"CHK1", &manifest);
+        }
+        emit(b"RAW1", data)
+    }
+
     /// Compute the exact content-addressed `ObjectId` that `put_blob(data)` produces without writing to disk.
     pub fn blob_object_id(data: &[u8]) -> Result<ObjectId> {
-        if data.len() > CHUNK_THRESHOLD {
-            let chunks: Vec<_> = data.chunks(CHUNK_SIZE).map(|c| ObjectId::hash_tagged(b"RAW1", c)).collect();
-            return Ok(ObjectId::hash_tagged(
-                b"CHK1",
-                &to_vec(&ChunkManifest { total_len: data.len() as u64, chunks, chunk_lens: vec![] })?,
-            ));
-        }
-        Ok(ObjectId::hash_tagged(b"RAW1", data))
+        Self::fold_blob_frames(data, |tag, payload| Ok(ObjectId::hash_tagged(tag, payload)))
     }
 
     /// Store raw bytes in `~/.layr/objects/blobs/` (zstd-compressed; chunked if > 1 MiB).
@@ -945,12 +952,7 @@ impl ObjectPool {
     }
 
     fn put_blob_inner(&self, data: &[u8], private: bool) -> Result<ObjectId> {
-        if data.len() > CHUNK_THRESHOLD {
-            let chunks = data.chunks(CHUNK_SIZE).map(|c| self.put_raw_frame(b"RAW1", c, private)).collect::<Result<_>>()?;
-            let manifest = to_vec(&ChunkManifest { total_len: data.len() as u64, chunks, chunk_lens: vec![] })?;
-            return self.put_raw_frame(b"CHK1", &manifest, private);
-        }
-        self.put_raw_frame(b"RAW1", data, private)
+        Self::fold_blob_frames(data, |tag, payload| self.put_raw_frame(tag, payload, private))
     }
 
     fn put_raw_frame(&self, magic: &[u8; 4], payload: &[u8], private: bool) -> Result<ObjectId> {
@@ -1539,10 +1541,12 @@ impl ObjectPool {
 
         // Phase 2: parallel file read + FastCDC chunking + zstd compression + atomic blob store,
         // skipping files whose trusted stat key matches the stat index and whose blob exists.
-        let read: Vec<Option<(ObjectId, u64)>> = all_files
+        // On a miss, require `file_has_no_live_writer` + unchanged `fstat` before indexing the key
+        // so an active `MAP_SHARED` writer cannot poison the stat index.
+        let read: Vec<Option<(ObjectId, u64, bool)>> = all_files
             .par_iter()
             .enumerate()
-            .map(|(i, pf)| -> Result<Option<(ObjectId, u64)>> {
+            .map(|(i, pf)| -> Result<Option<(ObjectId, u64, bool)>> {
                 if source[i] != i {
                     return Ok(None);
                 }
@@ -1551,9 +1555,18 @@ impl ObjectPool {
                     && *key == pf.stat
                     && self.touch_blob_closure_if_present(oid)
                 {
-                    return Ok(Some((*oid, pf.stat.size)));
+                    return Ok(Some((*oid, pf.stat.size, true)));
                 }
-                let bytes = fs::read(&pf.path).with_context(|| format!("read {}", pf.path.display()))?;
+                let mut f = crate::fsutil::open_nofollow(&pf.path, false, false)
+                    .with_context(|| format!("open {}", pf.path.display()))?;
+                let lease_ok = pf.trusted
+                    && crate::fsutil::file_has_no_live_writer(&f, false)
+                    && f.metadata().ok().is_some_and(|m| FileStatKey::of(&m) == pf.stat);
+                let mut bytes = Vec::with_capacity(pf.stat.size.min(64 * 1024 * 1024) as usize);
+                f.read_to_end(&mut bytes).with_context(|| format!("read {}", pf.path.display()))?;
+                let indexable = lease_ok
+                    && bytes.len() as u64 == pf.stat.size
+                    && f.metadata().ok().is_some_and(|m| FileStatKey::of(&m) == pf.stat);
                 let len = bytes.len() as u64;
                 let oid = if bytes.len() > CHUNK_THRESHOLD {
                     let slices = fastcdc_chunks(&bytes);
@@ -1563,10 +1576,15 @@ impl ObjectPool {
                 } else {
                     self.put_blob(&bytes)?
                 };
-                Ok(Some((oid, len)))
+                Ok(Some((oid, len, indexable)))
             })
             .collect::<Result<Vec<_>>>()?;
-        let file_results: Vec<_> = source.iter().map(|&p| read[p].context("missing hard link source")).collect::<Result<_>>()?;
+        let mut file_results = Vec::with_capacity(all_files.len());
+        for (i, pf) in all_files.iter_mut().enumerate() {
+            let (oid, len, indexable) = read[source[i]].context("missing hard link source")?;
+            pf.trusted &= indexable;
+            file_results.push((oid, len));
+        }
 
         save_stat_index(&idx_path, &all_files, &file_results);
 

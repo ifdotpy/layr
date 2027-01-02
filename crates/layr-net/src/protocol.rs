@@ -47,7 +47,7 @@ use layr_core::{
 };
 use layr_objects::{
     GitHashAlgo, GitObjKind, GitOid, ObjectId, ObjectPool, WrappedLayerKey,
-    cost::{Cost, NetOp, inc, net_op::peer},
+    cost::{Cost, NetOp, inc},
     decode_git_commit,
     fsutil::unpoison,
     git_hash_with, unwrap_layer_key,
@@ -137,23 +137,19 @@ pub struct HealthResponse {
     pub push_expect_cas: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ObjectsHasRequest {
-    #[serde(default)]
     pub blobs: Vec<String>,
-    #[serde(default)]
     pub git: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ObjectsHasResponse {
-    #[serde(default)]
     pub have_blobs: Vec<String>,
-    #[serde(default)]
     pub missing_blobs: Vec<String>,
-    #[serde(default)]
     pub have_git: Vec<String>,
-    #[serde(default)]
     pub missing_git: Vec<String>,
 }
 
@@ -177,8 +173,6 @@ pub struct WireCommitRecord {
     #[serde(default)]
     pub raw_git_b64: Option<String>,
 }
-
-pub use layr_cache::CacheEntryRecord;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActionCacheRecord {
@@ -229,6 +223,82 @@ pub struct AttachmentRecord {
     pub created_at: i64,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ProjectMetaSnapshot {
+    pub project: String,
+    #[serde(default)]
+    pub layers: Vec<LayerRecord>,
+    #[serde(default)]
+    pub refs: Vec<RefRecord>,
+    #[serde(default)]
+    pub commits: Vec<WireCommitRecord>,
+    #[serde(default)]
+    pub cache_entries: Vec<CacheEntryRecord>,
+    #[serde(default)]
+    pub action_cache: Vec<ActionCacheRecord>,
+    #[serde(default)]
+    pub changes: Vec<ChangeRecord>,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentRecord>,
+    /// Client `have` commit OIDs whose full object closure the server holds (v2.2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub common: Vec<String>,
+    /// Project Git hash algorithm (`"sha256"` for SHA-256 projects; omitted for SHA-1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_hash_algo: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectPushRequest {
+    pub layers: Vec<LayerRecord>,
+    pub refs: Vec<RefRecord>,
+    pub commits: Vec<WireCommitRecord>,
+    pub cache_entries: Vec<CacheEntryRecord>,
+    pub action_cache: Vec<ActionCacheRecord>,
+    pub changes: Vec<ChangeRecord>,
+    pub attachments: Vec<AttachmentRecord>,
+    /// Optional atomic compare-and-swap precondition on `refs/heads/main` checked inside the
+    /// receiver's SQLite write transaction (`layr push --expect`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_main_oid: Option<String>,
+    /// True when `commits` was trimmed against `GET /meta?have=...` `common` (v2.2 delta push).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub delta: bool,
+    /// Project Git hash algorithm (`"sha256"` for SHA-256 projects; omitted for SHA-1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_hash_algo: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ProjectPushResponse {
+    pub accepted_layers: usize,
+    pub accepted_commits: usize,
+    pub accepted_refs: usize,
+    pub accepted_caches: usize,
+    #[serde(default)]
+    pub accepted_action_caches: usize,
+    pub accepted_changes: usize,
+    pub accepted_attachments: usize,
+    /// Received branch refs not written because they would move back (the sender is behind).
+    #[serde(default)]
+    pub skipped_refs: usize,
+    /// Received branch refs refused because a local line stands on a divergent commit (#497).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_refs: Vec<String>,
+}
+
+pub use layr_cache::CacheEntryRecord;
+
+/// Result of a conditional `/meta` request.
+#[derive(Debug)]
+pub enum MetaFetch {
+    /// The peer's snapshot still has the ETag that was sent.
+    NotModified,
+    /// A full snapshot, with the peer's ETag when it sends one.
+    Changed { snapshot: Box<ProjectMetaSnapshot>, etag: Option<String> },
+}
+
 impl AttachmentRecord {
     pub const SELECT_COLS: &'static str = ATTACHMENT_SELECT_COLS;
 
@@ -260,86 +330,6 @@ impl AttachmentRecord {
             self.created_at,
         )
     }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-pub struct ProjectMetaSnapshot {
-    pub project: String,
-    #[serde(default)]
-    pub layers: Vec<LayerRecord>,
-    #[serde(default)]
-    pub refs: Vec<RefRecord>,
-    #[serde(default)]
-    pub commits: Vec<WireCommitRecord>,
-    #[serde(default)]
-    pub cache_entries: Vec<CacheEntryRecord>,
-    #[serde(default)]
-    pub action_cache: Vec<ActionCacheRecord>,
-    #[serde(default)]
-    pub changes: Vec<ChangeRecord>,
-    #[serde(default)]
-    pub attachments: Vec<AttachmentRecord>,
-    /// Client `have` commit OIDs whose full object closure the server holds (v2.2).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub common: Vec<String>,
-    /// Project Git hash algorithm (`"sha256"` for SHA-256 projects; omitted for SHA-1).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub git_hash_algo: Option<String>,
-}
-
-/// Result of a conditional `/meta` request.
-#[derive(Debug)]
-pub enum MetaFetch {
-    /// The peer's snapshot still has the ETag that was sent.
-    NotModified,
-    /// A full snapshot, with the peer's ETag when it sends one.
-    Changed { snapshot: Box<ProjectMetaSnapshot>, etag: Option<String> },
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-pub struct ProjectPushRequest {
-    #[serde(default)]
-    pub layers: Vec<LayerRecord>,
-    #[serde(default)]
-    pub refs: Vec<RefRecord>,
-    #[serde(default)]
-    pub commits: Vec<WireCommitRecord>,
-    #[serde(default)]
-    pub cache_entries: Vec<CacheEntryRecord>,
-    #[serde(default)]
-    pub action_cache: Vec<ActionCacheRecord>,
-    #[serde(default)]
-    pub changes: Vec<ChangeRecord>,
-    #[serde(default)]
-    pub attachments: Vec<AttachmentRecord>,
-    /// Optional atomic compare-and-swap precondition on `refs/heads/main` checked inside the
-    /// receiver's SQLite write transaction (`layr push --expect`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_main_oid: Option<String>,
-    /// True when `commits` was trimmed against `GET /meta?have=...` `common` (v2.2 delta push).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub delta: bool,
-    /// Project Git hash algorithm (`"sha256"` for SHA-256 projects; omitted for SHA-1).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub git_hash_algo: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-pub struct ProjectPushResponse {
-    pub accepted_layers: usize,
-    pub accepted_commits: usize,
-    pub accepted_refs: usize,
-    pub accepted_caches: usize,
-    #[serde(default)]
-    pub accepted_action_caches: usize,
-    pub accepted_changes: usize,
-    pub accepted_attachments: usize,
-    /// Received branch refs not written because they would move back (the sender is behind).
-    #[serde(default)]
-    pub skipped_refs: usize,
-    /// Received branch refs refused because a local line stands on a divergent commit (#497).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub refused_refs: Vec<String>,
 }
 
 /// Request payload for `POST /v2/projects/{project}/run` (`layr run --on <peer>`, ADR-0007).
@@ -1555,6 +1545,7 @@ fn error_response(err: HttpError) -> Response<Full<Bytes>> {
 }
 
 async fn handle_http_request(state: Arc<ServerState>, req: Request<Incoming>) -> Response<Full<Bytes>> {
+    inc(Cost::Served);
     state.metrics.requests_total.fetch_add(1, Relaxed);
     let mut resp = match dispatch_request(state.clone(), req).await {
         Ok(resp) => resp,
@@ -2201,7 +2192,7 @@ impl PeerClient {
     }
 
     pub async fn health(&self) -> Result<HealthResponse> {
-        let resp = self.client.send(peer::HEALTH, Method::GET, &format!("{}/v2/health", self.base_url), &[], vec![]).await?;
+        let resp = self.client.send(NetOp::PeerHealth, Method::GET, &format!("{}/v2/health", self.base_url), &[], vec![]).await?;
         self.note_proto(&resp);
         resp.ensure_ok("GET /v2/health").await?.json().await.context("decode HealthResponse")
     }
@@ -2221,12 +2212,12 @@ impl PeerClient {
         ObjectsHasRequest { blobs: blobs.iter().map(ObjectId::to_hex).collect(), git: git.iter().map(GitOid::to_hex).collect() }
     }
     pub async fn has_objects(&self, blobs: &[ObjectId], git: &[GitOid]) -> Result<ObjectsHasResponse> {
-        self.post_signed_json(peer::HAS, "/v2/objects/has", &Self::ids_req(blobs, git), "decode ObjectsHasResponse").await
+        self.post_signed_json(NetOp::PeerHas, "/v2/objects/has", &Self::ids_req(blobs, git), "decode ObjectsHasResponse").await
     }
     pub async fn has_objects_missing(&self, blobs: &[ObjectId], git: &[GitOid]) -> Result<(Vec<ObjectId>, Vec<GitOid>, usize)> {
         let (miss_blobs, miss_git): (Vec<_>, Vec<_>) = if self.is_v22()
             && let resp = self
-                .send_signed(peer::HAS, Method::POST, "/v2/objects/has", encode_lid1(blobs, git), Some(IDS_MEDIA_TYPE))
+                .send_signed(NetOp::PeerHas, Method::POST, "/v2/objects/has", encode_lid1(blobs, git), Some(IDS_MEDIA_TYPE))
                 .await?
             && !self.rejected_v22(resp.status())
         {
@@ -2254,11 +2245,11 @@ impl PeerClient {
         }
     }
     pub async fn get_blob(&self, id: &ObjectId) -> Result<Option<Vec<u8>>> {
-        self.get_opt_bytes(peer::BLOB_GET, &format!("/v2/objects/blob/{id}"), MAX_REQUEST_BODY_BYTES).await
+        self.get_opt_bytes(NetOp::PeerBlobGet, &format!("/v2/objects/blob/{id}"), MAX_REQUEST_BODY_BYTES).await
     }
     pub async fn put_blob(&self, id: &ObjectId, frame: &[u8], is_private: bool) -> Result<()> {
         self.put_signed_bytes(
-            peer::BLOB_PUT,
+            NetOp::PeerBlobPut,
             &format!("/v2/objects/blob/{id}{}", if is_private { "?private=1" } else { "" }),
             frame,
             &[],
@@ -2266,10 +2257,10 @@ impl PeerClient {
         .await
     }
     pub async fn get_git(&self, oid: &GitOid) -> Result<Option<Vec<u8>>> {
-        self.get_opt_bytes(peer::GIT_GET, &format!("/v2/objects/git/{oid}"), MAX_SINGLE_GIT_BODY_BYTES).await
+        self.get_opt_bytes(NetOp::PeerGitGet, &format!("/v2/objects/git/{oid}"), MAX_SINGLE_GIT_BODY_BYTES).await
     }
     pub async fn put_git(&self, oid: &GitOid, raw: &[u8]) -> Result<()> {
-        self.put_signed_bytes(peer::GIT_PUT, &format!("/v2/objects/git/{oid}"), raw, &[]).await
+        self.put_signed_bytes(NetOp::PeerGitPut, &format!("/v2/objects/git/{oid}"), raw, &[]).await
     }
 
     pub async fn batch_put(&self, items: &[BatchFrame]) -> Result<bool> {
@@ -2280,7 +2271,7 @@ impl PeerClient {
         let (wire, zstd) = maybe_compress_request(encode_batch_frames(items), has_raw && self.is_v22());
         let extra = if zstd { &[("content-encoding", "zstd")][..] } else { &[] };
         let resp = self
-            .send_signed_extra(peer::BATCH_PUT, Method::POST, "/v2/objects/batch-put", wire, Some(BATCH_MEDIA_TYPE), extra)
+            .send_signed_extra(NetOp::PeerBatchPut, Method::POST, "/v2/objects/batch-put", wire, Some(BATCH_MEDIA_TYPE), extra)
             .await?;
         if matches!(resp.status(), StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED)
             || ((has_raw || zstd) && self.rejected_v22(resp.status()))
@@ -2303,7 +2294,7 @@ impl PeerClient {
         if self.is_v22() {
             let resp = self
                 .send_signed_extra(
-                    peer::BATCH_GET,
+                    NetOp::PeerBatchGet,
                     Method::POST,
                     "/v2/objects/batch-get",
                     encode_lid1(blobs, git),
@@ -2330,7 +2321,7 @@ impl PeerClient {
         }
         let body = to_vec(&Self::ids_req(blobs, git))?;
         let resp =
-            self.send_signed(peer::BATCH_GET, Method::POST, "/v2/objects/batch-get", body, Some("application/json")).await?;
+            self.send_signed(NetOp::PeerBatchGet, Method::POST, "/v2/objects/batch-get", body, Some("application/json")).await?;
         if is_missing(resp.status()) {
             resp.drain_body().await;
             return Ok(None);
@@ -2352,7 +2343,7 @@ impl PeerClient {
             Some(e) => vec![("accept-encoding", "zstd"), ("if-none-match", e)],
             None => vec![("accept-encoding", "zstd")],
         };
-        let resp = self.send_signed_extra(peer::META, Method::GET, &path, vec![], None, &extra).await?;
+        let resp = self.send_signed_extra(NetOp::PeerMeta, Method::GET, &path, vec![], None, &extra).await?;
         if allow_404 && resp.status() == StatusCode::NOT_FOUND {
             resp.drain_body().await;
             return Ok(None);
@@ -2400,14 +2391,14 @@ impl PeerClient {
         }
     }
     pub async fn push_project_meta(&self, project: &str, req: &ProjectPushRequest) -> Result<ProjectPushResponse> {
-        self.post_signed_json(peer::PUSH, &format!("/v2/projects/{project}/push"), req, "decode ProjectPushResponse").await
+        self.post_signed_json(NetOp::PeerPush, &format!("/v2/projects/{project}/push"), req, "decode ProjectPushResponse").await
     }
     pub async fn remote_run(&self, project: &str, req: &RemoteRunRequest) -> Result<RemoteRunResponse> {
-        self.post_signed_json(peer::RUN, &format!("/v2/projects/{project}/run"), req, "decode RemoteRunResponse").await
+        self.post_signed_json(NetOp::PeerRun, &format!("/v2/projects/{project}/run"), req, "decode RemoteRunResponse").await
     }
     pub async fn get_action(&self, project: &str, key: &str) -> Result<Option<(ObjectId, Vec<u8>)>> {
         let Some(resp) = self
-            .get_opt_extra(peer::ACTION_GET, &format!("/v2/projects/{project}/action/{key}"), &[("accept", BATCH_MEDIA_TYPE)])
+            .get_opt_extra(NetOp::PeerActionGet, &format!("/v2/projects/{project}/action/{key}"), &[("accept", BATCH_MEDIA_TYPE)])
             .await?
         else {
             return Ok(None);
@@ -2415,7 +2406,6 @@ impl PeerClient {
         let oid = parse_obj(resp.header(HEADER_OBJECT_ID).context("missing action object id")?)?;
         let bundle = resp.header("content-type").is_some_and(|v| v.contains(BATCH_MEDIA_TYPE));
         let raw = resp.bytes_decoded(MAX_REQUEST_BODY_BYTES).await?;
-        inc(Cost::NetObjectsReceived);
         Ok(Some((oid, if bundle { decode_action_bundle(&oid, &raw)? } else { raw })))
     }
     pub async fn put_action(&self, project: &str, key: &str, object_id: &ObjectId, payload: &[u8]) -> Result<()> {
@@ -2423,7 +2413,7 @@ impl PeerClient {
         if self.is_v22() {
             let resp = self
                 .send_signed_extra(
-                    peer::ACTION_PUT,
+                    NetOp::PeerActionPut,
                     Method::PUT,
                     &path,
                     encode_action_bundle(object_id, payload)?,
@@ -2434,13 +2424,11 @@ impl PeerClient {
             if !self.rejected_v22(resp.status()) {
                 let resp = resp.ensure_ok(&format!("PUT {path}")).await?;
                 resp.drain_body().await;
-                inc(Cost::NetObjectsSent);
                 return Ok(());
             }
             resp.drain_body().await;
         }
-        self.put_signed_bytes(peer::ACTION_PUT, &path, payload, &[(HEADER_OBJECT_ID, &hex)]).await?;
-        inc(Cost::NetObjectsSent);
+        self.put_signed_bytes(NetOp::PeerActionPut, &path, payload, &[(HEADER_OBJECT_ID, &hex)]).await?;
         Ok(())
     }
 

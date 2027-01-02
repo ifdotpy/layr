@@ -1,29 +1,42 @@
 //! Single source of truth for local filesystem magic constants and `ctime` trust probes.
 
+use crate::cost::{Cost, inc};
 use ErrorKind::*;
 use anyhow::{Context, Result};
+#[cfg(unix)]
+use libc::{c_int, statfs};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 #[cfg(unix)]
 use std::ffi::{CStr, CString, OsString};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::mem::zeroed;
 #[cfg(unix)]
 use std::os::{
     fd::FromRawFd,
     unix::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawFd,
+        io::{AsRawFd, RawFd},
     },
 };
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     ffi::OsStr,
     fs::{self, File, Metadata, OpenOptions},
     io::{Error as IoError, ErrorKind, Read, Result as IoResult, Write},
-    path::{Component, Path},
-    process::Command,
+    path::{Component, Path, PathBuf},
+    process::{self, Command},
     sync::{LockResult, PoisonError},
+    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
+};
+#[cfg(target_os = "linux")]
+use std::{
+    collections::HashMap,
+    ptr::null_mut,
+    sync::{Mutex, OnceLock},
 };
 
 /// Lowercase hex SHA-256 digest (shared SSOT across S3 SigV4 and release verification).
@@ -65,21 +78,90 @@ impl LocalTool {
 
 /// Spawn a fixed, non-network local system tool (cannot launch `env`, `sh`, `curl`, `aws`, `git`).
 pub fn local_tool_cmd(tool: LocalTool) -> Command {
+    inc(Cost::ExecTools);
     #[expect(clippy::disallowed_methods)]
     Command::new(tool.program())
 }
 
 /// Spawn an explicit user-configured command (`layr run`, `layr memo`, compiler wrapper, editor).
-/// Restricted by `tests/it/meta/hygiene.rs` to audited user-execution modules (never `layr-net`).
 pub fn user_exec_cmd(program: impl AsRef<OsStr>) -> Command {
+    inc(Cost::ExecTools);
     #[expect(clippy::disallowed_methods)]
     Command::new(program)
+}
+
+/// Metered `File::sync_all` wrapper (production code uses this instead of raw `sync_all`).
+pub fn fsync_file(file: &File) -> IoResult<()> {
+    inc(Cost::Fsyncs);
+    #[expect(clippy::disallowed_methods)]
+    file.sync_all()
+}
+
+/// Metered `File::sync_data` wrapper (production code uses this instead of raw `sync_data`).
+pub fn fsync_data(file: &File) -> IoResult<()> {
+    inc(Cost::Fsyncs);
+    #[expect(clippy::disallowed_methods)]
+    file.sync_data()
+}
+
+/// Re-execute the current `layr` binary (detached trash reaper, daemon restart, background worker).
+/// Takes no program path so it cannot be misused to launch arbitrary tools, and clears
+/// `LAYR_COST_HANDOFF` by default so nested spawns never double-decrement `in_flight`.
+pub fn layr_self_cmd() -> IoResult<Command> {
+    let exe = std::env::current_exe()?;
+    #[expect(clippy::disallowed_methods)]
+    let mut cmd = Command::new(exe);
+    cmd.env_remove("LAYR_COST_HANDOFF");
+    Ok(cmd)
+}
+
+/// Select an absolute local Unix socket path `<= 96` bytes (under `home`, falling back to
+/// `temp_dir()` or `/tmp` when long/relative so macOS's 104-byte `sun_path` cap never fails).
+pub fn short_uds_path(home: &Path, filename: &str, tmp_prefix: &str) -> PathBuf {
+    let direct = home.join(filename);
+    if direct.as_os_str().len() <= 96 {
+        return direct;
+    }
+    let tag = &sha256_hex(direct.as_os_str().as_encoded_bytes())[..16];
+    let short_name = format!("{tmp_prefix}-{tag}.sock");
+    let td = std::env::temp_dir().join(&short_name);
+    if td.is_absolute() && td.as_os_str().len() <= 96 {
+        return td;
+    }
+    Path::new("/tmp").join(short_name)
+}
+
+/// True if `s` contains any ASCII control byte (`< 0x20` or `0x7f`).
+pub fn has_ctrl_byte(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// Verify that the peer on a connected Unix stream socket runs as `uid` (fail-closed on unknown OS).
+#[cfg(unix)]
+pub fn unix_peer_uid_matches(fd: RawFd, uid: libc::uid_t) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use libc::*;
+        let (mut c, mut l) = (ucred { pid: 0, uid: u32::MAX, gid: u32::MAX }, size_of::<ucred>() as _);
+        unsafe { getsockopt(fd, SOL_SOCKET, SO_PEERCRED, (&mut c as *mut ucred).cast(), &mut l) == 0 && c.uid == uid }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (mut u, mut g): (libc::uid_t, libc::gid_t) = (u32::MAX, u32::MAX);
+        unsafe { libc::getpeereid(fd, &mut u, &mut g) == 0 && u == uid }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (fd, uid);
+        false
+    }
 }
 
 pub const EXT_SUPER_MAGIC: i64 = 0xEF53;
 pub const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
 pub const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
 pub const ZFS_SUPER_MAGIC: i64 = 0x2FC1_2FC1;
+pub const TMPFS_MAGIC: i64 = 0x0102_1994;
 
 /// Recover a mutex or rwlock guard even after a panic poisoned the lock.
 pub fn unpoison<T>(res: LockResult<T>) -> T {
@@ -144,12 +226,12 @@ fn strip_win_verbatim_str(s: &str) -> Option<String> {
 /// Strip Windows verbatim prefixes when safe (`\\?\X:\...` or `\\?\UNC\server\share\...`,
 /// `< 248` chars, no trailing dots/spaces or reserved DOS device names) so external tools
 /// (`git.exe`, `cmd.exe`) accept canonicalized paths.
-pub fn strip_win_verbatim(path: &Path) -> std::borrow::Cow<'_, Path> {
+pub fn strip_win_verbatim(path: &Path) -> Cow<'_, Path> {
     #[cfg(windows)]
     if let Some(stripped) = path.to_str().and_then(strip_win_verbatim_str) {
-        return std::borrow::Cow::Owned(std::path::PathBuf::from(stripped));
+        return Cow::Owned(PathBuf::from(stripped));
     }
-    std::borrow::Cow::Borrowed(path)
+    Cow::Borrowed(path)
 }
 
 /// Open `path` without following symlinks (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix;
@@ -209,14 +291,18 @@ fn open_nofollow_with(path: &Path, writable: bool, dir: bool, mtime: bool) -> Io
 
 #[cfg(target_os = "linux")]
 #[allow(clippy::unnecessary_cast)]
-fn statfs_trusted_ctime(st: &libc::statfs) -> bool {
+fn statfs_trusted_ctime(st: &statfs) -> bool {
     matches!(st.f_type as i64, EXT_SUPER_MAGIC | BTRFS_SUPER_MAGIC | XFS_SUPER_MAGIC | ZFS_SUPER_MAGIC)
 }
 
 #[cfg(target_os = "macos")]
-fn statfs_trusted_ctime(st: &libc::statfs) -> bool {
-    let name = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) }.to_string_lossy().to_ascii_lowercase();
-    matches!(name.as_str(), "apfs" | "hfs")
+fn statfs_fstype(st: &statfs) -> String {
+    unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) }.to_string_lossy().to_ascii_lowercase()
+}
+
+#[cfg(target_os = "macos")]
+fn statfs_trusted_ctime(st: &statfs) -> bool {
+    matches!(statfs_fstype(st).as_str(), "apfs" | "hfs")
 }
 
 /// Where a stat was read: an open descriptor, or a path.
@@ -227,20 +313,34 @@ pub enum StatAt<'a> {
 }
 
 /// Whether `ctime` on the filesystem of `at` stands for content across commands: the kernel driver
-/// advances `ctime` on every write, mapped writes included (not FUSE, network mounts, overlayfs, or
-/// tmpfs). A descriptor is asked directly, so the answer is about the opened object.
+/// keeps durable keys across mounts and advances `ctime` on writes (including first-fault mapped
+/// writes when no writable shared mapping stays open — guarded separately by
+/// [`file_has_no_live_writer`]). Excludes FUSE, network mounts, overlayfs, and tmpfs.
+///
+/// Empirically verified on Linux 7.3.11 (`btrfs` vs `tmpfs` vs `overlayfs` vs `LayrFS`):
+/// - On Linux `ext4`/`btrfs`/`XFS`/`ZFS`, `page_mkwrite` write-protects clean pages so read-then-write,
+///   fault-around, `MAP_POPULATE`, and post-`msync`/`fsync` `MAP_SHARED` stores advance `ctime`.
+/// - On Linux `tmpfs` (`mm/shmem.c`), there is no `page_mkwrite` and no writeback, so all four
+///   read-then-write `MAP_SHARED` patterns modify file bytes without advancing `ctime` or `mtime`.
+/// - Note on macOS: HFS+ updates timestamps lazily at page-out; APFS is closed-source.
+/// - Note on Windows: `MapViewOfFile` timestamps are not guaranteed to advance -> always `false`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn has_trusted_ctime(at: StatAt<'_>) -> bool {
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: the descriptor is open, the path is NUL-terminated and `st` is writable POD memory.
+fn statfs_of(at: StatAt<'_>) -> Option<statfs> {
+    let mut st: statfs = unsafe { zeroed() };
+    // SAFETY: open fd or NUL-terminated path, `st` is writable POD memory.
     let rc = match at {
         StatAt::File(file) => unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) },
         StatAt::Path(path) => {
-            let Some(cpath) = CString::new(path.as_os_str().as_bytes()).ok() else { return false };
+            let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
             unsafe { libc::statfs(cpath.as_ptr(), &mut st) }
         }
     };
-    rc == 0 && statfs_trusted_ctime(&st)
+    (rc == 0).then_some(st)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn has_trusted_ctime(at: StatAt<'_>) -> bool {
+    statfs_of(at).is_some_and(|st| statfs_trusted_ctime(&st))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -250,6 +350,174 @@ pub fn has_trusted_ctime(_at: StatAt<'_>) -> bool {
 
 pub fn path_has_trusted_ctime(path: &Path) -> bool {
     has_trusted_ctime(StatAt::Path(path))
+}
+
+/// Whether `file` currently has NO open write descriptors and NO live writable `MAP_SHARED`
+/// mappings (even from a writer that already closed its file descriptor).
+///
+/// Why this is needed even on `btrfs`/`ext4`/`XFS`/`ZFS` (empirically reproduced on Linux 7.3.11):
+/// if a process maps a file `MAP_SHARED | PROT_WRITE`, writes once (dirtying the page), and holds
+/// the mapping open across a `layr status` scan, a second store into the already-dirty page does
+/// NOT fault and does NOT advance `ctime` — leaving `stat_cache` stuck "clean" forever even after
+/// the writer exits and calls `fsync`.
+///
+/// How this works without global signal handlers or root privileges:
+/// - Linux `fcntl(F_SETLEASE, F_RDLCK)` atomically fails with `EAGAIN` whenever any open write fd
+///   OR live writable `MAP_SHARED` mapping exists on the inode (dropping missed btrfs edits from
+///   1000/2000 to 0/2000 in stress tests, at ~3 µs per stat-cache store and 0 µs on cache hits).
+/// - We route any lease-break `SIGIO` strictly to this thread via `F_SETOWN_EX(F_OWNER_TID)` while
+///   `SIGIO` is masked on this thread, immediately release `F_UNLCK`, and drain any raced `SIGIO`
+///   with a zero-timeout `sigtimedwait` (treating a raced break as a live writer).
+/// - When `allow_foreign_readonly` is true (e.g. `layr-cc` caching root-owned `/usr/include/*`
+///   headers or `/usr/bin/clang`), `EACCES`/`EPERM` on a file owned by another UID with no
+///   group/other write bits (`mode & 0o022 == 0`) is permitted; workspace `stat_cache` passes `false`.
+#[cfg(target_os = "linux")]
+pub fn file_has_no_live_writer(file: &File, allow_foreign_readonly: bool) -> bool {
+    use libc::*;
+    const F_SETOWN_EX: c_int = 15;
+    const F_OWNER_TID: c_int = 0;
+    #[repr(C)]
+    struct FOwnerEx {
+        kind: c_int,
+        pid: pid_t,
+    }
+    let fd = file.as_raw_fd();
+    // SAFETY: valid sigset_t operations on stack memory and valid open `fd`.
+    unsafe {
+        let (mut sigio, mut old_mask, mut pre_pending): (sigset_t, sigset_t, sigset_t) = zeroed();
+        sigemptyset(&mut sigio);
+        sigaddset(&mut sigio, SIGIO);
+        if pthread_sigmask(SIG_BLOCK, &sigio, &mut old_mask) != 0 {
+            return false;
+        }
+        let had_sigio = sigpending(&mut pre_pending) == 0 && sigismember(&pre_pending, SIGIO) == 1;
+        let owner = FOwnerEx { kind: F_OWNER_TID, pid: syscall(SYS_gettid) as pid_t };
+        let ok = if fcntl(fd, F_SETOWN_EX, &owner as *const FOwnerEx) == 0 && fcntl(fd, F_SETLEASE, F_RDLCK) == 0 {
+            let unlocked = fcntl(fd, F_SETLEASE, F_UNLCK) == 0;
+            // Fail closed if SIGIO was already pending (cannot distinguish a raced lease break) or
+            // if unlock failed; otherwise retry EINTR and require explicit EAGAIN (no signal queued).
+            let no_break = if had_sigio {
+                false
+            } else {
+                loop {
+                    let rc = sigtimedwait(&sigio, null_mut(), &timespec { tv_sec: 0, tv_nsec: 0 });
+                    if rc == -1 {
+                        let e = IoError::last_os_error().raw_os_error();
+                        if e == Some(EINTR) {
+                            continue;
+                        }
+                        break e == Some(EAGAIN);
+                    }
+                    break false;
+                }
+            };
+            unlocked && no_break
+        } else {
+            // Permit root-owned read-only system files (`/usr/include/*`, `/usr/bin/clang`) only.
+            matches!(IoError::last_os_error().raw_os_error(), Some(EACCES | EPERM))
+                && allow_foreign_readonly
+                && file.metadata().ok().is_some_and(|m| m.uid() == 0 && (m.mode() & 0o022) == 0)
+        };
+        let _ = pthread_sigmask(SIG_SETMASK, &old_mask, null_mut());
+        ok
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn file_has_no_live_writer(_file: &File, _allow_foreign_readonly: bool) -> bool {
+    true
+}
+
+/// Whether `dir`'s filesystem advances `ctime` on read-then-write `MAP_SHARED` stores within a
+/// single command/run (used to gate `run --work` slots and manual `cache save` without disabling
+/// working `overlayfs`-over-disk or `LayrFS` mounts).
+///
+/// Split from [`has_trusted_ctime`] because `overlayfs` and `LayrFS` do not keep cross-mount
+/// durable `stat_cache` keys, yet DO advance `ctime` on every mapped write when backed by disk or
+/// FUSE `FOPEN_DIRECT_IO` — whereas `tmpfs` (and `overlayfs` with a `tmpfs` upperdir) silently
+/// drop `ctime` updates after a prior read fault.
+///
+/// Empirically verified on Linux 7.3.11:
+/// - Fast path: `ext4`/`btrfs`/`XFS`/`ZFS` -> `true`; `tmpfs` (`TMPFS_MAGIC`) -> `false`.
+/// - Other writable Linux filesystems (`overlayfs`, `FUSE`, etc.): runs a once-per-`st_dev` cached
+///   **read-first** `MAP_SHARED` probe (a write-first probe would falsely pass `tmpfs` because
+///   `mm/memory.c:fault_dirty_shared_page` updates `ctime` on the initial write fault!).
+#[cfg(target_os = "linux")]
+pub fn dir_tracks_mapped_writes(dir: &Path) -> bool {
+    let Ok(meta) = fs::metadata(dir) else { return false };
+    if !meta.is_dir() {
+        return false;
+    }
+    let Some(st) = statfs_of(StatAt::Path(dir)) else { return false };
+    if statfs_trusted_ctime(&st) {
+        return true;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    if st.f_type as i64 == TMPFS_MAGIC {
+        return false;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<u64, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&cached) = unpoison(cache.lock()).get(&meta.dev()) {
+        return cached;
+    }
+    let probe_dir = {
+        let dot_git = dir.join(".git");
+        if fs::metadata(&dot_git).ok().is_some_and(|m| m.is_dir() && m.dev() == meta.dev()) { dot_git } else { dir.to_path_buf() }
+    };
+    match probe_read_first_mmap_ctime(&probe_dir) {
+        Some(tracked) => {
+            unpoison(cache.lock()).insert(meta.dev(), tracked);
+            tracked
+        }
+        None => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_read_first_mmap_ctime(dir: &Path) -> Option<bool> {
+    use libc::{MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE, mmap, munmap};
+    use std::ptr::{read_volatile, write_volatile};
+    let tag = format!("{}.{:016x}", process::id(), rand::random::<u64>());
+    let (path, marker) = (dir.join(format!(".layr-mmap-probe.{tag}")), dir.join(format!(".layr-mmap-tick.{tag}")));
+    let res = (|| -> Option<bool> {
+        let mut o = OpenOptions::new();
+        o.create_new(true).read(true).write(true);
+        let mut f = o.open(&path).ok()?;
+        f.write_all(b"a").ok()?;
+        // Flush so the initial page is clean before mapping (disk FSes only fault on clean pages).
+        fsync_file(&f).ok()?;
+        let before = FileStatKey::of(&f.metadata().ok()?);
+        // Advance the filesystem clock strictly past `before` using a separate marker file so
+        // `path`'s own `ctime` is untouched prior to the mapped store.
+        let _ = o.open(&marker).ok()?;
+        advance_clock_marker(&marker)?;
+        // SAFETY: `f` is a 1-byte writable regular file; mapping is unmapped before `f` closes.
+        let ptr = unsafe { mmap(null_mut(), 1, PROT_READ | PROT_WRITE, MAP_SHARED, f.as_raw_fd(), 0) };
+        if ptr == MAP_FAILED {
+            return Some(false);
+        }
+        unsafe {
+            // Read fault FIRST: exposes filesystems lacking `page_mkwrite` (e.g. tmpfs / tmpfs-backed overlayfs).
+            let v = read_volatile(ptr.cast::<u8>());
+            write_volatile(ptr.cast::<u8>(), v.wrapping_add(1));
+            munmap(ptr, 1);
+        }
+        let after = FileStatKey::of(&f.metadata().ok()?);
+        Some((after.ctime_secs, after.ctime_nanos) > (before.ctime_secs, before.ctime_nanos))
+    })();
+    let _ = (fs::remove_file(&path), fs::remove_file(&marker));
+    res
+}
+
+#[cfg(target_os = "macos")]
+pub fn dir_tracks_mapped_writes(dir: &Path) -> bool {
+    statfs_of(StatAt::Path(dir)).is_some_and(|st| matches!(statfs_fstype(&st).as_str(), "apfs" | "hfs" | "layrfs"))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn dir_tracks_mapped_writes(_dir: &Path) -> bool {
+    false
 }
 
 fn touch_atime_marker(file: &File) -> Option<FileStatKey> {
@@ -287,26 +555,30 @@ pub fn fs_clock_marker(path: &Path) -> Option<(i64, u32)> {
     clock_stamp(&File::open(path).ok()?)
 }
 
-/// Wait until the filesystem `ctime` clock on `path` strictly advances past its current tick
-/// (zero sleep on multigrain kernels; 1–4 ms on coarse-jiffy kernels) so earlier writes are
-/// strictly older than the returned marker.
-pub fn advance_clock_marker(path: &Path) -> Option<(i64, u32)> {
-    let file = File::open(path).ok()?;
-    let start = clock_stamp(&file)?;
+/// Poll `read` (up to 50 ms at 1 ms steps) until the monotonic clock strictly advances past `start`.
+pub fn poll_clock_advance<T: Ord>(start: T, mut read: impl FnMut() -> Option<T>) -> Option<T> {
     for _ in 0..50 {
-        let cur = clock_stamp(&file)?;
+        let cur = read()?;
         if cur > start {
             return Some(cur);
         }
-        std::thread::sleep(Duration::from_millis(1));
+        thread::sleep(Duration::from_millis(1));
     }
-    Some(start)
+    None
+}
+
+/// Wait until the filesystem `ctime` clock on `path` strictly advances past its current tick
+/// (zero sleep on multigrain kernels; 1–4 ms on coarse-jiffy kernels) so earlier writes are
+/// strictly older than the returned marker. Returns `None` if the clock did not advance.
+pub fn advance_clock_marker(path: &Path) -> Option<(i64, u32)> {
+    let file = File::open(path).ok()?;
+    poll_clock_advance(clock_stamp(&file)?, || clock_stamp(&file))
 }
 
 /// Whether the running Linux kernel version is at least `(min_major, min_minor)`.
 #[cfg(target_os = "linux")]
 pub fn linux_kernel_at_least(min_major: u32, min_minor: u32) -> bool {
-    let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+    let mut uts: libc::utsname = unsafe { zeroed() };
     // SAFETY: `uts` is valid writable memory.
     if unsafe { libc::uname(&mut uts) } != 0 {
         return false;
@@ -398,10 +670,10 @@ impl FileStatKey {
     /// Whether this key of the open `file`, read no earlier than `now` (a clock read before the
     /// stat), can stand for the file's content: an unchanged key then means unchanged content.
     /// That needs a filesystem whose kernel keeps `ctime` across commands, a key outside the
-    /// racy window ([`Self::settled`]) and a quiescent producer: bytes changed through a writable
-    /// shared mapping keep both times.
+    /// racy window ([`Self::settled`]) and no active writer/writable shared mapping
+    /// ([`file_has_no_live_writer`]).
     pub fn trusted(&self, file: &File, now: i64) -> bool {
-        self.settled(now) && has_trusted_ctime(StatAt::File(file))
+        self.settled(now) && has_trusted_ctime(StatAt::File(file)) && file_has_no_live_writer(file, true)
     }
 
     /// Both times are outside the one-second racy window before `now`, so a later write in the
@@ -437,7 +709,7 @@ impl DirCursor {
     }
 
     /// Open `name` in the deepest open directory.
-    fn open_child(&self, name: &OsStr, kind: libc::c_int) -> Option<File> {
+    fn open_child(&self, name: &OsStr, kind: c_int) -> Option<File> {
         use libc::*;
         let parent = self.stack.last().map_or(&self.root, |(_, f)| f);
         let c = CString::new(name.as_bytes()).ok()?;
@@ -465,8 +737,13 @@ impl DirCursor {
     }
 }
 
+/// Iterate parent directory prefixes of a slash-separated relative path (`"a/b/c"` -> `"a/b"`, `"a"`).
+pub fn path_ancestors(p: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(p.rsplit_once('/').map(|(d, _)| d), |d| d.rsplit_once('/').map(|(x, _)| x))
+}
+
 /// Decode raw bytes as UTF-8, replacing invalid sequences with U+FFFD.
-pub fn lossy(b: &[u8]) -> std::borrow::Cow<'_, str> {
+pub fn lossy(b: &[u8]) -> Cow<'_, str> {
     String::from_utf8_lossy(b)
 }
 
@@ -476,7 +753,7 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8], tag: &str, mode: Option<u32>
     const MAX_TEMP_ATTEMPTS: usize = 8;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).with_context(|| format!("create parent dir {}", parent.display()))?;
-    let pid = std::process::id();
+    let pid = process::id();
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
     #[cfg(unix)]
@@ -495,7 +772,7 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8], tag: &str, mode: Option<u32>
             Err(e) => return Err(e).with_context(|| format!("create temp {}", cand.display())),
         }
     };
-    let res = file.write_all(bytes).and_then(|()| if sync { file.sync_all() } else { Ok(()) });
+    let res = file.write_all(bytes).and_then(|()| if sync { fsync_file(&file) } else { Ok(()) });
     drop(file);
     if let Err(e) = res.and_then(|()| fs::rename(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
@@ -566,23 +843,20 @@ fn percent_decode_with(s: &str, plus_as_space: bool) -> String {
     lossy(&out).into_owned()
 }
 
-pub fn parse_query(query: &str) -> BTreeMap<String, String> {
+fn parse_query_with(query: &str, form: bool) -> BTreeMap<String, String> {
     query
         .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .map(|(k, v)| (percent_decode_with(k, false), percent_decode_with(v, false)))
+        .filter_map(|p| if form { (!p.is_empty()).then(|| p.split_once('=').unwrap_or((p, ""))) } else { p.split_once('=') })
+        .map(|(k, v)| (percent_decode_with(k, form), percent_decode_with(v, form)))
         .collect()
 }
 
+pub fn parse_query(query: &str) -> BTreeMap<String, String> {
+    parse_query_with(query, false)
+}
+
 pub fn parse_query_form(query: &str) -> BTreeMap<String, String> {
-    query
-        .split('&')
-        .filter(|p| !p.is_empty())
-        .map(|pair| {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            (percent_decode_with(k, true), percent_decode_with(v, true))
-        })
-        .collect()
+    parse_query_with(query, true)
 }
 
 /// Blocking HTTP/1.1 JSON request/response exchange over any local `Read + Write` stream.
@@ -948,6 +1222,50 @@ mod tests {
             long_unc.as_str(),
         ] {
             assert_eq!(strip_win_verbatim_str(input), None, "expected None for {input}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lease_writer_check_and_read_first_mmap_probe_match_kernel_semantics() {
+        let dir = std::env::temp_dir().join(format!("layr-fsutil-lease-{}", rand::random::<u64>()));
+        let _guard = std::mem::DropGuard::new(dir.clone(), |p| _ = std::fs::remove_dir_all(p));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mapped.bin");
+        std::fs::write(&file, b"AAAA").unwrap();
+
+        let ro = File::open(&file).unwrap();
+        assert!(file_has_no_live_writer(&ro, false));
+
+        // Live writable MAP_SHARED mapping denies F_SETLEASE even after the writer fd closes.
+        let rw = OpenOptions::new().read(true).write(true).open(&file).unwrap();
+        let ptr = unsafe {
+            libc::mmap(std::ptr::null_mut(), 4, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, rw.as_raw_fd(), 0)
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        drop(rw);
+        assert!(!file_has_no_live_writer(&ro, false), "live writable MAP_SHARED must deny F_SETLEASE");
+        unsafe { libc::munmap(ptr, 4) };
+        assert!(file_has_no_live_writer(&ro, false), "after munmap, F_SETLEASE must succeed");
+
+        if let Ok(sys) = File::open("/etc/hosts")
+            && sys.metadata().is_ok_and(|m| m.uid() != unsafe { libc::geteuid() } && (m.mode() & 0o022) == 0)
+        {
+            assert!(!file_has_no_live_writer(&sys, false));
+            assert!(file_has_no_live_writer(&sys, true));
+        }
+
+        if path_has_trusted_ctime(&dir) {
+            assert!(dir_tracks_mapped_writes(&dir));
+            assert_eq!(probe_read_first_mmap_ctime(&dir), Some(true));
+        } else {
+            let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+            let cpath = CString::new(dir.as_os_str().as_bytes()).unwrap();
+            #[allow(clippy::unnecessary_cast)]
+            if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } == 0 && st.f_type as i64 == TMPFS_MAGIC {
+                assert!(!dir_tracks_mapped_writes(&dir));
+                assert_eq!(probe_read_first_mmap_ctime(&dir), Some(false));
+            }
         }
     }
 }

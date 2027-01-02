@@ -1,6 +1,6 @@
 use std::fs;
 
-use layr_testkit::{assert_cost, fixtures};
+use layr_testkit::{Cost, fixtures};
 
 use crate::support::RepoFixture;
 
@@ -34,9 +34,9 @@ fn stale_sibling_overlaps_cost_only_the_own_line_scan() {
     let (_, own) = fx.layr(&viewer, ["--json", "status", "--all-overlaps"]).measure().unwrap();
     let (out, cost) = fx.layr(&viewer, ["--json", "status"]).measure().unwrap();
     // `--all-overlaps` never checks sibling activity, so its stat count is the own line's scan alone.
-    assert_cost!(own, { FilesStat >= 101 });
-    let own_stat = own.0.get(&layr_testkit::Cost::FilesStat).copied().unwrap_or_default();
-    assert_cost!(cost, { FilesStat == own_stat });
+    assert!(own.get(Cost::FilesStat) >= 101, "{own:?}");
+    let own_stat = own.get(Cost::FilesStat);
+    assert_eq!(cost.get(Cost::FilesStat), own_stat);
     let status: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
     let stale: Vec<String> = siblings[..STALE_SIBLINGS].to_vec();
     assert_eq!(status["stale_overlap_lines"], serde_json::json!(stale));

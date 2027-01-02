@@ -25,7 +25,6 @@ use layr_objects::{GitOid, LayerKey, ObjectId};
 use std::mem::take;
 use std::{
     collections::{BTreeMap, HashSet},
-    fmt,
     sync::atomic::Ordering::{AcqRel, Acquire, Release},
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64},
     sync::{Arc, Mutex, MutexGuard, RwLock},
@@ -343,11 +342,7 @@ pub struct InodeSlab {
     inner: RwLock<SlabInner>,
 }
 
-impl fmt::Debug for InodeSlab {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("InodeSlab").field("live_count", &self.live_count()).finish()
-    }
-}
+crate::impl_debug_fields!(InodeSlab, |s| "live_count" => &s.live_count());
 
 impl InodeSlab {
     pub fn new_with_root(root_lower_dirs: Vec<LowerDirBinding>, root_mtime: i64) -> Self {

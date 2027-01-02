@@ -17,7 +17,6 @@ use crate::{
 };
 use FdMode::*;
 use std::{
-    fmt,
     fs::{File, OpenOptions},
     path::Path,
     sync::atomic::AtomicU64,
@@ -59,11 +58,7 @@ pub struct FdCache {
     evictions: AtomicU64,
 }
 
-impl fmt::Debug for FdCache {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FdCache").field("capacity", &self.capacity).field("stats", &self.stats()).finish()
-    }
-}
+crate::impl_debug_fields!(FdCache, |s| "capacity" => &s.capacity, "stats" => &s.stats());
 
 impl FdCache {
     pub fn new(capacity: usize) -> Self {
@@ -83,24 +78,30 @@ impl FdCache {
         self.inval_gen.load(Acquire)
     }
 
-    /// Obtain a cached read-only FD (or open `path` with `O_RDONLY` on miss), inserting into the
-    /// cache only if no invalidation raced since `expected_gen` was captured. Also accepts a cached
-    /// `ReadWrite` FD if present so reads after writes don't need a second FD.
-    pub fn get_or_open_read_checked(&self, ino: u64, path: &Path, expected_gen: u64) -> VfsResult<Arc<File>> {
+    fn open_or_cached(&self, ino: u64, path: &Path, write: bool, expected_gen: Option<u64>) -> VfsResult<Arc<File>> {
+        let mode = if write { ReadWrite } else { Read };
         {
             let mut g = self.inner.lock().unwrap();
-            if let Some(f) =
-                g.touch(&FdKey { ino, mode: Read }).cloned().or_else(|| g.touch(&FdKey { ino, mode: ReadWrite }).cloned())
-            {
+            let hit = g
+                .touch(&FdKey { ino, mode })
+                .cloned()
+                .or_else(|| (!write).then(|| g.touch(&FdKey { ino, mode: ReadWrite }).cloned()).flatten());
+            if let Some(f) = hit {
                 self.hits.fetch_add(1, Relaxed);
                 return Ok(f);
             }
         }
-
         self.misses.fetch_add(1, Relaxed);
-        let arc = Arc::new(OpenOptions::new().read(true).open(path)?);
-        self.insert_checked(FdKey { ino, mode: Read }, arc.clone(), Some(expected_gen));
+        let arc = Arc::new(OpenOptions::new().read(true).write(write).open(path)?);
+        self.insert_checked(FdKey { ino, mode }, arc.clone(), expected_gen);
         Ok(arc)
+    }
+
+    /// Obtain a cached read-only FD (or open `path` with `O_RDONLY` on miss), inserting into the
+    /// cache only if no invalidation raced since `expected_gen` was captured. Also accepts a cached
+    /// `ReadWrite` FD if present so reads after writes don't need a second FD.
+    pub fn get_or_open_read_checked(&self, ino: u64, path: &Path, expected_gen: u64) -> VfsResult<Arc<File>> {
+        self.open_or_cached(ino, path, false, Some(expected_gen))
     }
 
     /// Pre-seed a newly created upper file descriptor (`O_RDWR`) so the immediate follow-up `write()`
@@ -111,15 +112,7 @@ impl FdCache {
 
     /// Obtain a cached read-write FD (`O_RDWR`, never `O_WRONLY`), opening `path` on miss.
     pub fn get_or_open_write(&self, ino: u64, path: &Path) -> VfsResult<Arc<File>> {
-        if let Some(f) = self.inner.lock().unwrap().touch(&FdKey { ino, mode: ReadWrite }).cloned() {
-            self.hits.fetch_add(1, Relaxed);
-            return Ok(f);
-        }
-
-        self.misses.fetch_add(1, Relaxed);
-        let arc = Arc::new(OpenOptions::new().read(true).write(true).open(path)?);
-        self.insert_checked(FdKey { ino, mode: ReadWrite }, arc.clone(), None);
-        Ok(arc)
+        self.open_or_cached(ino, path, true, None)
     }
 
     fn insert_checked(&self, key: FdKey, file: Arc<File>, expected_gen: Option<u64>) {
@@ -212,12 +205,20 @@ pub fn pread_into(file: &File, offset: u64, dst: &mut [std::mem::MaybeUninit<u8>
 /// Positional write (`pwrite`) on a cached `File` without mutating file cursor. Like `pwrite(2)`,
 /// a write that fails after a prefix landed returns that prefix's length, so the caller can account
 /// for the bytes that really changed. It fails only when nothing was written.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn pwrite(file: &File, offset: u64, data: &[u8]) -> VfsResult<usize> {
+    #[cfg(unix)]
     use std::os::unix::fs::FileExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
     let mut written = 0usize;
     while written < data.len() {
-        match file.write_at(&data[written..], offset.saturating_add(written as u64)) {
+        let (chunk, pos) = (&data[written..], offset.saturating_add(written as u64));
+        #[cfg(unix)]
+        let step = file.write_at(chunk, pos);
+        #[cfg(windows)]
+        let step = file.seek_write(chunk, pos);
+        match step {
             Ok(0) if written == 0 => return Err(VfsError::Io("short write".into())),
             Err(e) if written == 0 => return Err(e.into()),
             Ok(0) | Err(_) => break,
@@ -248,21 +249,6 @@ pub fn pread_into(file: &File, offset: u64, dst: &mut [std::mem::MaybeUninit<u8>
         }
     }
     Ok(total)
-}
-
-#[cfg(windows)]
-pub fn pwrite(file: &File, offset: u64, data: &[u8]) -> VfsResult<usize> {
-    use std::os::windows::fs::FileExt;
-    let mut written = 0usize;
-    while written < data.len() {
-        match file.seek_write(&data[written..], offset.saturating_add(written as u64)) {
-            Ok(0) if written == 0 => return Err(VfsError::Io("short write".into())),
-            Err(e) if written == 0 => return Err(e.into()),
-            Ok(0) | Err(_) => break,
-            Ok(n) => written += n,
-        }
-    }
-    Ok(written)
 }
 
 #[cfg(test)]

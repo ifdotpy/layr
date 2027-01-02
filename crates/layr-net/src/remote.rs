@@ -6,7 +6,7 @@
 //! `git://` remotes strictly admit `Layer("main")` ONLY and refuse/filter private layers.
 
 use crate::{
-    http_client::{MeteredHttpClient, parse_cloud_scope_url},
+    http_client::{MeteredHttpClient, MeteredResponse, parse_cloud_scope_url},
     negotiate::{self, *},
     protocol::*,
     s3_sigv4::{SigV4S3Client, merge_meta_snapshots_checked},
@@ -23,7 +23,7 @@ use layr_core::{
 };
 use layr_objects::{
     GitHashAlgo, GitObjKind, GitOid, ObjectId, Tree, WrappedLayerKey,
-    cost::{self, Cost, net_op::s3},
+    cost::{self, Cost, NetOp},
     fsutil::lossy,
     fsutil::{opt_io, write_file_atomic},
     unwrap_layer_key,
@@ -270,13 +270,26 @@ impl S3Store {
         h
     }
 
+    async fn http_send(
+        &self,
+        url: &str,
+        bearer: Option<&str>,
+        op: NetOp,
+        method: Method,
+        ct: Option<&str>,
+        cond: Option<&str>,
+        body: Vec<u8>,
+    ) -> Result<MeteredResponse> {
+        let hdrs = Self::http_headers(bearer, ct, cond);
+        self.http_client.send(op, method, url, &hdrs, body).await
+    }
+
     pub async fn has_key_async(&self, rel: &str) -> Result<bool> {
         if let Some(p) = self.local_path(rel) {
             return Ok(p.is_file());
         }
         if let Some((url, bearer)) = self.http_target(rel) {
-            let hdrs = Self::http_headers(bearer.as_deref(), None, None);
-            let resp = self.http_client.send(s3::HEAD, Method::HEAD, &url, &hdrs, vec![]).await?;
+            let resp = self.http_send(&url, bearer.as_deref(), NetOp::S3Head, Method::HEAD, None, None, vec![]).await?;
             let ok = resp.status().is_success();
             resp.drain_body().await;
             return Ok(ok);
@@ -297,23 +310,19 @@ impl S3Store {
 
     pub async fn get_bytes_with_etag_async(&self, rel: &str) -> Result<Option<(Vec<u8>, Option<String>)>> {
         if let Some(p) = self.local_path(rel) {
-            return match opt_io(read(&p))? {
-                Some(b) => {
-                    let etag = Self::local_file_etag(&b);
-                    Ok(Some((b, Some(etag))))
-                }
-                None => Ok(None),
-            };
+            return Ok(opt_io(read(&p))?.map(|b| {
+                let etag = Self::local_file_etag(&b);
+                (b, Some(etag))
+            }));
         }
         if let Some((url, bearer)) = self.http_target(rel) {
-            let hdrs = Self::http_headers(bearer.as_deref(), None, None);
-            let resp = self.http_client.send(s3::GET, Method::GET, &url, &hdrs, vec![]).await?;
-            if resp.status() == StatusCode::NOT_FOUND {
+            let resp = self.http_send(&url, bearer.as_deref(), NetOp::S3Get, Method::GET, None, None, vec![]).await?;
+            let status = resp.status();
+            if status == StatusCode::NOT_FOUND {
                 resp.drain_body().await;
                 return Ok(None);
             }
-            if !resp.status().is_success() {
-                let status = resp.status();
+            if !status.is_success() {
                 resp.drain_body().await;
                 bail!("S3 GET {url} failed ({status})");
             }
@@ -335,7 +344,6 @@ impl S3Store {
                     bail!("aws s3api get-object s3://{bucket}/{key} failed: {}", stderr.trim());
                 }
                 let data = read(tmp)?;
-                cost::add(Cost::NetBytesReceived, data.len() as u64);
                 let etag = from_slice::<Value>(&out.stdout).ok().and_then(|v| v["ETag"].as_str().map(str::to_string));
                 Ok(Some((data, etag)))
             })
@@ -349,33 +357,33 @@ impl S3Store {
 
     pub async fn put_bytes_if_match_async(&self, rel: &str, bytes: Vec<u8>, cond: Option<&str>) -> Result<bool> {
         if let Some(p) = self.local_path(rel) {
-            if let Some(expected) = cond {
+            let _lock = if let Some(expected) = cond {
                 if let Some(parent) = p.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                let lock_path = p.with_extension("lock");
-                let lock_file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&lock_path)?;
+                let lock_file =
+                    fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(p.with_extension("lock"))?;
                 lock_file.lock()?;
                 let existing = opt_io(read(&p))?;
                 let ok = match (expected, existing.as_deref()) {
                     ("*", None) => true,
-                    ("*", Some(_)) => false,
-                    (tag, Some(cur)) => Self::local_file_etag(cur) == tag,
-                    (_, None) => false,
+                    (tag, Some(cur)) => tag != "*" && Self::local_file_etag(cur) == tag,
+                    _ => false,
                 };
                 if !ok {
                     return Ok(false);
                 }
-                write_file_atomic(&p, &bytes, "s3", None, false)?;
-                drop(lock_file);
-                return Ok(true);
-            }
+                Some(lock_file)
+            } else {
+                None
+            };
             write_file_atomic(&p, &bytes, "s3", None, false)?;
             return Ok(true);
         }
         if let Some((url, bearer)) = self.http_target(rel) {
-            let hdrs = Self::http_headers(bearer.as_deref(), Some("application/octet-stream"), cond);
-            let resp = self.http_client.send(s3::PUT, Method::PUT, &url, &hdrs, bytes).await?;
+            let resp = self
+                .http_send(&url, bearer.as_deref(), NetOp::S3Put, Method::PUT, Some("application/octet-stream"), cond, bytes)
+                .await?;
             let status = resp.status();
             resp.drain_body().await;
             if cond.is_some() && matches!(status, StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT) {
@@ -393,7 +401,6 @@ impl S3Store {
         run_blocking("aws s3api put-object", move || {
             with_aws_tmp_file(|tmp| {
                 fs::write(tmp, &bytes)?;
-                cost::add(Cost::NetBytesSent, bytes.len() as u64);
                 let mut args = vec!["s3api", "put-object", "--bucket", &bucket, "--key", &key, "--body"];
                 let tmp_s = tmp.to_string_lossy().into_owned();
                 args.push(&tmp_s);
@@ -450,21 +457,24 @@ pub(crate) enum AwsLocalConfig {
     GetRegion,
 }
 
+fn exec_aws(args: &[&str], paths: &[&OsStr], label: String) -> Result<Output> {
+    cost::inc(Cost::ExecTools);
+    #[expect(clippy::disallowed_methods)]
+    Command::new("aws").args(args).args(paths).output().with_context(|| format!("invoke aws {label}"))
+}
+
 pub(crate) fn run_aws_local(cmd: AwsLocalConfig) -> Result<Output> {
     let args: &[&str] = match cmd {
         AwsLocalConfig::ExportCredentials => &["configure", "export-credentials", "--format", "env-no-export"],
         AwsLocalConfig::GetRegion => &["configure", "get", "region"],
     };
-    #[expect(clippy::disallowed_methods)]
-    Command::new("aws").args(args).output().with_context(|| format!("invoke aws {}", args.join(" ")))
+    exec_aws(args, &[], args.join(" "))
 }
 
 /// Single audited entry point for invoking remote `aws` CLI operations (S3 fallback, ECR auth).
 pub fn run_aws(args: &[&str], paths: &[&OsStr]) -> Result<Output> {
-    cost::record_net_subprocess(s3::AWS_CLI, 0, 0);
-    let label = args.get(..2).unwrap_or(args).join(" ");
-    #[expect(clippy::disallowed_methods)]
-    Command::new("aws").args(args).args(paths).output().with_context(|| format!("invoke aws {label}"))
+    cost::record_net_op(NetOp::S3AwsCli);
+    exec_aws(args, paths, args.get(..2).unwrap_or(args).join(" "))
 }
 
 /// Call `f` with the path of a temporary file for `aws s3 cp`, and remove the file afterwards.

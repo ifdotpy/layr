@@ -100,11 +100,7 @@ pub struct ReaddirCache {
     inner: Mutex<StampedLru<ListingKey, Arc<Vec<DirEntry>>>>,
 }
 
-impl std::fmt::Debug for ReaddirCache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReaddirCache").field("capacity", &self.capacity).field("cached_dirs", &self.cached_dirs()).finish()
-    }
-}
+crate::impl_debug_fields!(ReaddirCache, |s| "capacity" => &s.capacity, "cached_dirs" => &s.cached_dirs());
 
 impl ReaddirCache {
     pub fn new(capacity: usize) -> Self {

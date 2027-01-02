@@ -37,11 +37,10 @@ pub const MAIN_LAYER: &str = "main";
 /// path separators, and `..`).
 pub fn validate_non_main_layer_name(name: &str) -> Result<()> {
     if name.is_empty()
-        || name == MAIN_LAYER
-        || name == "."
+        || matches!(name, MAIN_LAYER | ".")
         || name.contains(['/', '\\', ':'])
         || name.contains("..")
-        || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || layr_objects::fsutil::has_ctrl_byte(name)
     {
         bail!("invalid layer name '{name}'");
     }

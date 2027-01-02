@@ -323,6 +323,7 @@ pub fn try_reuse_unchanged_check(
 
 /// Single unified ephemeral execution entrypoint (`ADR-0007`).
 /// Handles local ad-hoc runs, named `--check` runs, and `--on <peer>` LAN offload.
+#[cfg(test)]
 pub fn run_workspace(repo: &Repo, spec: RunSpec) -> Result<RunResult> {
     run_with_host(repo, spec, None, None)
 }
@@ -615,6 +616,7 @@ fn run_local(
             {
                 return None;
             }
+            #[expect(clippy::disallowed_methods)]
             let mut probe = layr_objects::fsutil::user_exec_cmd(bin);
             probe.current_dir(repo.get_line(name).ok()??.path);
             Some(probe)
@@ -1735,13 +1737,45 @@ mod tests {
             RunSpec {
                 rev: pub_c[0].oid.clone(),
                 command: vec!["sh".into(), "-c".into(), format!("cat '{}'", secret_file.display())],
-                sandbox: sb,
+                sandbox: sb.clone(),
                 ..Default::default()
             },
         )
         .unwrap();
         assert_ne!(escape_read.exit_code, 0, "sandbox must block reading host secret!");
         assert!(!escape_read.stdout.contains("TOP_SECRET_HOST_CREDENTIAL"));
+
+        // 4. --no-net blocks IPv4 TCP/UDP & IPv6 sockets while keeping AF_UNIX IPC working,
+        //    both together with --sandbox and standalone (--no-net without --sandbox).
+        let net_probe = concat!(
+            "import errno, socket, sys\n",
+            "if sys.platform == 'linux':\n",
+            "    s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)\n",
+            "    s1.send(b'ok'); assert s2.recv(2) == b'ok'; s1.close(); s2.close()\n",
+            "for fam, kind in [(socket.AF_INET, socket.SOCK_STREAM), (socket.AF_INET, socket.SOCK_DGRAM), (socket.AF_INET6, socket.SOCK_STREAM)]:\n",
+            "    try:\n",
+            "        s = socket.socket(fam, kind)\n",
+            "        s.settimeout(0.2)\n",
+            "        s.connect(('127.0.0.1' if fam == socket.AF_INET else '::1', 9))\n",
+            "        sys.exit(2)\n",
+            "    except OSError as e:\n",
+            "        if e.errno not in (errno.EACCES, errno.EPERM, errno.EAFNOSUPPORT): sys.exit(3)\n",
+            "print('blocked-ok')\n",
+        );
+        for policy in [sb, SandboxPolicy { no_network: true, ..Default::default() }] {
+            let res = run_workspace(
+                &repo,
+                RunSpec {
+                    rev: pub_c[0].oid.clone(),
+                    command: vec!["python3".into(), "-c".into(), net_probe.into()],
+                    sandbox: policy,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(res.exit_code, 0, "no-net probe failed: stdout={} stderr={}", res.stdout, res.stderr);
+            assert_eq!(res.stdout.trim(), "blocked-ok");
+        }
 
         let _ = fs::remove_dir_all(&home);
         let _ = fs::remove_dir_all(&outside);

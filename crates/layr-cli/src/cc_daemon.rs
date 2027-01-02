@@ -3,7 +3,7 @@
 #[cfg(any(windows, test))]
 mod loopback;
 #[cfg(unix)]
-mod uds;
+pub(crate) mod uds;
 
 use anyhow::Result;
 use layr_cache::{ActionCache, ActionCacheRemote, ActionExecCtx, ActionLookupOutcome, PreparedCompileMiss};
@@ -142,6 +142,8 @@ pub(super) fn skip_daemon(args: &[String]) -> bool {
 }
 
 fn handle_request(state: &Arc<CcDaemonState>, req: CcReq, pending: &mut Option<PendingMiss>) -> CcResp {
+    let _bank = layr_objects::cost::enter_bank(layr_objects::cost::Bank::Cc);
+    layr_objects::cost::inc(layr_objects::cost::Cost::Served);
     let CcReq { project, local_only, op } = req;
     let entry = match state.get_or_open(&project) {
         Ok(e) => e,
@@ -187,8 +189,11 @@ fn handle_request(state: &Arc<CcDaemonState>, req: CcReq, pending: &mut Option<P
                 && let Ok(permit) = state.remote_put_slots.clone().try_acquire_owned()
             {
                 let bg = entry.clone();
+                let flight = layr_objects::cost::enter_in_flight();
                 spawn_blocking(move || {
                     let _permit = permit;
+                    let _flight = flight;
+                    let _bank = layr_objects::cost::enter_bank(layr_objects::cost::Bank::Cc);
                     ActionCache::record_remote_errors(&bg.repo.db, &rem.put_action(&key, &oid, &payload));
                 });
             }
@@ -276,6 +281,7 @@ async fn serve_cc_io<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
 }
 
+#[expect(clippy::disallowed_methods)]
 fn run_real_compiler(args: &[String]) -> i32 {
     args.split_first().map_or(1, |(cc, rest)| user_exec_cmd(cc).args(rest).status().map_or(1, |s| s.code().unwrap_or(1)))
 }

@@ -385,9 +385,9 @@ impl Repo {
         if name.is_empty() || name.len() > 128 {
             bail!("invalid project name '{name}': must be 1..=128 bytes");
         }
-        if name.starts_with('.')
-            || name.starts_with('-')
-            || name.bytes().any(|b| b < 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b':'))
+        if name.starts_with(['.', '-'])
+            || name.contains(['/', '\\', ':'])
+            || layr_objects::fsutil::has_ctrl_byte(name)
             || !Self::single_normal_component(name)
         {
             bail!("invalid project name '{name}'");
@@ -405,7 +405,7 @@ impl Repo {
         }
         if name.is_empty()
             || name.len() > 256
-            || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || layr_objects::fsutil::has_ctrl_byte(name)
             || !Self::single_normal_component(name)
         {
             bail!("invalid project name '{name}'");
@@ -3873,9 +3873,7 @@ impl Repo {
                 && let Some(base_c) = self.get_commit(bo)?
                 && let Ok(base_tree) = parse_oid(&base_c.tree_id)
             {
-                fn anc_of(p: &str) -> impl Iterator<Item = &str> {
-                    std::iter::successors(p.rsplit_once('/').map(|(d, _)| d), |d| d.rsplit_once('/').map(|(x, _)| x))
-                }
+                use layr_objects::fsutil::path_ancestors as anc_of;
                 let (mut ours_paths, mut theirs_changes) = (HashSet::new(), BTreeMap::new());
                 self.diff_git_tree_entries(b"", Some(base_tree), Some(ours_tree), &mut |p, _, _| {
                     ours_paths.insert(String::from_utf8(p)?);

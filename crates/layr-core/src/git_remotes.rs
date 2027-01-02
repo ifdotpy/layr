@@ -185,7 +185,7 @@ fn write_atomic_replacing(
         }
         f.write_all(data)?;
         if sync {
-            f.sync_all()?;
+            layr_objects::fsutil::fsync_file(&f)?;
         }
         fs::rename(tmp, path)?;
         Ok(())

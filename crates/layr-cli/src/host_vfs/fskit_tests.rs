@@ -106,10 +106,12 @@ fn control_reply(repo: &Repo, route: &'static str, body: serde_json::Value) -> R
 fn who_else_ignores_only_untrusted_predecessors() -> Result<()> {
     let (repo, _, _) = setup()?;
     let host = |name: &'static str, tracks: bool| {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
+        let sock = layr_objects::fsutil::short_uds_path(&repo.home, &format!("host-test-{name}.sock"), "layr-ht");
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let addr = sock.to_string_lossy().into_owned();
         let state = serde_json::json!({
-            "pid": std::process::id(), "listen_addr": addr, "control_addr": addr,
+            "pid": std::process::id(), "listen_addr": "127.0.0.1:0", "control_addr": addr,
             "vfs_backend": "linux-fuse3", "uring_available": false, "started_at": 0,
         });
         let server = std::thread::spawn(move || {
@@ -120,6 +122,7 @@ fn who_else_ignores_only_untrusted_predecessors() -> Result<()> {
                     "covered_lines": [name], "dirty_lines": [name], "tracks_writable_opens": tracks,
                 }),
             );
+            let _ = std::fs::remove_file(sock);
         });
         (state, server)
     };
@@ -422,4 +425,46 @@ fn legacy_fskit_host_without_keep_baseline_advances_baseline_and_manifest() -> R
 
     std::fs::remove_dir_all(&repo.home)?;
     Ok(())
+}
+
+#[test]
+fn unix_host_control_rejects_non_loopback_tcp_and_recovers_after_accept_error() {
+    let err = host_control_exchange("192.0.2.1:1", "GET", "/_host/health", &[]).expect_err("non-loopback addr must fail");
+    assert!(err.to_string().contains("invalid control endpoint"), "unexpected error: {err:#}");
+
+    // Verify `serve_control_loop` keeps accepting after an `Err` (e.g. rejected peer UID / EMFILE).
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let dir = std::env::temp_dir().join(format!("layr-ctl-err-{}", uuid::Uuid::now_v7().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(VfsHostState::new(dir.clone()));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (c_stream, s_stream) = tokio::net::UnixStream::pair().unwrap();
+        let mut s_opt = Some(s_stream);
+        let mut step = 0usize;
+        let srv = tokio::spawn(async move {
+            serve_control_loop(state, rx, || {
+                step += 1;
+                let s = if step == 2 { s_opt.take() } else { None };
+                async move {
+                    if step == 1 {
+                        Err(io::Error::new(io::ErrorKind::PermissionDenied, "peer UID mismatch"))
+                    } else if let Some(stream) = s {
+                        Ok(stream)
+                    } else {
+                        std::future::pending().await
+                    }
+                }
+            })
+            .await;
+        });
+        let mut std_client = c_stream.into_std().unwrap();
+        std_client.set_nonblocking(false).unwrap();
+        std_client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (code, _) = http1_exchange(&mut std_client, "GET", "/_host/health", None, &[], false).unwrap();
+        assert_eq!(code, 200, "control loop must survive accept error and serve subsequent connections");
+        let _ = tx.send(());
+        let _ = srv.await;
+        let _ = fs::remove_dir_all(&dir);
+    });
 }

@@ -173,7 +173,7 @@ pub fn save_erofs_cache_entry(
 /// Chunk a raw ext4 image file (e.g. warm `PGDATA` snapshot) into 64 KiB BLAKE3 CAS chunks
 /// and register it in `cache_entries` under `cache_name` (e.g. `pgdata-ext4`).
 pub fn cmd_cache_save_ext4(ctx: &CliCtx, cache_name: String, image_path: PathBuf, workspace: PathBuf) -> Result<()> {
-    let (repo, commit_oid) = crate::cmd_collab::open_external_workspace(ctx, &workspace)?;
+    let (repo, _, commit_oid, _) = crate::cmd_collab::resolve_workspace_target(ctx, &workspace)?;
     let (rep, _) = build_and_record_image(
         &repo,
         &commit_oid,

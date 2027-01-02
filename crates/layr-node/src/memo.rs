@@ -307,28 +307,27 @@ pub fn verify_attestation_against_workspace(workspace: &Path, att: &VfsAttestati
             return Err(format!("ENOENT path now exists: {neg}"));
         }
     }
-    let reads: Vec<_> = att.body.read_files.iter().collect();
-    if let Some(reason) = reads.par_iter().find_map_any(|(rel, expected)| match hash_path_content(&workspace.join(rel)) {
-        Ok(actual) if actual == **expected => None,
-        Ok(_) => Some(format!("modified read input: {rel}")),
-        Err(_) => Some(format!("missing read input: {rel}")),
-    }) {
-        return Err(reason);
-    }
-
-    let dirs: Vec<_> = att.body.dir_entries.iter().collect();
-    if let Some(reason) = dirs.par_iter().find_map_any(|(rel, expected)| {
-        let full = if rel.is_empty() { workspace.to_path_buf() } else { workspace.join(rel) };
-        let label = if rel.is_empty() { "." } else { rel.as_str() };
-        match hash_dir_listing(&full) {
-            Ok(actual) if actual == **expected => None,
-            Ok(_) => Some(format!("directory entries changed: {label}")),
-            Err(_) => Some(format!("directory missing: {label}")),
+    let check_hashes = |map: &BTreeMap<String, String>,
+                        changed_msg: &str,
+                        missing_msg: &str,
+                        hash_fn: fn(&Path) -> Result<String>|
+     -> std::result::Result<(), String> {
+        let items: Vec<_> = map.iter().collect();
+        if let Some(reason) = items.par_iter().find_map_any(|(rel, expected)| {
+            let full = if rel.is_empty() { workspace.to_path_buf() } else { workspace.join(rel) };
+            let label = if rel.is_empty() { "." } else { rel.as_str() };
+            match hash_fn(&full) {
+                Ok(actual) if actual == **expected => None,
+                Ok(_) => Some(format!("{changed_msg}: {label}")),
+                Err(_) => Some(format!("{missing_msg}: {label}")),
+            }
+        }) {
+            return Err(reason);
         }
-    }) {
-        return Err(reason);
-    }
-    Ok(())
+        Ok(())
+    };
+    check_hashes(&att.body.read_files, "modified read input", "missing read input", hash_path_content)?;
+    check_hashes(&att.body.dir_entries, "directory entries changed", "directory missing", hash_dir_listing)
 }
 
 fn compute_action_seed(
@@ -563,6 +562,7 @@ fn run_with_workspace_manifest_fallback(
     let mut before_dirs = BTreeSet::new();
     walk_workspace(workspace, workspace, exclude_prefixes, &mut before_files, &mut before_dirs);
 
+    #[expect(clippy::disallowed_methods)]
     let out = user_exec_cmd(&command[0])
         .args(&command[1..])
         .env_remove("LAYR_PROJECT")
@@ -844,6 +844,7 @@ mod linux_tracer {
             bail!("pipe2(stderr) failed");
         }
 
+        #[expect(clippy::disallowed_methods)]
         let pid = unsafe { fork() };
         if pid < 0 {
             let err = Error::last_os_error();
@@ -882,15 +883,18 @@ mod linux_tracer {
                     _exit(123);
                 }
                 if c_envp.is_empty() {
+                    #[expect(clippy::disallowed_methods)]
                     execvp(c_prog.as_ptr(), c_argv.as_ptr());
                 } else {
+                    #[expect(clippy::disallowed_methods)]
                     execvpe(c_prog.as_ptr(), c_argv.as_ptr(), c_envp.as_ptr());
                 }
                 _exit(127);
             }
         }
 
-        // Parent tracer: close write ends and drain stdout/stderr on background threads so pipes never block!
+        // Parent tracer: account for the traced subprocess execution and close write ends.
+        layr_objects::cost::inc(layr_objects::cost::Cost::ExecTools);
         unsafe {
             close(out_pipe[1]);
             close(err_pipe[1]);
