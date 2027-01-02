@@ -1022,6 +1022,8 @@ impl FuseHub {
                 abort_early(early_abort, bg, early_dev);
                 return Err(err).with_context(|| mount_ctx("mount did not become ready for"));
             }
+            // Permanently close VFS before unmount so a failed/detached unmount never stays writable.
+            silently(|| vfs.mark_closed_and_unmount());
             // Bounded unmount+join; a session that refused `init` reports why.
             let err = bg.umount_and_join().err().filter(|e| e.raw_os_error() != Some(EBUSY)).map_or(err, Into::into);
             return Err(err).with_context(|| mount_ctx("mount did not become ready for"));
@@ -1034,6 +1036,7 @@ impl FuseHub {
         let mount_dev = stat_dev().unwrap_or(0);
         let verified = mount_dev != 0
             && mount_dev != pre_mount_dev.unwrap_or(0)
+            && (early_dev == 0 || mount_dev == early_dev)
             && mountinfo::read_file(&mut mountinfo_file).is_ok_and(|rows| family_state(&rows, mount_dev, &name) == Owned)
             && stat_dev().is_some_and(|dev| dev == mount_dev);
         if !verified {
@@ -1048,7 +1051,7 @@ impl FuseHub {
             bail!("failed to verify LayrFS mount identity for line '{name}' at {}", mount_point.display());
         }
         // Only open/bind `abort_fd` after `(mount_dev, layr:<name>)` ownership is verified.
-        let abort_fd = if early_dev != 0 && early_dev == mount_dev { early_abort } else { open_fuse_abort_fd(mount_dev) };
+        let abort_fd = early_abort.or_else(|| open_fuse_abort_fd(mount_dev));
         let mut mounted = unpoison(self.mounted.write());
         drop(_clear_start);
         if is_fatal() {
@@ -1427,9 +1430,10 @@ fn verify_target_visible(target: &Path, dev: u64, mode: DetachMode) -> bool {
     match mode {
         DetachMode::Live => device_of(target).is_ok_and(|d| d == dev),
         DetachMode::Dead => is_enotconn(target),
-        DetachMode::Closing => match device_of(target) {
-            Ok(d) => d == dev,
-            Err(e) => matches!(e.raw_os_error(), Some(ESTALE | ENOTCONN)),
+        DetachMode::Closing => match bounded_stat(target, false, Instant::now() + Duration::from_secs(2), false, &|| false) {
+            Ok(Ok(m)) => m.dev() == dev,
+            Ok(Err(e)) => matches!(e.raw_os_error(), Some(ESTALE | ENOTCONN)),
+            Err(_) => false,
         },
     }
 }

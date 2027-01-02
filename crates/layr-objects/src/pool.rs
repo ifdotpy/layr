@@ -5,8 +5,8 @@ use crate::{
     crypto::LayerKey,
     decode_git_commit, decode_git_tag,
     fsutil::{
-        FileStatKey, StatAt, ctime_marker, ensure_parent_dir, has_trusted_ctime, lstat_opt, now_unix_nanos, opt_io, path_lossy,
-        time_parts, unpoison,
+        FileStatKey, LstatExt, StatAt, ctime_marker, ensure_parent_dir, has_trusted_ctime, lstat_opt, now_unix_nanos, opt_io,
+        path_lossy, time_parts, unpoison,
     },
     git_codec::{GitObjKind, decode_loose_git_with, encode_loose_git_with, git_hash_with},
     git_pack::{
@@ -33,6 +33,7 @@ use std::{
     fs::{
         self, File, OpenOptions, TryLockError, create_dir_all, metadata, read_dir, remove_file, rename, symlink_metadata, write,
     },
+    hash::Hash,
     io::{Cursor, ErrorKind::*, Read, Write},
     marker::PhantomData,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -575,7 +576,7 @@ impl ObjectPool {
             return Ok(false);
         }
         let packs = self.git_packs_for(algo);
-        if !symlink_metadata(packs.dir()).is_ok_and(|m| m.is_dir()) {
+        if !packs.dir().is_plain_dir() {
             return Ok(false);
         }
         let Ok(_pin) = self.import_pin() else { return Ok(false) };
@@ -1812,7 +1813,7 @@ impl ObjectPool {
         Some((all, newly_raw))
     }
 
-    fn scan_bucket_dir<K: Send + Eq + std::hash::Hash + Copy>(
+    fn scan_bucket_dir<K: Send + Eq + Hash + Copy>(
         &self,
         subdir: &str,
         require_prefix2: bool,
@@ -1822,7 +1823,7 @@ impl ObjectPool {
         is_live: &(dyn Fn(&K) -> bool + Sync),
     ) -> Option<(u64, u64, Vec<K>, Vec<(K, PathBuf, u64)>)> {
         let dir = self.root.join(subdir);
-        if !symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        if !dir.is_plain_dir() {
             return None;
         }
         let mut buckets = vec![];
@@ -2155,7 +2156,7 @@ impl ObjectPool {
 
     /// Unlink candidate dead objects in batches under brief exclusive `snapshot_barrier` locks,
     /// re-checking each file's `mtime < threshold` so no post-mark object is ever deleted.
-    pub fn unlink_dead_batched<K: Eq + std::hash::Hash>(
+    pub fn unlink_dead_batched<K: Eq + Hash>(
         &self,
         dead: Vec<(K, PathBuf, u64)>,
         threshold: Option<SystemTime>,
@@ -2223,7 +2224,7 @@ impl ObjectPool {
             }
         }
         let dir = root.join(sub);
-        if !symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        if !dir.is_plain_dir() {
             return (0, 0);
         }
         children(&dir).collect::<Vec<_>>().par_iter().map(|p| walk(p)).reduce(|| (0, 0), sum)
@@ -2516,7 +2517,7 @@ pub fn materialize_cache_tree(
     }
     #[cfg(unix)]
     for (p, target, time) in symlinks {
-        if p.symlink_metadata().is_ok() {
+        if p.lstat_exists() {
             bail!("destination collision creating symlink {}", p.display());
         }
         std::os::unix::fs::symlink(&target, &p)?;

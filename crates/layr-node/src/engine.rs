@@ -463,6 +463,11 @@ impl NodeImageEngine {
         });
         let entry = {
             let mut mounts = self.mounts_l();
+            if self.blocking_ops.is_closed() {
+                drop(mounts);
+                Self::teardown_ro_mount(shared);
+                bail!("node daemon is shutting down");
+            }
             let entry = mounts.entry(key.clone()).or_insert_with(|| shared.clone()).clone();
             if let Some(h) = holder_id {
                 self.leases_l().entry(key).or_default().insert(h.to_owned());
@@ -568,6 +573,7 @@ impl NodeImageEngine {
 
     /// Tear down all RO mounts on daemon shutdown.
     pub fn shutdown_ro_mounts(&self) {
+        self.blocking_ops.close();
         let ro_list: Vec<Arc<SharedRoMount>> = {
             let mut ro_map = self.mounts_l();
             self.leases_l().clear();

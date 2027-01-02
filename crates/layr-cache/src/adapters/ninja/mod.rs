@@ -5,8 +5,9 @@ use layr_objects::fsutil::{LocalTool, local_tool_cmd, lossy, path_lossy};
 use rayon::prelude::*;
 use std::{
     collections::{HashMap, HashSet},
-    fs,
+    env, fs, iter, mem,
     path::{Path, PathBuf},
+    str,
 };
 
 use super::*;
@@ -38,7 +39,7 @@ impl CacheAdapter for NinjaAdapter {
     fn identity(&self, name: &str, root: &Path) -> Option<String> {
         let name = &*name.to_ascii_lowercase();
         let probe = || {
-            let (revisions, search) = (self.checkout_identity(name, root)?, std::env::var("PATH").ok()?);
+            let (revisions, search) = (self.checkout_identity(name, root)?, env::var("PATH").ok()?);
             // A graph can mix drivers (clang + clang++, cc + c++), so hash every present driver.
             let drivers = C_DRIVERS
                 .par_iter()
@@ -122,7 +123,7 @@ fn run_verify(ctx: &RelocateContext, rep: &mut RelocateReport, unbumpable: &[Str
     verify_graph(&ctx.cache_dir, old, ctx, rep, unbumpable, &mut scan)?;
     let (old_prefix, new_prefix, base) =
         (old.map(normalize_prefix), normalize_prefix(&ctx.new_root), Some(ctx.cache_rel_path.trim_matches('/')));
-    for df in std::mem::take(&mut scan.extra_deps) {
+    for df in mem::take(&mut scan.extra_deps) {
         if !df.contains('$') {
             let p = ctx.cache_dir.join(&df);
             if p.is_file() {
@@ -268,7 +269,7 @@ fn tokenize_ninja(rest: &str, split_words: bool) -> Result<Vec<String>> {
             }
         } else if split_words && matches!(ch, ' ' | '|' | ':') {
             if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
+                out.push(mem::take(&mut cur));
             }
         } else {
             cur.push(ch);
@@ -333,10 +334,9 @@ fn verify_ninja_file_recursive(
     if bytes.contains(&0) {
         bail!("corrupted ninja file (NUL byte) in {}", path.display());
     }
-    let text =
-        std::str::from_utf8(&bytes).with_context(|| format!("corrupted ninja file (invalid UTF-8) in {}", path.display()))?;
+    let text = str::from_utf8(&bytes).with_context(|| format!("corrupted ninja file (invalid UTF-8) in {}", path.display()))?;
     let (mut cont, mut includes) = (String::new(), Vec::new());
-    for (idx, raw_line) in text.lines().chain(std::iter::once("")).enumerate() {
+    for (idx, raw_line) in text.lines().chain(iter::once("")).enumerate() {
         let trimmed = raw_line.trim_end_matches('\r').trim_start_matches(' ');
         if cont.is_empty() && (trimmed.is_empty() || (!is_dep && trimmed.starts_with('#'))) {
             continue;
@@ -364,7 +364,7 @@ fn verify_ninja_file_recursive(
             trimmed.to_owned()
         } else {
             cont.push_str(trimmed);
-            std::mem::take(&mut cont)
+            mem::take(&mut cont)
         };
         if let Some(old) = old_prefix
             && !old.is_empty()

@@ -5,11 +5,11 @@
 use anyhow::{Context, Error, Result, anyhow, bail};
 use layr_objects::{
     cost::{self, Cost, inc},
-    fsutil::{LstatExt, ensure_parent_dir, unpoison},
+    fsutil::{LstatExt, ensure_parent_dir, lstat_opt, unpoison},
 };
 use rusqlite::{
-    Connection, ErrorCode, MAIN_DB, OpenFlags, OptionalExtension, Params, Result as SqlResult, Row, Transaction,
-    TransactionBehavior,
+    Connection, Error as SqlError, ErrorCode, MAIN_DB, OpenFlags, OptionalExtension, Params, Result as SqlResult, Row,
+    Transaction, TransactionBehavior,
     backup::Backup,
     config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
     ffi, params,
@@ -799,7 +799,7 @@ impl ProjectDb {
             set_busy_deadline(conn, deadline)?;
             Self::layr_schema_info(conn)
         };
-        let is_cantopen = |e: &rusqlite::Error| e.sqlite_error_code() == Some(ErrorCode::CannotOpen);
+        let is_cantopen = |e: &SqlError| e.sqlite_error_code() == Some(ErrorCode::CannotOpen);
         // Open through SQLite directly without a raw `fs::File::open` on valid databases so we
         // never release process-wide POSIX `fcntl` locks held by another SQLite connection.
         // If `readonly_shm=1` hits `CannotOpen` on a 0-byte WAL, read `immutable=1` and then run a
@@ -862,9 +862,9 @@ impl ProjectDb {
     fn probe_connection(path: &Path, after_cantopen: bool) -> Option<Connection> {
         // Discovery and dry runs must leave no `-shm` files. Only after SQLite has checked the
         // lock and failed to open `-shm` may we read a checkpointed DB with an empty WAL directly.
-        let mode = match sidecar_path_for(path, "-wal").symlink_metadata() {
-            Err(e) if e.kind() == NotFound => "immutable=1",
-            Ok(m) if after_cantopen && m.is_file() && m.len() == 0 => "immutable=1",
+        let mode = match lstat_opt(&sidecar_path_for(path, "-wal")) {
+            Ok(None) => "immutable=1",
+            Ok(Some(m)) if after_cantopen && m.is_file() && m.len() == 0 => "immutable=1",
             _ => "readonly_shm=1",
         };
         // Once the 16-byte SQLite header matched, ANY open/query error (including NotADatabase on
@@ -1103,7 +1103,7 @@ impl ProjectDb {
         self.prune_action_cache_to_bytes_keeping(max_bytes, max_bytes, &[])
     }
 
-    fn action_cache_total_conn(conn: &Connection) -> StdResult<u64, rusqlite::Error> {
+    fn action_cache_total_conn(conn: &Connection) -> SqlResult<u64> {
         conn.query_row("SELECT total_bytes FROM action_cache_meta WHERE id = 1", [], |r| r.get::<_, i64>(0))
             .map(|v| v.max(0) as u64)
     }
@@ -1322,7 +1322,7 @@ impl ProjectDb {
     pub fn ensure_writable(&self) -> Result<()> {
         self.with_conn(|conn| {
             if conn.is_readonly(MAIN_DB)? {
-                return Err(rusqlite::Error::SqliteFailure(
+                return Err(SqlError::SqliteFailure(
                     ffi::Error::new(ffi::SQLITE_READONLY),
                     Some("attempt to write a readonly database".into()),
                 )

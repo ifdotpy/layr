@@ -104,7 +104,7 @@ pub(crate) fn action_cache_totals(conn: &Connection) -> SqlResult<(usize, u64)> 
     Ok((count.max(0) as usize, bytes.max(0) as u64))
 }
 
-pub(crate) fn delete_cache_key_tx(tx: &Transaction<'_>, c: &CacheEntryRecord, toolchain: &str) -> rusqlite::Result<usize> {
+pub(crate) fn delete_cache_key_tx(tx: &Transaction<'_>, c: &CacheEntryRecord, toolchain: &str) -> SqlResult<usize> {
     delete_cache_entry_tx(tx, &c.commit_oid, &c.cache_name, &c.os, &c.arch, toolchain)
 }
 
