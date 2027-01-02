@@ -155,25 +155,20 @@ macro_rules! contract_rows {
     (@opt_cells $($tt:tt)+) => { $crate::contract_cells!($($tt)+) };
 }
 
-struct ChildStop {
-    status: Option<std::process::ExitStatus>,
-    forced_kill: bool,
-}
-
-fn stop_child(child: &mut Child, timeout: Duration) -> ChildStop {
+fn stop_child(child: &mut Child, timeout: Duration) -> (Option<std::process::ExitStatus>, bool) {
     if let Ok(Some(st)) = child.try_wait() {
-        return ChildStop { status: Some(st), forced_kill: false };
+        return (Some(st), false);
     }
     let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Ok(Some(st)) = child.try_wait() {
-            return ChildStop { status: Some(st), forced_kill: false };
+            return (Some(st), false);
         }
         std::thread::sleep(Duration::from_millis(20));
     }
     let _ = child.kill();
-    ChildStop { status: child.wait().ok(), forced_kill: true }
+    (child.wait().ok(), true)
 }
 
 const PINNED_ENV: &[(&str, &str)] = &[
@@ -341,6 +336,20 @@ impl World {
         Ok(Self { daemon: None, peer: None, relayed_mock: None, sb, n, main, shims, extra_env: vec![] })
     }
 
+    pub fn main_layr<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(&self, args: I) -> Result<Shot> {
+        self.layr(Some(&self.main), args)
+    }
+    pub fn setup_main<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(&self, args: I) -> Result<Outcome> {
+        self.setup_layr(Some(&self.main), args)
+    }
+    pub fn write_sb(&self, rel: &str, data: impl AsRef<[u8]>) -> Result<PathBuf> {
+        let p = self.sb.dir().join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&p, data)?;
+        Ok(p)
+    }
     pub fn home(&self) -> &Path {
         self.sb.home()
     }
@@ -366,14 +375,16 @@ impl World {
     }
 
     pub fn setup_layr<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(&self, cwd: Option<&Path>, args: I) -> Result<Outcome> {
-        let mut cmd = self.sb.layr(layr_bin(), cwd, args);
+        self.apply_env(self.sb.layr(layr_bin(), cwd, args)).ok()
+    }
+    fn apply_env(&self, mut cmd: layr_testkit::Cmd) -> layr_testkit::Cmd {
         for &(k, v) in PINNED_ENV {
             cmd = cmd.env(k, v);
         }
         for (k, v) in &self.extra_env {
             cmd = cmd.env(k, v);
         }
-        cmd.ok()
+        cmd
     }
 
     fn spawn_relayed_peer(
@@ -573,20 +584,14 @@ impl World {
         layr_testkit::sandbox::verify_real_layr_binary(&bin, self.sb.dir())?;
         let (daemon_before, peer_before) = self.reset_probes()?;
         let own_ledger = self.daemon.is_none().then(|| LedgerHandle::create(self.home())).transpose()?;
-        let mut cmd = if let Some(a0) = arg0 {
+        let mut cmd = self.apply_env(if let Some(a0) = arg0 {
             let mut c = self.sb.cmd(&bin, cwd, args);
             c.raw_mut().arg0(a0);
             c
         } else {
             self.sb.layr(&bin, cwd, args)
-        };
+        });
         cmd = cmd.env("PATH", self.shims.dir());
-        for &(k, v) in PINNED_ENV {
-            cmd = cmd.env(k, v);
-        }
-        for (k, v) in &self.extra_env {
-            cmd = cmd.env(k, v);
-        }
         if let Some(bytes) = stdin {
             cmd = cmd.stdin(bytes);
         }
@@ -624,13 +629,13 @@ impl World {
         let mut child = cmd.spawn().context("spawn long-lived layr command")?;
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let captured = wait_and_probe(self.home(), &mut stdout);
-        let stop = stop_child(&mut child, Duration::from_secs(10));
+        let (stop_status, forced_kill) = stop_child(&mut child, Duration::from_secs(10));
         ledger.drain(Duration::from_secs(15))?;
         let mut stderr = String::new();
         if let Some(mut se) = child.stderr.take() {
             let _ = std::io::Read::read_to_string(&mut se, &mut stderr);
         }
-        let (status_code, success, abnormal_exit) = match (stop.forced_kill, stop.status) {
+        let (status_code, success, abnormal_exit) = match (forced_kill, stop_status) {
             (true, _) => (None, false, Some("long-lived daemon ignored SIGTERM and required forced SIGKILL".into())),
             (false, Some(st)) if st.code().is_some() => (st.code(), st.code() == Some(0), None),
             (false, Some(st)) if st.signal() == Some(libc::SIGTERM) => (Some(0), true, None),
@@ -732,19 +737,15 @@ pub fn run_row(row: &Row) {
         }
     } else {
         match row.requires {
-            Requires::Any => {}
             Requires::TrustedCtime => assert!(trusted_tmp, "contract `{}` requires trusted-ctime TMPDIR", row.name),
             Requires::UntrustedCtime if trusted_tmp => return,
-            Requires::UntrustedCtime => {}
             Requires::Fuse if !Backend::Fuse.is_available() => {
                 assert!(!cfg.requires_backend(Backend::Fuse), "ci-fuse requires FUSE for `{}`", row.name);
                 return;
             }
-            Requires::Fuse => {}
             Requires::LinuxOnly if !cfg!(target_os = "linux") => return,
-            Requires::LinuxOnly => {}
             Requires::LinuxNodeRoot if std::env::var_os("LAYR_NODE_SOCKET").is_none() => return,
-            Requires::LinuxNodeRoot => {}
+            _ => {}
         }
     }
 

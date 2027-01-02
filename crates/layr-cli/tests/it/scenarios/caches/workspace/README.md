@@ -109,6 +109,7 @@
 | `line_local_lifecycle` | `fork_reflinks_noop_sdk_cache_isolates_and_close_leaves_zero_orphans` | `layr fork` CoW-reflinks `adapter = "none"` SDK trees (with read-only files and nested subdirs), |
 | `line_local_lifecycle` | `land_cache_promotion_fails_closed_on_conflict_and_corrupt_source` | Conflicted lands and corrupt source caches fail closed without overwriting `main`'s working cache. |
 | `line_local_lifecycle` | `land_promotes_cargo_and_sdk_caches_and_next_fork_is_100pct_fresh` | `layr land` promotes warm `target/` and `.sdk/` from the feature line into `main` via CoW |
+| `line_local_lifecycle` | `workspace_flag_on_registered_line_saves_managed_symlink_cache` | `layr cache save --workspace <line_dir>` invoked from outside recognizes registered Layr lines and managed symlinks. |
 | `multi_graph_clock` | `a_fresh_fuse_lower_keeps_an_exact_graph_warm_next_to_an_ancestor` | A fresh FUSE lower gives every source one old time, so the restore skips the source scan. |
 | `multi_graph_clock` | `all_restored_graphs_share_one_source_clock` | all restored graphs share one source clock |
 | `multi_graph_clock` | `close_after_land_uses_status_ignore_rules` | close after land uses status ignore rules |

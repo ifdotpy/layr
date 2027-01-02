@@ -71,13 +71,8 @@ impl CountingRelay {
     pub fn start(upstream: SocketAddr) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").context("bind counting TCP relay")?;
         let local_addr = listener.local_addr()?;
-        let (sent, received, connects, active_conns, stop) = (
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicUsize::new(0)),
-            Arc::new(AtomicBool::new(false)),
-        );
+        let (sent, received, connects) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let (active_conns, stop) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
         let (s_bg, r_bg, c_bg, a_bg, stop_bg) =
             (sent.clone(), received.clone(), connects.clone(), active_conns.clone(), stop.clone());
         thread::spawn(move || {
@@ -87,8 +82,7 @@ impl CountingRelay {
                 }
                 c_bg.fetch_add(1, Relaxed);
                 a_bg.fetch_add(1, Release);
-                let guard = ConnGuard(a_bg.clone());
-                let (s_c, r_c) = (s_bg.clone(), r_bg.clone());
+                let (guard, s_c, r_c) = (ConnGuard(a_bg.clone()), s_bg.clone(), r_bg.clone());
                 thread::spawn(move || {
                     let _guard = guard;
                     let Ok(server) = TcpStream::connect(upstream) else { return };

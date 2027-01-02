@@ -340,3 +340,41 @@ fn external_workspace_caches_survive_reachability_gc() -> Result<()> {
     assert!(commits.contains(&sha_a) && commits.contains(&sha_b), "external caches must survive GC: {commits:?}");
     Ok(())
 }
+
+/// `layr cache save --workspace <line_dir>` invoked from outside recognizes registered Layr lines and managed symlinks.
+#[cfg(unix)]
+#[test]
+fn workspace_flag_on_registered_line_saves_managed_symlink_cache() -> Result<()> {
+    let sb = layr_testkit::Sandbox::new("ws-reg-line")?;
+    let bin = crate::support::layr_bin();
+    sb.layr(&bin, Some(sb.dir()), ["new", "demo"]).ok()?;
+    let main_dir = sb.home().join("projects/demo/lines/main");
+    fs::write(main_dir.join("layr.toml"), "[caches.build]\npath = \"out\"\nadapter = \"none\"\n")?;
+    fs::create_dir_all(main_dir.join("sub"))?;
+    fs::write(main_dir.join("sub/a.txt"), "v1")?;
+    sb.layr(&bin, Some(&main_dir), ["snap", "-m", "init"]).ok()?;
+    sb.layr(&bin, Some(&main_dir), ["fork", "feat", "--from", "main"]).ok()?;
+    let feat_dir = sb.home().join("projects/demo/lines/feat");
+    assert!(feat_dir.join("out").symlink_metadata()?.file_type().is_symlink(), "fork should link managed cache dir");
+    fs::write(feat_dir.join("out/artifact.bin"), b"ok-bytes")?;
+
+    // Invoked from outside any line without -p: must detect project `demo` and line `feat`, not reject managed symlink!
+    let saved =
+        sb.layr(&bin, Some(sb.dir()), ["cache", "save", "build", "--workspace", feat_dir.to_str().unwrap(), "--json"]).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&saved.stdout)?;
+    assert_eq!(v["saved"].as_array().map(Vec::len), Some(1), "expected saved entry: {v}");
+    assert_eq!(layr_core::Repo::list_projects(sb.home())?, vec!["demo".to_string()]);
+    // Subdirectory of a line and mismatched `-p` must both fail cleanly.
+    let sub_err =
+        sb.layr(&bin, Some(sb.dir()), ["cache", "save", "build", "--workspace", feat_dir.join("sub").to_str().unwrap()]).run()?;
+    assert!(!sub_err.success && sub_err.stderr.contains("line root"), "expected line root error: {}", sub_err.stderr);
+    let proj_err = sb
+        .layr(&bin, Some(sb.dir()), ["-p", "other", "cache", "save", "build", "--workspace", feat_dir.to_str().unwrap()])
+        .run()?;
+    assert!(
+        !proj_err.success && proj_err.stderr.contains("belongs to project 'demo'"),
+        "expected project mismatch: {}",
+        proj_err.stderr
+    );
+    Ok(())
+}

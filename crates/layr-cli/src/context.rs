@@ -387,7 +387,7 @@ fn best_line(home: &Path, projects: &[String], canon_cwd: &Path) -> Option<(usiz
     best
 }
 
-fn detect_from_cwd(home: &Path, cwd: &Path) -> Option<(String, Option<String>)> {
+pub(crate) fn detect_from_cwd(home: &Path, cwd: &Path) -> Option<(String, Option<String>)> {
     let canon_cwd = canon_or(cwd);
     // Lines of different projects never nest (attaching refuses overlaps, and a LayrFS mount
     // holds the lines of one project), so a line of the hinted project that holds the cwd is

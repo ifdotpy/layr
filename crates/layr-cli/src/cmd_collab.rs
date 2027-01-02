@@ -446,15 +446,31 @@ pub fn cmd_cache_save(
     erofs: bool,
     erofs_only: bool,
 ) -> Result<i32> {
-    let external = workspace.is_some();
-    let (repo, root, head) = if let Some(ws) = workspace {
-        let root = fs::canonicalize(&ws).map_err(|e| anyhow!("canonicalize workspace {}: {e}", ws.display()))?;
-        let (repo, head) = open_external_workspace(ctx, &root)?;
-        (repo, root, head)
+    let (repo, root, head, scope, external) = if let Some(ws) = workspace {
+        let resolved = ctx.resolve_cwd_path(&ws);
+        let root = fs::canonicalize(&resolved).map_err(|e| anyhow!("canonicalize workspace {}: {e}", ws.display()))?;
+        if let Some((proj, Some(line_name))) = crate::context::detect_from_cwd(&ctx.home, &root) {
+            if let Some(exp) = &ctx.explicit_project
+                && exp != &proj
+            {
+                bail!("--workspace '{}' belongs to project '{proj}', not '{exp}'", root.display());
+            }
+            let repo = CliCtx::open_repo_with_cascade(&ctx.home, &proj)?;
+            let line = repo.require_line(&line_name)?;
+            if fs::canonicalize(&line.path).ok().as_deref() != Some(root.as_path()) {
+                bail!("pass the line root ({}) to --workspace, not a subdirectory", line.path);
+            }
+            let head =
+                line.layer_heads.get("main").cloned().ok_or_else(|| anyhow!("line '{line_name}' has no main commit yet"))?;
+            (repo, PathBuf::from(&line.path), head, Some(line_name), false)
+        } else {
+            let (repo, head) = open_external_workspace(ctx, &root)?;
+            (repo, root, head, None, true)
+        }
     } else {
         let (repo, line_name, line) = ctx.open_line()?;
         let head = line.layer_heads.get("main").cloned().ok_or_else(|| anyhow!("line '{line_name}' has no main commit yet"))?;
-        (repo, PathBuf::from(&line.path), head)
+        (repo, PathBuf::from(&line.path), head, Some(line_name), false)
     };
 
     let mut rcfg = repo.load_effective_config(Some(&root))?;
@@ -468,7 +484,6 @@ pub fn cmd_cache_save(
         bail!("no cache named '{n}' declared in layr.toml");
     }
 
-    let scope = (!external).then(|| ctx.active_line());
     check_cache_source(&repo, &root, scope.as_deref(), &rcfg, name.as_deref())?;
     let (mut results, mut skipped, mut missing, mut checks) = (vec![], vec![], vec![], InstallChecks::default());
     let mut any_saved_unlimited = false;

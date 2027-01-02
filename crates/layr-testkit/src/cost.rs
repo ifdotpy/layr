@@ -246,35 +246,28 @@ impl HomeSnapshot {
 // Compile-Time Validated Closed Cost Vector Types (Zero Comparison DSL)
 // =============================================================================
 
-/// One budgeted meter entry in a contract row (zero is implied; Substrate meters are forbidden).
+/// One budgeted entry in a closed contract vector (zero is implied).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cell {
-    Flat { cost: Cost, val: u64 },
-    Grows { cost: Cost, n: u64, n2: u64 },
-    Debt { cost: Cost, n: u64, n2: u64, issue: &'static str },
+pub enum BudgetCell<K: Copy> {
+    Flat { key: K, val: u64 },
+    Grows { key: K, n: u64, n2: u64 },
+    Debt { key: K, n: u64, n2: u64, issue: &'static str },
 }
 
-impl Cell {
-    pub const fn flat(cost: Cost, val: u64) -> Self {
-        assert!(is_budgeted(cost), "Substrate meter cannot appear in a contract row");
-        assert!(val > 0, "zero is implied in a closed vector; omit zero meters");
-        Self::Flat { cost, val }
-    }
-    pub const fn grows(cost: Cost, n: u64, n2: u64) -> Self {
-        assert!(is_budgeted(cost), "Substrate meter cannot appear in a contract row");
-        assert!(n > 0 && n < n2, "grows(n, n2) requires 0 < n < n2; use flat for constant cost");
-        assert!(n2 <= n * 2, "n2 > 2*n is superlinear; use debt(n, n2, \"#issue\")");
-        Self::Grows { cost, n, n2 }
-    }
-    pub const fn debt(cost: Cost, n: u64, n2: u64, issue: &'static str) -> Self {
-        assert!(is_budgeted(cost), "Substrate meter cannot appear in a contract row");
-        assert!(n > 0 && n2 > n * 2, "debt is only for superlinear n2 > 2*n with n > 0");
-        assert!(!issue.is_empty(), "debt requires a non-empty tracking issue ID");
-        Self::Debt { cost, n, n2, issue }
-    }
-    pub const fn cost(self) -> Cost {
+pub type Cell = BudgetCell<Cost>;
+pub type NetOpCell = BudgetCell<NetOp>;
+pub type WireCell = BudgetCell<WireMetric>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireMetric {
+    Sent,
+    Received,
+}
+
+impl<K: Copy> BudgetCell<K> {
+    pub const fn key(self) -> K {
         match self {
-            Self::Flat { cost, .. } | Self::Grows { cost, .. } | Self::Debt { cost, .. } => cost,
+            Self::Flat { key, .. } | Self::Grows { key, .. } | Self::Debt { key, .. } => key,
         }
     }
     pub const fn expected(self, doubled: bool) -> u64 {
@@ -289,75 +282,83 @@ impl Cell {
             }
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WireMetric {
-    Sent,
-    Received,
-}
-
-macro_rules! simple_cell {
-    ($name:ident, $key:ident, $ty:ty, $validate:ident, $dup_msg:literal) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum $name {
-            Flat { $key: $ty, val: u64 },
-            Grows { $key: $ty, n: u64, n2: u64 },
-        }
-        impl $name {
-            pub const fn flat($key: $ty, val: u64) -> Self {
-                assert!(val > 0, "zero is implied; omit it");
-                Self::Flat { $key, val }
-            }
-            pub const fn grows($key: $ty, n: u64, n2: u64) -> Self {
-                assert!(n > 0 && n < n2 && n2 <= n * 2, "grows requires 0 < n < n2 <= 2*n");
-                Self::Grows { $key, n, n2 }
-            }
-            pub const fn $key(self) -> $ty {
-                match self {
-                    Self::Flat { $key, .. } | Self::Grows { $key, .. } => $key,
-                }
-            }
-            pub const fn expected(self, doubled: bool) -> u64 {
-                match self {
-                    Self::Flat { val, .. } => val,
-                    Self::Grows { n, n2, .. } => {
-                        if doubled {
-                            n2
-                        } else {
-                            n
-                        }
-                    }
-                }
-            }
-        }
-        pub const fn $validate(xs: &[$name]) {
-            let mut i = 0;
-            while i < xs.len() {
-                let mut j = i + 1;
-                while j < xs.len() {
-                    assert!(xs[i].$key() as u16 != xs[j].$key() as u16, $dup_msg);
-                    j += 1;
-                }
-                i += 1;
-            }
-        }
-    };
-}
-
-simple_cell!(NetOpCell, op, NetOp, validate_net_ops, "duplicate NetOp in contract row");
-simple_cell!(WireCell, metric, WireMetric, validate_wire, "duplicate WireMetric in contract row");
-
-pub const fn validate_cells(cells: &[Cell]) {
-    let mut i = 0;
-    while i < cells.len() {
-        let mut j = i + 1;
-        while j < cells.len() {
-            assert!(cells[i].cost() as u16 != cells[j].cost() as u16, "duplicate Cost meter in contract row");
-            j += 1;
-        }
-        i += 1;
+    const fn flat_checked(key: K, val: u64) -> Self {
+        assert!(val > 0, "zero is implied in a closed vector; omit zero meters");
+        Self::Flat { key, val }
     }
+    const fn grows_checked(key: K, n: u64, n2: u64) -> Self {
+        assert!(n > 0 && n < n2, "grows(n, n2) requires 0 < n < n2; use flat for constant cost");
+        assert!(n2 <= n * 2, "n2 > 2*n is superlinear; use debt(n, n2, \"#issue\")");
+        Self::Grows { key, n, n2 }
+    }
+}
+
+impl Cell {
+    pub const fn flat(cost: Cost, val: u64) -> Self {
+        assert!(is_budgeted(cost), "Substrate meter cannot appear in a contract row");
+        Self::flat_checked(cost, val)
+    }
+    pub const fn grows(cost: Cost, n: u64, n2: u64) -> Self {
+        assert!(is_budgeted(cost), "Substrate meter cannot appear in a contract row");
+        Self::grows_checked(cost, n, n2)
+    }
+    pub const fn debt(cost: Cost, n: u64, n2: u64, issue: &'static str) -> Self {
+        assert!(is_budgeted(cost), "Substrate meter cannot appear in a contract row");
+        assert!(n > 0 && n2 > n * 2, "debt is only for superlinear n2 > 2*n with n > 0");
+        assert!(!issue.is_empty(), "debt requires a non-empty tracking issue ID");
+        Self::Debt { key: cost, n, n2, issue }
+    }
+    pub const fn cost(self) -> Cost {
+        self.key()
+    }
+}
+
+impl NetOpCell {
+    pub const fn flat(op: NetOp, val: u64) -> Self {
+        Self::flat_checked(op, val)
+    }
+    pub const fn grows(op: NetOp, n: u64, n2: u64) -> Self {
+        Self::grows_checked(op, n, n2)
+    }
+    pub const fn op(self) -> NetOp {
+        self.key()
+    }
+}
+
+impl WireCell {
+    pub const fn flat(metric: WireMetric, val: u64) -> Self {
+        Self::flat_checked(metric, val)
+    }
+    pub const fn grows(metric: WireMetric, n: u64, n2: u64) -> Self {
+        Self::grows_checked(metric, n, n2)
+    }
+    pub const fn metric(self) -> WireMetric {
+        self.key()
+    }
+}
+
+macro_rules! check_unique {
+    ($xs:expr, $key:ident, $msg:literal) => {{
+        let (xs, mut i) = ($xs, 0);
+        while i < xs.len() {
+            let mut j = i + 1;
+            while j < xs.len() {
+                assert!(xs[i].$key() as u16 != xs[j].$key() as u16, $msg);
+                j += 1;
+            }
+            i += 1;
+        }
+    }};
+}
+
+pub const fn validate_cells(xs: &[Cell]) {
+    check_unique!(xs, cost, "duplicate Cost meter in contract row");
+}
+pub const fn validate_net_ops(xs: &[NetOpCell]) {
+    check_unique!(xs, op, "duplicate NetOp in contract row");
+}
+pub const fn validate_wire(xs: &[WireCell]) {
+    check_unique!(xs, metric, "duplicate WireMetric in contract row");
 }
 
 /// Declarative, non-bypassable functional witness (compile-time const data, never a closure).
