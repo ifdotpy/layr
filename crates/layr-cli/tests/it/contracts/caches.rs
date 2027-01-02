@@ -213,7 +213,7 @@ contract_rows! {
         cli: { DbOpens: 1, SqlStatements: 7, ObjectReads: 3, ExecTools: 1, ObjectBytesHashed: 900, ObjectBytesTranscoded: 7500 => 11700 },
         peer: { DbOpens: 2, SqlStatements: 19, Served: 1, ObjectBytesTranscoded: 6650 => 10850 },
         ops: { PeerMeta: 1 },
-        wire: { Sent: 330, Received: 2520 => 3380 },
+        wire: { Sent: 330, Received: 2320 => 3200 },
         witness: [FileContains("out/a.bin", "remote-warm")],
     }
 

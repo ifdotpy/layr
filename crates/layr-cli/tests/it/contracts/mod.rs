@@ -256,6 +256,8 @@ pub struct World {
 fn pin_peer_name(home: &Path, name: &str) -> Result<layr_core::GlobalConfig> {
     let mut cfg = layr_core::GlobalConfig::load_or_init(home)?;
     cfg.peer.name = name.to_owned();
+    cfg.peer.email = "layr-test@example.org".to_owned();
+    cfg.author = Some(layr_core::AuthorConfig { name: name.to_owned(), email: "layr-test@example.org".to_owned() });
     cfg.save(home)?;
     Ok(cfg)
 }
@@ -673,9 +675,11 @@ fn dump_shot(name: &str, tag: &str, shot: &Shot) {
 /// Execute one contract `Row` across independent `World(N)` and `World(2N)` fixtures.
 pub fn run_row(row: &Row) {
     assert_no_egress_netns_if_caged().expect("no-egress netns verification failed");
-    let (cfg, trusted_tmp) = (TestConfig::current(), layr_objects::fsutil::path_has_trusted_ctime(&std::env::temp_dir()));
+    let (cfg, tmp) = (TestConfig::current(), std::env::temp_dir());
+    let (trusted_tmp, cow_tmp) =
+        (layr_objects::fsutil::path_has_trusted_ctime(&tmp), layr_objects::reflink::supports_reflink(&tmp));
     if cfg.tmpfs_lane {
-        assert!(!trusted_tmp, "ci-tmpfs requires untrusted-ctime TMPDIR, got {}", std::env::temp_dir().display());
+        assert!(!trusted_tmp, "ci-tmpfs requires untrusted-ctime TMPDIR, got {}", tmp.display());
         if row.requires != Requires::UntrustedCtime {
             return;
         }
@@ -688,6 +692,15 @@ pub fn run_row(row: &Row) {
         match row.requires {
             Requires::Any => {}
             Requires::TrustedCtime => assert!(trusted_tmp, "contract `{}` requires trusted-ctime TMPDIR", row.name),
+            Requires::CowFs if !cow_tmp => {
+                assert!(
+                    !cfg.requires_backend(Backend::Btrfs) && !cfg.requires_backend(Backend::Apfs),
+                    "contract `{}` requires CoW reflink TMPDIR",
+                    row.name
+                );
+                return;
+            }
+            Requires::CowFs => assert!(trusted_tmp, "contract `{}` requires trusted-ctime CoW TMPDIR", row.name),
             Requires::UntrustedCtime if trusted_tmp => return,
             Requires::Fuse if !Backend::Fuse.is_available() => {
                 assert!(!cfg.requires_backend(Backend::Fuse), "ci-fuse requires FUSE for `{}`", row.name);

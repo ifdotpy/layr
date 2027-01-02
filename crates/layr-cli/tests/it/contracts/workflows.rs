@@ -25,7 +25,7 @@ fn review_on_change(w: &World, prefix: &[&str], suffix: &[&str]) -> anyhow::Resu
 }
 
 contract_rows! {
-    row run_local_ephemeral(leaf: Run, requires: TrustedCtime) {
+    row run_local_ephemeral(leaf: Run, requires: CowFs) {
         scene: |w| { w.advance_tick()?; w.main_layr(["run", "--json", "--", "echo", "ok"]) },
         cli: { DbOpens: 3, SqlStatements: 50, SqlWriteTxns: 1, FilesStat: 7 => 11, ObjectReads: 11, ObjectsWritten: 1, ExecTools: 3, Fsyncs: 1, ObjectBytesWritten: 32, ObjectBytesHashed: 1831 => 2409, ObjectBytesTranscoded: 1727 => 2304 },
         witness: [Json("/state", Want::Exact("passed"))],
@@ -44,7 +44,7 @@ contract_rows! {
         witness: [Json("/state", Want::Exact("passed"))],
     }
 
-    row bisect_linear(leaf: Bisect, requires: TrustedCtime) {
+    row bisect_linear(leaf: Bisect, requires: CowFs) {
         scene: |w| { w.advance_tick()?; w.main_layr(["bisect", "v0", "@", "--json", "--", "test", "!", "-f", "bad.flag"]) },
         cli: { DbOpens: 3, SqlStatements: 87 => 111, ObjectReads: 11 => 16, ExecTools: 6 => 9, Fsyncs: 2 => 3, ObjectBytesHashed: 1486 => 2971, ObjectBytesTranscoded: 1413 => 2826 },
         witness: [Json("/first_bad_oid", Want::NonEmpty)],

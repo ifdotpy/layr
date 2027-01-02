@@ -105,7 +105,7 @@
 | `evidence` | `yarn_quoted::fuse` | yarn quoted fuse |
 | `evidence` | `yarn_quoted::plain` | yarn quoted plain |
 | `line_local_lifecycle` | `cache_gc_reachable_preserves_open_lines_and_keeps_max_gb_compat` | `layr cache gc` defaults to reachability mode (keeping every cache reachable from `main` and |
-| `line_local_lifecycle` | `external_workspace_caches_survive_reachability_gc` | Saving external `--workspace` caches across commits and running reachability GC preserves aged entries. |
+| `line_local_lifecycle` | `external_workspace_caches_survive_reachability_gc` | external workspace caches survive reachability gc |
 | `line_local_lifecycle` | `fork_reflinks_noop_sdk_cache_isolates_and_close_leaves_zero_orphans` | `layr fork` CoW-reflinks `adapter = "none"` SDK trees (with read-only files and nested subdirs), |
 | `line_local_lifecycle` | `land_cache_promotion_fails_closed_on_conflict_and_corrupt_source` | Conflicted lands and corrupt source caches fail closed without overwriting `main`'s working cache. |
 | `line_local_lifecycle` | `land_promotes_cargo_and_sdk_caches_and_next_fork_is_100pct_fresh` | `layr land` promotes warm `target/` and `.sdk/` from the feature line into `main` via CoW |

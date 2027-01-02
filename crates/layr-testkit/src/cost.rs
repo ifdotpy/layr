@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::{Acquire, Release};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 pub use layr_objects::cost::{Bank, Cost, CostSnapshot, LEDGER_FILE, Ledger, NetOp};
 
 use crate::Outcome;
@@ -79,7 +79,7 @@ impl LedgerHandle {
                 )
             };
             if raw == libc::MAP_FAILED {
-                bail!("mmap ledger {} failed: {}", path.display(), std::io::Error::last_os_error());
+                anyhow::bail!("mmap ledger {} failed: {}", path.display(), std::io::Error::last_os_error());
             }
             raw.cast::<Ledger>()
         };
@@ -367,6 +367,7 @@ pub enum Witness {
 pub enum Requires {
     Any,
     TrustedCtime,
+    CowFs,
     UntrustedCtime,
     Fuse,
     LinuxOnly,

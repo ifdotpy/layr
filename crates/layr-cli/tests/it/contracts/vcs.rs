@@ -50,7 +50,7 @@ contract_rows! {
         witness: [Json("/project", Want::Exact("imported"))],
     }
 
-    row fork_clean(leaf: Fork, requires: TrustedCtime) {
+    row fork_clean(leaf: Fork, requires: CowFs) {
         scene: |w| { w.warm_stat_cache()?; w.main_layr(["fork", "feat", "--json"]) },
         cli: { DbOpens: 3, SqlStatements: 51, SqlWriteTxns: 1, ObjectReads: 2, ExecTools: 2, Fsyncs: 1, ObjectBytesHashed: 308 => 452, ObjectBytesTranscoded: 289 => 434 },
         witness: [Json("/name", Want::Exact("feat")), FileExists("../feat/root.txt")],
