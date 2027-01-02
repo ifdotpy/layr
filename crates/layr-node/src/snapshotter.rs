@@ -215,9 +215,7 @@ pub async fn run_snapshotter_server_with_engine(cfg: SnapshotterConfig, engine: 
     if let Some(parent) = cfg.socket_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    if cfg.socket_path.exists() {
-        let _ = fs::remove_file(&cfg.socket_path);
-    }
+    let _ = fs::remove_file(&cfg.socket_path);
     fs::create_dir_all(cfg.root_dir.join("snapshots"))?;
     let meta_path = cfg.root_dir.join("meta.json");
     let store = if meta_path.is_file() {
@@ -292,14 +290,20 @@ async fn handle_grpc(
         "Stat" | "Usage" => {
             let key = decode_single_key_req(msg);
             let res = state.stat(&key).ok_or_else(|| anyhow!("snapshot {key} not found"));
-            grpc_res(res, 5, |r| if method == "Stat" { encode_stat_resp(&r) } else { encode_usage_resp(4096, 1) })
+            grpc_res(res, 5, |r| {
+                if method == "Stat" { encode_repeated(std::slice::from_ref(&r), encode_info) } else { encode_usage_resp(4096, 1) }
+            })
         }
         "List" => {
             let recs: Vec<_> = state.store.lock().unwrap().records.values().cloned().collect();
-            (0, String::new(), encode_list_resp(&recs))
+            (0, String::new(), encode_repeated(&recs, encode_info))
         }
         "Cleanup" => (0, String::new(), vec![]),
-        "Update" => (0, String::new(), state.stat(&decode_single_key_req(msg)).map_or_default(|r| encode_stat_resp(&r))),
+        "Update" => (
+            0,
+            String::new(),
+            state.stat(&decode_single_key_req(msg)).map_or_default(|r| encode_repeated(std::slice::from_ref(&r), encode_info)),
+        ),
         _ => (12, format!("unimplemented method {path}"), vec![]),
     };
 
@@ -508,15 +512,6 @@ fn encode_info(rec: &SnapshotRecord) -> Vec<u8> {
         write_pb_bytes(&mut out, 6, &entry);
     }
     out
-}
-
-/// Stat (`1: info`) and List (`1: repeated info`) share identical wire layout.
-fn encode_stat_resp(rec: &SnapshotRecord) -> Vec<u8> {
-    encode_repeated(std::slice::from_ref(rec), encode_info)
-}
-
-fn encode_list_resp(recs: &[SnapshotRecord]) -> Vec<u8> {
-    encode_repeated(recs, encode_info)
 }
 
 fn encode_usage_resp(size: i64, inodes: i64) -> Vec<u8> {

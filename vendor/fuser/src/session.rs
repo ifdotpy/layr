@@ -369,7 +369,13 @@ impl<FS: Filesystem> Session<FS> {
     /// the filesystem is unmounted and the session is waited for, so that
     /// `Filesystem::destroy` has run when drop returns - except in the cases documented
     /// on [`BackgroundSession`], where the session thread is detached instead.
-    pub fn spawn(mut self) -> io::Result<BackgroundSession> {
+    pub fn spawn(self) -> io::Result<BackgroundSession> {
+        self.spawn_checked().map_err(|(err, _)| err)
+    }
+
+    /// Like [`Self::spawn`], but on failure also reports whether the mount was verified detached
+    /// (`true`) so callers only retry a fallback transport when cleanup succeeded.
+    pub fn spawn_checked(mut self) -> Result<BackgroundSession, (io::Error, bool)> {
         let sender = self.ch.sender();
         let fuse_device = self.ch.device();
         let kernel_capabilities = self.kernel_capabilities;
@@ -378,14 +384,24 @@ impl<FS: Filesystem> Session<FS> {
         // session thread keeps none, so that it does not unmount when the session ends
         let mount = std::mem::replace(&mut self.mount.mount, Arc::new(Mutex::new(None)));
         let mounted = mount.lock().is_some();
+        let runtime_unmounter = mount.clone();
         let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<io::Result<()>>();
-        let guard = thread::Builder::new()
+        let guard = match thread::Builder::new()
             .name("fuser-bg".to_string())
             .spawn(move || {
                 CURRENT_SESSION.set(id);
-                self.run_with_ready(Some(ready_tx))
-            })?;
+                self.run_with_ready(Some(ready_tx), Some(runtime_unmounter))
+            }) {
+            Ok(g) => g,
+            Err(err) => {
+                let detached = match mount.lock().take().map(|m| m.umount(Unmount::Final)) {
+                    None | Some(Ok(())) => true,
+                    Some(Err(_)) => false,
+                };
+                return Err((err, detached));
+            }
+        };
         let session = BackgroundSession {
             id,
             guard: Some(guard),
@@ -403,26 +419,34 @@ impl<FS: Filesystem> Session<FS> {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
                 if let Err(cleanup_err) = session.umount_and_join_checked() {
-                    return Err(io::Error::other(format!(
-                        "{err}; FUSE mount cleanup also failed: {cleanup_err}"
-                    )));
+                    return Err((
+                        io::Error::other(format!(
+                            "{err}; FUSE mount cleanup also failed: {cleanup_err}"
+                        )),
+                        false,
+                    ));
                 }
-                return Err(err);
+                return Err((err, true));
             }
             Err(_) => {
                 return Err(match session.umount_and_join_checked() {
-                    Ok(Err(err)) => err,
-                    Ok(Ok(())) => io::Error::other("FUSE session exited before ready"),
-                    Err(cleanup_err) => io::Error::other(format!(
-                        "FUSE session exited before ready; FUSE mount cleanup also failed: {cleanup_err}"
-                    )),
+                    Ok(Err(err)) => (err, true),
+                    Ok(Ok(())) => (io::Error::other("FUSE session exited before ready"), true),
+                    Err(cleanup_err) => (
+                        io::Error::other(format!(
+                            "FUSE session exited before ready; FUSE mount cleanup also failed: {cleanup_err}"
+                        )),
+                        false,
+                    ),
                 });
             }
         }
         // A mount that completes in the background must be done before the caller uses it.
         // If it fails, dropping the session unmounts what there is and waits for it to end
-        if let Some(mount) = &*session.mount.lock() {
-            mount.wait_mounted()?;
+        let wait_res = session.mount.lock().as_ref().map(|m| m.wait_mounted());
+        if let Some(Err(err)) = wait_res {
+            let detached = session.umount_and_join_checked().is_ok();
+            return Err((err, detached));
         }
         Ok(session)
     }
@@ -438,12 +462,13 @@ impl<FS: Filesystem> Session<FS> {
     /// # Errors
     /// Returns any final error when the session comes to an end.
     pub fn run(self) -> io::Result<()> {
-        self.run_with_ready(None)
+        self.run_with_ready(None, None)
     }
 
     fn run_with_ready(
         self,
         ready_tx: Option<std::sync::mpsc::Sender<io::Result<()>>>,
+        runtime_unmounter: Option<Arc<Mutex<Option<Mount>>>>,
     ) -> io::Result<()> {
         let Session {
             filesystem,
@@ -551,6 +576,7 @@ impl<FS: Filesystem> Session<FS> {
         // layr patch: ring threads of FUSE over io_uring, when negotiated (`Config::uring_payload`).
         #[cfg(target_os = "linux")]
         let uring_threads = if uring_count > 0 {
+            let unmounter = runtime_unmounter.unwrap_or_else(|| mount.mount.clone());
             match crate::uring::spawn(
                 filesystem.clone(),
                 channels[0].device(),
@@ -564,24 +590,30 @@ impl<FS: Filesystem> Session<FS> {
                 session_id,
                 uring_payload,
                 uring_count,
+                unmounter,
             ) {
                 Ok(t) => t,
                 Err(err) => {
-                    // Release cloned `/dev/fuse` FDs before signaling `Session::spawn` so
+                    // Release BOTH `in_flight` (which holds `ChannelSender`/`Arc<DevFuse>` clones
+                    // for every cloned FD) and `channels` BEFORE signaling `Session::spawn` so
                     // `fusermount3` has free descriptors even under tight `RLIMIT_NOFILE`.
+                    in_flight.end();
+                    drop(in_flight);
                     drop(channels);
                     if let Some(tx) = ready_tx {
                         let _ = tx.send(Err(clone_io_err(&err)));
                     }
                     let _ = mount.umount();
-                    in_flight.end();
                     filesystem.destroy();
                     return Err(err);
                 }
             }
         } else {
+            drop(runtime_unmounter);
             Vec::new()
         };
+        #[cfg(not(target_os = "linux"))]
+        drop(runtime_unmounter);
 
         let mut ch_iter = channels.into_iter().enumerate();
         while let Some((i, ch)) = ch_iter.next() {
@@ -629,7 +661,17 @@ impl<FS: Filesystem> Session<FS> {
         let mut reply: io::Result<()> = Ok(());
         #[cfg(target_os = "linux")]
         for t in uring_threads {
-            let _ = t.join();
+            let res = match t.join() {
+                Ok(res) => res,
+                Err(_) => {
+                    return Err(io::Error::other("io_uring queue thread panicked"));
+                }
+            };
+            if let Err(e) = res {
+                if reply.is_ok() {
+                    reply = Err(e);
+                }
+            }
         }
         for thread in threads {
             let res = match thread.join() {

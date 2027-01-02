@@ -276,35 +276,17 @@ impl NodeImageEngine {
 
     pub(crate) fn ensure_tree_closure_local(&self, tree_id: ObjectId, fetcher: &RemoteChunkFetcher) -> Result<()> {
         let tree = self.load_tree(tree_id, fetcher)?;
-        let mut needed_blobs = vec![];
+        let mut file_oids = vec![];
         for entry in tree.entries.values() {
-            match entry.kind {
-                Dir => {
-                    if let Some(sub) = entry.object_id {
-                        self.ensure_tree_closure_local(sub, fetcher)?;
-                    }
-                }
-                File | Executable | Conflict => {
-                    if let Some(oid) = entry.object_id
-                        && !self.pool.has_blob(&oid)
-                    {
-                        needed_blobs.push(oid);
-                    }
-                }
-                Symlink => {}
+            match (&entry.kind, entry.object_id) {
+                (Dir, Some(sub)) => self.ensure_tree_closure_local(sub, fetcher)?,
+                (File | Executable | Conflict, Some(oid)) => file_oids.push(oid),
+                _ => {}
             }
         }
-        self.ensure_blobs_batch_local(&needed_blobs, fetcher)?;
-
-        let mut needed_chunks = vec![];
-        for entry in tree.entries.values() {
-            if matches!(entry.kind, File | Executable | Conflict)
-                && let Some(oid) = entry.object_id
-                && let Ok(cm) = self.pool.get_chunk_manifest(&oid)
-            {
-                needed_chunks.extend(cm.chunks.into_iter().filter(|c| !self.pool.has_blob(c)));
-            }
-        }
+        self.ensure_blobs_batch_local(&file_oids, fetcher)?;
+        let needed_chunks: Vec<_> =
+            file_oids.iter().filter_map(|oid| self.pool.get_chunk_manifest(oid).ok()).flat_map(|cm| cm.chunks).collect();
         self.ensure_blobs_batch_local(&needed_chunks, fetcher)
     }
 

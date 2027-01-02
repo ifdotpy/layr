@@ -1334,11 +1334,13 @@ mod tests {
         }
         let frames = Arc::new(frames);
 
-        // Constrain max_blocking_threads to 64 so 4 x 32 = 128 cold reads easily saturate the pool.
+        // Constrain max_blocking_threads to 16 and connect via `localhost` (forcing reqwest DNS
+        // onto Tokio's blocking pool) so 4 x 128 = 512 simultaneous cold demand reads prove
+        // `spawn_block_read` never starves Tokio's blocking pool for DNS or chunk decoding.
         let rt =
-            tokio::runtime::Builder::new_multi_thread().worker_threads(4).max_blocking_threads(64).enable_all().build().unwrap();
+            tokio::runtime::Builder::new_multi_thread().worker_threads(4).max_blocking_threads(16).enable_all().build().unwrap();
         let (addr, server) = rt.block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = tokio::net::TcpListener::bind("localhost:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let frames = frames.clone();
             let handle = tokio::spawn(async move {
@@ -1377,10 +1379,11 @@ mod tests {
         let client_home = dir.join("home");
         let completed = Arc::new(AtomicUsize::new(0));
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-        let total_reads = 4 * 32;
+        let total_reads = 4 * 128;
         for dev_i in 0..4usize {
             let pool = ObjectPool::open(dir.join(format!("client-pool-{dev_i}"))).unwrap();
-            let fetcher = RemoteChunkFetcher::from_urls(&client_home, Some(&format!("http://{addr}")), None).unwrap();
+            let fetcher =
+                RemoteChunkFetcher::from_urls(&client_home, Some(&format!("http://localhost:{}", addr.port())), None).unwrap();
             let dev: Arc<dyn BlockBackend> = Arc::new(ChunkedBlockDevice::new(
                 rep.manifest.clone(),
                 cm.chunks.clone(),
@@ -1390,13 +1393,13 @@ mod tests {
                 16,
                 Arc::new(ChunkStats::default()),
             ));
-            for c in 0..32usize {
+            for c in 0..128usize {
                 let d = dev.clone();
                 let done = completed.clone();
                 let tx = done_tx.clone();
-                crate::nbd::spawn_block_read(&dev, move || {
+                crate::nbd::spawn_block_read(move || {
                     let mut buf = vec![0u8; 4096];
-                    d.read_at(((dev_i * 32 + c) * chunk_size) as u64, &mut buf).unwrap();
+                    d.read_at((c * chunk_size) as u64, &mut buf).unwrap();
                     if done.fetch_add(1, Ordering::SeqCst) + 1 == total_reads {
                         let _ = tx.send(());
                     }

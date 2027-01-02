@@ -107,6 +107,16 @@ pub fn read() -> io::Result<Vec<MountRow>> {
     }
 }
 
+/// Rewind and parse an already-open `/proc/self/mountinfo` handle without allocating a new FD.
+#[cfg(target_os = "linux")]
+pub fn read_file(file: &mut std::fs::File) -> io::Result<Vec<MountRow>> {
+    use std::io::{Read, Seek};
+    file.rewind()?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)?;
+    Ok(parse(&raw))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

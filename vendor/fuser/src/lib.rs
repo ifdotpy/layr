@@ -78,6 +78,12 @@ pub fn parse_uring_cpu_count(raw: &str) -> Option<usize> {
     uring::parse_cpu_count(raw)
 }
 
+#[doc(hidden)]
+#[cfg(target_os = "linux")]
+pub fn uring_queue_count() -> Option<usize> {
+    uring::possible_cpu_count()
+}
+
 pub use crate::poll_events::PollEvents;
 pub use crate::rename_flags::RenameFlags;
 pub use crate::reply::ReplyAttr;

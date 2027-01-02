@@ -591,14 +591,15 @@ pub(crate) fn spawn<FS: Filesystem>(
     session_id: u64,
     payload: usize,
     num_queues: usize,
-) -> io::Result<Vec<JoinHandle<()>>> {
+    runtime_unmounter: Arc<parking_lot::Mutex<Option<crate::mnt::Mount>>>,
+) -> io::Result<Vec<JoinHandle<io::Result<()>>>> {
     let (p1_tx, p1_rx) = mpsc::channel::<io::Result<()>>();
     let (p2_tx, p2_rx) = mpsc::channel::<io::Result<()>>();
     let gate1 = Arc::new(Gate::new());
     let gate2 = Arc::new(Gate::new());
     let mut threads = Vec::with_capacity(num_queues);
 
-    let abort_and_join = |threads: Vec<JoinHandle<()>>| {
+    let abort_and_join = |threads: Vec<JoinHandle<io::Result<()>>>| {
         gate1.release(false);
         gate2.release(false);
         for t in threads {
@@ -610,6 +611,7 @@ pub(crate) fn spawn<FS: Filesystem>(
         let (fs, dev, in_flight) = (fs.clone(), dev.clone(), in_flight.clone());
         let (tx1, tx2) = (p1_tx.clone(), p2_tx.clone());
         let (g1, g2) = (gate1.clone(), gate2.clone());
+        let unmounter = runtime_unmounter.clone();
         match std::thread::Builder::new()
             .name(format!("fuser-uring-{q}"))
             .spawn(move || {
@@ -639,8 +641,14 @@ pub(crate) fn spawn<FS: Filesystem>(
                         let _ = tx.send(Err(e));
                     } else if !matches!(e.raw_os_error(), Some(libc::ENODEV | libc::ECANCELED)) {
                         log::warn!("fuse io_uring queue {q}: {e}");
+                        // Tear down the session rather than leaving this CPU's kernel queue wedged.
+                        if let Some(m) = unmounter.lock().take() {
+                            let _ = m.umount(crate::mnt::Unmount::Orderly);
+                        }
+                        return Err(e);
                     }
                 }
+                Ok(())
             }) {
             Ok(t) => threads.push(t),
             Err(e) => {

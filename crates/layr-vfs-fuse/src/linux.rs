@@ -109,6 +109,18 @@ pub fn fuse_uring_available() -> bool {
     }
 }
 
+/// Require enough `RLIMIT_NOFILE` headroom for all possible-CPU io_uring queues plus 32 spare FDs
+/// (`/dev/fuse` clones, `abort_fd`, `fusermount3`, and VFS reads) before enabling FUSE io_uring.
+fn fuse_uring_has_fd_headroom() -> bool {
+    let Some(queues) = fuser::uring_queue_count() else { return false };
+    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 || lim.rlim_cur == libc::RLIM_INFINITY {
+        return true;
+    }
+    let Ok(open) = fs::read_dir("/proc/self/fd").map(|d| d.count()) else { return true };
+    open.saturating_add(queues).saturating_add(32) <= lim.rlim_cur as usize
+}
+
 fn build_fuser_config(name: &str, allow_other: bool, use_uring: bool) -> FuserConfig {
     let mut fuser_cfg = FuserConfig::default();
     fuser_cfg.acl = if allow_other { SessionACL::All } else { SessionACL::Owner };
@@ -849,14 +861,18 @@ impl FuseHub {
         }
         fs::create_dir_all(&cfg.mount_point)
             .with_context(|| format!("failed to create mount point directory {}", cfg.mount_point.display()))?;
-        let want_uring = cfg.use_uring && fuse_uring_available();
-        let pre_mount_dev = device_of(&cfg.mount_point).ok();
-        let mount_ctx = |what: &str| format!("{what} FUSE line '{name}' at {}", cfg.mount_point.display());
+        let mount_point = fs::canonicalize(&cfg.mount_point).unwrap_or_else(|_| cfg.mount_point.clone());
+        // Pre-open `/proc/self/mountinfo` before mounting so post-mount identity verification needs
+        // zero additional descriptors even under tight `RLIMIT_NOFILE`.
+        let mut mountinfo_file = fs::File::open("/proc/self/mountinfo").context("open /proc/self/mountinfo")?;
+        let want_uring = cfg.use_uring && fuse_uring_available() && fuse_uring_has_fd_headroom();
+        let pre_mount_dev = device_of(&mount_point).ok();
+        let mount_ctx = |what: &str| format!("{what} FUSE line '{name}' at {}", mount_point.display());
         let open_session = |use_uring: bool| -> Result<Session<LayrFuseFs>> {
             let make = |allow_other: bool| {
                 Session::new(
                     LayrFuseFs::new(vfs.clone(), &cfg, use_uring),
-                    &cfg.mount_point,
+                    &mount_point,
                     &build_fuser_config(&name, allow_other, use_uring),
                 )
             };
@@ -867,53 +883,40 @@ impl FuseHub {
                 Err(err) => Err(anyhow::Error::from(err).context(mount_ctx("failed to mount"))),
             }
         };
-        let spawn_session = |s: Session<LayrFuseFs>| -> io::Result<(Notifier, BackgroundSession)> {
-            let n = s.notifier();
-            Ok((n, s.spawn()?))
-        };
         let session = open_session(want_uring)?;
-        let negotiated_uring = session.negotiated_uring();
-        let (notifier, mut bg) = match spawn_session(session) {
-            Ok(started) => started,
-            Err(err)
-                if want_uring
-                    && negotiated_uring
-                    && pre_mount_dev.is_some()
-                    && device_of(&cfg.mount_point).ok() == pre_mount_dev =>
+        let (negotiated_uring, notifier) = (session.negotiated_uring(), session.notifier());
+        let (notifier, mut bg) = match session.spawn_checked() {
+            Ok(bg) => (notifier, bg),
+            Err((err, true))
+                if want_uring && negotiated_uring && pre_mount_dev.is_some() && device_of(&mount_point).ok() == pre_mount_dev =>
             {
                 // Ring creation/registration failed on one or more queues and the original mount
-                // detached cleanly; retry on `/dev/fuse`.
+                // was verified detached; retry on `/dev/fuse`.
                 eprintln!("warning: FUSE io_uring setup failed for '{name}' ({err}); falling back to /dev/fuse");
-                spawn_session(open_session(false)?).with_context(|| mount_ctx("failed to spawn session thread for"))?
+                let fallback = open_session(false)?;
+                (fallback.notifier(), fallback.spawn().with_context(|| mount_ctx("failed to spawn session thread for"))?)
             }
-            Err(err) => return Err(anyhow::Error::from(err).context(mount_ctx("failed to spawn session thread for"))),
+            Err((err, _)) => return Err(anyhow::Error::from(err).context(mount_ctx("failed to spawn session thread for"))),
         };
 
         // Wait until the kernel mount is actively answering `getattr(ROOT_INO)` before
         // returning to the caller.
-        if let Err(err) = wait_until_mount_ready(&cfg.mount_point) {
+        if let Err(err) = wait_until_mount_ready(&mount_point) {
             // Bounded unmount+join; a session that refused `init` reports why.
             let err = bg.umount_and_join().err().filter(|e| e.raw_os_error() != Some(libc::EBUSY)).map_or(err, Into::into);
             return Err(err).with_context(|| mount_ctx("mount did not become ready for"));
         }
 
-        let mount_point = fs::canonicalize(&cfg.mount_point).unwrap_or(cfg.mount_point);
         let mount_dev = device_of(&mount_point).unwrap_or(0);
         // Open fusectl abort fd while this session still holds `/dev/fuse` open, then verify
         // `(mount_dev, layr:<name>)` in mountinfo so `abort_fd` is bound to this kernel `fuse_conn`.
-        let mut abort_fd = (mount_dev != 0 && libc::major(mount_dev) == 0)
+        let abort_fd = (mount_dev != 0 && libc::major(mount_dev) == 0)
             .then(|| {
                 fs::OpenOptions::new().write(true).open(format!("/sys/fs/fuse/connections/{}/abort", libc::minor(mount_dev))).ok()
             })
             .flatten();
-        let mut rows = mountinfo::read();
-        if rows.is_err() && abort_fd.is_some() {
-            // Release optional abort_fd and retry mountinfo verification under tight FD limits.
-            abort_fd = None;
-            rows = mountinfo::read();
-        }
         let verified = mount_dev != 0
-            && rows.is_ok_and(|rows| family_state(&rows, mount_dev, &name) == Owned)
+            && mountinfo::read_file(&mut mountinfo_file).is_ok_and(|rows| family_state(&rows, mount_dev, &name) == Owned)
             && device_of(&mount_point).is_ok_and(|dev| dev == mount_dev);
         if !verified {
             drop(abort_fd);

@@ -12,8 +12,8 @@ use crate::{
     debug::DebugSnapshotManifest,
     engine::{AttachedBlockDevice, MAX_IDLE_RO_MOUNTS, NodeImageEngine, RoLeaseRequest, RoReleaseRequest, mount_fs, umount_lazy},
     erofs::{
-        BlockImageKind, BlockImageManifest, DEFAULT_IMAGE_CHUNK_SIZE, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_MANIFEST,
-        build_erofs_tree_to_pool_filtered, extract_erofs_bytes,
+        BlockImageKind, DEFAULT_IMAGE_CHUNK_SIZE, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_MANIFEST, build_erofs_tree_to_pool_filtered,
+        extract_erofs_bytes,
     },
     ublk::{BlockBackendMode, resolve_block_backend},
 };
@@ -56,8 +56,8 @@ use tokio::{
 };
 
 pub use layr_net::PROMETHEUS_CONTENT_TYPE;
-#[cfg(target_os = "linux")]
-use layr_objects::fsutil::{LocalTool, local_tool_cmd};
+#[cfg(unix)]
+use layr_objects::fsutil::{LocalTool, local_tool_cmd, lossy};
 use serde_json::json;
 
 #[derive(Clone, Debug)]
@@ -329,6 +329,7 @@ pub struct DaemonState {
     engine: Arc<NodeImageEngine>,
     draining: AtomicBool,
     state_materialize_lock: Mutex<()>,
+    pod_op_lock: Mutex<()>,
     pod_mounts: Mutex<HashMap<String, PodMount>>,
     meta_cache: Mutex<HashMap<String, (Instant, ProjectMetaSnapshot)>>,
 }
@@ -359,6 +360,7 @@ impl DaemonState {
             engine,
             draining: AtomicBool::new(false),
             state_materialize_lock: Mutex::new(()),
+            pod_op_lock: Mutex::new(()),
             pod_mounts: Mutex::new(HashMap::new()),
             meta_cache: Mutex::new(HashMap::new()),
         })
@@ -419,12 +421,14 @@ impl DaemonState {
         let raw = layr_cache::PlatformKey::for_adapter("noop").toolchain;
         for ce in &snap.cache_entries {
             if is_mountable_image_entry(ce, cache_name, &raw, req.toolchain.as_deref()) {
-                match by_commit.get(ce.commit_oid.as_str()) {
-                    Some(prev) if prev.created_at >= ce.created_at => {}
-                    _ => {
-                        by_commit.insert(ce.commit_oid.as_str(), ce);
-                    }
-                }
+                by_commit
+                    .entry(ce.commit_oid.as_str())
+                    .and_modify(|prev| {
+                        if ce.created_at > prev.created_at {
+                            *prev = ce;
+                        }
+                    })
+                    .or_insert(ce);
             }
         }
         let matched = if let Some(ref key) = req.key {
@@ -598,159 +602,171 @@ impl DaemonState {
         let s3_url = req.s3_url.as_deref().or(self.cfg.s3_prefix.as_deref());
         let (tree_id, fallback_baseline, matched_commit) = self.resolve_tree_id(&req)?;
 
-        let _ = self.handle_unmount(&req.pod_id);
+        let _pod_op = self.pod_op_lock.lock().unwrap();
+        let _ = self.unmount_pod_locked(&req.pod_id);
 
         let lease_holder = format!("pod:{}", req.pod_id);
         let ensure_ro =
             |id, cache| self.engine.ensure_shared_ro_erofs(id, peer_url, s3_url, Some(&req.project), cache, Some(&lease_holder));
-        let finish_mount = |merged_path: PathBuf,
-                            upper_path: Option<PathBuf>,
-                            pod_dir: PathBuf,
-                            devices: Vec<Arc<ChunkedBlockDevice>>,
-                            ro_keys: Vec<String>,
-                            cow_dev: Option<AttachedBlockDevice>,
-                            manifest: &BlockImageManifest,
-                            shared_ro_hit: bool,
-                            metadata_chunks_fetched: usize| {
-            let baseline = if manifest.baseline_mtime > 0 { manifest.baseline_mtime } else { fallback_baseline };
-            let merged_str = merged_path.to_string_lossy().to_string();
-            let upper_str = upper_path.as_ref().map(|p| p.to_string_lossy().to_string());
-            let info = MountLeaseInfo {
-                pod_id: req.pod_id.clone(),
-                project: req.project.clone(),
-                cache_name: req.cache_name.clone(),
-                merged_path: merged_str.clone(),
-                upper_path: upper_str.clone(),
-                tree_id: tree_id.to_hex(),
-                baseline_mtime: baseline,
-                mode: req.mode.clone(),
-                mounted_at: layr_core::now_unix(),
-                volatile: req.volatile,
-            };
-            self.pod_mounts
-                .lock()
-                .unwrap()
-                .insert(req.pod_id.clone(), PodMount { info, merged_path, upper_path, pod_dir, devices, ro_keys, cow_dev });
-            MountResponse {
-                ok: true,
-                pod_id: req.pod_id.clone(),
-                tree_id: tree_id.to_hex(),
-                commit_oid: matched_commit,
-                merged_path: merged_str,
-                upper_path: upper_str,
-                baseline_mtime: baseline,
-                total_bytes: manifest.total_bytes,
-                shared_ro_hit,
-                metadata_chunks_fetched,
-                mount_ms: t0.elapsed().as_millis() as u64,
-            }
-        };
-
         let base_cache = req.cache_name.as_deref().or(Some(DEFAULT_CACHE_NAME));
-        if req.mode == "erofs-ro" {
-            let (ro, ro_hit, prefetched) = ensure_ro(tree_id, base_cache)?;
-            return Ok(finish_mount(
-                ro.mount_point.clone(),
-                None,
-                PathBuf::new(),
-                vec![ro.device.clone()],
-                vec![tree_id.to_hex()],
-                None,
-                &ro.manifest,
-                ro_hit,
-                prefetched,
-            ));
-        }
-
-        let pod_dir = self.cfg.data_root.join("pods").join(&req.pod_id);
-        let merged_path = self.cfg.mount_root.join("pods").join(&req.pod_id);
-        fs::create_dir_all(&pod_dir)?;
-        fs::create_dir_all(&merged_path)?;
-
-        if req.mode == "cow-block" {
-            let (manifest, base_dev, prefetched) =
-                self.engine.load_block_device(tree_id, peer_url, s3_url, Some(&req.project), req.cache_name.as_deref())?;
-            let _ = base_dev.prefetch_hot_chunks();
-            self.engine.pin_tree_on_peer(peer_url, tree_id);
-            let cow_dev = Arc::new(CowBlockDevice::create(base_dev.clone(), pod_dir.join("cow.blk"))?);
-            let block_dev = self.engine.attach_block_device(cow_dev)?;
-            mount_fs("ext4", block_dev.dev_path(), &merged_path, "rw,noatime,nodiratime")?;
-            return Ok(finish_mount(
-                merged_path,
-                None,
-                pod_dir,
-                vec![base_dev],
-                vec![],
-                Some(block_dev),
-                &manifest,
-                false,
-                prefetched,
-            ));
-        }
-
-        let (base_ro, ro_hit, mut prefetched) = ensure_ro(tree_id, base_cache)?;
-        let (mut devices, mut ro_keys) = (vec![], vec![tree_id.to_hex()]);
-        let mut add_ro = |id: ObjectId| -> Result<PathBuf> {
-            let (ro, _, pf) = ensure_ro(id, None)?;
-            prefetched += pf;
-            devices.push(ro.device.clone());
-            ro_keys.push(id.to_hex());
-            Ok(ro.mount_point.clone())
-        };
-
-        let from_state_dir = req
-            .from_state
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| match self.resolve_from_state_erofs_tree_id(s, peer_url, s3_url)? {
-                Some(id) => add_ro(id),
-                None => self.resolve_from_state_dir(s, peer_url, s3_url),
-            })
-            .transpose()?;
-        let extra_lower_paths =
-            req.extra_lower_trees.iter().rev().map(|h| add_ro(ObjectId::from_hex(h)?)).collect::<Result<Vec<_>>>()?;
-        devices.push(base_ro.device.clone());
-        let lower_dirs: Vec<_> = build_overlay_lowerdirs(&base_ro.mount_point, from_state_dir.as_deref(), &extra_lower_paths)
-            .into_iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect();
-
-        let (upper_dir, work_dir) = (pod_dir.join("upper"), pod_dir.join("work"));
-        // Detach any stale mount left by a crashed daemon before inspecting/cleaning pod dirs.
-        detach_stale_mount(&merged_path);
-        // If Linux overlayfs left `work/incompat/volatile` after an unclean shutdown/crash, both
-        // `upper` and `work` must be discarded together; durable non-volatile workdirs stay intact.
-        prepare_overlay_dirs(&upper_dir, &work_dir)?;
-
-        let uid = req.owner_uid.unwrap_or(self.cfg.default_uid as u32);
-        let gid = req.owner_gid.unwrap_or(self.cfg.default_gid as u32);
-        chown_path(&upper_dir, uid, gid);
-        chown_path(&merged_path, uid, gid);
-
-        let upper_s = upper_dir.to_string_lossy();
-        let work_s = work_dir.to_string_lossy();
-        if lower_dirs.iter().any(|d| d.contains([',', ':'])) || upper_s.contains([',', ':']) || work_s.contains([',', ':']) {
-            bail!("overlayfs mount path must not contain ',' or ':'");
-        }
-        let opts = format!("lowerdir={},upperdir={},workdir={},index=off,metacopy=off", lower_dirs.join(":"), upper_s, work_s);
-        let mount_ovl = |o: &str| mount_fs("overlay", Path::new("overlay"), &merged_path, o);
-        if req.volatile {
-            if let Err(err) = mount_ovl(&format!("{opts},volatile")) {
-                if !is_unsupported_volatile_option(&err) {
-                    return Err(err);
+        let (merged_path, upper_path, pod_dir, devices, ro_keys, cow_dev, manifest, shared_ro_hit, metadata_chunks_fetched) =
+            match req.mode.as_str() {
+                "erofs-ro" => {
+                    let (ro, hit, pf) = ensure_ro(tree_id, base_cache)?;
+                    (
+                        ro.mount_point.clone(),
+                        None,
+                        PathBuf::new(),
+                        vec![ro.device.clone()],
+                        vec![tree_id.to_hex()],
+                        None,
+                        ro.manifest.clone(),
+                        hit,
+                        pf,
+                    )
                 }
-                prepare_overlay_dirs(&upper_dir, &work_dir)?;
-                mount_ovl(&opts)?;
-            }
-        } else {
-            mount_ovl(&opts)?;
-        }
+                mode => {
+                    let pod_dir = self.cfg.data_root.join("pods").join(&req.pod_id);
+                    let merged_path = self.cfg.mount_root.join("pods").join(&req.pod_id);
+                    fs::create_dir_all(&pod_dir)?;
+                    fs::create_dir_all(&merged_path)?;
+                    if mode == "cow-block" {
+                        let (manifest, base_dev, pf) = self.engine.load_block_device(
+                            tree_id,
+                            peer_url,
+                            s3_url,
+                            Some(&req.project),
+                            req.cache_name.as_deref(),
+                        )?;
+                        let _ = base_dev.prefetch_hot_chunks();
+                        self.engine.pin_tree_on_peer(peer_url, tree_id);
+                        let cow_dev = Arc::new(CowBlockDevice::create(base_dev.clone(), pod_dir.join("cow.blk"))?);
+                        let block_dev = self.engine.attach_block_device(cow_dev)?;
+                        mount_fs("ext4", block_dev.dev_path(), &merged_path, "rw,noatime,nodiratime")?;
+                        (merged_path, None, pod_dir, vec![base_dev], vec![], Some(block_dev), manifest, false, pf)
+                    } else {
+                        let (base_ro, ro_hit, mut prefetched) = ensure_ro(tree_id, base_cache)?;
+                        let (mut devices, mut ro_keys) = (vec![], vec![tree_id.to_hex()]);
+                        let mut add_ro = |id: ObjectId| -> Result<PathBuf> {
+                            let (ro, _, pf) = ensure_ro(id, None)?;
+                            prefetched += pf;
+                            devices.push(ro.device.clone());
+                            ro_keys.push(id.to_hex());
+                            Ok(ro.mount_point.clone())
+                        };
+                        let from_state_dir = req
+                            .from_state
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| match self.resolve_from_state_erofs_tree_id(s, peer_url, s3_url)? {
+                                Some(id) => add_ro(id),
+                                None => self.resolve_from_state_dir(s, peer_url, s3_url),
+                            })
+                            .transpose()?;
+                        let extra_lower_paths = req
+                            .extra_lower_trees
+                            .iter()
+                            .rev()
+                            .map(|h| add_ro(ObjectId::from_hex(h)?))
+                            .collect::<Result<Vec<_>>>()?;
+                        devices.push(base_ro.device.clone());
+                        let lower_dirs: Vec<_> =
+                            build_overlay_lowerdirs(&base_ro.mount_point, from_state_dir.as_deref(), &extra_lower_paths)
+                                .into_iter()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .collect();
+                        let (upper_dir, work_dir) = (pod_dir.join("upper"), pod_dir.join("work"));
+                        // Verify any stale mount left by a crashed daemon detaches cleanly before touching dirs.
+                        detach_stale_mount(&merged_path)?;
+                        // If Linux overlayfs left `work/incompat/volatile` after an unclean shutdown/crash, both
+                        // `upper` and `work` must be discarded together; durable non-volatile workdirs stay intact.
+                        prepare_overlay_dirs(&upper_dir, &work_dir)?;
+                        let uid = req.owner_uid.unwrap_or(self.cfg.default_uid as u32);
+                        let gid = req.owner_gid.unwrap_or(self.cfg.default_gid as u32);
+                        chown_path(&upper_dir, uid, gid);
+                        chown_path(&merged_path, uid, gid);
+                        let (upper_s, work_s) = (upper_dir.to_string_lossy(), work_dir.to_string_lossy());
+                        if lower_dirs.iter().any(|d| d.contains([',', ':']))
+                            || upper_s.contains([',', ':'])
+                            || work_s.contains([',', ':'])
+                        {
+                            bail!("overlayfs mount path must not contain ',' or ':'");
+                        }
+                        let opts = format!(
+                            "lowerdir={},upperdir={},workdir={},index=off,metacopy=off",
+                            lower_dirs.join(":"),
+                            upper_s,
+                            work_s
+                        );
+                        let mount_ovl = |o: &str| mount_fs("overlay", Path::new("overlay"), &merged_path, o);
+                        if req.volatile {
+                            if let Err(err) = mount_ovl(&format!("{opts},volatile")) {
+                                if !is_unsupported_volatile_option(&err) {
+                                    return Err(err);
+                                }
+                                // Reset only `work_dir` in case a late EINVAL created `work/incompat/volatile`;
+                                // keep `upper_dir` (and its ownership) intact.
+                                let _ = fs::remove_dir_all(&work_dir);
+                                fs::create_dir_all(&work_dir)?;
+                                mount_ovl(&opts)?;
+                            }
+                        } else {
+                            mount_ovl(&opts)?;
+                        }
+                        (
+                            merged_path,
+                            Some(upper_dir),
+                            pod_dir,
+                            devices,
+                            ro_keys,
+                            None,
+                            base_ro.manifest.clone(),
+                            ro_hit,
+                            prefetched,
+                        )
+                    }
+                }
+            };
 
-        Ok(finish_mount(merged_path, Some(upper_dir), pod_dir, devices, ro_keys, None, &base_ro.manifest, ro_hit, prefetched))
+        let tree_hex = tree_id.to_hex();
+        let baseline = if manifest.baseline_mtime > 0 { manifest.baseline_mtime } else { fallback_baseline };
+        let merged_str = merged_path.to_string_lossy().to_string();
+        let upper_str = upper_path.as_ref().map(|p| p.to_string_lossy().to_string());
+        let info = MountLeaseInfo {
+            pod_id: req.pod_id.clone(),
+            project: req.project,
+            cache_name: req.cache_name,
+            merged_path: merged_str.clone(),
+            upper_path: upper_str.clone(),
+            tree_id: tree_hex.clone(),
+            baseline_mtime: baseline,
+            mode: req.mode,
+            mounted_at: layr_core::now_unix(),
+            volatile: req.volatile,
+        };
+        self.pods_l().insert(req.pod_id.clone(), PodMount { info, merged_path, upper_path, pod_dir, devices, ro_keys, cow_dev });
+        Ok(MountResponse {
+            ok: true,
+            pod_id: req.pod_id,
+            tree_id: tree_hex,
+            commit_oid: matched_commit,
+            merged_path: merged_str,
+            upper_path: upper_str,
+            baseline_mtime: baseline,
+            total_bytes: manifest.total_bytes,
+            shared_ro_hit,
+            metadata_chunks_fetched,
+            mount_ms: t0.elapsed().as_millis() as u64,
+        })
     }
 
     fn handle_unmount(&self, pod_id: &str) -> Result<bool> {
         Self::validate_pod_id(pod_id)?;
+        let _pod_op = self.pod_op_lock.lock().unwrap();
+        self.unmount_pod_locked(pod_id)
+    }
+
+    fn unmount_pod_locked(&self, pod_id: &str) -> Result<bool> {
         let Some(mut pm) = self.pods_l().remove(pod_id) else {
             return Ok(false);
         };
@@ -941,14 +957,13 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
     if let Some(parent) = cfg.socket_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    if cfg.socket_path.exists() {
-        let _ = fs::remove_file(&cfg.socket_path);
-    }
+    let _ = fs::remove_file(&cfg.socket_path);
 
     #[cfg(target_os = "linux")]
     {
-        let _ = local_tool_cmd(LocalTool::Modprobe).arg("erofs").status();
-        let _ = local_tool_cmd(LocalTool::Modprobe).arg("overlay").status();
+        for module in ["erofs", "overlay"] {
+            let _ = local_tool_cmd(LocalTool::Modprobe).arg(module).status();
+        }
         if matches!(cfg.block_backend, BlockBackendMode::Auto | BlockBackendMode::Ublk) {
             let _ = local_tool_cmd(LocalTool::Modprobe).args(["-q", "ublk_drv"]).status();
         }
@@ -1083,14 +1098,14 @@ async fn post_blocking<Req: serde::de::DeserializeOwned + Send + 'static, Resp: 
     req: Request<Incoming>,
     state: Arc<DaemonState>,
     reject_draining: bool,
-    label: &str,
     f: impl FnOnce(Arc<DaemonState>, Req) -> Result<Resp> + Send + 'static,
 ) -> Result<HttpReply> {
     if reject_draining && state.is_draining() {
         return json_err(StatusCode::SERVICE_UNAVAILABLE, "node daemon is draining");
     }
+    let path = req.uri().path().to_string();
     let body: Req = read_json_body(req).await?;
-    let resp = spawn_blocking(move || f(state, body)).await.map_err(|e| anyhow!("{label} task panicked: {e}"))??;
+    let resp = spawn_blocking(move || f(state, body)).await.map_err(|e| anyhow!("{path} task panicked: {e}"))??;
     json_resp(StatusCode::OK, &resp)
 }
 
@@ -1105,24 +1120,22 @@ async fn handle_http_inner(req: Request<Incoming>, state: Arc<DaemonState>) -> R
             None => json_err(StatusCode::NOT_FOUND, "lease not found"),
         },
         (Method::POST, "/v1/ro-acquire") => {
-            post_blocking(req, state, true, "ro-acquire", |st, r: RoLeaseRequest| st.engine().acquire_ro_lease(&r)).await
+            post_blocking(req, state, true, |st, r: RoLeaseRequest| st.engine().acquire_ro_lease(&r)).await
         }
         (Method::POST, "/v1/ro-release") => {
-            post_blocking(req, state, false, "ro-release", |st, r: RoReleaseRequest| {
+            post_blocking(req, state, false, |st, r: RoReleaseRequest| {
                 Ok(json!({ "ok": true, "released": st.engine().release_ro_lease(&r.holder_id, r.tree_id.as_deref()) }))
             })
             .await
         }
-        (Method::POST, "/v1/mount") => post_blocking(req, state, true, "mount", |st, r: MountRequest| st.handle_mount(r)).await,
+        (Method::POST, "/v1/mount") => post_blocking(req, state, true, |st, r: MountRequest| st.handle_mount(r)).await,
         (Method::POST, "/v1/unmount") => {
-            post_blocking(req, state, false, "unmount", |st, r: UnmountRequest| {
+            post_blocking(req, state, false, |st, r: UnmountRequest| {
                 Ok(json!({ "ok": true, "unmounted": st.handle_unmount(&r.pod_id)? }))
             })
             .await
         }
-        (Method::POST, "/v1/freeze") => {
-            post_blocking(req, state, false, "freeze", |st, r: FreezeRequest| st.handle_freeze(r)).await
-        }
+        (Method::POST, "/v1/freeze") => post_blocking(req, state, false, |st, r: FreezeRequest| st.handle_freeze(r)).await,
         (method, path) => observability_reply(&method, path, &state),
     }
 }
@@ -1170,9 +1183,8 @@ pub(crate) fn prune_old_state_dirs(states_root: &Path, max_keep: usize) {
     }
 }
 
-fn prepare_overlay_dirs(upper_dir: &Path, work_dir: &Path) -> Result<bool> {
-    let cleaned = work_dir.join("work/incompat/volatile").exists();
-    if cleaned {
+fn prepare_overlay_dirs(upper_dir: &Path, work_dir: &Path) -> Result<()> {
+    if work_dir.join("work/incompat/volatile").exists() {
         for dir in [upper_dir, work_dir] {
             if dir.exists() {
                 fs::remove_dir_all(dir).with_context(|| format!("remove crashed volatile dir {}", dir.display()))?;
@@ -1181,27 +1193,38 @@ fn prepare_overlay_dirs(upper_dir: &Path, work_dir: &Path) -> Result<bool> {
     }
     fs::create_dir_all(upper_dir)?;
     fs::create_dir_all(work_dir)?;
-    Ok(cleaned)
+    Ok(())
 }
 
 fn is_unsupported_volatile_option(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}").to_ascii_lowercase();
-    ["unrecognized", "unknown", "bad option", "invalid argument"].iter().any(|s| msg.contains(s))
+    let stderr = msg.rsplit_once(" failed: ").map_or(msg.as_str(), |(_, s)| s).trim();
+    ["unrecognized mount option", "unknown mount option", "unknown parameter", "bad option"].iter().any(|s| stderr.contains(s))
+        || stderr == "invalid argument"
 }
 
 #[cfg(unix)]
-fn detach_stale_mount(path: &Path) {
+fn detach_stale_mount(path: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    if let (Ok(m), Some(parent)) = (fs::metadata(path), path.parent())
-        && let Ok(pm) = fs::metadata(parent)
-        && m.dev() != pm.dev()
-    {
-        let _ = umount_lazy(path);
+    let is_mounted = || matches!((fs::metadata(path), path.parent().and_then(|p| fs::metadata(p).ok())), (Ok(m), Some(pm)) if m.dev() != pm.dev());
+    if !is_mounted() {
+        return Ok(());
     }
+    let out = local_tool_cmd(LocalTool::Umount)
+        .arg("--")
+        .arg(path)
+        .output()
+        .with_context(|| format!("exec umount {}", path.display()))?;
+    if !out.status.success() || is_mounted() {
+        bail!("stale mount at {} could not be detached: {}", path.display(), lossy(&out.stderr).trim());
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn detach_stale_mount(_path: &Path) {}
+fn detach_stale_mount(_path: &Path) -> Result<()> {
+    Ok(())
+}
 
 #[cfg(unix)]
 fn chown_path(path: &Path, uid: u32, gid: u32) {
@@ -1249,21 +1272,24 @@ mod tests {
         fs::write(upper.join("durable.txt"), b"keep").unwrap();
 
         // Durable overlay (no incompat/volatile marker): existing files stay intact.
-        assert!(!prepare_overlay_dirs(&upper, &work).unwrap());
+        prepare_overlay_dirs(&upper, &work).unwrap();
         assert!(upper.join("durable.txt").exists());
         assert!(work.join("work").exists());
 
         // Crashed volatile overlay (incompat/volatile exists): BOTH upper and work are wiped and recreated empty.
         fs::create_dir_all(work.join("work/incompat")).unwrap();
         fs::write(work.join("work/incompat/volatile"), b"").unwrap();
-        assert!(prepare_overlay_dirs(&upper, &work).unwrap());
+        prepare_overlay_dirs(&upper, &work).unwrap();
         assert!(!upper.join("durable.txt").exists(), "crashed volatile upperdir must be discarded");
         assert!(!work.join("work/incompat/volatile").exists(), "crashed volatile workdir must be discarded");
         assert!(upper.is_dir() && work.is_dir());
 
         assert!(is_unsupported_volatile_option(&anyhow!("mount: bad option volatile")));
         assert!(is_unsupported_volatile_option(&anyhow!("Unrecognized mount option \"volatile\"")));
-        assert!(!is_unsupported_volatile_option(&anyhow!("Operation not permitted")));
+        assert!(is_unsupported_volatile_option(&anyhow!("mount -t overlay overlay /pods/p failed: Invalid argument")));
+        assert!(!is_unsupported_volatile_option(&anyhow!(
+            "mount -t overlay overlay /pods/unknown failed: mount: /pods/unknown: Operation not permitted"
+        )));
         let _ = fs::remove_dir_all(&root);
     }
 

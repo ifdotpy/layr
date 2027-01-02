@@ -25,9 +25,6 @@ impl<K: Eq + Hash + Clone, V> StampedLru<K, V> {
     pub fn len(&self) -> usize {
         self.map.len()
     }
-    pub fn order_len(&self) -> usize {
-        self.order.len()
-    }
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
@@ -130,5 +127,20 @@ impl<K: Eq + Hash + Clone, V> StampedLru<K, V> {
             let map = &self.map;
             self.order.retain(|(k, s)| map.get(k).is_some_and(|(_, cur)| *cur == *s));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StampedLru;
+
+    #[test]
+    fn order_queue_stays_bounded_under_repeated_hits() {
+        let mut lru = StampedLru::with_capacity(8);
+        lru.insert(1u64, 42u64);
+        for _ in 0..500_000u32 {
+            assert_eq!(lru.touch(&1), Some(&42));
+        }
+        assert!(lru.order.len() < 1024, "expected bounded order queue, got {}", lru.order.len());
     }
 }

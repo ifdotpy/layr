@@ -2290,12 +2290,11 @@ fn check_row(
         || !legacy_rows_enabled()
         || (meta.as_ref().is_some_and(|m| m.version == ORIGIN_VERSION) && !upgrade_v223_node);
     if strict {
-        if !meta.as_ref().is_some_and(|m| {
-            m.origin().is_some_and(|(c, _)| c == commit) && platform.known() && m.selected_for(&decl.adapter, platform, rel)
-        }) {
+        let valid = meta.as_ref().filter(|m| m.origin().is_some_and(|(c, _)| c == commit) && platform.known());
+        if !valid.is_some_and(|m| m.selected_for(&decl.adapter, platform, rel)) {
             if evidence == Install
-                && meta.as_ref().is_some_and(|m| {
-                    m.graph_path.is_none() && m.origin().is_some_and(|(c, _)| c == commit) && platform.known() && {
+                && valid.is_some_and(|m| {
+                    m.graph_path.is_none() && {
                         let mut with_path = m.clone();
                         with_path.graph_path = Some(rel.to_path_buf());
                         with_path.selected_for(&decl.adapter, platform, rel)

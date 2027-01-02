@@ -864,26 +864,31 @@ impl LineVfs {
         // Fast path: upper file served via bounded LRU FdCache (pread outside locks).
         if node.is_upper() {
             let clamp = |sz: u64| usize::try_from(sz.saturating_sub(offset)).map_or(dst.len(), |rem| dst.len().min(rem));
+            let resolve = || {
+                let st = node.lock_state();
+                (st.upper_rel_path.as_deref().map(|rel| self.epochs_r().resolve_upper_path(rel)), node.get_size())
+            };
             for _ in 0..4 {
                 let read_gen = self.fd_cache.inval_gen();
-                let (upper_abs, file_size) = {
-                    let st = node.lock_state();
-                    let rel = st.upper_rel_path.as_deref().ok_or_else(|| Io("upper inode missing backing path".into()))?;
-                    (self.epochs_r().resolve_upper_path(rel), node.get_size())
-                };
+                let (upper_abs, file_size) = resolve();
+                let upper_abs = upper_abs.ok_or_else(|| Io("upper inode missing backing path".into()))?;
                 if clamp(file_size) == 0 {
                     return Ok((0, self.attr(&node)));
                 }
                 let file = self.fd_cache.get_or_open_read_checked(ino, &upper_abs, read_gen)?;
-                // Revalidate backing path and committed size after opening so a concurrent CoW
-                // truncate cannot pair an older larger size with a newly installed backing file.
-                if self.fd_cache.inval_gen() != read_gen {
-                    let st = node.lock_state();
-                    if !st.upper_rel_path.as_deref().is_some_and(|rel| self.epochs_r().resolve_upper_path(rel) == upper_abs) {
+                // Read committed size BEFORE checking `inval_gen`: any concurrent CoW replacement
+                // (`inval_gen.fetch_add(AcqRel)`) followed by an extending write (`size.store(Release)`)
+                // happens-before `cur_size` (Acquire), so `inval_gen` must then differ from `read_gen`.
+                let cur_size = node.get_size();
+                let want = if self.fd_cache.inval_gen() == read_gen {
+                    clamp(cur_size)
+                } else {
+                    let (cur_abs, locked_size) = resolve();
+                    if cur_abs.as_deref() != Some(upper_abs.as_path()) {
                         continue;
                     }
-                }
-                let want = clamp(node.get_size());
+                    clamp(locked_size)
+                };
                 if want == 0 {
                     return Ok((0, self.attr(&node)));
                 }

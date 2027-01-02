@@ -132,6 +132,9 @@ pub fn debug_freeze_with_managed(
         file_count += frep.files;
     }
 
+    let peer = |secs| {
+        spec.remote_url.as_deref().and_then(|u| peer_client_from_cfg(&cfg, u, Some(Duration::from_secs(secs))).ok().flatten())
+    };
     // 2. If `--dir` was passed, compile it directly into a chunked EROFS tree and push delta chunks.
     if let Some(ref dir) = spec.capture_dir {
         if !dir.is_dir() {
@@ -143,9 +146,7 @@ pub fn debug_freeze_with_managed(
         total_bytes += rep.manifest.total_bytes;
         file_count += rep.manifest.file_count;
 
-        if let Some(ref remote_url) = spec.remote_url
-            && let Some(client) = peer_client_from_cfg(&cfg, remote_url, Some(Duration::from_secs(120))).ok().flatten()
-        {
+        if let Some(client) = peer(120) {
             push_tree_closure_to_peer(pool, client, rep.tree_id, None)?;
         }
     }
@@ -187,9 +188,7 @@ pub fn debug_freeze_with_managed(
     let local_dir = layr_home.join("debug_snapshots");
     fs::create_dir_all(&local_dir)?;
     fs::write(local_dir.join(format!("{state_id}.json")), &manifest_bytes)?;
-    if let Some(ref remote_url) = spec.remote_url
-        && let Some(client) = peer_client_from_cfg(&cfg, remote_url, Some(Duration::from_secs(30))).ok().flatten()
-    {
+    if let Some(client) = peer(30) {
         let _ = client.put_action_blocking(&spec.project, &format!("debug-snap:{state_id}"), &state_oid, &manifest_bytes);
     }
 

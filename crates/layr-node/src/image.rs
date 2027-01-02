@@ -265,18 +265,15 @@ fn upload_oci_blob(
     data: &[u8],
     auth: Option<&str>,
 ) -> Result<()> {
-    let head_url = format!("{base}/v2/{repo}/blobs/{digest}");
     let auth_hdrs = oci_headers(None, auth);
     if client
-        .send_blocking(NetOp::OciBlobHead, Method::HEAD, &head_url, &auth_hdrs, vec![])
+        .send_blocking(NetOp::OciBlobHead, Method::HEAD, &format!("{base}/v2/{repo}/blobs/{digest}"), &auth_hdrs, vec![])
         .is_ok_and(|r| r.status().is_success())
     {
         return Ok(());
     }
-
-    let start_url = format!("{base}/v2/{repo}/blobs/uploads/");
     let sresp = client
-        .send_blocking(NetOp::OciBlobUpload, Method::POST, &start_url, &auth_hdrs, vec![])?
+        .send_blocking(NetOp::OciBlobUpload, Method::POST, &format!("{base}/v2/{repo}/blobs/uploads/"), &auth_hdrs, vec![])?
         .ensure_ok("OCI upload init failed")?;
     let loc = sresp.header("location").context("OCI upload init response missing Location header")?;
     let sep = if loc.contains('?') { '&' } else { '?' };

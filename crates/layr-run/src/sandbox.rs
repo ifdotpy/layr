@@ -271,15 +271,15 @@ fn build_linux_sandbox_command(
         paths.into_iter().filter_map(|p| CString::new(fs::canonicalize(p).ok()?.as_os_str().as_bytes()).ok()).collect()
     }
     let (rw_cpaths, ro_cpaths, dev_ro_files, dev_rw_files) = if policy.enabled {
-        let system_dirs = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/proc"].map(Path::new);
+        let sys = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/proc"].map(Path::new);
         (
             canonical_cpaths(std::iter::once(workspace_dir).chain(policy.extra_rw_paths.iter().map(PathBuf::as_path))),
-            canonical_cpaths(system_dirs.into_iter().chain(policy.extra_ro_paths.iter().map(PathBuf::as_path))),
+            canonical_cpaths(sys.into_iter().chain(policy.extra_ro_paths.iter().map(PathBuf::as_path))),
             canonical_cpaths(["/dev/urandom", "/dev/random", "/dev/zero"].map(Path::new)),
             canonical_cpaths(["/dev/null", "/dev/tty"].map(Path::new)),
         )
     } else {
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        Default::default()
     };
     let dev_ro_access = ACCESS_READ_FILE & handled_fs;
     let dev_file_access = (ACCESS_READ_FILE | ACCESS_WRITE_FILE | ACCESS_TRUNCATE) & handled_fs;

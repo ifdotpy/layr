@@ -743,20 +743,15 @@ impl ChunkIo {
     async fn fetch_batch(self, batch_ids: Vec<ObjectId>) {
         self.stats.remote_rpcs.fetch_add(1, Relaxed);
         let decoded = match self.fetcher.fetch_batch_with_tier_async(&batch_ids).await {
-            // Decode on `rayon` instead of Tokio's blocking pool so concurrent ublk/NBD demand
-            // readers waiting on `fetch_batch` can never exhaust `spawn_blocking` and deadlock.
-            Ok(frames) => {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                rayon::spawn(move || {
-                    let frames: Vec<_> = frames.into_iter().collect();
-                    let out = frames
-                        .into_par_iter()
-                        .filter_map(|(oid, (frame, tier))| Some((oid, (decode_raw_chunk(&oid, &frame).ok()?, frame, tier))))
-                        .collect::<HashMap<_, _>>();
-                    let _ = tx.send(out);
-                });
-                rx.await.map_err(|_| anyhow!("decode worker panicked"))
-            }
+            Ok(frames) => tokio::task::spawn_blocking(move || {
+                let frames: Vec<_> = frames.into_iter().collect();
+                frames
+                    .into_par_iter()
+                    .filter_map(|(oid, (frame, tier))| Some((oid, (decode_raw_chunk(&oid, &frame).ok()?, frame, tier))))
+                    .collect::<HashMap<_, _>>()
+            })
+            .await
+            .map_err(|e| anyhow!("decode worker failed: {e}")),
             Err(e) => Err(e),
         };
         let mut chunks = match decoded {
@@ -1007,16 +1002,12 @@ impl ChunkedBlockDevice {
     /// Returns the ordered list of learned hot-set chunk indices enqueued for prefetch.
     pub fn prefetch_hot_chunks(&self) -> Vec<usize> {
         let mut seen = HashSet::new();
-        let mut learned_indices = vec![];
-        if let Some(ref rec) = self.hotset
-            && let Ok(saved) = load_hotset_indices(&rec.path())
-        {
-            learned_indices = saved
-                .into_iter()
-                .map(|i| i as usize)
-                .filter(|&i| i < self.chunks.len() && seen.insert(i) && !self.io.in_ram(&self.chunks[i]))
-                .collect();
-        }
+        let learned_indices = self
+            .hotset
+            .as_ref()
+            .and_then(|rec| load_hotset_indices(&rec.path()).ok())
+            .map(|saved| filter_uncached_indices(&saved, &self.chunks, &self.io, &mut seen))
+            .unwrap_or_default();
         self.stats.hotset_prefetched_chunks.fetch_add(learned_indices.len() as u64, Relaxed);
         let mut learned_ids: Vec<_> = learned_indices.iter().map(|&idx| self.chunks[idx]).collect();
 
@@ -1044,13 +1035,8 @@ impl ChunkedBlockDevice {
                 .flatten()
                 .unwrap_or_default();
                 let mut remote_seen = HashSet::new();
-                learned_ids = fetched
-                    .into_iter()
-                    .map(|i| i as usize)
-                    .filter(|&i| i < chunks.len() && remote_seen.insert(i))
-                    .map(|i| chunks[i])
-                    .filter(|oid| !io.in_ram(oid))
-                    .collect();
+                learned_ids =
+                    filter_uncached_indices(&fetched, &chunks, &io, &mut remote_seen).into_iter().map(|i| chunks[i]).collect();
                 io.stats.hotset_prefetched_chunks.fetch_add(learned_ids.len() as u64, Relaxed);
             }
 
@@ -1113,6 +1099,10 @@ impl ChunkedBlockDevice {
         self.fetch_tx.send(FetchReq { id, chunk_idx, reply: tx }).map_err(|_| anyhow!("chunk fetcher actor shut down"))?;
         rx.blocking_recv().map_err(|_| anyhow!("chunk fetcher dropped reply for {id}"))?
     }
+}
+
+fn filter_uncached_indices(raw: &[u32], chunks: &[ObjectId], io: &ChunkIo, seen: &mut HashSet<usize>) -> Vec<usize> {
+    raw.iter().map(|&i| i as usize).filter(|&i| i < chunks.len() && seen.insert(i) && !io.in_ram(&chunks[i])).collect()
 }
 
 /// Demand faults collected for one RPC, with the chunk index span they cover.
@@ -1520,7 +1510,6 @@ mod push_closure_tests {
         for _ in 0..500_000u32 {
             assert!(l.get(&id).is_some());
         }
-        assert!(l.lru.order_len() < 1024, "expected bounded order queue, got {}", l.lru.order_len());
         // Oversized entry (> cap_bytes) must be skipped without evicting existing entries.
         let huge = ObjectId::hash_tagged(b"RAW1", b"huge");
         l.insert(huge, Arc::new(vec![0u8; (64 << 20) + 1]));

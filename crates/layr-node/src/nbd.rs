@@ -35,16 +35,24 @@ pub const NBD_FLAG_HAS_FLAGS: u64 = 1 << 0;
 pub const NBD_FLAG_READ_ONLY: u64 = 1 << 1;
 pub const NBD_FLAG_SEND_FLUSH: u64 = 1 << 2;
 
-/// Dispatch a blocking block-device read concurrently on Tokio's high-concurrency blocking pool
-/// (up to 512 in-flight kernel page faults) so network coalescing never starves `rayon` zstd
-/// workers; falls back to `rayon::spawn` when no Tokio runtime handle is attached.
+/// Dispatch a blocking block-device read on a dedicated bounded worker pool isolated from
+/// Tokio's blocking pool (so demand reads never starve `reqwest` DNS or `spawn_blocking`
+/// chunk decoding) and from the global `rayon` zstd pool.
 #[cfg(unix)]
-pub(crate) fn spawn_block_read(backend: &Arc<dyn BlockBackend>, task: impl FnOnce() + Send + 'static) {
-    if let Some(rt) = backend.runtime_handle() {
-        rt.spawn_blocking(task);
-    } else {
-        rayon::spawn(task);
-    }
+pub(crate) fn spawn_block_read(task: impl FnOnce() + Send + 'static) {
+    static READ_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    let pool = READ_POOL.get_or_init(|| {
+        // 4x logical CPUs (clamped 32..=128) pipelines concurrent ublk/NBD page faults
+        // without occupying any thread of Tokio's blocking pool or global rayon pool.
+        let threads = (std::thread::available_parallelism().map_or(4, |n| n.get()) * 4).clamp(32, 128);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("layr-blk-{i}"))
+            .panic_handler(|_| {})
+            .build()
+            .expect("init layr block read pool")
+    });
+    pool.spawn(task);
 }
 
 /// Serve the Linux kernel NBD wire protocol over `stream` against `backend` until `NBD_CMD_DISC`
@@ -76,7 +84,7 @@ pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> R
             NBD_CMD_READ => {
                 let b = backend.clone();
                 let w = writer.clone();
-                spawn_block_read(&backend, move || {
+                spawn_block_read(move || {
                     let mut data = vec![0u8; length];
                     let err_code = nbd_errno(b.read_at(offset, &mut data));
                     let mut guard = w.lock().unwrap();

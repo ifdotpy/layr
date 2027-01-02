@@ -339,14 +339,16 @@ fn compute_action_seed(
     os: &str,
 ) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"layr-memo-v2\0");
-    for s in [project, name, arch, os] {
+    let mut feed = |s: &str| {
         h.update(s.as_bytes());
         h.update(b"\0");
+    };
+    feed("layr-memo-v2");
+    for s in [project, name, arch, os] {
+        feed(s);
     }
     for arg in command {
-        h.update(arg.as_bytes());
-        h.update(b"\0");
+        feed(arg);
     }
     h.update(b"\xff");
     for (k, v) in env {
