@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.25.2](https://github.com/ifdotpy/layr/compare/v2.25.1...v2.25.2) (2027-01-02)
+
+
+### Performance
+
+* **linux:** io_uring direct reply, rustix ublk, volatile overlayfs, Landlock v6, and cache diagnostics ([#626](https://github.com/ifdotpy/layr/issues/626)) ([26db8f9](https://github.com/ifdotpy/layr/commit/26db8f9c054f6fe3e9193236ab88e1ae118952f8))
+
 ## [2.25.1](https://github.com/ifdotpy/layr/compare/v2.25.0...v2.25.1) (2027-01-02)
 
 
