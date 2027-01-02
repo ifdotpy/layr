@@ -1186,7 +1186,7 @@ fn normalize_legacy_argv(mut argv: Vec<String>) -> Vec<String> {
 
 fn bank_for_cmd(cmd: &Cmd) -> Bank {
     match cmd {
-        Cmd::Daemon { sub: DaemonCmd::Start(opts) } if opts.role == "node" => Bank::Node,
+        Cmd::Daemon { sub: DaemonCmd::Start(opts) } if opts.role.eq_ignore_ascii_case("node") => Bank::Node,
         Cmd::Daemon { sub: DaemonCmd::Start(_) } | Cmd::Trust { sub: TrustCmd::Pair(_) | TrustCmd::Invite { .. } } => Bank::Host,
         Cmd::Snapshotter { .. } => Bank::Node,
         _ => Bank::Cli,
@@ -1586,6 +1586,11 @@ mod surface_tests {
                 }
                 collect_all_cli_leaves(sub, &path, out);
             } else {
+                assert!(
+                    !sub.is_allow_external_subcommands_set(),
+                    "external_subcommand on terminal leaf `{}` would bypass CLI cost contracts",
+                    path.join(" ")
+                );
                 out.insert(path.join(" "));
             }
         }
@@ -1596,14 +1601,15 @@ mod surface_tests {
         let cmd = Cli::command();
         let mut clap_leaves = BTreeSet::new();
         collect_all_cli_leaves(&cmd, &[], &mut clap_leaves);
-        let enum_leaves: BTreeSet<String> =
-            Leaf::ALL.iter().filter(|&&l| l != Leaf::LayrCc).map(|l| l.path().to_string()).collect();
+        let non_cc: Vec<_> = Leaf::ALL.iter().filter(|&&l| l != Leaf::LayrCc).map(|l| l.path().to_string()).collect();
+        let enum_leaves: BTreeSet<String> = non_cc.iter().cloned().collect();
+        assert_eq!(enum_leaves.len(), non_cc.len(), "duplicate path in Leaf::ALL");
         assert_eq!(clap_leaves, enum_leaves, "Cli::command() leaves drifted from layr_cli::Leaf::ALL");
     }
 
     /// Verify that `layr --help`'s `Commands:` listing stays 1:1 with `Cli::command()`'s
     /// visible top-level subcommands, anchoring the runtime cost-contract matrix in
-    /// `tests/it/scenarios/vcs/lines/cost_contracts.rs`.
+    /// `tests/it/contracts/`.
     #[test]
     fn cli_help_lists_every_visible_top_level_command() {
         let mut cmd = Cli::command();

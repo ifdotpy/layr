@@ -3,9 +3,11 @@
 //! to finish serving its remaining lines. At most one replacement may wait.
 use super::*;
 use crate::context::open_lock_file;
+use layr_objects::fsutil::layr_self_cmd;
+#[cfg(unix)]
+use layr_objects::fsutil::user_exec_cmd;
 #[cfg(target_os = "macos")]
 use layr_objects::fsutil::{LocalTool, local_tool_cmd};
-use layr_objects::fsutil::{layr_self_cmd, user_exec_cmd};
 #[cfg(unix)]
 use std::io::Write;
 #[cfg(any(unix, test))]

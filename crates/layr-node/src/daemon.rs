@@ -60,14 +60,7 @@ pub use layr_net::PROMETHEUS_CONTENT_TYPE;
 use layr_objects::fsutil::{LocalTool, local_tool_cmd};
 use serde_json::json;
 
-macro_rules! node_dto {
-    ($($(#[$meta:meta])* pub struct $name:ident { $($body:tt)* })*) => {
-        $(#[derive(Clone, Debug, Serialize, Deserialize)] $(#[$meta])* pub struct $name { $($body)* })*
-    };
-}
-
-node_dto! {
-#[serde(default)]
+#[derive(Clone, Debug)]
 pub struct NodeDaemonConfig {
     pub socket_path: PathBuf,
     pub data_root: PathBuf,
@@ -94,6 +87,7 @@ pub struct NodeDaemonConfig {
     pub max_nvme_gb: u64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MountRequest {
     pub project: String,
     pub pod_id: String,
@@ -130,6 +124,7 @@ pub struct MountRequest {
     pub exact_key: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MountResponse {
     pub ok: bool,
     pub pod_id: String,
@@ -145,11 +140,12 @@ pub struct MountResponse {
     pub mount_ms: u64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UnmountRequest {
     pub pod_id: String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LeaseQueryRequest {
     pub pod_id: Option<String>,
@@ -157,7 +153,7 @@ pub struct LeaseQueryRequest {
 }
 
 /// First-class metadata for an active `layr-node-daemon` mount lease.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MountLeaseInfo {
     pub pod_id: String,
     pub project: String,
@@ -172,6 +168,7 @@ pub struct MountLeaseInfo {
     pub mounted_at: i64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FreezeRequest {
     pub project: String,
     pub pod_id: String,
@@ -181,6 +178,7 @@ pub struct FreezeRequest {
     pub push_to_peer: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FreezeResponse {
     pub ok: bool,
     pub state_id: String,
@@ -190,6 +188,7 @@ pub struct FreezeResponse {
     pub freeze_ms: u64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeHealthResponse {
     pub status: String,
     pub version: String,
@@ -213,7 +212,6 @@ pub struct NodeHealthResponse {
     pub draining: bool,
     #[serde(default)]
     pub active_ro_leases: usize,
-}
 }
 
 impl Default for NodeDaemonConfig {

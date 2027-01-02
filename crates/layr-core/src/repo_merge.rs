@@ -20,7 +20,7 @@ use layr_objects::{
     fsutil::{lstat_opt, opt_io},
     git_hash_with, git_tree_entries_with, hash_git_blob_file_with,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 use std::io::{Error as IoError, ErrorKind::*};
 use std::{
     borrow::Cow,
@@ -276,13 +276,7 @@ impl WorkspaceProbe {
             let stat = StatEntry::from_meta(&meta, String::new());
             // No clock reading here: probing a sibling never writes into its workspace.
             if self.device.get_or_init(|| trusted_device(root)).is_some_and(|dev| stat.settled(&StatFence::coarse(dev)))
-                && let Some((_, entry)) = conn
-                    .prepare_cached(
-                        "SELECT path, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, mode, git_oid
-                     FROM stat_cache WHERE line_name = ?1 AND path = ?2",
-                    )?
-                    .query_row(params![line.name, rel], StatEntry::from_row)
-                    .optional()?
+                && let Some(entry) = Repo::lookup_stat_entry_conn(conn, &line.name, rel)?
                 && entry.matches(&stat)
             {
                 let dirty = entry.git_oid != leaf.oid.to_hex() || GitTreeLeaf::from_git_mode(stat.mode(), leaf.oid) != *leaf;
@@ -1249,8 +1243,15 @@ impl Repo {
         })?;
         // Hash cache misses in parallel on multi-file cold/tmpfs scans (keeps 0–1 file edits serial
         // with zero rayon wake overhead; cuts 20k-file tmpfs scan from ~250ms to ~62ms).
-        let hash_one = |(rel, owner, path, meta): (String, String, PathBuf, fs::Metadata)| {
-            Ok::<_, anyhow::Error>((rel, owner, Self::hash_workspace_file_with(algo, &path, &meta, fence, keep_bytes)?))
+        // Skip files deleted between directory walk and open (`NotFound`) cleanly.
+        let hash_one = |(rel, owner, path, meta): (String, String, PathBuf, fs::Metadata)| match Self::hash_workspace_file_with(
+            algo, &path, &meta, fence, keep_bytes,
+        ) {
+            Ok(h) => Ok::<_, anyhow::Error>(Some((rel, owner, h))),
+            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) => {
+                Ok(None)
+            }
+            Err(e) => Err(e),
         };
         let hashed: Vec<_> = if to_hash.len() <= 1 {
             to_hash.into_iter().map(hash_one).collect::<Result<_>>()?
@@ -1258,7 +1259,7 @@ impl Repo {
             use rayon::prelude::*;
             to_hash.into_par_iter().map(hash_one).collect::<Result<_>>()?
         };
-        for (rel, owner, (mode, oid, bytes, update)) in hashed {
+        for (rel, owner, (mode, oid, bytes, update)) in hashed.into_iter().flatten() {
             if let Some(u) = update {
                 stat_updates.push((rel.clone(), u));
             }

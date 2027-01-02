@@ -20,78 +20,34 @@ use std::{
 };
 use tokio::sync::Notify;
 
-macro_rules! admin_dto {
-    ($($(#[$meta:meta])* pub struct $name:ident { $($body:tt)* })*) => {
-        $(#[derive(Clone, Debug, Serialize, Deserialize)] $(#[$meta])* pub struct $name { $($body)* })*
-    };
-}
-
-admin_dto! {
-#[serde(default)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StorePolicy {
+    #[serde(default)]
     pub keep_cache_entries: usize,
+    #[serde(default)]
     pub max_action_cache_bytes: u64,
+    #[serde(default)]
     pub max_pool_bytes: u64,
     /// Reject single cache entries larger than this limit on `POST /v2/projects/{p}/push` (0 = unlimited).
+    #[serde(default)]
     pub max_entry_bytes: u64,
     /// Per-project cache quota enforced during GC so one repo cannot evict others (0 = unlimited).
+    #[serde(default)]
     pub max_project_bytes: u64,
+    #[serde(default)]
     pub gc_interval_secs: u64,
+    #[serde(default = "default_gc_grace_secs")]
     pub gc_grace_secs: u64,
     /// Trigger an immediate GC cycle when pool usage reaches this percentage of `max_pool_bytes` (0 = off).
+    #[serde(default = "default_gc_watermark_percent")]
     pub gc_watermark_percent: u8,
 }
 
-pub struct AdminCacheGroup {
-    pub cache_name: String,
-    pub format: String,
-    pub toolchain: String,
-    pub entries: usize,
-    pub bytes: u64,
+fn default_gc_grace_secs() -> u64 {
+    600
 }
-
-pub struct AdminProjectSummary {
-    pub project: String,
-    pub total_cache_bytes: u64,
-    pub caches: Vec<AdminCacheGroup>,
-}
-
-pub struct AdminGcResponse {
-    pub pruned_entries: usize,
-    pub corrupt_pruned: usize,
-    pub scanned_objects: u64,
-    pub deleted_objects: u64,
-    pub freed_bytes: u64,
-    pub kept_bytes: u64,
-}
-
-pub struct AdminStatusResponse {
-    pub pool_blobs: u64,
-    pub pool_bytes: u64,
-    pub policy: StorePolicy,
-    pub projects: Vec<AdminProjectSummary>,
-    #[serde(default)]
-    pub last_gc: Option<AdminGcResponse>,
-}
-
-pub struct AdminPruneRequest {
-    pub project: String,
-    #[serde(default)]
-    pub cache_name: Option<String>,
-    #[serde(default)]
-    pub run_gc: bool,
-    #[serde(default)]
-    pub delete_project: bool,
-}
-
-pub struct AdminPruneResponse {
-    pub project: String,
-    pub pruned_entries: usize,
-    #[serde(default)]
-    pub project_deleted: bool,
-    #[serde(default)]
-    pub gc: Option<AdminGcResponse>,
-}
+fn default_gc_watermark_percent() -> u8 {
+    85
 }
 
 impl Default for StorePolicy {
@@ -103,10 +59,67 @@ impl Default for StorePolicy {
             max_entry_bytes: 0,
             max_project_bytes: 0,
             gc_interval_secs: 0,
-            gc_grace_secs: 600,
-            gc_watermark_percent: 85,
+            gc_grace_secs: default_gc_grace_secs(),
+            gc_watermark_percent: default_gc_watermark_percent(),
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdminCacheGroup {
+    pub cache_name: String,
+    pub format: String,
+    pub toolchain: String,
+    pub entries: usize,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdminProjectSummary {
+    pub project: String,
+    pub total_cache_bytes: u64,
+    pub caches: Vec<AdminCacheGroup>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdminGcResponse {
+    pub pruned_entries: usize,
+    pub corrupt_pruned: usize,
+    pub scanned_objects: u64,
+    pub deleted_objects: u64,
+    pub freed_bytes: u64,
+    pub kept_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdminStatusResponse {
+    pub pool_blobs: u64,
+    pub pool_bytes: u64,
+    pub policy: StorePolicy,
+    pub projects: Vec<AdminProjectSummary>,
+    #[serde(default)]
+    pub last_gc: Option<AdminGcResponse>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdminPruneRequest {
+    pub project: String,
+    #[serde(default)]
+    pub cache_name: Option<String>,
+    #[serde(default)]
+    pub run_gc: bool,
+    #[serde(default)]
+    pub delete_project: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdminPruneResponse {
+    pub project: String,
+    pub pruned_entries: usize,
+    #[serde(default)]
+    pub project_deleted: bool,
+    #[serde(default)]
+    pub gc: Option<AdminGcResponse>,
 }
 
 /// Shared runtime handle holding the peer's `StorePolicy`, watermark trigger, and last GC summary.

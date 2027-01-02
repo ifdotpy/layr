@@ -43,13 +43,7 @@ impl LayerVisibility {
     }
 }
 
-macro_rules! model_dto {
-    ($($(#[$meta:meta])* pub struct $name:ident { $($body:tt)* })*) => {
-        $(#[derive(Clone, Debug, Serialize, Deserialize)] $(#[$meta])* pub struct $name { $($body)* })*
-    };
-}
-
-model_dto! {
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LayerRecord {
     pub name: String,
     pub visibility: LayerVisibility,
@@ -62,6 +56,7 @@ pub struct LayerRecord {
     pub created_at: i64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CommitRecord {
     /// Canonical Git commit OID (40-char SHA-1 or 64-char SHA-256) for git-backed layers, or 64-char BLAKE3 ObjectId for private layers.
     pub oid: String,
@@ -78,6 +73,7 @@ pub struct CommitRecord {
 }
 
 /// Encrypted payload stored inside `~/.layr/objects/blobs/` for a private layer commit.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PrivateCommitPayload {
     pub change_id: String,
     pub parents: Vec<ObjectId>,
@@ -89,6 +85,7 @@ pub struct PrivateCommitPayload {
     pub timestamp: i64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RefRecord {
     pub layer: String,
     pub name: String,
@@ -97,7 +94,7 @@ pub struct RefRecord {
     pub updated_at: i64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LineRecord {
     pub name: String,
     pub path: String,
@@ -126,7 +123,6 @@ pub struct LineRecord {
     /// A workspace operation moved the heads and has not finished syncing the files yet.
     #[serde(skip)]
     pub pending_workspace_op: bool,
-}
 }
 
 impl LineRecord {
@@ -167,20 +163,20 @@ impl WriteActivity {
     }
 }
 
-model_dto! {
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProtectionRecord {
     pub ref_name: String,
     pub checks: Vec<String>,
     pub require_approval: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OpLogEntry {
     pub seq: i64,
     pub op_id: String,
     pub kind: String,
     pub summary: String,
     pub created_at: i64,
-}
 }
 
 pub use layr_api::{FileChangeKind, FileStatus, StatusReport};
@@ -271,8 +267,7 @@ pub enum SyncRefOutcome {
     Refused(String),
 }
 
-model_dto! {
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MergeResult {
     pub commit_oid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -294,20 +289,10 @@ pub struct MergeResult {
 }
 
 /// One file where `merge=union` kept both sides' inserted lines instead of a conflict.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnionMerge {
     pub path: String,
     pub regions: usize,
-}
-
-pub struct PeerRecord {
-    pub peer_id: String,
-    pub name: String,
-    pub pub_sign: String,
-    pub pub_box: String,
-    pub caps: Vec<String>,
-    pub added_at: i64,
-}
 }
 
 /// Add `more` to `list`, summing the regions of the same path.
@@ -318,6 +303,16 @@ pub fn add_union_merges(list: &mut Vec<UnionMerge>, more: impl IntoIterator<Item
             None => list.push(m),
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PeerRecord {
+    pub peer_id: String,
+    pub name: String,
+    pub pub_sign: String,
+    pub pub_box: String,
+    pub caps: Vec<String>,
+    pub added_at: i64,
 }
 
 pub const STALE_OVERLAP_SECS: i64 = 7 * 86_400;

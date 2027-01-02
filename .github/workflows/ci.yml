@@ -104,7 +104,7 @@ jobs:
           TMPMNT="$(mktemp -d /dev/shm/layr-tmpfs-XXXXXX)"
           trap 'rm -rf "$TMPMNT"' EXIT
           TMPDIR="$TMPMNT" cargo nextest run --locked -p layr-objects fsutil::tests::lease_writer_check_and_read_first_mmap_probe_match_kernel_semantics
-          TMPDIR="$TMPMNT" cargo nextest run --locked --profile ci-tmpfs -p layr-cli --test it -E 'test(/status_tmpfs_cold_path|replay::|undo_land_and_warm_run_work/)'
+          TMPDIR="$TMPMNT" cargo nextest run --locked --profile ci-tmpfs -p layr-cli --test it -E 'test(/^contracts::/) | test(/::replay::/)'
   v2-node:
     name: Layr Linux NodeDaemon real-mount contracts (ci-node)
     runs-on: ubuntu-24.04
@@ -127,11 +127,12 @@ jobs:
           sudo ./target/debug/layr --home "$NODE_ROOT/home" daemon start --role node \
             --socket "$SOCK" --data-root "$NODE_ROOT/data" --mount-root "$NODE_ROOT/mounts" &
           DAEMON_PID=$!
-          cleanup() { sudo kill -TERM "$DAEMON_PID" 2>/dev/null || true; sudo rm -rf "$NODE_ROOT"; }
+          cleanup() { sudo kill -TERM "$DAEMON_PID" 2>/dev/null || true; wait "$DAEMON_PID" 2>/dev/null || true; sudo rm -rf "$NODE_ROOT" || true; }
           trap cleanup EXIT
           for _ in $(seq 1 50); do [ -S "$SOCK" ] && break; sleep 0.1; done
+          test -S "$SOCK"
           sudo chmod 0666 "$SOCK"
-          LAYR_NODE_SOCKET="$SOCK" cargo nextest run --locked --profile ci-node -p layr-cli --test it -E 'test(/_real_node/)'
+          LAYR_NODE_SOCKET="$SOCK" cargo nextest run --locked --profile ci-node -p layr-cli --test it -E 'test(/^contracts::/)'
   v2-test:
     name: Layr workspace tests
     timeout-minutes: 30

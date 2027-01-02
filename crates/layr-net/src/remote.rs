@@ -272,26 +272,24 @@ impl S3Store {
 
     async fn http_send(
         &self,
-        rel: &str,
+        url: &str,
+        bearer: Option<&str>,
         op: NetOp,
         method: Method,
         ct: Option<&str>,
         cond: Option<&str>,
-        body: &[u8],
-    ) -> Result<Option<(String, MeteredResponse)>> {
-        let Some((url, bearer)) = self.http_target(rel) else {
-            return Ok(None);
-        };
-        let hdrs = Self::http_headers(bearer.as_deref(), ct, cond);
-        let resp = self.http_client.send(op, method, &url, &hdrs, body.to_vec()).await?;
-        Ok(Some((url, resp)))
+        body: Vec<u8>,
+    ) -> Result<MeteredResponse> {
+        let hdrs = Self::http_headers(bearer, ct, cond);
+        self.http_client.send(op, method, url, &hdrs, body).await
     }
 
     pub async fn has_key_async(&self, rel: &str) -> Result<bool> {
         if let Some(p) = self.local_path(rel) {
             return Ok(p.is_file());
         }
-        if let Some((_, resp)) = self.http_send(rel, NetOp::S3Head, Method::HEAD, None, None, &[]).await? {
+        if let Some((url, bearer)) = self.http_target(rel) {
+            let resp = self.http_send(&url, bearer.as_deref(), NetOp::S3Head, Method::HEAD, None, None, vec![]).await?;
             let ok = resp.status().is_success();
             resp.drain_body().await;
             return Ok(ok);
@@ -317,7 +315,8 @@ impl S3Store {
                 (b, Some(etag))
             }));
         }
-        if let Some((url, resp)) = self.http_send(rel, NetOp::S3Get, Method::GET, None, None, &[]).await? {
+        if let Some((url, bearer)) = self.http_target(rel) {
+            let resp = self.http_send(&url, bearer.as_deref(), NetOp::S3Get, Method::GET, None, None, vec![]).await?;
             let status = resp.status();
             if status == StatusCode::NOT_FOUND {
                 resp.drain_body().await;
@@ -381,9 +380,10 @@ impl S3Store {
             write_file_atomic(&p, &bytes, "s3", None, false)?;
             return Ok(true);
         }
-        if let Some((url, resp)) =
-            self.http_send(rel, NetOp::S3Put, Method::PUT, Some("application/octet-stream"), cond, &bytes).await?
-        {
+        if let Some((url, bearer)) = self.http_target(rel) {
+            let resp = self
+                .http_send(&url, bearer.as_deref(), NetOp::S3Put, Method::PUT, Some("application/octet-stream"), cond, bytes)
+                .await?;
             let status = resp.status();
             resp.drain_body().await;
             if cond.is_some() && matches!(status, StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT) {

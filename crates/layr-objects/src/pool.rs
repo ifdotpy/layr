@@ -55,8 +55,8 @@ pub const MAX_BLOB_FRAME_RAW_LEN: u64 = 64 * 1024 * 1024;
 pub(crate) const MIN_BLOB_FRAME_LEN: u64 = 16;
 /// Minimum byte length of a valid zlib-compressed loose Git object (2-byte header + payload + 4-byte adler32).
 const MIN_GIT_OBJECT_LEN: u64 = 8;
-/// `stat_index/*.tsv`: `dev ino size mtime mtime_ns ctime ctime_ns oid path` per trusted file.
-const STAT_INDEX_HEADER: &str = "#v3";
+/// `stat_index/*.tsv`: `dev ino size mtime mtime_ns ctime ctime_ns oid path` per lease-verified file.
+const STAT_INDEX_HEADER: &str = "#v4";
 const RAW_LEAF_INDEX_MAGIC: &[u8; 8] = b"RAWIDX1\0";
 const RAW_LEAF_INDEX_NAME: &str = ".gc-raw-index";
 

@@ -2204,7 +2204,7 @@ fn stage_warm_entry(
     check_sources: impl FnOnce(&mut RestoreBatch, &Path, i64, Option<&BTreeMap<String, Stamp>>) -> Result<(Vec<String>, Vec<String>)>,
 ) -> Result<(RelocateReport, i64, Option<i64>)> {
     let now = now_unix();
-    if entry.last_used_at < now {
+    if now.saturating_sub(entry.last_used_at) >= 60 {
         update_last_used(repo, entry, now, true)?;
     }
     // Hold the tree for the whole copy so an eviction cannot remove it under us.

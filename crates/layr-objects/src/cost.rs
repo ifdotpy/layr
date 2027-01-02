@@ -7,6 +7,7 @@
 use std::{
     cell::Cell,
     collections::BTreeMap,
+    marker::PhantomData,
     path::Path,
     ptr::null_mut,
     sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, Ordering::*},
@@ -64,13 +65,13 @@ define_enum! {
 ///
 /// Liveness is tracked by the kernel via `flock(LOCK_SH)` on the ledger fd (released even on
 /// `SIGKILL`). `in_flight` closes the narrow gap between spawning a detached child or async daemon
-/// task and its completion. `leaf` is published root-only (`compare_exchange(0, leaf_id + 1)`).
+/// task and its completion. `leaf` is published root-only (`compare_exchange(0, leaf_hash(path))`).
 #[repr(C)]
 pub struct Ledger {
     pub magic: u64,
     pub version: u32,
     pub size: u32,
-    /// Root-only CLI leaf identifier (`0` = unset, `id + 1` = `Leaf` discriminant).
+    /// Root-only CLI leaf identifier (`0` = unset, otherwise non-zero 64-bit FNV-1a hash of leaf path).
     pub leaf: AtomicU64,
     /// In-flight detached spawns or async daemon tasks that have not yet drained.
     pub in_flight: AtomicU64,
@@ -169,7 +170,13 @@ pub fn attach(home: &Path, bank: Bank) {
             unsafe {
                 (*ledger_ptr).cells[bank as usize][Cost::LayrProcs as usize].fetch_add(1, Relaxed);
                 if std::env::var_os("LAYR_COST_HANDOFF").is_some() {
-                    (*ledger_ptr).in_flight.fetch_sub(1, Release);
+                    let mut cur = (*ledger_ptr).in_flight.load(Acquire);
+                    while let Some(next) = cur.checked_sub(1) {
+                        match (*ledger_ptr).in_flight.compare_exchange_weak(cur, next, Release, Acquire) {
+                            Ok(_) => break,
+                            Err(actual) => cur = actual,
+                        }
+                    }
                 }
             }
         } else {
@@ -203,7 +210,8 @@ pub fn record_leaf(path: &str) {
 }
 
 /// Temporarily attribute counters on the current thread to `bank` (for shared Host/Cc daemons).
-pub struct BankGuard(u8);
+/// Explicitly `!Send` because `Drop` restores thread-local state on the originating thread.
+pub struct BankGuard(u8, PhantomData<*const ()>);
 
 impl Drop for BankGuard {
     fn drop(&mut self) {
@@ -213,7 +221,7 @@ impl Drop for BankGuard {
 
 pub fn enter_bank(bank: Bank) -> BankGuard {
     let prev = THREAD_BANK.with(|b| b.replace(bank as u8));
-    BankGuard(prev)
+    BankGuard(prev, PhantomData)
 }
 
 /// RAII guard marking an async daemon job as in-flight so the test harness drains it before reading.

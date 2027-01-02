@@ -4,18 +4,28 @@
 //! - [`SubreaperGuard`]: Linux `PR_SET_CHILD_SUBREAPER` + live-descendant detector.
 //! - [`assert_no_egress_netns_if_caged`]: verifies `lo`-only interfaces via `ip -o link` (never `/sys/class/net`).
 
-use anyhow::{Context, Result, bail};
+#[cfg(target_os = "linux")]
+use anyhow::bail;
+use anyhow::{Context, Result};
+#[cfg(target_os = "linux")]
+use std::process::Command;
+#[cfg(unix)]
 use std::{
     fs,
+    path::{Path, PathBuf},
+};
+use std::{
     io::{Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
-    path::{Path, PathBuf},
-    process::Command,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicU64, AtomicUsize,
+            Ordering::{Acquire, Relaxed, Release},
+        },
     },
     thread,
+    time::{Duration, Instant},
 };
 
 /// External wire statistics measured strictly at the [`CountingRelay`].
@@ -40,12 +50,20 @@ fn copy_counted(mut rd: TcpStream, mut wr: TcpStream, counter: Arc<AtomicU64>) {
     let _ = wr.shutdown(Shutdown::Write);
 }
 
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Release);
+    }
+}
+
 /// Transparent loopback TCP relay counting exact bytes sent, received, and TCP connections.
 pub struct CountingRelay {
     local_addr: SocketAddr,
     sent: Arc<AtomicU64>,
     received: Arc<AtomicU64>,
     connects: Arc<AtomicU64>,
+    active_conns: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
 }
 
@@ -53,21 +71,26 @@ impl CountingRelay {
     pub fn start(upstream: SocketAddr) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").context("bind counting TCP relay")?;
         let local_addr = listener.local_addr()?;
-        let (sent, received, connects, stop) = (
+        let (sent, received, connects, active_conns, stop) = (
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicUsize::new(0)),
             Arc::new(AtomicBool::new(false)),
         );
-        let (s_bg, r_bg, c_bg, stop_bg) = (sent.clone(), received.clone(), connects.clone(), stop.clone());
+        let (s_bg, r_bg, c_bg, a_bg, stop_bg) =
+            (sent.clone(), received.clone(), connects.clone(), active_conns.clone(), stop.clone());
         thread::spawn(move || {
             for client in listener.incoming().flatten() {
-                if stop_bg.load(Relaxed) {
+                if stop_bg.load(Acquire) {
                     break;
                 }
                 c_bg.fetch_add(1, Relaxed);
+                a_bg.fetch_add(1, Release);
+                let guard = ConnGuard(a_bg.clone());
                 let (s_c, r_c) = (s_bg.clone(), r_bg.clone());
                 thread::spawn(move || {
+                    let _guard = guard;
                     let Ok(server) = TcpStream::connect(upstream) else { return };
                     let _ = (client.set_nodelay(true), server.set_nodelay(true));
                     let (Ok(c_rd), Ok(s_wr)) = (client.try_clone(), server.try_clone()) else { return };
@@ -77,12 +100,16 @@ impl CountingRelay {
                 });
             }
         });
-        Ok(Self { local_addr, sent, received, connects, stop })
+        Ok(Self { local_addr, sent, received, connects, active_conns, stop })
     }
 
-    pub fn addr(&self) -> SocketAddr {
-        self.local_addr
+    fn wait_idle(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while self.active_conns.load(Acquire) > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
     }
+
     pub fn addr_string(&self) -> String {
         self.local_addr.to_string()
     }
@@ -93,9 +120,11 @@ impl CountingRelay {
         format!("peer://{}", self.local_addr)
     }
     pub fn snapshot(&self) -> WireStats {
+        self.wait_idle(Duration::from_secs(2));
         WireStats { sent: self.sent.load(Relaxed), received: self.received.load(Relaxed), connects: self.connects.load(Relaxed) }
     }
     pub fn reset(&self) {
+        self.wait_idle(Duration::from_secs(2));
         self.sent.store(0, Relaxed);
         self.received.store(0, Relaxed);
         self.connects.store(0, Relaxed);
@@ -104,7 +133,7 @@ impl CountingRelay {
 
 impl Drop for CountingRelay {
     fn drop(&mut self) {
-        self.stop.store(true, Relaxed);
+        self.stop.store(true, Release);
         let _ = TcpStream::connect(self.local_addr);
     }
 }
@@ -202,51 +231,93 @@ pub fn assert_no_egress_netns_if_caged() -> Result<()> {
     Ok(())
 }
 
-/// Enables Linux `PR_SET_CHILD_SUBREAPER` so leaked orphaned descendants are reparented and caught.
-pub struct SubreaperGuard;
+/// Enables Linux `PR_SET_CHILD_SUBREAPER` under per-test process isolation (`NEXTEST_RUN_ID`)
+/// so leaked orphaned descendants are reparented and caught without harming `cargo test` siblings.
+pub struct SubreaperGuard {
+    #[cfg(target_os = "linux")]
+    active: bool,
+}
 
 impl SubreaperGuard {
     pub fn arm() -> Self {
         #[cfg(target_os = "linux")]
-        unsafe {
-            let _ = libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+        {
+            let active = std::env::var_os("NEXTEST_RUN_ID").is_some();
+            if active {
+                unsafe {
+                    let _ = libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+                }
+            }
+            Self { active }
         }
-        Self
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self {}
+        }
     }
 
-    /// Reap zombies and report/kill any still-alive orphaned descendant PIDs via `/proc/self/task/*/children`.
+    /// Reap zombies and report/kill any still-alive orphaned descendant PIDs across multi-pass sweeps.
     pub fn reap_orphans(&self) -> usize {
         #[cfg(target_os = "linux")]
         {
+            if !self.active {
+                return 0;
+            }
             let drain = || {
                 let mut st: libc::c_int = 0;
                 while unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) } > 0 {}
             };
-            drain();
-            let mut live = Vec::new();
-            for entry in fs::read_dir("/proc/self/task").into_iter().flatten().flatten() {
-                for tok in fs::read_to_string(entry.path().join("children")).unwrap_or_default().split_whitespace() {
-                    if let Ok(pid) = tok.parse::<libc::pid_t>()
-                        && pid > 0
-                        && !live.contains(&pid)
-                    {
-                        live.push(pid);
+            let list_children = || -> Vec<libc::pid_t> {
+                let mut live = Vec::new();
+                for entry in fs::read_dir("/proc/self/task").into_iter().flatten().flatten() {
+                    for tok in fs::read_to_string(entry.path().join("children")).unwrap_or_default().split_whitespace() {
+                        if let Ok(pid) = tok.parse::<libc::pid_t>()
+                            && pid > 0
+                            && !live.contains(&pid)
+                        {
+                            live.push(pid);
+                        }
+                    }
+                }
+                live
+            };
+            // Brief grace poll so a child already in kernel exit isn't flagged as leaked.
+            let grace = Instant::now() + Duration::from_millis(150);
+            loop {
+                drain();
+                if list_children().is_empty() || Instant::now() >= grace {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let mut killed_total = 0usize;
+            for _ in 0..8 {
+                drain();
+                let live = list_children();
+                if live.is_empty() {
+                    break;
+                }
+                killed_total += live.len();
+                for pid in live {
+                    unsafe {
+                        let _ = libc::kill(pid, libc::SIGKILL);
+                        let mut st: libc::c_int = 0;
+                        let _ = libc::waitpid(pid, &mut st, 0);
                     }
                 }
             }
-            for &pid in &live {
-                unsafe {
-                    let _ = libc::kill(pid, libc::SIGKILL);
-                    let mut st: libc::c_int = 0;
-                    let _ = libc::waitpid(pid, &mut st, 0);
-                }
-            }
             drain();
-            live.len()
+            killed_total
         }
         #[cfg(not(target_os = "linux"))]
         {
             0
         }
+    }
+}
+
+impl Drop for SubreaperGuard {
+    fn drop(&mut self) {
+        let _ = self.reap_orphans();
     }
 }

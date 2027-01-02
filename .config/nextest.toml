@@ -9,7 +9,7 @@ fail-fast = false
 vfs-mounts = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'test(/::fs::vfs::/) | test(/::fs::overlap::.*::fuse$/) | test(/::caches::workspace::multi_graph_clock::/)'
+filter = 'test(/::fs::vfs::/) | test(/::fs::overlap::.*::fuse$/) | test(/::caches::workspace::multi_graph_clock::/) | test(/::contracts::fs_pillar::status_fuse_live$/) | test(/::contracts::.*_real_node$/)'
 test-group = 'vfs-mounts'
 
 [profile.ci]

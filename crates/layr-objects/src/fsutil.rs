@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 #[cfg(unix)]
 use std::ffi::{CStr, CString, OsString};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::mem::zeroed;
 #[cfg(unix)]
 use std::os::{
     fd::FromRawFd,
@@ -20,17 +22,21 @@ use std::os::{
 };
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     ffi::OsStr,
     fs::{self, File, Metadata, OpenOptions},
     io::{Error as IoError, ErrorKind, Read, Result as IoResult, Write},
-    mem::zeroed,
     path::{Component, Path, PathBuf},
     process::{self, Command},
-    ptr::null_mut,
-    sync::{LockResult, Mutex, OnceLock, PoisonError},
+    sync::{LockResult, PoisonError},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
+};
+#[cfg(target_os = "linux")]
+use std::{
+    collections::HashMap,
+    ptr::null_mut,
+    sync::{Mutex, OnceLock},
 };
 
 /// Lowercase hex SHA-256 digest (shared SSOT across S3 SigV4 and release verification).
@@ -99,22 +105,30 @@ pub fn fsync_data(file: &File) -> IoResult<()> {
 }
 
 /// Re-execute the current `layr` binary (detached trash reaper, daemon restart, background worker).
-/// Takes no program path so it cannot be misused to launch arbitrary tools.
+/// Takes no program path so it cannot be misused to launch arbitrary tools, and clears
+/// `LAYR_COST_HANDOFF` by default so nested spawns never double-decrement `in_flight`.
 pub fn layr_self_cmd() -> IoResult<Command> {
     let exe = std::env::current_exe()?;
     #[expect(clippy::disallowed_methods)]
-    Ok(Command::new(exe))
+    let mut cmd = Command::new(exe);
+    cmd.env_remove("LAYR_COST_HANDOFF");
+    Ok(cmd)
 }
 
-/// Select a local Unix socket path under `home` (falling back to a short SHA-256 path in
-/// `temp_dir()` when longer than 96 bytes so macOS's 104-byte `sun_path` cap never fails).
+/// Select an absolute local Unix socket path `<= 96` bytes (under `home`, falling back to
+/// `temp_dir()` or `/tmp` when long/relative so macOS's 104-byte `sun_path` cap never fails).
 pub fn short_uds_path(home: &Path, filename: &str, tmp_prefix: &str) -> PathBuf {
     let direct = home.join(filename);
     if direct.as_os_str().len() <= 96 {
         return direct;
     }
     let tag = &sha256_hex(direct.as_os_str().as_encoded_bytes())[..16];
-    std::env::temp_dir().join(format!("{tmp_prefix}-{tag}.sock"))
+    let short_name = format!("{tmp_prefix}-{tag}.sock");
+    let td = std::env::temp_dir().join(&short_name);
+    if td.is_absolute() && td.as_os_str().len() <= 96 {
+        return td;
+    }
+    Path::new("/tmp").join(short_name)
 }
 
 /// True if `s` contains any ASCII control byte (`< 0x20` or `0x7f`).
@@ -122,7 +136,7 @@ pub fn has_ctrl_byte(s: &str) -> bool {
     s.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
-/// Verify that the peer on a connected Unix stream socket runs as `uid`.
+/// Verify that the peer on a connected Unix stream socket runs as `uid` (fail-closed on unknown OS).
 #[cfg(unix)]
 pub fn unix_peer_uid_matches(fd: RawFd, uid: libc::uid_t) -> bool {
     #[cfg(target_os = "linux")]
@@ -139,7 +153,7 @@ pub fn unix_peer_uid_matches(fd: RawFd, uid: libc::uid_t) -> bool {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (fd, uid);
-        true
+        false
     }
 }
 
@@ -379,12 +393,30 @@ pub fn file_has_no_live_writer(file: &File, allow_foreign_readonly: bool) -> boo
         let had_sigio = sigpending(&mut pre_pending) == 0 && sigismember(&pre_pending, SIGIO) == 1;
         let owner = FOwnerEx { kind: F_OWNER_TID, pid: syscall(SYS_gettid) as pid_t };
         let ok = if fcntl(fd, F_SETOWN_EX, &owner as *const FOwnerEx) == 0 && fcntl(fd, F_SETLEASE, F_RDLCK) == 0 {
-            let _ = fcntl(fd, F_SETLEASE, F_UNLCK);
-            had_sigio || sigtimedwait(&sigio, null_mut(), &timespec { tv_sec: 0, tv_nsec: 0 }) != SIGIO
+            let unlocked = fcntl(fd, F_SETLEASE, F_UNLCK) == 0;
+            // Fail closed if SIGIO was already pending (cannot distinguish a raced lease break) or
+            // if unlock failed; otherwise retry EINTR and require explicit EAGAIN (no signal queued).
+            let no_break = if had_sigio {
+                false
+            } else {
+                loop {
+                    let rc = sigtimedwait(&sigio, null_mut(), &timespec { tv_sec: 0, tv_nsec: 0 });
+                    if rc == -1 {
+                        let e = IoError::last_os_error().raw_os_error();
+                        if e == Some(EINTR) {
+                            continue;
+                        }
+                        break e == Some(EAGAIN);
+                    }
+                    break false;
+                }
+            };
+            unlocked && no_break
         } else {
+            // Permit root-owned read-only system files (`/usr/include/*`, `/usr/bin/clang`) only.
             matches!(IoError::last_os_error().raw_os_error(), Some(EACCES | EPERM))
                 && allow_foreign_readonly
-                && file.metadata().ok().is_some_and(|m| m.uid() != geteuid() && (m.mode() & 0o022) == 0)
+                && file.metadata().ok().is_some_and(|m| m.uid() == 0 && (m.mode() & 0o022) == 0)
         };
         let _ = pthread_sigmask(SIG_SETMASK, &old_mask, null_mut());
         ok
@@ -429,13 +461,21 @@ pub fn dir_tracks_mapped_writes(dir: &Path) -> bool {
     if let Some(&cached) = unpoison(cache.lock()).get(&meta.dev()) {
         return cached;
     }
-    let tracked = probe_read_first_mmap_ctime(dir);
-    unpoison(cache.lock()).insert(meta.dev(), tracked);
-    tracked
+    let probe_dir = {
+        let dot_git = dir.join(".git");
+        if fs::metadata(&dot_git).ok().is_some_and(|m| m.is_dir() && m.dev() == meta.dev()) { dot_git } else { dir.to_path_buf() }
+    };
+    match probe_read_first_mmap_ctime(&probe_dir) {
+        Some(tracked) => {
+            unpoison(cache.lock()).insert(meta.dev(), tracked);
+            tracked
+        }
+        None => false,
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn probe_read_first_mmap_ctime(dir: &Path) -> bool {
+fn probe_read_first_mmap_ctime(dir: &Path) -> Option<bool> {
     use libc::{MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE, mmap, munmap};
     use std::ptr::{read_volatile, write_volatile};
     let tag = format!("{}.{:016x}", process::id(), rand::random::<u64>());
@@ -467,7 +507,7 @@ fn probe_read_first_mmap_ctime(dir: &Path) -> bool {
         Some((after.ctime_secs, after.ctime_nanos) > (before.ctime_secs, before.ctime_nanos))
     })();
     let _ = (fs::remove_file(&path), fs::remove_file(&marker));
-    res.unwrap_or(false)
+    res
 }
 
 #[cfg(target_os = "macos")]
@@ -1217,14 +1257,14 @@ mod tests {
 
         if path_has_trusted_ctime(&dir) {
             assert!(dir_tracks_mapped_writes(&dir));
-            assert!(probe_read_first_mmap_ctime(&dir));
+            assert_eq!(probe_read_first_mmap_ctime(&dir), Some(true));
         } else {
             let mut st: libc::statfs = unsafe { std::mem::zeroed() };
             let cpath = CString::new(dir.as_os_str().as_bytes()).unwrap();
             #[allow(clippy::unnecessary_cast)]
             if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } == 0 && st.f_type as i64 == TMPFS_MAGIC {
                 assert!(!dir_tracks_mapped_writes(&dir));
-                assert!(!probe_read_first_mmap_ctime(&dir));
+                assert_eq!(probe_read_first_mmap_ctime(&dir), Some(false));
             }
         }
     }

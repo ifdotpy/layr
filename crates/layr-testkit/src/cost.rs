@@ -10,6 +10,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::atomic::Ordering::{Acquire, Release};
 use std::time::{Duration, Instant};
 
@@ -99,19 +100,21 @@ impl LedgerHandle {
     fn wait_until(&self, timeout: Duration, require_flock: bool) -> Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
-            let flock_free = if !require_flock {
-                true
+            let (flock_free, in_flight) = if !require_flock {
+                (true, self.in_flight())
             } else {
                 match self.file.try_lock() {
                     Ok(()) => {
+                        // Hold `LOCK_EX` while checking `in_flight` so a child spawning in the
+                        // parent-exit/child-attach gap cannot slip between unlock and load.
+                        let inflight = self.in_flight();
                         let _ = self.file.unlock();
-                        true
+                        (true, inflight)
                     }
-                    Err(fs::TryLockError::WouldBlock) => false,
+                    Err(fs::TryLockError::WouldBlock) => (false, self.in_flight()),
                     Err(e) => return Err(e.into()),
                 }
             };
-            let in_flight = self.in_flight();
             if flock_free && in_flight == 0 {
                 return Ok(());
             }
@@ -147,7 +150,6 @@ impl LedgerHandle {
         }
     }
 
-    /// Reset `leaf` to `0` right before a measured CLI command shares a live daemon's ledger.
     pub fn reset_leaf(&self) {
         #[cfg(unix)]
         self.ledger().leaf.store(0, Release);
@@ -157,8 +159,7 @@ impl LedgerHandle {
         #[cfg(unix)]
         {
             let l = self.ledger();
-            let mut banks = [[0u64; Cost::COUNT]; Bank::COUNT];
-            let mut net_ops = [[0u64; NetOp::COUNT]; Bank::COUNT];
+            let (mut banks, mut net_ops) = ([[0u64; Cost::COUNT]; Bank::COUNT], [[0u64; NetOp::COUNT]; Bank::COUNT]);
             for b in 0..Bank::COUNT {
                 for c in 0..Cost::COUNT {
                     banks[b][c] = l.cells[b][c].load(Acquire);
@@ -393,15 +394,36 @@ pub enum Requires {
     TrustedCtime,
     UntrustedCtime,
     Fuse,
+    LinuxOnly,
     LinuxNodeRoot,
+}
+
+const fn validate_want(w: Want) {
+    match w {
+        Want::Exact(s) | Want::Contains(s) => assert!(!s.is_empty(), "Want::Exact/Contains cannot match an empty string"),
+        Want::LenAtLeast(k) => assert!(k > 0, "Want::LenAtLeast(0) is vacuous; require k >= 1"),
+        _ => {}
+    }
 }
 
 pub const fn validate_witnesses(ws: &[Witness]) {
     assert!(!ws.is_empty(), "contract row must declare at least one non-Exit Witness");
     let (mut has_functional, mut i) = (false, 0);
     while i < ws.len() {
-        if !matches!(ws[i], Witness::Exit(_)) {
-            has_functional = true;
+        match ws[i] {
+            Witness::Exit(_) => {}
+            Witness::Json(_, want) | Witness::Stdout(want) | Witness::Stderr(want) => {
+                validate_want(want);
+                has_functional = true;
+            }
+            Witness::FileExists(rel) | Witness::FileAbsent(rel) => {
+                assert!(!rel.is_empty(), "FileExists/FileAbsent path must be non-empty");
+                has_functional = true;
+            }
+            Witness::FileContains(rel, needle) => {
+                assert!(!rel.is_empty() && !needle.is_empty(), "FileContains path and needle must be non-empty");
+                has_functional = true;
+            }
         }
         i += 1;
     }
@@ -462,13 +484,13 @@ pub fn check_bank(
     }
 }
 
-/// Global CoW substrate invariant: on CoW filesystems (`ReflinkFiles > 0`), no bytes may fall back to copy.
+/// Global CoW substrate invariant: on CoW filesystems, ZERO bytes may fall back to copy.
 pub fn check_substrate_global(label: &str, snap: &HomeSnapshot, cow_fs: bool, errors: &mut Vec<String>) {
-    if cow_fs && snap.get_total(Cost::ReflinkFiles) > 0 && snap.get_total(Cost::CopyFallbackBytes) > 0 {
+    if cow_fs && snap.get_total(Cost::CopyFallbackBytes) > 0 {
         errors.push(format!(
-            "{label}: CoW filesystem had ReflinkFiles={} but CopyFallbackBytes={}",
-            snap.get_total(Cost::ReflinkFiles),
-            snap.get_total(Cost::CopyFallbackBytes)
+            "{label}: CoW filesystem fell back to copying {} bytes (ReflinkFiles={})",
+            snap.get_total(Cost::CopyFallbackBytes),
+            snap.get_total(Cost::ReflinkFiles)
         ));
     }
 }
@@ -517,7 +539,12 @@ fn check_want_json(label: &str, val: &serde_json::Value, want: Want, world_n: us
         }
         Want::Int(x) if val.as_i64() != Some(x) => errors.push(format!("{label}: expected {x}, got {val}")),
         Want::Bool(b) if val.as_bool() != Some(b) => errors.push(format!("{label}: expected {b}, got {val}")),
-        Want::NonEmpty if val.is_null() || val.as_str().is_some_and(|s| s.trim().is_empty()) || len_of(val) == Some(0) => {
+        Want::NonEmpty
+            if val.is_null()
+                || val.as_bool() == Some(false)
+                || val.as_str().is_some_and(|s| s.trim().is_empty())
+                || len_of(val) == Some(0) =>
+        {
             errors.push(format!("{label}: expected non-empty JSON value, got {val}"));
         }
         Want::WorldN if val.as_i64() != Some(n) => errors.push(format!("{label}: expected WorldN={n}, got {val}")),
@@ -608,6 +635,8 @@ mod tests {
             check_tight(label, m, b, &mut errs);
             assert_eq!(errs.len(), 1, "{label} must fail");
         }
+        let d = Cell::debt(Cost::ObjectReads, 4, 16, "#999");
+        assert_eq!((d.cost(), d.expected(false), d.expected(true)), (Cost::ObjectReads, 4, 16));
     }
 
     #[test]

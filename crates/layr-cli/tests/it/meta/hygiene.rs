@@ -10,7 +10,7 @@
 //! 4. Production code never suppresses `clippy::disallowed_methods` via `#[allow(...)]` or broad
 //!    `clippy::all` / `clippy::style` / `clippy::restriction` / `warnings` directives.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -287,8 +287,32 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn every_cost_counter_is_instrumented_and_disallowed_methods_cannot_be_broadly_suppressed() {
+    /// Closed per-file allowlist of production `#[expect(clippy::disallowed_methods)]` sites.
+    /// Any new gateway or bypass site MUST be reviewed and explicitly registered here.
+    const EXPECT_DISALLOWED_ALLOWLIST: &[(&str, usize)] = &[
+        ("crates/layr-cache/src/action_cache.rs", 2),
+        ("crates/layr-cache/src/action_cache/seed.rs", 1),
+        ("crates/layr-cache/src/adapters/mod.rs", 1),
+        ("crates/layr-cache/src/cache_common.rs", 1),
+        ("crates/layr-cli/src/cc_daemon.rs", 1),
+        ("crates/layr-cli/src/cc_daemon/uds.rs", 3),
+        ("crates/layr-cli/src/cmd_net/lifecycle.rs", 1),
+        ("crates/layr-cli/src/cmd_release.rs", 1),
+        ("crates/layr-cli/src/main.rs", 1),
+        ("crates/layr-core/src/db.rs", 9),
+        ("crates/layr-core/src/git.rs", 1),
+        ("crates/layr-net/src/http_client.rs", 2),
+        ("crates/layr-net/src/remote.rs", 1),
+        ("crates/layr-node/src/client.rs", 1),
+        ("crates/layr-node/src/memo.rs", 4),
+        ("crates/layr-objects/src/fsutil.rs", 5),
+        ("crates/layr-run/src/lib.rs", 1),
+        ("crates/layr-run/src/sandbox.rs", 2),
+    ];
+
     struct ProdAuditor {
         seen: BTreeSet<String>,
+        expect_counts: BTreeMap<String, usize>,
         errors: Vec<String>,
         file: String,
     }
@@ -314,10 +338,29 @@ fn every_cost_counter_is_instrumented_and_disallowed_methods_cannot_be_broadly_s
                 _ => {}
             }
         }
+        fn audit_lint_meta(&mut self, attr_name: &str, tokens: &str, allow_crate_test: bool) {
+            let compact: String = tokens.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            let is_allow = attr_name == "allow";
+            let is_expect = attr_name == "expect";
+            let is_allow_or_expect = is_allow || is_expect;
+            if is_allow && compact.contains("disallowed_methods") {
+                self.errors.push(format!("{}: use `#[expect(clippy::disallowed_methods)]`, never `#[allow]`", self.file));
+            }
+            if is_expect && compact.contains("disallowed_methods") {
+                *self.expect_counts.entry(self.file.clone()).or_default() += 1;
+            }
+            if !allow_crate_test
+                && (compact.contains("clippy::style")
+                    || compact.contains("clippy::all")
+                    || compact.contains("clippy::restriction")
+                    || (is_allow_or_expect && compact.split(',').any(|t| t == "warnings")))
+            {
+                self.errors.push(format!("{}: broad lint suppression `{tokens}` is forbidden", self.file));
+            }
+        }
     }
     impl<'ast> Visit<'ast> for ProdAuditor {
         skip_test_visit!(
-            visit_item_mod => ItemMod,
             visit_item_fn => ItemFn,
             visit_item_impl => ItemImpl,
             visit_impl_item_fn => ImplItemFn,
@@ -326,22 +369,35 @@ fn every_cost_counter_is_instrumented_and_disallowed_methods_cannot_be_broadly_s
             visit_item_const => ItemConst,
             visit_item_static => ItemStatic,
         );
+        fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+            if has_test_attr(&node.attrs) {
+                return;
+            }
+            if node.ident.to_string().ends_with("_tests") {
+                self.errors.push(format!("{}: `mod {}` must be gated with `#[cfg(test)]`", self.file, node.ident));
+            }
+            visit::visit_item_mod(self, node);
+        }
         fn visit_attribute(&mut self, attr: &'ast Attribute) {
             if let syn::Meta::List(ml) = &attr.meta {
-                let compact: String = ml.tokens.to_string().chars().filter(|c| !c.is_ascii_whitespace()).collect();
-                let is_allow = attr.path().is_ident("allow");
-                let is_allow_or_expect = is_allow || attr.path().is_ident("expect");
-                let is_crate_test_attr = attr.path().is_ident("cfg_attr") && compact.starts_with("test,");
-                if !is_crate_test_attr && is_allow && compact.contains("disallowed_methods") {
-                    self.errors.push(format!("{}: use `#[expect(clippy::disallowed_methods)]`, never `#[allow]`", self.file));
-                }
-                if !is_crate_test_attr
-                    && (compact.contains("clippy::style")
-                        || compact.contains("clippy::all")
-                        || compact.contains("clippy::restriction")
-                        || (is_allow_or_expect && compact.split(',').any(|t| t == "warnings")))
-                {
-                    self.errors.push(format!("{}: broad lint suppression `{}` is forbidden", self.file, ml.tokens));
+                if attr.path().is_ident("cfg_attr") {
+                    if let Ok(nested) =
+                        attr.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
+                        && let Some(cond) = nested.first()
+                    {
+                        let prod_false = eval_cfg_ast(cond) == ProdCfg::False;
+                        if !prod_false {
+                            for inner in nested.iter().skip(1) {
+                                if let syn::Meta::List(inner_ml) = inner
+                                    && let Some(ident) = inner_ml.path.get_ident()
+                                {
+                                    self.audit_lint_meta(&ident.to_string(), &inner_ml.tokens.to_string(), false);
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(ident) = attr.path().get_ident() {
+                    self.audit_lint_meta(&ident.to_string(), &ml.tokens.to_string(), false);
                 }
             }
             visit::visit_attribute(self, attr);
@@ -360,6 +416,7 @@ fn every_cost_counter_is_instrumented_and_disallowed_methods_cannot_be_broadly_s
         }
     }
 
+    let root = v2_crates_root().parent().unwrap().to_path_buf();
     let mut prod_files = Vec::new();
     for entry in fs::read_dir(v2_crates_root()).unwrap() {
         let entry = entry.unwrap();
@@ -371,12 +428,13 @@ fn every_cost_counter_is_instrumented_and_disallowed_methods_cannot_be_broadly_s
             collect_rs_files(&src_dir, &mut prod_files);
         }
     }
-    let mut auditor = ProdAuditor { seen: BTreeSet::new(), errors: Vec::new(), file: String::new() };
+    let mut auditor =
+        ProdAuditor { seen: BTreeSet::new(), expect_counts: BTreeMap::new(), errors: Vec::new(), file: String::new() };
     // `LayrProcs` is incremented directly in `layr-objects/src/cost.rs::attach`.
     auditor.seen.insert("LayrProcs".into());
     for path in prod_files {
-        let norm = path.to_string_lossy().replace('\\', "/");
-        if norm.ends_with("layr-objects/src/cost.rs") || norm.ends_with("_tests.rs") {
+        let rel = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+        if rel.ends_with("layr-objects/src/cost.rs") || rel.ends_with("_tests.rs") {
             continue;
         }
         let src = fs::read_to_string(&path).unwrap();
@@ -384,8 +442,15 @@ fn every_cost_counter_is_instrumented_and_disallowed_methods_cannot_be_broadly_s
         if has_test_attr(&parsed.attrs) {
             continue;
         }
-        auditor.file = norm;
+        auditor.file = rel;
         auditor.visit_file(&parsed);
+    }
+    let expected_map: BTreeMap<String, usize> = EXPECT_DISALLOWED_ALLOWLIST.iter().map(|&(k, v)| (k.to_string(), v)).collect();
+    if auditor.expect_counts != expected_map {
+        auditor.errors.push(format!(
+            "`#[expect(clippy::disallowed_methods)]` allowlist drift:\n  actual:   {:?}\n  expected: {:?}",
+            auditor.expect_counts, expected_map
+        ));
     }
     assert!(auditor.errors.is_empty(), "lint suppression audit failed:\n  - {}", auditor.errors.join("\n  - "));
     let missing: Vec<String> = Cost::ALL.iter().map(|c| format!("{c:?}")).filter(|v| !auditor.seen.contains(v)).collect();

@@ -34,7 +34,6 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, from_slice, from_str, from_value, json, to_string, to_vec, to_vec_pretty};
 use std::fs::File;
 use std::fs::create_dir_all;
-#[cfg(not(unix))]
 use std::net::SocketAddr;
 use std::process::id;
 use std::result::Result as StdResult;
@@ -432,6 +431,7 @@ pub async fn bind_host_control_server(state: Arc<VfsHostState>) -> Result<(Strin
                     failed.clear();
                 }
                 drop(woken);
+                let _in_flight = was_woken.then(layr_objects::cost::enter_in_flight);
                 let _ = Repo::sweep_all_projects_trash(&r_home, Some(&r_sig.stop), Some(&mut failed));
                 if was_woken && !r_sig.stop.load(Ordering::Acquire) {
                     reap_unreachable_caches(&r_home, &r_sig.stop);
@@ -450,7 +450,14 @@ pub async fn bind_host_control_server(state: Arc<VfsHostState>) -> Result<(Strin
         let listener = crate::cc_daemon::uds::bind_uds_0600(&sock, "layr host control UDS", 128)?;
         let uid = unsafe { libc::geteuid() };
         let addr_str = sock.to_string_lossy().into_owned();
+        struct UnlinkSockOnDrop(PathBuf);
+        impl Drop for UnlinkSockOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
         tokio::spawn(async move {
+            let _sock_guard = UnlinkSockOnDrop(sock);
             serve_control_loop(state, rx, || async {
                 let (s, _) = listener.accept().await?;
                 if !layr_objects::fsutil::unix_peer_uid_matches(s.as_raw_fd(), uid) {
@@ -459,7 +466,6 @@ pub async fn bind_host_control_server(state: Arc<VfsHostState>) -> Result<(Strin
                 Ok(s)
             })
             .await;
-            let _ = fs::remove_file(&sock);
         });
         addr_str
     };
@@ -468,7 +474,9 @@ pub async fn bind_host_control_server(state: Arc<VfsHostState>) -> Result<(Strin
     let local_addr = {
         let listener = TcpListener::bind("127.0.0.1:0").await.context("bind layr2 host control server on 127.0.0.1:0")?;
         let addr_str = listener.local_addr()?.to_string();
-        tokio::spawn(serve_control_loop(state, rx, move || async move { Ok(listener.accept().await?.0) }));
+        tokio::spawn(async move {
+            serve_control_loop(state, rx, || async { Ok(listener.accept().await?.0) }).await;
+        });
         addr_str
     };
 
@@ -487,7 +495,16 @@ where
                 let _ = state.hub.unmount_all();
                 break;
             }
-            Ok(stream) = accept() => {
+            accepted = accept() => {
+                let stream = match accepted {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if e.kind() != io::ErrorKind::PermissionDenied {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        continue;
+                    }
+                };
                 let st = state.clone();
                 tokio::spawn(async move {
                     let svc = service_fn(move |req: Request<Incoming>| {
@@ -805,14 +822,18 @@ pub fn save_host_state(home: &Path, st: &HostStateFile) -> Result<()> {
     write_file_atomic(&home.join("host.json"), &to_vec_pretty(st)?)
 }
 
+fn is_loopback_addr(addr: &str) -> bool {
+    addr.parse::<SocketAddr>().is_ok_and(|a| a.ip().is_loopback())
+}
+
 fn has_control_endpoint(st: &HostStateFile) -> bool {
     #[cfg(unix)]
     {
-        Path::new(&st.control_addr).is_absolute()
+        Path::new(&st.control_addr).is_absolute() || is_loopback_addr(&st.control_addr)
     }
     #[cfg(not(unix))]
     {
-        st.control_addr.parse::<SocketAddr>().is_ok_and(|a| a.ip().is_loopback())
+        is_loopback_addr(&st.control_addr)
     }
 }
 
@@ -839,10 +860,17 @@ fn host_control_exchange(addr: &str, method: &str, path_and_query: &str, payload
     #[cfg(unix)]
     let (code, body) = {
         let sock = Path::new(addr);
-        if !sock.is_absolute() {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("non-UDS control '{addr}'")));
+        if sock.is_absolute() {
+            unix_uds_http(sock, true, Duration::from_secs(10), method, path_and_query, payload, false)?
+        } else if is_loopback_addr(addr) {
+            // Client-only upgrade fallback so `daemon stop`/`restart`/`close` can cleanly drain a
+            // running pre-UDS daemon (v2.25.0) while the new server binds strictly a `0600` UDS.
+            layr_net::LocalLoopbackClient::new(Duration::from_millis(500), Duration::from_secs(10))
+                .map_err(io::Error::other)?
+                .exchange_raw(method, addr, path_and_query, None, payload, false)?
+        } else {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("invalid control endpoint '{addr}'")));
         }
-        unix_uds_http(sock, true, Duration::from_secs(10), method, path_and_query, payload, false)?
     };
     #[cfg(not(unix))]
     let (code, body) = layr_net::LocalLoopbackClient::new(Duration::from_millis(500), Duration::from_secs(10))

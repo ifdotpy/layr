@@ -63,8 +63,8 @@ use std::{
 
 const ARTIFACT_MAGIC: &[u8; 4] = b"LCC2";
 const STATS_FILE_NAME: &str = "action_cache_stats.json";
-const COMPILER_DIGESTS_FILE_NAME: &str = "compiler_digests.json";
-const PROFILE_DIGESTS_FILE_NAME: &str = "profile_digests.json";
+const COMPILER_DIGESTS_FILE_NAME: &str = "compiler_digests_v2.json";
+const PROFILE_DIGESTS_FILE_NAME: &str = "profile_digests_v2.json";
 const TIME_REASON: &str = "source uses __DATE__, __TIME__ or __TIMESTAMP__";
 const DEFAULT_ACTION_CACHE_MAX_MB: u64 = 4096;
 const ACTION_CACHE_MAX_BYTES_ENV: &str = "LAYR_ACTION_CACHE_MAX_BYTES";

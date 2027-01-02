@@ -35,6 +35,7 @@ pub(crate) fn bind_uds_0600(sock: &Path, label: &str, backlog: u32) -> Result<to
     let bind_err = || format!("bind {label} {}", sock.display());
     #[cfg(target_os = "linux")]
     let listener = {
+        #[expect(clippy::disallowed_methods)]
         let s = tokio::net::UnixSocket::new_stream().with_context(|| format!("create {label}"))?;
         s.set_permissions(tokio::net::unix::Permissions::from_mode(0o600)).with_context(|| format!("chmod 0600 {label}"))?;
         s.bind(sock).with_context(bind_err)?;
@@ -56,12 +57,19 @@ pub(super) fn spawn_cc_uds_server_with(
 ) -> Result<(PathBuf, oneshot::Sender<()>)> {
     let sock = cc_socket_path(&home);
     let listener = bind_uds_0600(&sock, "layr-cc UDS", u32::MAX)?;
+    let uid = unsafe { libc::geteuid() };
     let (st, (tx, rx)) = (Arc::new(CcDaemonState::with_pending_cap(home, max_pending)), oneshot::channel());
     let ret = sock.clone();
     tokio::spawn(async move {
         run_accept(
             rx,
-            || async { listener.accept().await.map(|(s, _)| s) },
+            || async {
+                let (s, _) = listener.accept().await?;
+                if !layr_objects::fsutil::unix_peer_uid_matches(s.as_raw_fd(), uid) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "peer UID mismatch"));
+                }
+                Ok(s)
+            },
             move |s| {
                 let st = st.clone();
                 async move {
@@ -76,18 +84,66 @@ pub(super) fn spawn_cc_uds_server_with(
     Ok((ret, tx))
 }
 
-/// Connect to a local Unix stream socket, optionally verifying both socket inode UID and kernel
-/// peer credentials (`SO_PEERCRED`/`getpeereid`) match our effective UID.
+/// Connect to a local Unix stream socket with a bounded connect deadline, optionally verifying
+/// both socket inode UID and kernel peer credentials (`SO_PEERCRED`/`getpeereid`).
 pub(crate) fn connect_uds_checked(sock: &Path, check_uid: bool, timeout: Duration) -> std::io::Result<UnixStream> {
-    use std::io::{Error, ErrorKind::PermissionDenied};
+    use std::ffi::CString;
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::{ffi::OsStrExt, io::FromRawFd};
     let uid = unsafe { libc::geteuid() };
     if check_uid && fs::symlink_metadata(sock)?.uid() != uid {
-        return Err(Error::new(PermissionDenied, "socket owned by another UID"));
+        return Err(Error::new(ErrorKind::PermissionDenied, "socket owned by another UID"));
+    }
+    let cpath =
+        CString::new(sock.as_os_str().as_bytes()).map_err(|_| Error::new(ErrorKind::InvalidInput, "NUL in socket path"))?;
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let bytes = cpath.as_bytes_with_nul();
+    if bytes.len() > addr.sun_path.len() {
+        return Err(Error::new(ErrorKind::InvalidInput, "Unix socket path exceeds sun_path"));
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr.sun_path.as_mut_ptr().cast::<u8>(), bytes.len());
     }
     #[expect(clippy::disallowed_methods)]
-    let s = UnixStream::connect(sock)?;
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    let s = unsafe { UnixStream::from_raw_fd(fd) };
+    let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    s.set_nonblocking(true)?;
+    #[expect(clippy::disallowed_methods)]
+    let rc = unsafe {
+        libc::connect(fd, (&addr as *const libc::sockaddr_un).cast(), size_of::<libc::sockaddr_un>() as libc::socklen_t)
+    };
+    if rc < 0 {
+        let err = Error::last_os_error();
+        if err.kind() != ErrorKind::WouldBlock && err.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(err);
+        }
+        let ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+        let pr = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if pr == 0 {
+            return Err(Error::new(ErrorKind::TimedOut, "Unix socket connect timed out"));
+        }
+        if pr < 0 {
+            return Err(Error::last_os_error());
+        }
+        let (mut so_err, mut len): (libc::c_int, libc::socklen_t) = (0, size_of::<libc::c_int>() as libc::socklen_t);
+        if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR, (&mut so_err as *mut libc::c_int).cast(), &mut len) }
+            != 0
+        {
+            return Err(Error::last_os_error());
+        }
+        if so_err != 0 {
+            return Err(Error::from_raw_os_error(so_err));
+        }
+    }
+    s.set_nonblocking(false)?;
     if check_uid && !layr_objects::fsutil::unix_peer_uid_matches(s.as_raw_fd(), uid) {
-        return Err(Error::new(PermissionDenied, "socket peer UID mismatch"));
+        return Err(Error::new(ErrorKind::PermissionDenied, "socket peer UID mismatch"));
     }
     let _ = (s.set_read_timeout(Some(timeout)), s.set_write_timeout(Some(timeout)));
     Ok(s)

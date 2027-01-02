@@ -83,7 +83,19 @@ pub struct ProjectVfs {
     created_at: i64,
 }
 
-crate::impl_debug_fields!(ProjectVfs, |s| "project_name" => &s.project_name, "lines" => &s.mounts_r().lines.len(), "runs" => &s.mounts_r().runs.len());
+impl std::fmt::Debug for ProjectVfs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (lines, runs) = {
+            let m = self.mounts_r();
+            (m.lines.len(), m.runs.len())
+        };
+        f.debug_struct("ProjectVfs")
+            .field("project_name", &self.project_name)
+            .field("lines", &lines)
+            .field("runs", &runs)
+            .finish()
+    }
+}
 
 impl ProjectVfs {
     pub fn new(project_name: impl Into<String>, tree_cache: Arc<TreeCache>) -> Self {

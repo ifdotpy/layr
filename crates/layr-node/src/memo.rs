@@ -844,6 +844,7 @@ mod linux_tracer {
             bail!("pipe2(stderr) failed");
         }
 
+        #[expect(clippy::disallowed_methods)]
         let pid = unsafe { fork() };
         if pid < 0 {
             let err = Error::last_os_error();
@@ -882,8 +883,10 @@ mod linux_tracer {
                     _exit(123);
                 }
                 if c_envp.is_empty() {
+                    #[expect(clippy::disallowed_methods)]
                     execvp(c_prog.as_ptr(), c_argv.as_ptr());
                 } else {
+                    #[expect(clippy::disallowed_methods)]
                     execvpe(c_prog.as_ptr(), c_argv.as_ptr(), c_envp.as_ptr());
                 }
                 _exit(127);

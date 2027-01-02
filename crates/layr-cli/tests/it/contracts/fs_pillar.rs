@@ -15,7 +15,7 @@ contract_rows! {
         scene: |w| w.long_lived_layr(
             None,
             ["--json", "daemon", "start", "--role", "peer", "--listen", "127.0.0.1:0", "--gc-interval-secs", "0"],
-            read_first_line,
+            |_home, stdout| read_first_line(stdout),
         ),
         host: { DbOpens: 2, SqlStatements: 13, Fsyncs: 1 },
         witness: [Json("/listen_addr", Want::Contains("127.0.0.1:"))],
@@ -23,14 +23,18 @@ contract_rows! {
 
     row daemon_restart_handoff(leaf: DaemonRestart) {
         scene: |w| {
+            struct StopReplacement<'a>(&'a super::World);
+            impl Drop for StopReplacement<'_> {
+                fn drop(&mut self) {
+                    let _ = self.0.setup_layr(None, ["daemon", "stop"]);
+                }
+            }
             let _ctl = w.start_local_daemon()?;
-            let shot = w.layr(Some(&w.main), ["daemon", "restart", "--json"])?;
-            // Stop replacement daemon so Drop doesn't leave it alive after test.
-            let _ = w.setup_layr(None, ["daemon", "stop"]);
-            Ok(shot)
+            let _stop = StopReplacement(w);
+            w.layr(Some(&w.main), ["daemon", "restart", "--json"])
         },
         cli: { DbOpens: 1, SqlStatements: 7 },
-        host: { DbOpens: 8, SqlStatements: 46, LayrProcs: 1, Fsyncs: 2 },
+        host: { DbOpens: 5, SqlStatements: 30, LayrProcs: 1, Fsyncs: 2 },
         witness: [Json("/running", Want::Bool(true))],
     }
 
@@ -110,25 +114,9 @@ contract_rows! {
 
     row sys_update_relayed(leaf: SysUpdate) {
         scene: |w| {
-            let tar = make_fake_layr_tar_gz();
-            let base = w.attach_mock(start_mock_release_server(tar))?;
+            let source = format!("{}/p/layr", w.attach_mock(start_mock_release_server(make_fake_layr_tar_gz()))?);
             let install = w.sb.dir().join("bin/layr-updated");
-            let source = format!("{base}/p/layr");
-            w.layr(
-                None,
-                [
-                    "sys",
-                    "update",
-                    "--source",
-                    &source,
-                    "--version",
-                    "v9.9.9",
-                    "--target",
-                    install.to_str().unwrap(),
-                    "--force",
-                    "--json",
-                ],
-            )
+            w.layr(None, ["sys", "update", "--source", &source, "--version", "v9.9.9", "--target", install.to_str().unwrap(), "--force", "--json"])
         },
         cli: { DbOpens: 2, SqlStatements: 13, ExecTools: 1 },
         ops: { ReleaseDownload: 1, ReleaseList: 1 },
@@ -142,8 +130,11 @@ contract_rows! {
         witness: [Json("/version", Want::NonEmpty)],
     }
 
-    row sys_watch_once(leaf: SysWatch) {
-        scene: |w| w.layr(Some(&w.main), ["sys", "watch", "--once", "--json"]),
+    row sys_watch_once(leaf: SysWatch, requires: TrustedCtime) {
+        scene: |w| {
+            w.warm_stat_cache()?;
+            w.layr(Some(&w.main), ["sys", "watch", "--once", "--json"])
+        },
         cli: { DbOpens: 3, SqlStatements: 78 => 126, FilesStat: 11 => 19, ObjectReads: 16 => 28, ObjectBytesHashed: 1599 => 2725, ObjectBytesTranscoded: 1459 => 2482 },
         witness: [Json("", Want::LenEq(0))],
     }
@@ -157,6 +148,22 @@ contract_rows! {
         },
         cli: { DbOpens: 3, SqlStatements: 35, FilesStat: 7 => 11, FilesHashed: 7 => 11, ObjectReads: 5, BytesHashed: 128 => 232, ObjectBytesHashed: 903 => 1047, ObjectBytesTranscoded: 854 => 999 },
         witness: [Json("/line", Want::Exact("main")), Json("/changes_by_layer", Want::LenEq(0))],
+    }
+
+    // Dedicated tmpfs `run --work` fail-closed contract: verifies work slots are never saved or
+    // reused when `dir_tracks_mapped_writes` is false (tmpfs).
+    row run_work_tmpfs_stays_cold(leaf: Run, requires: UntrustedCtime) {
+        scene: |w| {
+            fs::write(w.main.join("layr.toml"), "[caches.build]\npath = \"build\"\nadapter = \"ninja\"\n")?;
+            w.setup_layr(Some(&w.main), ["snap", "-m", "decl work cache"])?;
+            w.setup_layr(
+                Some(&w.main),
+                ["run", "--work", "--", "sh", "-c", "mkdir -p build && echo stale > build/marker.txt"],
+            )?;
+            w.layr(Some(&w.main), ["run", "--work", "--json", "--", "test", "!", "-f", "build/marker.txt"])
+        },
+        cli: { DbOpens: 3, SqlStatements: 75, SqlWriteTxns: 1, FilesStat: 24 => 36, FilesHashed: 24 => 36, ObjectReads: 37 => 41, ExecTools: 7, Fsyncs: 1, BytesHashed: 504 => 816, ObjectBytesHashed: 4673 => 5929, ObjectBytesTranscoded: 4355 => 5579 },
+        witness: [Json("/state", Want::Exact("passed")), FileAbsent("../../caches/.work-slots")],
     }
 
     // Dedicated FUSE3 live-status contract: clean live line stats & hashes 0 files.

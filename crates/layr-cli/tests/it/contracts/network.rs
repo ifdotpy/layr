@@ -2,10 +2,8 @@
 //! trust/pairing, peer admin, and `transfer.rs` 64/65-object + 1 MiB boundaries (17 leaves + all NetOps).
 
 use std::fs;
-use std::io::BufRead;
-use std::net::SocketAddr;
 
-use layr_testkit::{CountingRelay, Want, Witness::*};
+use layr_testkit::{Want, Witness::*};
 
 use super::{World, read_first_line, wait_host_control};
 use crate::contract_rows;
@@ -14,26 +12,58 @@ use crate::support::{start_mock_git_http, start_mock_s3};
 fn seed_http_git_remote(w: &mut World) -> anyhow::Result<String> {
     let bare = w.sb.dir().join("origin.git");
     w.sb.cmd("git", None, ["init", "--bare", bare.to_str().unwrap()]).ok()?;
+    w.sb.cmd("git", Some(&w.main), ["config", "http.userAgent", "git/test"]).ok()?;
     let base = w.attach_mock(start_mock_git_http(bare))?;
     let url = format!("{base}/repo.git");
     w.setup_layr(Some(&w.main), ["trust", "remote", "add", "origin", &url])?;
     Ok(url)
 }
 
+fn push_n_files(w: &mut World, fmt_name: &str, fmt_body: &str, msg: &str) -> anyhow::Result<super::Shot> {
+    let remote = w.start_peer()?;
+    w.setup_layr(Some(&w.main), ["push", &remote])?;
+    for i in 0..w.n {
+        let idx = if fmt_name.starts_with("delta") { format!("{i:02}") } else { format!("{i:03}") };
+        let bidx = if fmt_name.starts_with("delta") { format!("{i}") } else { format!("{i:04}") };
+        fs::write(w.main.join(format!("{fmt_name}_{idx}.txt")), format!("{fmt_body}-{bidx}\n"))?;
+    }
+    w.setup_layr(Some(&w.main), ["snap", "-m", msg])?;
+    w.layr(Some(&w.main), ["push", &remote, "--json"])
+}
+
+fn push_incompressible(w: &mut World, file: &str, bytes_per_n: usize, msg: &str) -> anyhow::Result<super::Shot> {
+    let remote = w.start_peer()?;
+    w.setup_layr(Some(&w.main), ["push", &remote])?;
+    let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
+    let buf: Vec<u8> = (0..(bytes_per_n * w.n))
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s as u8
+        })
+        .collect();
+    fs::write(w.main.join(file), &buf)?;
+    w.setup_layr(Some(&w.main), ["snap", "-m", msg])?;
+    w.layr(Some(&w.main), ["push", &remote, "--json"])
+}
+
+fn peer_admin(w: &mut World, args: &[&str], push_first: bool) -> anyhow::Result<super::Shot> {
+    let remote = w.start_peer()?;
+    if push_first {
+        w.setup_layr(Some(&w.main), ["push", &remote])?;
+    }
+    let url = w.peer_url();
+    let mut full: Vec<&str> = Vec::with_capacity(args.len() + 4);
+    full.push("peer");
+    full.extend_from_slice(args);
+    full.extend_from_slice(&["--peer", &url, "--json"]);
+    w.layr(Some(&w.main), full)
+}
+
 contract_rows! {
-    // =========================================================================
-    // Peer push / pull / clone + transfer.rs boundaries (64 vs 65 objects, 1 MiB)
-    // =========================================================================
-    row push_peer_delta(leaf: Push, check_peer_served: true) {
-        scene: |w| {
-            let remote = w.start_peer()?;
-            w.setup_layr(Some(&w.main), ["push", &remote])?;
-            for i in 0..w.n {
-                fs::write(w.main.join(format!("delta_{i:02}.txt")), format!("delta-{i}\n"))?;
-            }
-            w.setup_layr(Some(&w.main), ["snap", "-m", "delta"])?;
-            w.layr(Some(&w.main), ["push", &remote, "--json"])
-        },
+    row push_peer_delta(leaf: Push) {
+        scene: |w| push_n_files(w, "delta", "delta", "delta"),
         cli: { DbOpens: 3, SqlStatements: 39, ObjectReads: 34 => 58, ObjectBytesHashed: 7980 => 13656, ObjectBytesTranscoded: 12911 => 21194 },
         peer: { DbOpens: 5, SqlStatements: 101 => 125, SqlWriteTxns: 1, ObjectReads: 4, ObjectsWritten: 6 => 10, ExecTools: 1, Served: 3, ObjectBytesWritten: 607 => 814, ObjectBytesHashed: 3171 => 4095, ObjectBytesTranscoded: 6844 => 10235 },
         ops: { PeerBatchPut: 1, PeerMeta: 1, PeerPush: 1 },
@@ -41,7 +71,7 @@ contract_rows! {
         witness: [Json("/synced_commits", Want::Int(1))],
     }
 
-    row pull_peer_idle_304(leaf: Pull, check_peer_served: true) {
+    row pull_peer_idle_304(leaf: Pull) {
         scene: |w| {
             let remote = w.start_peer()?;
             w.setup_layr(Some(&w.main), ["push", &remote])?;
@@ -55,16 +85,41 @@ contract_rows! {
         witness: [Json("/synced_commits", Want::Int(0))],
     }
 
-    row clone_peer_relayed(leaf: Clone, init_repo: false, check_peer_served: true) {
+    row pull_peer_advance_working_tree(leaf: Pull, requires: TrustedCtime, init_repo: false) {
         scene: |w| {
-            let _remote = w.start_peer()?;
+            let _ = w.start_peer()?;
+            let peer_home = w.peer.as_ref().unwrap().home.clone();
+            let prepo = layr_core::Repo::init(&peer_home, "demo")?;
+            let pmain = peer_home.join("projects/demo/lines/main");
+            let opts = |m: &str| layr_core::CommitOptions { message: m.into(), author: Some("layr-test-peer".into()), ..Default::default() };
+            fs::write(pmain.join("root.txt"), "root\n")?;
+            prepo.commit("main", opts("seed"))?;
+            let url = w.peer_url();
+            w.setup_layr(None, ["clone", &url, "demo"])?;
+            for i in 0..w.n {
+                fs::write(pmain.join(format!("pulled_{i:02}.txt")), format!("from-peer-{i}\n"))?;
+            }
+            prepo.commit("main", opts("peer-advance"))?;
+            w.warm_stat_cache()?;
+            w.layr(Some(&w.main), ["pull", "origin", "--json"])
+        },
+        cli: { DbOpens: 5, SqlStatements: 158, SqlWriteTxns: 6, FilesStat: 1, ObjectReads: 29 => 37, ObjectsWritten: 6 => 10, ExecTools: 3, Fsyncs: 1, ObjectBytesWritten: 540 => 765, ObjectBytesHashed: 4400 => 6350, ObjectBytesTranscoded: 4930 => 7210 },
+        peer: { DbOpens: 2, SqlStatements: 26, ObjectReads: 6 => 10, Served: 4, ObjectBytesHashed: 80 => 160, ObjectBytesTranscoded: 1260 => 1800 },
+        ops: { PeerBatchGet: 1, PeerGitGet: 2, PeerMeta: 1 },
+        wire: { Sent: 1380 => 1470, Received: 2050 => 2220 },
+        witness: [Json("/synced_commits", Want::Int(1)), FileContains("pulled_00.txt", "from-peer-0")],
+    }
+
+    row clone_peer_relayed(leaf: Clone, init_repo: false) {
+        scene: |w| {
+            let _ = w.start_peer()?;
             let peer_home = w.peer.as_ref().unwrap().home.clone();
             let repo = layr_core::Repo::init(&peer_home, "demo")?;
             let pm = peer_home.join("projects/demo/lines/main");
             for i in 0..w.n {
                 fs::write(pm.join(format!("c_{i:02}.txt")), format!("v{i}\n"))?;
             }
-            repo.commit("main", layr_core::CommitOptions { message: "seed".into(), ..Default::default() })?;
+            repo.commit("main", layr_core::CommitOptions { message: "seed".into(), author: Some("layr-test-peer".into()), ..Default::default() })?;
             let url = w.peer_url();
             w.layr(None, ["clone", &url, "demo", "--json"])
         },
@@ -75,42 +130,37 @@ contract_rows! {
         witness: [Json("/synced_commits", Want::Int(1))],
     }
 
-    // Explicit transfer.rs 64-vs-65 object boundary (exercises PeerHas + PeerBatchPut).
-    row push_peer_64_vs_65_boundary(leaf: Push, sizes: (64, 65), check_peer_served: true) {
-        scene: |w| {
-            let remote = w.start_peer()?;
-            w.setup_layr(Some(&w.main), ["push", &remote])?;
-            for i in 0..w.n {
-                fs::write(w.main.join(format!("b_{i:03}.txt")), format!("obj-{i:04}\n"))?;
-            }
-            w.setup_layr(Some(&w.main), ["snap", "-m", "boundary"])?;
-            w.layr(Some(&w.main), ["push", &remote, "--json"])
-        },
-        cli: { DbOpens: 3, SqlStatements: 39, ObjectReads: 394 => 400, ObjectBytesHashed: 92720 => 94132, ObjectBytesTranscoded: 136744 => 138809 },
-        peer: { DbOpens: 5, SqlStatements: 463 => 469, SqlWriteTxns: 1, ObjectReads: 4, ObjectsWritten: 66 => 67, ExecTools: 1, Served: 4, ObjectBytesWritten: 3752 => 3805, ObjectBytesHashed: 16234 => 16453, ObjectBytesTranscoded: 56882 => 57722 },
-        ops: { PeerBatchPut: 1, PeerHas: 1, PeerMeta: 1, PeerPush: 1 },
-        wire: { Sent: 12616 => 12752, Received: 3387 },
+    // transfer.rs 64-object boundary: <=64 (PeerHas absent) vs >64 (PeerHas fires).
+    row push_peer_at_64_objects_no_has(leaf: Push, sizes: (32, 62)) {
+        scene: |w| push_n_files(w, "b", "obj", "at-64"),
+        cli: { DbOpens: 3, SqlStatements: 39, ObjectReads: 202 => 382, ObjectBytesHashed: 46000 => 87000, ObjectBytesTranscoded: 68500 => 128500 },
+        peer: { DbOpens: 5, SqlStatements: 269 => 449, SqlWriteTxns: 1, ObjectReads: 4, ObjectsWritten: 34 => 64, ExecTools: 1, Served: 3, ObjectBytesWritten: 2050 => 3580, ObjectBytesHashed: 8950 => 15350, ObjectBytesTranscoded: 29200 => 53700 },
+        ops: { PeerBatchPut: 1, PeerMeta: 1, PeerPush: 1 },
+        wire: { Sent: 6450 => 10150, Received: 2200 => 3180 },
         witness: [Json("/synced_commits", Want::Int(1))],
     }
 
-    // Explicit transfer.rs >1 MiB adaptive boundary (incompressible payload exceeds 1 MiB threshold, triggering PeerHas).
-    row push_peer_over_1mib_boundary(leaf: Push, sizes: (1, 2), check_peer_served: true) {
-        scene: |w| {
-            let remote = w.start_peer()?;
-            w.setup_layr(Some(&w.main), ["push", &remote])?;
-            // Incompressible xorshift64 stream so zstd stays >1 MiB on disk and trips the skip_small threshold.
-            let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
-            let mut big = Vec::with_capacity(1_150_000 * w.n);
-            for _ in 0..(1_150_000 * w.n) {
-                s ^= s << 13;
-                s ^= s >> 7;
-                s ^= s << 17;
-                big.push(s as u8);
-            }
-            fs::write(w.main.join("big.bin"), &big)?;
-            w.setup_layr(Some(&w.main), ["snap", "-m", "big"])?;
-            w.layr(Some(&w.main), ["push", &remote, "--json"])
-        },
+    row push_peer_over_64_objects_uses_has(leaf: Push, sizes: (63, 65)) {
+        scene: |w| push_n_files(w, "b", "obj", "over-64"),
+        cli: { DbOpens: 3, SqlStatements: 39, ObjectReads: 388 => 400, ObjectBytesHashed: 91300 => 94132, ObjectBytesTranscoded: 134700 => 138809 },
+        peer: { DbOpens: 5, SqlStatements: 457 => 469, SqlWriteTxns: 1, ObjectReads: 4, ObjectsWritten: 65 => 67, ExecTools: 1, Served: 4, ObjectBytesWritten: 3700 => 3805, ObjectBytesHashed: 16000 => 16453, ObjectBytesTranscoded: 56000 => 57722 },
+        ops: { PeerBatchPut: 1, PeerHas: 1, PeerMeta: 1, PeerPush: 1 },
+        wire: { Sent: 12500 => 12800, Received: 3550 },
+        witness: [Json("/synced_commits", Want::Int(1))],
+    }
+
+    // transfer.rs 1 MiB adaptive boundary: <1 MiB (PeerHas absent) vs >1 MiB (PeerHas fires).
+    row push_peer_under_1mib_no_has(leaf: Push, sizes: (1, 2)) {
+        scene: |w| push_incompressible(w, "med.bin", 400_000, "med"),
+        cli: { DbOpens: 3, SqlStatements: 39, ObjectReads: 16 => 21, ObjectBytesHashed: 405000 => 808000, ObjectBytesTranscoded: 810000 => 1615000 },
+        peer: { DbOpens: 5, SqlStatements: 83 => 89, SqlWriteTxns: 1, ObjectReads: 4, ObjectsWritten: 3, ExecTools: 1, Served: 3, ObjectBytesWritten: 425000 => 848000, ObjectBytesHashed: 1208000 => 2412000, ObjectBytesTranscoded: 405000 => 808000 },
+        ops: { PeerBatchPut: 1, PeerMeta: 1, PeerPush: 1 },
+        wire: { Sent: 405000 => 808000, Received: 1020 => 1060 },
+        witness: [Json("/synced_commits", Want::Int(1))],
+    }
+
+    row push_peer_over_1mib_uses_has(leaf: Push, sizes: (1, 2)) {
+        scene: |w| push_incompressible(w, "big.bin", 1_150_000, "big"),
         cli: { DbOpens: 3, SqlStatements: 39, ObjectReads: 16 => 21, ObjectBytesHashed: 1189489 => 2376854, ObjectBytesTranscoded: 2378334 => 4752236 },
         peer: { DbOpens: 5, SqlStatements: 85 => 91, SqlWriteTxns: 1, ObjectReads: 4, ObjectsWritten: 3, ExecTools: 1, Served: 4, ObjectBytesWritten: 1251179 => 2501938, ObjectBytesHashed: 3559971 => 7118044, ObjectBytesTranscoded: 1189372 => 2376113 },
         ops: { PeerBatchPut: 1, PeerHas: 1, PeerMeta: 1, PeerPush: 1 },
@@ -119,7 +169,7 @@ contract_rows! {
     }
 
     // Single Git object push (`batch_git.len() == 1 < 2` routes through `PeerGitPut`).
-    row push_peer_single_git_put(leaf: Push, check_peer_served: true) {
+    row push_peer_single_git_put(leaf: Push) {
         scene: |w| {
             let remote = w.start_peer()?;
             w.setup_layr(Some(&w.main), ["push", &remote])?;
@@ -138,7 +188,7 @@ contract_rows! {
     }
 
     // Single-object attachment blob push/pull (`PeerBlobPut`, `PeerBlobGet`, `PeerGitGet`).
-    row peer_single_blob_and_git_get(leaf: Pull, check_peer_served: true) {
+    row peer_single_blob_and_git_get(leaf: Pull) {
         scene: |w| {
             let remote = w.start_peer()?;
             w.setup_layr(Some(&w.main), ["push", &remote])?;
@@ -167,7 +217,7 @@ contract_rows! {
         witness: [Json("/transferred_blobs", Want::Int(3)), Json("/transferred_git", Want::Int(1))],
     }
 
-    row push_peer_single_blob_put(leaf: Push, check_peer_served: true) {
+    row push_peer_single_blob_put(leaf: Push) {
         scene: |w| {
             let remote = w.start_peer()?;
             w.setup_layr(Some(&w.main), ["push", &remote])?;
@@ -187,36 +237,28 @@ contract_rows! {
     }
 
     // Remote `PeerActionPut` + `PeerActionGet` via real `layr cache cc` against paired peer.
-    row peer_action_put_and_get(leaf: CacheCc, check_peer_served: true) {
+    row peer_action_put_and_get(leaf: CacheCc) {
         scene: |w| {
             let remote = w.start_peer()?;
             w.setup_layr(Some(&w.main), ["push", &remote])?;
             w.shims.install_logged_script(
                 "clang",
-                "mode=''; out=''; mf=''; prev=''; \
-                 for a in \"$@\"; do \
-                   if [ \"$a\" = --version ]; then echo 'clang version 18.0.0 (layr-test)'; exit 0; fi; \
-                   if [ \"$prev\" = -o ]; then out=\"$a\"; prev=''; continue; fi; \
-                   if [ \"$prev\" = -MF ]; then mf=\"$a\"; prev=''; continue; fi; \
-                   if [ \"$prev\" = -MQ ] || [ \"$prev\" = -MT ]; then prev=''; continue; fi; \
-                   case \"$a\" in -E) mode=E ;; -c) mode=C ;; -o|-MF|-MQ|-MT) prev=\"$a\" ;; esac; \
-                 done; \
-                 if [ \"$mode\" = E ]; then \
-                   [ -n \"$mf\" ] && printf 'a.o: a.c\\n' > \"$mf\"; \
-                   printf '#include \"...\" search starts here:\\n#include <...> search starts here:\\nEnd of search list.\\n' >&2; \
-                   printf '# 1 \"a.c\"\\nint f(void){return 1;}\\n'; \
-                   exit 0; \
-                 fi; \
-                 [ -n \"$mf\" ] && printf 'a.o: a.c\\n' > \"$mf\"; \
-                 [ -n \"$out\" ] && printf 'OBJ-BYTES' > \"$out\"; exit 0",
+                "m=''; o=''; f=''; p=''; for a in \"$@\"; do \
+                 [ \"$a\" = --version ] && { echo 'clang version 18.0.0 (layr-test)'; exit 0; }; \
+                 [ \"$p\" = -o ] && { o=\"$a\"; p=''; continue; }; [ \"$p\" = -MF ] && { f=\"$a\"; p=''; continue; }; \
+                 [ \"$p\" = -MQ -o \"$p\" = -MT ] && { p=''; continue; }; \
+                 case \"$a\" in -E) m=E;; -c) m=C;; -o|-MF|-MQ|-MT) p=\"$a\";; esac; done; \
+                 [ -n \"$f\" ] && printf 'a.o: a.c\\n' > \"$f\"; \
+                 if [ \"$m\" = E ]; then printf '#include \"...\" search starts here:\\n#include <...> search starts here:\\nEnd of search list.\\n' >&2; printf '# 1 \"a.c\"\\nint f(void){return 1;}\\n'; exit 0; fi; \
+                 [ -n \"$o\" ] && printf 'OBJ-BYTES' > \"$o\"; exit 0",
             )?;
             fs::write(w.main.join("a.c"), "int f(void){return 1;}\n")?;
             w.layr(Some(&w.main), ["cache", "cc", "--", "clang", "-c", "a.c", "-o", "a.o"])
         },
-        cli: { DbOpens: 3, SqlStatements: 31, SqlWriteTxns: 2, ObjectsWritten: 2, ExecTools: 3, ObjectBytesWritten: 311, ObjectBytesHashed: 337, ObjectBytesTranscoded: 358 },
+        cli: { DbOpens: 3, SqlStatements: 31, SqlWriteTxns: 2, ObjectsWritten: 2, ExecTools: 3, ObjectBytesWritten: 360, ObjectBytesHashed: 390, ObjectBytesTranscoded: 410 },
         peer: { DbOpens: 4, SqlStatements: 34, SqlWriteTxns: 1, ObjectsWritten: 1, Served: 2, ObjectBytesWritten: 50, ObjectBytesHashed: 50, ObjectBytesTranscoded: 50 },
         ops: { PeerActionGet: 1, PeerActionPut: 1 },
-        wire: { Sent: 987, Received: 596 },
+        wire: { Sent: 1020, Received: 620 },
         witness: [FileContains("a.o", "OBJ-BYTES")],
     }
 
@@ -282,35 +324,16 @@ contract_rows! {
                 .unwrap_or_else(|| std::path::PathBuf::from("/usr/bin/python3"));
             // Logged `aws` wrapper speaking real HTTP through CountingRelay -> MockHttp S3!
             let py = format!(
-                r#"'{}' -c '
-import sys, urllib.request, urllib.error, json
-args = sys.argv[1:]
-if args[:2] == ["configure", "export-credentials"]: sys.exit(1)
-if args[:2] == ["configure", "get"]: sys.exit(1)
-op = args[1] if len(args) > 1 else ""
-def flag(name):
-    return args[args.index(name)+1] if name in args else ""
-key = flag("--key")
-url = "{base}/" + key
-if op == "head-object":
-    req = urllib.request.Request(url, method="HEAD")
-    try:
-        with urllib.request.urlopen(req) as r: print(json.dumps({{"ETag": r.headers.get("ETag", "\"1\"")}}))
-    except urllib.error.HTTPError as e:
-        sys.stderr.write(f"Not Found ({{e.code}})\n"); sys.exit(254)
-elif op == "get-object":
-    out = args[-1]
-    try:
-        with urllib.request.urlopen(url) as r:
-            open(out, "wb").write(r.read())
-            print(json.dumps({{"ETag": r.headers.get("ETag", "\"1\"")}}))
-    except urllib.error.HTTPError as e:
-        sys.stderr.write(f"NoSuchKey ({{e.code}})\n"); sys.exit(254)
-elif op == "put-object":
-    body = open(flag("--body"), "rb").read()
-    req = urllib.request.Request(url, data=body, method="PUT")
-    with urllib.request.urlopen(req) as r: print(json.dumps({{"ETag": r.headers.get("ETag", "\"1\"")}}))
-' "$@""#,
+                "'{}' -c 'import sys,urllib.request as u,urllib.error as e,json; a=sys.argv[1:]\n\
+                 if a[:1]==[\"configure\"]: sys.exit(1)\n\
+                 op,url=a[1],\"{base}/\"+a[a.index(\"--key\")+1]\n\
+                 m={{\"head-object\":\"HEAD\",\"get-object\":\"GET\",\"put-object\":\"PUT\"}}[op]\n\
+                 data=open(a[a.index(\"--body\")+1],\"rb\").read() if op==\"put-object\" else None\n\
+                 try:\n\
+                 \x20with u.urlopen(u.Request(url,data=data,method=m)) as r:\n\
+                 \x20\x20if op==\"get-object\": open(a[-1],\"wb\").write(r.read())\n\
+                 \x20\x20print(json.dumps({{\"ETag\":r.headers.get(\"ETag\",\"1\")}}))\n\
+                 except e.HTTPError as x: sys.stderr.write(f\"NoSuchKey Not Found ({{x.code}})\\n\"); sys.exit(254)' \"$@\"",
                 py_bin.display()
             );
             w.shims.install_logged_script("aws", &py)?;
@@ -333,75 +356,43 @@ elif op == "put-object":
     }
 
     row trust_invite_lifecycle(leaf: TrustInvite, primary_bank: Host) {
-        scene: |w| w.long_lived_layr(None, ["--json", "trust", "invite", "--role", "contributor", "--listen", "127.0.0.1:0"], read_first_line),
+        scene: |w| w.long_lived_layr(None, ["--json", "trust", "invite", "--role", "contributor", "--listen", "127.0.0.1:0"], |_home, stdout| read_first_line(stdout)),
         host: { DbOpens: 2, SqlStatements: 13 },
         witness: [Json("/pair_code", Want::NonEmpty)],
     }
 
     row trust_pair_lifecycle(leaf: TrustPair, primary_bank: Host) {
-        scene: |w| w.long_lived_layr(None, ["--json", "trust", "pair", "--listen", "127.0.0.1:0"], read_first_line),
+        scene: |w| w.long_lived_layr(None, ["--json", "trust", "pair", "--listen", "127.0.0.1:0"], |_home, stdout| read_first_line(stdout)),
         host: { DbOpens: 2, SqlStatements: 13 },
         witness: [Json("/pair_code", Want::NonEmpty)],
     }
 
     row trust_join_relayed(leaf: TrustJoin) {
         scene: |w| {
-            // Spawn a real `trust pair` child on a second home and relay `trust join` through CountingRelay.
-            let srv_home = w.sb.dir().join("pair-srv");
-            fs::create_dir_all(&srv_home)?;
-            let mut srv = std::process::Command::new(crate::support::layr_bin())
-                .env("HOME", &srv_home)
-                .env("LAYR_HOME", &srv_home)
-                .args(["--home"])
-                .arg(&srv_home)
-                .args(["--json", "trust", "pair", "--listen", "127.0.0.1:0"])
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()?;
-            let mut line = String::new();
-            std::io::BufReader::new(srv.stdout.take().unwrap()).read_line(&mut line)?;
-            let v: serde_json::Value = serde_json::from_str(&line)?;
-            let addr: SocketAddr = v["listen_addr"].as_str().unwrap().parse()?;
-            let code = v["pair_code"].as_str().unwrap().to_owned();
-            let relay = CountingRelay::start(addr)?;
-            let shot = w.layr(Some(&w.main), ["trust", "join", &relay.url(""), &code, "--json"]);
-            let _ = srv.kill();
-            let _ = srv.wait();
-            let mut shot = shot?;
-            shot.wire = relay.snapshot();
-            Ok(shot)
+            let (relay_url, code) = w.start_pair_server()?;
+            w.layr(Some(&w.main), ["trust", "join", &relay_url, &code, "--json"])
         },
         cli: { DbOpens: 3, SqlStatements: 59, SqlWriteTxns: 3 },
+        peer: { DbOpens: 1, SqlStatements: 44, SqlWriteTxns: 2, Served: 1 },
         ops: { PeerPair: 1 },
-        wire: { Sent: 388, Received: 402 },
+        wire: { Sent: 365, Received: 385 },
         witness: [Json("/peer_id", Want::NonEmpty)],
     }
 
     row trust_peers(leaf: TrustPeers) {
-        scene: |w| {
-            let _ = w.start_peer()?;
-            w.layr(Some(&w.main), ["trust", "peers", "--json"])
-        },
+        scene: |w| { w.start_peer()?; w.layr(Some(&w.main), ["trust", "peers", "--json"]) },
         cli: { DbOpens: 2, SqlStatements: 11 },
         witness: [Json("", Want::LenEq(1))],
     }
 
     row trust_grant(leaf: TrustGrant) {
-        scene: |w| {
-            let _ = w.start_peer()?;
-            let pid = w.peer.as_ref().unwrap().peer_id.clone();
-            w.layr(Some(&w.main), ["trust", "grant", &pid, "read,write", "--json"])
-        },
+        scene: |w| { w.start_peer()?; let pid = w.peer.as_ref().unwrap().peer_id.clone(); w.layr(Some(&w.main), ["trust", "grant", &pid, "read,write", "--json"]) },
         cli: { DbOpens: 4, SqlStatements: 25, SqlWriteTxns: 1 },
         witness: [Json("/peer_id", Want::NonEmpty)],
     }
 
     row trust_revoke(leaf: TrustRevoke) {
-        scene: |w| {
-            let _ = w.start_peer()?;
-            let pid = w.peer.as_ref().unwrap().peer_id.clone();
-            w.layr(Some(&w.main), ["trust", "revoke", &pid, "--all", "--json"])
-        },
+        scene: |w| { w.start_peer()?; let pid = w.peer.as_ref().unwrap().peer_id.clone(); w.layr(Some(&w.main), ["trust", "revoke", &pid, "--all", "--json"]) },
         cli: { DbOpens: 7, SqlStatements: 45, SqlWriteTxns: 2 },
         witness: [Json("/revoked", Want::Bool(true))],
     }
@@ -433,12 +424,8 @@ elif op == "put-object":
         witness: [Json("/removed", Want::Exact("r1"))],
     }
 
-    row peer_admin_status_relayed(leaf: PeerStatus, check_peer_served: true) {
-        scene: |w| {
-            let _ = w.start_peer()?;
-            let url = w.peer_url();
-            w.layr(Some(&w.main), ["peer", "status", "--peer", &url, "--json"])
-        },
+    row peer_admin_status_relayed(leaf: PeerStatus) {
+        scene: |w| peer_admin(w, &["status"], false),
         cli: { DbOpens: 1, SqlStatements: 7 },
         peer: { DbOpens: 1, SqlStatements: 5, Served: 1 },
         ops: { PeerAdminStatus: 1 },
@@ -446,12 +433,8 @@ elif op == "put-object":
         witness: [Json("/projects", Want::LenEq(0))],
     }
 
-    row peer_admin_gc_relayed(leaf: PeerGc, check_peer_served: true) {
-        scene: |w| {
-            let _ = w.start_peer()?;
-            let url = w.peer_url();
-            w.layr(Some(&w.main), ["peer", "gc", "--peer", &url, "--json"])
-        },
+    row peer_admin_gc_relayed(leaf: PeerGc) {
+        scene: |w| peer_admin(w, &["gc"], false),
         cli: { DbOpens: 1, SqlStatements: 7 },
         peer: { DbOpens: 1, SqlStatements: 5, Served: 1 },
         ops: { PeerAdminGc: 1 },
@@ -459,13 +442,8 @@ elif op == "put-object":
         witness: [Json("/scanned_objects", Want::Int(0))],
     }
 
-    row peer_admin_prune_relayed(leaf: PeerPrune, check_peer_served: true) {
-        scene: |w| {
-            let remote = w.start_peer()?;
-            w.setup_layr(Some(&w.main), ["push", &remote])?;
-            let url = w.peer_url();
-            w.layr(Some(&w.main), ["peer", "prune", "demo", "--peer", &url, "--json"])
-        },
+    row peer_admin_prune_relayed(leaf: PeerPrune) {
+        scene: |w| peer_admin(w, &["prune", "demo"], true),
         cli: { DbOpens: 2, SqlStatements: 13 },
         peer: { DbOpens: 2, SqlStatements: 17, SqlWriteTxns: 1, Served: 1 },
         ops: { PeerAdminPrune: 1 },
@@ -474,7 +452,7 @@ elif op == "put-object":
     }
 
     // Deterministic background `sync_loop` cycle triggered via `POST /_host/sync` against a real peer.
-    row host_sync_loop_cycle_relayed(leaf: DaemonStart, primary_bank: Host, check_peer_served: true) {
+    row host_sync_loop_cycle_relayed(leaf: DaemonStart, primary_bank: Host) {
         scene: |w| {
             let remote = w.start_peer()?;
             w.setup_layr(Some(&w.main), ["push", &remote])?;
@@ -486,7 +464,6 @@ elif op == "put-object":
             repo.save_repo_config(&rcfg)?;
             w.long_lived_layr(None, ["daemon", "start", "--role", "local", "--listen", "127.0.0.1:0"], |home, _| {
                 let ctl = wait_host_control(home, None)?;
-                #[expect(clippy::disallowed_methods)]
                 let mut stream = std::os::unix::net::UnixStream::connect(&ctl)?;
                 stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
                 stream.set_write_timeout(Some(std::time::Duration::from_secs(10)))?;

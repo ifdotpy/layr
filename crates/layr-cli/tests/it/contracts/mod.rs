@@ -56,7 +56,6 @@ pub struct Row {
     pub wire: &'static [WireCell],
     pub witness: &'static [Witness],
     pub primary_bank: Bank,
-    pub check_peer_served: bool,
 }
 
 impl Row {
@@ -89,26 +88,6 @@ macro_rules! contract_cells {
 }
 
 #[macro_export]
-macro_rules! contract_op {
-    ($op:ident : $v:literal) => {
-        layr_testkit::NetOpCell::flat(layr_objects::cost::NetOp::$op, $v)
-    };
-    ($op:ident : $a:literal => $b:literal) => {
-        layr_testkit::NetOpCell::grows(layr_objects::cost::NetOp::$op, $a, $b)
-    };
-}
-
-#[macro_export]
-macro_rules! contract_wire {
-    ($m:ident : $v:literal) => {
-        layr_testkit::WireCell::flat(layr_testkit::WireMetric::$m, $v)
-    };
-    ($m:ident : $a:literal => $b:literal) => {
-        layr_testkit::WireCell::grows(layr_testkit::WireMetric::$m, $a, $b)
-    };
-}
-
-#[macro_export]
 macro_rules! contract_rows {
     (
         $(
@@ -118,7 +97,6 @@ macro_rules! contract_rows {
                 $(, init_repo: $init:expr)?
                 $(, sizes: ($sn:expr, $sn2:expr))?
                 $(, primary_bank: $pbank:ident)?
-                $(, check_peer_served: $psrv:expr)?
             ) {
                 scene: $scene:expr,
                 $(cli: { $($cli_tt:tt)* },)?
@@ -146,11 +124,10 @@ macro_rules! contract_rows {
                     node: contract_rows!(@opt_cells $($($node_tt)*)?),
                     cc: contract_rows!(@opt_cells $($($cc_tt)*)?),
                     peer: contract_rows!(@opt_cells $($($peer_tt)*)?),
-                    ops: &[ $($($crate::contract_op!($oc : $ov $(=> $ov2)?)),*)? ],
-                    wire: &[ $($($crate::contract_wire!($wc : $wv $(=> $wv2)?)),*)? ],
+                    ops: &[ $($($crate::contract_rows!(@op $oc : $ov $(=> $ov2)?)),*)? ],
+                    wire: &[ $($($crate::contract_rows!(@wire $wc : $wv $(=> $wv2)?)),*)? ],
                     witness: &[ $($w),+ ],
                     primary_bank: contract_rows!(@opt_bank $($pbank)?),
-                    check_peer_served: contract_rows!(@opt_bool false $(, $psrv)?),
                 }.validated(),
             )*
         ];
@@ -162,6 +139,10 @@ macro_rules! contract_rows {
             }
         )*
     };
+    (@op $op:ident : $v:literal) => { layr_testkit::NetOpCell::flat(layr_objects::cost::NetOp::$op, $v) };
+    (@op $op:ident : $a:literal => $b:literal) => { layr_testkit::NetOpCell::grows(layr_objects::cost::NetOp::$op, $a, $b) };
+    (@wire $m:ident : $v:literal) => { layr_testkit::WireCell::flat(layr_testkit::WireMetric::$m, $v) };
+    (@wire $m:ident : $a:literal => $b:literal) => { layr_testkit::WireCell::grows(layr_testkit::WireMetric::$m, $a, $b) };
     (@opt_req) => { layr_testkit::Requires::Any };
     (@opt_req $r:ident) => { layr_testkit::Requires::$r };
     (@opt_bool $def:expr) => { $def };
@@ -174,29 +155,45 @@ macro_rules! contract_rows {
     (@opt_cells $($tt:tt)+) => { $crate::contract_cells!($($tt)+) };
 }
 
-fn stop_child(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
+struct ChildStop {
+    status: Option<std::process::ExitStatus>,
+    forced_kill: bool,
+}
+
+fn stop_child(child: &mut Child, timeout: Duration) -> ChildStop {
+    if let Ok(Some(st)) = child.try_wait() {
+        return ChildStop { status: Some(st), forced_kill: false };
+    }
     let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Ok(Some(st)) = child.try_wait() {
-            return Some(st);
+            return ChildStop { status: Some(st), forced_kill: false };
         }
         std::thread::sleep(Duration::from_millis(20));
     }
     let _ = child.kill();
-    child.wait().ok()
+    ChildStop { status: child.wait().ok(), forced_kill: true }
 }
+
+const PINNED_ENV: &[(&str, &str)] = &[
+    ("HOSTNAME", "layr-test"),
+    ("USER", "layr-test"),
+    ("LAYR_REAPER_INTERVAL_SECS", "0"),
+    ("LAYR_SYNC_INTERVAL_SECS", "0"),
+    ("GIT_AUTHOR_NAME", "layr-test"),
+    ("GIT_AUTHOR_EMAIL", "layr-test@example.invalid"),
+    ("GIT_COMMITTER_NAME", "layr-test"),
+    ("GIT_COMMITTER_EMAIL", "layr-test@example.invalid"),
+];
 
 fn base_bg_layr_cmd(home: &Path, layr_root: Option<&Path>) -> Command {
     let mut cmd = Command::new(layr_bin());
     layr_testkit::sandbox::scrub_hostile_env(&mut cmd);
-    cmd.env("HOME", home)
-        .env("LAYR_HOME", home)
-        .env("LAYR_REAPER_INTERVAL_SECS", "0")
-        .env("LAYR_SYNC_INTERVAL_SECS", "0")
-        .arg("--home")
-        .arg(home)
-        .stdin(Stdio::null());
+    cmd.env("HOME", home).env("LAYR_HOME", home).arg("--home").arg(home).stdin(Stdio::null());
+    for &(k, v) in PINNED_ENV {
+        cmd.env(k, v);
+    }
     if let Some(root) = layr_root {
         cmd.env("LAYR_ROOT", root);
     }
@@ -224,13 +221,13 @@ pub fn wait_host_control(home: &Path, mut child: Option<&mut Child>) -> Result<S
     }
 }
 
-pub fn read_first_line(_home: &Path, stdout: &mut BufReader<std::process::ChildStdout>) -> Result<String> {
+pub fn read_first_line(stdout: &mut BufReader<std::process::ChildStdout>) -> Result<String> {
     let mut line = String::new();
     stdout.read_line(&mut line)?;
     Ok(line)
 }
 
-/// Real child `layr daemon start --role peer` behind a [`CountingRelay`] with its own ledger.
+/// Real child `layr daemon start --role peer` (or `trust pair`) behind a [`CountingRelay`] with its own ledger.
 pub struct ChildPeer {
     pub home: PathBuf,
     pub child: Child,
@@ -277,38 +274,52 @@ pub struct RelayedMock {
 }
 
 /// Unforgeable measured execution result returned ONLY by `World` execution methods.
+/// All fields are private to `contracts::mod` so no scene can forge wire/ledger stats.
 pub struct Shot {
-    pub outcome: Outcome,
-    pub work_dir: PathBuf,
-    pub home_snap: HomeSnapshot,
-    pub peer_snap: Option<HomeSnapshot>,
-    pub wire: WireStats,
-    pub shim_execs: usize,
-    pub expected_mock_accepted: Option<u64>,
-    pub actual_mock_accepted: Option<u64>,
+    outcome: Outcome,
+    work_dir: PathBuf,
+    home_snap: HomeSnapshot,
+    peer_snap: Option<HomeSnapshot>,
+    wire: WireStats,
+    shim_execs: usize,
+    expected_mock_accepted: Option<u64>,
+    actual_mock_accepted: Option<u64>,
+    abnormal_exit: Option<String>,
 }
 
 /// Strictly linear-in-`N` live test world (`N + 1` files, `N + 1` commits, `N` root-forked sibling lines).
+/// Field order matters: child services (`daemon`, `peer`, `relayed_mock`) MUST precede `sb` so they
+/// terminate and unmount FUSE trees BEFORE `Sandbox::drop` deletes the temp directory.
 pub struct World {
+    pub daemon: Option<LiveDaemon>,
+    pub peer: Option<ChildPeer>,
+    pub relayed_mock: Option<RelayedMock>,
     pub sb: Sandbox,
     pub n: usize,
     pub main: PathBuf,
     pub shims: ShimBinDir,
-    pub peer: Option<ChildPeer>,
-    pub daemon: Option<LiveDaemon>,
-    pub relayed_mock: Option<RelayedMock>,
     pub extra_env: Vec<(String, String)>,
+}
+
+fn pin_peer_name(home: &Path, name: &str) -> Result<layr_core::GlobalConfig> {
+    let mut cfg = layr_core::GlobalConfig::load_or_init(home)?;
+    cfg.peer.name = name.to_owned();
+    cfg.save(home)?;
+    Ok(cfg)
 }
 
 impl World {
     pub fn build(label: &str, n: usize, init_repo: bool, backend: Backend) -> Result<Self> {
         let sb = Sandbox::new_for_backend(label, backend)?;
+        let _ = pin_peer_name(sb.home(), "layr-test")?;
         let shims = ShimBinDir::create(sb.dir())?;
         let main = sb.home().join("projects/demo/lines/main");
         if init_repo {
             let repo = Repo::init(sb.home(), "demo")?;
+            let commit_opts =
+                |msg: String| CommitOptions { message: msg, author: Some("layr-test".into()), ..Default::default() };
             fs::write(main.join("root.txt"), "root\n")?;
-            let root_oid = repo.commit("main", CommitOptions { message: "c0".into(), ..Default::default() })?[0].oid.clone();
+            let root_oid = repo.commit("main", commit_opts("c0".into()))?[0].oid.clone();
             repo.set_ref("main", "refs/tags/v0", &root_oid, true)?;
             // Create `N` files inside `pkg/` once so `pkg`'s subtree OID is reused across `c2..cN` (strictly O(N)).
             fs::create_dir_all(main.join("pkg"))?;
@@ -320,14 +331,14 @@ impl World {
                 if i == 2 {
                     fs::write(main.join("bad.flag"), "bad\n")?;
                 }
-                let oid = repo.commit("main", CommitOptions { message: format!("c{i}"), ..Default::default() })?[0].oid.clone();
+                let oid = repo.commit("main", commit_opts(format!("c{i}")))?[0].oid.clone();
                 repo.set_ref("main", &format!("refs/tags/v{i}"), &oid, true)?;
             }
             for i in 0..n {
                 let _ = repo.line_new_with_options(&format!("sib_{i:02}"), Some(&root_oid), None, true)?;
             }
         }
-        Ok(Self { sb, n, main, shims, peer: None, daemon: None, relayed_mock: None, extra_env: vec![] })
+        Ok(Self { daemon: None, peer: None, relayed_mock: None, sb, n, main, shims, extra_env: vec![] })
     }
 
     pub fn home(&self) -> &Path {
@@ -337,7 +348,9 @@ impl World {
         self.sb.home().join("projects/demo/lines").join(name)
     }
     pub fn env(&mut self, k: impl Into<String>, v: impl Into<String>) {
-        self.extra_env.push((k.into(), v.into()));
+        let key = k.into();
+        assert_ne!(key, "PATH", "contract scenes may not override PATH (ShimBinDir owns PATH)");
+        self.extra_env.push((key, v.into()));
     }
 
     pub fn warm_stat_cache(&self) -> Result<()> {
@@ -354,32 +367,54 @@ impl World {
 
     pub fn setup_layr<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(&self, cwd: Option<&Path>, args: I) -> Result<Outcome> {
         let mut cmd = self.sb.layr(layr_bin(), cwd, args);
+        for &(k, v) in PINNED_ENV {
+            cmd = cmd.env(k, v);
+        }
         for (k, v) in &self.extra_env {
             cmd = cmd.env(k, v);
         }
         cmd.ok()
     }
 
+    fn spawn_relayed_peer(
+        &self,
+        dir_prefix: &str,
+        name: &str,
+        args: &[&str],
+    ) -> Result<(ChildPeer, layr_core::GlobalConfig, serde_json::Value)> {
+        let peer_home = self.sb.dir().join(format!("{dir_prefix}-{}", uuid::Uuid::now_v7().simple()));
+        fs::create_dir_all(&peer_home)?;
+        let peer_cfg = pin_peer_name(&peer_home, name)?;
+        let ledger = LedgerHandle::create(&peer_home)?;
+        let mut child = base_bg_layr_cmd(&peer_home, None)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("spawn child layr ({dir_prefix})"))?;
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let first = read_first_line(&mut stdout)?;
+        let v: serde_json::Value = serde_json::from_str(&first).with_context(|| format!("parse peer JSON: {first:?}"))?;
+        let addr: SocketAddr = v["listen_addr"].as_str().context("missing listen_addr")?.parse()?;
+        let peer_id = v["peer_id"].as_str().context("missing peer_id")?.to_owned();
+        let relay = CountingRelay::start(addr)?;
+        std::thread::spawn(move || {
+            let mut sink = String::new();
+            while stdout.read_line(&mut sink).unwrap_or(0) > 0 {
+                sink.clear();
+            }
+        });
+        Ok((ChildPeer { home: peer_home, child, ledger, relay, peer_id }, peer_cfg, v))
+    }
+
     /// Spawn a real child `layr daemon start --role peer` in its own `LAYR_HOME` behind a `CountingRelay`.
     pub fn start_peer(&mut self) -> Result<String> {
-        let peer_home = self.sb.dir().join(format!("peer-home-{}", uuid::Uuid::now_v7().simple()));
-        fs::create_dir_all(&peer_home)?;
-        let _ = layr_core::GlobalConfig::load_or_init(&peer_home)?;
-        let ledger = LedgerHandle::create(&peer_home)?;
-        let mut cmd = base_bg_layr_cmd(&peer_home, None);
-        cmd.args(["--json", "daemon", "start", "--role", "peer", "--listen", "127.0.0.1:0", "--gc-interval-secs", "0"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child = cmd.spawn().context("spawn child layr peer daemon")?;
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let first = read_first_line(&peer_home, &mut stdout)?;
-        let v: serde_json::Value = serde_json::from_str(&first).with_context(|| format!("parse peer JSON: {first:?}"))?;
-        let peer_addr: SocketAddr = v["listen_addr"].as_str().context("missing listen_addr")?.parse()?;
-        let peer_id = v["peer_id"].as_str().context("missing peer_id")?.to_owned();
-        let relay = CountingRelay::start(peer_addr)?;
-
-        let (client_cfg, peer_cfg) =
-            (layr_core::GlobalConfig::load_or_init(self.home())?, layr_core::GlobalConfig::load_or_init(&peer_home)?);
+        let (peer, peer_cfg, _) = self.spawn_relayed_peer(
+            "peer-home",
+            "layr-test-peer",
+            &["--json", "daemon", "start", "--role", "peer", "--listen", "127.0.0.1:0", "--gc-interval-secs", "0"],
+        )?;
+        let client_cfg = layr_core::GlobalConfig::load_or_init(self.home())?;
         let reg = |home: &Path, p: &layr_core::LocalPeerConfig| -> Result<()> {
             layr_core::ProjectDb::open(home.join("peers.sqlite"))?.write(|tx| {
                 tx.execute(
@@ -390,37 +425,39 @@ impl World {
                 Ok(())
             })
         };
-        reg(&peer_home, &client_cfg.peer)?;
+        reg(&peer.home, &client_cfg.peer)?;
         reg(self.home(), &peer_cfg.peer)?;
         let remote_name = "hub".to_string();
         let mut gcfg = layr_core::GlobalConfig::load_or_init(self.home())?;
-        gcfg.remotes.insert(
-            remote_name.clone(),
-            layr_core::RemotePolicyConfig {
-                url: relay.peer_url(),
-                priority: 1,
-                caches: layr_core::CacheSyncPolicy::OnDemand,
-                layers: vec!["*".into()],
-                peer_id: Some(peer_id.clone()),
-                auth_token: None,
-                sync: layr_core::SyncMode::Manual,
-            },
-        );
+        let policy = layr_core::RemotePolicyConfig {
+            url: peer.relay.peer_url(),
+            priority: 1,
+            caches: layr_core::CacheSyncPolicy::OnDemand,
+            layers: vec!["*".into()],
+            peer_id: Some(peer.peer_id.clone()),
+            auth_token: None,
+            sync: layr_core::SyncMode::Manual,
+        };
+        gcfg.remotes.insert(remote_name.clone(), policy.clone());
         gcfg.save(self.home())?;
         if self.main.exists() {
             let repo = Repo::open(self.home(), "demo")?;
             let mut rcfg = repo.load_repo_config()?;
-            rcfg.remotes.insert(remote_name.clone(), gcfg.remotes[&remote_name].clone());
+            rcfg.remotes.insert(remote_name.clone(), policy);
             repo.save_repo_config(&rcfg)?;
         }
-        std::thread::spawn(move || {
-            let mut sink = String::new();
-            while stdout.read_line(&mut sink).unwrap_or(0) > 0 {
-                sink.clear();
-            }
-        });
-        self.peer = Some(ChildPeer { home: peer_home, child, ledger, relay, peer_id });
+        self.peer = Some(peer);
         Ok(remote_name)
+    }
+
+    /// Spawn a real child `layr trust pair` on its own `LAYR_HOME` with its own ledger behind a `CountingRelay`.
+    pub fn start_pair_server(&mut self) -> Result<(String, String)> {
+        let (peer, _, v) =
+            self.spawn_relayed_peer("pair-home", "layr-test-pair", &["--json", "trust", "pair", "--listen", "127.0.0.1:0"])?;
+        let code = v["pair_code"].as_str().context("missing pair_code")?.to_owned();
+        let relay_url = peer.relay.url("");
+        self.peer = Some(peer);
+        Ok((relay_url, code))
     }
 
     pub fn peer_url(&self) -> String {
@@ -503,6 +540,28 @@ impl World {
         self.layr_with(Some(cwd), args, None, Some("layr-cc"))
     }
 
+    fn finish_shot(
+        &self,
+        cwd: Option<&Path>,
+        outcome: Outcome,
+        home_snap: HomeSnapshot,
+        peer_before: Option<HomeSnapshot>,
+        abnormal_exit: Option<String>,
+    ) -> Result<Shot> {
+        let (peer_snap, wire, expected_mock_accepted, actual_mock_accepted) = self.collect_wire_and_peer(peer_before)?;
+        Ok(Shot {
+            outcome,
+            work_dir: cwd.unwrap_or(&self.main).to_path_buf(),
+            home_snap,
+            peer_snap,
+            wire,
+            shim_execs: self.shims.executed_tools().len(),
+            expected_mock_accepted,
+            actual_mock_accepted,
+            abnormal_exit,
+        })
+    }
+
     fn layr_with<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(
         &self,
         cwd: Option<&Path>,
@@ -522,6 +581,9 @@ impl World {
             self.sb.layr(&bin, cwd, args)
         };
         cmd = cmd.env("PATH", self.shims.dir());
+        for &(k, v) in PINNED_ENV {
+            cmd = cmd.env(k, v);
+        }
         for (k, v) in &self.extra_env {
             cmd = cmd.env(k, v);
         }
@@ -537,17 +599,7 @@ impl World {
             d.ledger.wait_in_flight(Duration::from_secs(30))?;
             d.ledger.read_snapshot().checked_delta(&daemon_before.unwrap_or_default())?
         };
-        let (peer_snap, wire, expected_mock_accepted, actual_mock_accepted) = self.collect_wire_and_peer(peer_before)?;
-        Ok(Shot {
-            outcome,
-            work_dir: cwd.unwrap_or(&self.main).to_path_buf(),
-            home_snap,
-            peer_snap,
-            wire,
-            shim_execs: self.shims.executed_tools().len(),
-            expected_mock_accepted,
-            actual_mock_accepted,
-        })
+        self.finish_shot(cwd, outcome, home_snap, peer_before, None)
     }
 
     pub fn long_lived_layr<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(
@@ -556,6 +608,7 @@ impl World {
         args: I,
         wait_and_probe: impl FnOnce(&Path, &mut BufReader<std::process::ChildStdout>) -> Result<String>,
     ) -> Result<Shot> {
+        use std::os::unix::process::ExitStatusExt;
         let bin = layr_bin();
         layr_testkit::sandbox::verify_real_layr_binary(&bin, self.sb.dir())?;
         let (_, peer_before) = self.reset_probes()?;
@@ -571,46 +624,29 @@ impl World {
         let mut child = cmd.spawn().context("spawn long-lived layr command")?;
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let captured = wait_and_probe(self.home(), &mut stdout);
-        let status = stop_child(&mut child, Duration::from_secs(10));
+        let stop = stop_child(&mut child, Duration::from_secs(10));
         ledger.drain(Duration::from_secs(15))?;
-        let (home_snap, (peer_snap, wire, expected_mock_accepted, actual_mock_accepted)) =
-            (ledger.read_snapshot(), self.collect_wire_and_peer(peer_before)?);
         let mut stderr = String::new();
         if let Some(mut se) = child.stderr.take() {
             let _ = std::io::Read::read_to_string(&mut se, &mut stderr);
         }
-        let outcome = Outcome {
-            label: "long-lived".into(),
-            status_code: Some(status.and_then(|s| s.code()).unwrap_or(0)),
-            success: true,
-            stdout: captured?,
-            stderr,
+        let (status_code, success, abnormal_exit) = match (stop.forced_kill, stop.status) {
+            (true, _) => (None, false, Some("long-lived daemon ignored SIGTERM and required forced SIGKILL".into())),
+            (false, Some(st)) if st.code().is_some() => (st.code(), st.code() == Some(0), None),
+            (false, Some(st)) if st.signal() == Some(libc::SIGTERM) => (Some(0), true, None),
+            (false, Some(st)) => (None, false, Some(format!("long-lived daemon crashed with signal {:?}", st.signal()))),
+            (false, None) => (None, false, Some("long-lived daemon exit status unavailable".into())),
         };
-        Ok(Shot {
-            outcome,
-            work_dir: cwd.unwrap_or(&self.main).to_path_buf(),
-            home_snap,
-            peer_snap,
-            wire,
-            shim_execs: self.shims.executed_tools().len(),
-            expected_mock_accepted,
-            actual_mock_accepted,
-        })
+        let outcome = Outcome { label: "long-lived".into(), status_code, success, stdout: captured?, stderr };
+        self.finish_shot(cwd, outcome, ledger.read_snapshot(), peer_before, abnormal_exit)
     }
-}
-
-fn probe_cow_fs(dir: &Path) -> bool {
-    let (src, dst) = (dir.join(".layr-cow-src"), dir.join(".layr-cow-dst"));
-    let ok = fs::write(&src, b"probe")
-        .ok()
-        .and_then(|()| layr_objects::reflink::try_ficlone_fd(&fs::File::open(&src).ok()?, &fs::File::create(&dst).ok()?).ok())
-        .unwrap_or(false);
-    let _ = (fs::remove_file(&src), fs::remove_file(&dst));
-    ok
 }
 
 fn validate_shot(row: &Row, shot: &Shot, world_n: usize, doubled: bool, cow_fs: bool, errors: &mut Vec<String>) {
     let tag = if doubled { "2N" } else { "N" };
+    if let Some(ref reason) = shot.abnormal_exit {
+        errors.push(format!("[{tag}] {reason}"));
+    }
     let expected_hash = row.leaf.hash();
     if shot.home_snap.leaf_hash != expected_hash {
         errors.push(format!(
@@ -627,16 +663,11 @@ fn validate_shot(row: &Row, shot: &Shot, world_n: usize, doubled: bool, cow_fs: 
     }
     if let Some(ps) = &shot.peer_snap {
         check_bank(&format!("[{tag}].peer"), ps, Bank::Host, row.peer, doubled, 0, errors);
-        if row.check_peer_served {
-            let client_peer_ops: u64 = NetOp::ALL
-                .iter()
-                .filter(|op| format!("{op:?}").starts_with("Peer"))
-                .map(|&op| shot.home_snap.net_op_total(op))
-                .sum();
-            let served = ps.get(Bank::Host, Cost::Served);
-            if served != client_peer_ops {
-                errors.push(format!("[{tag}] peer reconciliation: peer.Served={served} != client Peer* ops={client_peer_ops}"));
-            }
+        let client_peer_ops: u64 =
+            NetOp::ALL.iter().filter(|op| format!("{op:?}").starts_with("Peer")).map(|&op| shot.home_snap.net_op_total(op)).sum();
+        let served = ps.get(Bank::Host, Cost::Served);
+        if served != client_peer_ops {
+            errors.push(format!("[{tag}] peer reconciliation: peer.Served={served} != client Peer* ops={client_peer_ops}"));
         }
     } else if !row.peer.is_empty() {
         errors.push(format!("[{tag}] row declares peer cells but scene started no ChildPeer"));
@@ -658,49 +689,77 @@ fn validate_shot(row: &Row, shot: &Shot, world_n: usize, doubled: bool, cow_fs: 
     check_witnesses(&shot.outcome, &shot.work_dir, row.witness, world_n, errors);
 }
 
+fn dump_shot(name: &str, tag: &str, shot: &Shot) {
+    let fb = |s: &HomeSnapshot, b: Bank| -> String {
+        Cost::ALL
+            .iter()
+            .filter(|&&c| layr_testkit::cost::is_budgeted(c) && s.get(b, c) > 0)
+            .map(|&c| format!("{c:?}={}", s.get(b, c)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let ops: Vec<_> = NetOp::ALL
+        .iter()
+        .filter(|&&o| shot.home_snap.net_op_total(o) > 0)
+        .map(|&o| format!("{o:?}={}", shot.home_snap.net_op_total(o)))
+        .collect();
+    let ps = shot.peer_snap.as_ref().map(|p| fb(p, Bank::Host)).unwrap_or_default();
+    eprintln!(
+        "COST_DUMP {name} [{tag}] cli=[{}] host=[{}] node=[{}] cc=[{}] peer=[{ps}] ops=[{}] wire=({}/{})",
+        fb(&shot.home_snap, Bank::Cli),
+        fb(&shot.home_snap, Bank::Host),
+        fb(&shot.home_snap, Bank::Node),
+        fb(&shot.home_snap, Bank::Cc),
+        ops.join(", "),
+        shot.wire.sent,
+        shot.wire.received
+    );
+}
+
 /// Execute one contract `Row` across independent `World(N)` and `World(2N)` fixtures.
 pub fn run_row(row: &Row) {
     assert_no_egress_netns_if_caged().expect("no-egress netns verification failed");
-    let cfg = TestConfig::current();
-    let trusted_tmp = layr_objects::fsutil::path_has_trusted_ctime(&std::env::temp_dir());
-    match row.requires {
-        Requires::Any => {}
-        Requires::TrustedCtime => {
-            if cfg.tmpfs_lane {
+    let (cfg, trusted_tmp) = (TestConfig::current(), layr_objects::fsutil::path_has_trusted_ctime(&std::env::temp_dir()));
+    if cfg.tmpfs_lane {
+        assert!(!trusted_tmp, "ci-tmpfs requires untrusted-ctime TMPDIR, got {}", std::env::temp_dir().display());
+        if row.requires != Requires::UntrustedCtime {
+            return;
+        }
+    } else if cfg.node_lane {
+        assert!(std::env::var_os("LAYR_NODE_SOCKET").is_some(), "ci-node requires LAYR_NODE_SOCKET");
+        if row.requires != Requires::LinuxNodeRoot {
+            return;
+        }
+    } else {
+        match row.requires {
+            Requires::Any => {}
+            Requires::TrustedCtime => assert!(trusted_tmp, "contract `{}` requires trusted-ctime TMPDIR", row.name),
+            Requires::UntrustedCtime if trusted_tmp => return,
+            Requires::UntrustedCtime => {}
+            Requires::Fuse if !Backend::Fuse.is_available() => {
+                assert!(!cfg.requires_backend(Backend::Fuse), "ci-fuse requires FUSE for `{}`", row.name);
                 return;
             }
-            assert!(trusted_tmp, "contract `{}` requires trusted-ctime TMPDIR, got {}", row.name, std::env::temp_dir().display());
+            Requires::Fuse => {}
+            Requires::LinuxOnly if !cfg!(target_os = "linux") => return,
+            Requires::LinuxOnly => {}
+            Requires::LinuxNodeRoot if std::env::var_os("LAYR_NODE_SOCKET").is_none() => return,
+            Requires::LinuxNodeRoot => {}
         }
-        Requires::UntrustedCtime if trusted_tmp => {
-            assert!(!cfg.tmpfs_lane, "ci-tmpfs requires untrusted-ctime TMPDIR, got {}", std::env::temp_dir().display());
-            return;
-        }
-        Requires::UntrustedCtime => {}
-        Requires::Fuse if !Backend::Fuse.is_available() => {
-            assert!(!cfg.requires_backend(Backend::Fuse), "ci-fuse requires FUSE for `{}`", row.name);
-            return;
-        }
-        Requires::Fuse => {}
-        Requires::LinuxNodeRoot if std::env::var_os("LAYR_NODE_SOCKET").is_none() => {
-            assert!(!cfg.node_lane, "ci-node requires LAYR_NODE_SOCKET for `{}`", row.name);
-            return;
-        }
-        Requires::LinuxNodeRoot => {}
     }
 
     let subreaper = SubreaperGuard::arm();
     let (n1, n2) = row.custom_sizes.unwrap_or((WORLD_N, WORLD_2N));
     assert!(n1 > 0 && n2 > n1, "contract `{}` must scale strictly (n1={n1}, n2={n2})", row.name);
     let backend = if row.requires == Requires::Fuse { Backend::Fuse } else { Backend::Plain };
-    let mut w1 =
-        World::build(&format!("c-{}-n", row.name), n1, row.init_repo, backend).unwrap_or_else(|e| panic!("World({n1}): {e:#}"));
-    let mut w2 =
-        World::build(&format!("c-{}-2n", row.name), n2, row.init_repo, backend).unwrap_or_else(|e| panic!("World({n2}): {e:#}"));
-    let cow_fs = probe_cow_fs(w1.home());
-
-    let s1 = (row.scene)(&mut w1).unwrap_or_else(|e| panic!("scene(N={n1}) for `{}`: {e:#}", row.name));
-    let s2 = (row.scene)(&mut w2).unwrap_or_else(|e| panic!("scene(2N={n2}) for `{}`: {e:#}", row.name));
-
+    let mut w1 = World::build(&format!("c-{}-n", row.name), n1, row.init_repo, backend).unwrap();
+    let mut w2 = World::build(&format!("c-{}-2n", row.name), n2, row.init_repo, backend).unwrap();
+    let cow_fs = layr_objects::reflink::supports_reflink(w1.home());
+    let (s1, s2) = ((row.scene)(&mut w1).unwrap(), (row.scene)(&mut w2).unwrap());
+    if std::env::var_os("LAYR_DUMP_COST").is_some() {
+        dump_shot(row.name, "N", &s1);
+        dump_shot(row.name, "2N", &s2);
+    }
     let mut errors = Vec::new();
     validate_shot(row, &s1, n1, false, cow_fs, &mut errors);
     validate_shot(row, &s2, n2, true, cow_fs, &mut errors);
@@ -719,6 +778,15 @@ pub fn run_row(row: &Row) {
 const ALL_TABLES: &[&[Row]] = &[vcs::ROWS, fs_pillar::ROWS, caches::ROWS, workflows::ROWS, network::ROWS, surface::ROWS];
 
 const _: () = {
+    let mut a = 0;
+    while a < Leaf::COUNT {
+        let mut b = a + 1;
+        while b < Leaf::COUNT {
+            assert!(Leaf::ALL[a].hash() != Leaf::ALL[b].hash(), "FNV-1a hash collision between two Leaf paths");
+            b += 1;
+        }
+        a += 1;
+    }
     let (mut seen_leaf, mut seen_op, mut t) = ([false; Leaf::COUNT], [false; NetOp::COUNT], 0);
     while t < ALL_TABLES.len() {
         let mut r = 0;

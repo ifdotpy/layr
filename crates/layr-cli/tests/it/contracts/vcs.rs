@@ -19,6 +19,12 @@ fn seed_topic_line(w: &World, file: &str) -> anyhow::Result<PathBuf> {
     Ok(topic)
 }
 
+fn dirty_one_and_tick(w: &World, content: &str) -> anyhow::Result<()> {
+    w.warm_stat_cache()?;
+    fs::write(w.main.join("pkg/f_00.rs"), content)?;
+    w.advance_tick()
+}
+
 contract_rows! {
     row new_project(leaf: New, init_repo: false) {
         scene: |w| w.layr(None, ["new", "fresh", "--json"]),
@@ -45,10 +51,7 @@ contract_rows! {
     }
 
     row fork_clean(leaf: Fork, requires: TrustedCtime) {
-        scene: |w| {
-            w.warm_stat_cache()?;
-            w.layr(Some(&w.main), ["fork", "feat", "--json"])
-        },
+        scene: |w| { w.warm_stat_cache()?; w.layr(Some(&w.main), ["fork", "feat", "--json"]) },
         cli: { DbOpens: 3, SqlStatements: 51, SqlWriteTxns: 1, ObjectReads: 2, ExecTools: 2, Fsyncs: 1, ObjectBytesHashed: 308 => 452, ObjectBytesTranscoded: 289 => 434 },
         witness: [Json("/name", Want::Exact("feat")), FileExists("../feat/root.txt")],
     }
@@ -63,6 +66,9 @@ contract_rows! {
         scene: |w| {
             w.setup_layr(Some(&w.main), ["fork", "gone"])?;
             w.advance_tick()?;
+            // Keep WAL pinned across `close` so the detached trash-sweep child never races WAL
+            // teardown with the exiting parent CLI (eliminating spurious SQLite retry opens).
+            let _wal_pin = layr_core::Repo::open(w.home(), "demo")?;
             w.layr(Some(&w.main), ["close", "gone", "--json"])
         },
         cli: { DbOpens: 6, SqlStatements: 83 => 99, SqlWriteTxns: 1, FilesStat: 7 => 11, ObjectReads: 5, LayrProcs: 2, ExecTools: 2, ObjectBytesHashed: 903 => 1047, ObjectBytesTranscoded: 854 => 999 },
@@ -70,43 +76,38 @@ contract_rows! {
     }
 
     row snap_single_dirty(leaf: Snap, requires: TrustedCtime) {
-        scene: |w| {
-            w.warm_stat_cache()?;
-            fs::write(w.main.join("pkg/f_00.rs"), "pub const V_0: usize = 999;\n")?;
-            w.advance_tick()?;
-            w.layr(Some(&w.main), ["snap", "-m", "one edit", "--json"])
-        },
+        scene: |w| { dirty_one_and_tick(w, "pub const V_0: usize = 999;\n")?; w.layr(Some(&w.main), ["snap", "-m", "one edit", "--json"]) },
         cli: { DbOpens: 3, SqlStatements: 67, SqlWriteTxns: 2, FilesStat: 7 => 11, FilesHashed: 1, ObjectReads: 9, ObjectsWritten: 4, ExecTools: 1, Fsyncs: 1, BytesHashed: 36, ObjectBytesWritten: 577 => 685, ObjectBytesHashed: 2789 => 3367, ObjectBytesTranscoded: 2055 => 2488 },
         witness: [Json("/0/oid", Want::NonEmpty)],
     }
 
-    row status_clean_warm(leaf: Status, requires: TrustedCtime) {
+    row snap_amend_single(leaf: Snap, requires: TrustedCtime) {
         scene: |w| {
             w.warm_stat_cache()?;
-            w.layr(Some(&w.main), ["status", "--json"])
+            fs::write(w.main.join("pkg/f_00.rs"), "pub const V_0: usize = 111;\n")?;
+            w.setup_layr(Some(&w.main), ["snap", "-m", "amend-base"])?;
+            fs::write(w.main.join("pkg/f_00.rs"), "pub const V_0: usize = 222;\n")?;
+            w.advance_tick()?;
+            w.layr(Some(&w.main), ["snap", "--amend", "-m", "amended", "--json"])
         },
+        cli: { DbOpens: 3, SqlStatements: 86 => 98, SqlWriteTxns: 2, FilesStat: 7 => 11, FilesHashed: 1, ObjectReads: 9, ObjectsWritten: 4, ExecTools: 1, Fsyncs: 1, BytesHashed: 28, ObjectBytesWritten: 565 => 669, ObjectBytesHashed: 2695 => 3255, ObjectBytesTranscoded: 1996 => 2416 },
+        witness: [Json("/0/oid", Want::NonEmpty)],
+    }
+
+    row status_clean_warm(leaf: Status, requires: TrustedCtime) {
+        scene: |w| { w.warm_stat_cache()?; w.layr(Some(&w.main), ["status", "--json"]) },
         cli: { DbOpens: 3, SqlStatements: 35, FilesStat: 7 => 11, ObjectReads: 5, ObjectBytesHashed: 903 => 1047, ObjectBytesTranscoded: 854 => 999 },
         witness: [Json("/line", Want::Exact("main")), Json("/changes_by_layer", Want::LenEq(0))],
     }
 
     row status_dirty_one(leaf: Status, requires: TrustedCtime) {
-        scene: |w| {
-            w.warm_stat_cache()?;
-            fs::write(w.main.join("pkg/f_00.rs"), "pub const V_0: usize = 777;\n")?;
-            w.advance_tick()?;
-            w.layr(Some(&w.main), ["status", "--json"])
-        },
+        scene: |w| { dirty_one_and_tick(w, "pub const V_0: usize = 777;\n")?; w.layr(Some(&w.main), ["status", "--json"]) },
         cli: { DbOpens: 3, SqlStatements: 49 => 53, SqlWriteTxns: 1, FilesStat: 7 => 11, FilesHashed: 1, ObjectReads: 7, BytesHashed: 36, ObjectBytesHashed: 1103 => 1247, ObjectBytesTranscoded: 1037 => 1181 },
         witness: [Json("/changes_by_layer/main", Want::LenEq(1))],
     }
 
     row diff_working_one(leaf: Diff, requires: TrustedCtime) {
-        scene: |w| {
-            w.warm_stat_cache()?;
-            fs::write(w.main.join("pkg/f_00.rs"), "pub const V_0: usize = 42;\n")?;
-            w.advance_tick()?;
-            w.layr(Some(&w.main), ["diff", "--stat"])
-        },
+        scene: |w| { dirty_one_and_tick(w, "pub const V_0: usize = 42;\n")?; w.layr(Some(&w.main), ["diff", "--stat"]) },
         cli: { DbOpens: 3, SqlStatements: 33, SqlWriteTxns: 1, FilesStat: 7 => 11, FilesHashed: 1, ObjectReads: 5, BytesHashed: 35, ObjectBytesHashed: 680 => 825, ObjectBytesTranscoded: 607 => 751 },
         witness: [Stdout(Want::Contains("pkg/f_00.rs"))],
     }
@@ -129,6 +130,12 @@ contract_rows! {
         witness: [Json("/kind", Want::Exact("commit")), FileAbsent("undo_me.txt")],
     }
 
+    row undo_log_bounded(leaf: Undo) {
+        scene: |w| w.layr(Some(&w.main), ["undo", "--log", "-n", "3", "--json"]),
+        cli: { DbOpens: 3, SqlStatements: 18 },
+        witness: [Json("", Want::LenEq(3))],
+    }
+
     row why_file(leaf: Why) {
         scene: |w| w.layr(Some(&w.main), ["why", "pkg/f_00.rs", "--json"]),
         cli: { DbOpens: 3, SqlStatements: 44 => 48, ObjectReads: 8 => 12, ObjectBytesHashed: 861 => 1624, ObjectBytesTranscoded: 789 => 1515 },
@@ -136,28 +143,19 @@ contract_rows! {
     }
 
     row land_topic(leaf: Land, requires: TrustedCtime) {
-        scene: |w| {
-            let topic = seed_topic_line(w, "topic.txt")?;
-            w.layr(Some(&topic), ["land", "--json"])
-        },
+        scene: |w| { let topic = seed_topic_line(w, "topic.txt")?; w.layr(Some(&topic), ["land", "--json"]) },
         cli: { DbOpens: 3, SqlStatements: 114, SqlWriteTxns: 2, FilesStat: 15 => 23, ObjectReads: 28, ExecTools: 1, Fsyncs: 1, ObjectBytesHashed: 4824 => 5112, ObjectBytesTranscoded: 4560 => 4848 },
         witness: [Json("/has_conflicts", Want::Bool(false)), FileExists("../main/topic.txt")],
     }
 
     row merge_legacy(leaf: Merge, requires: TrustedCtime) {
-        scene: |w| {
-            let _ = seed_topic_line(w, "m.txt")?;
-            w.layr(Some(&w.main), ["merge", "topic", "--json"])
-        },
+        scene: |w| { seed_topic_line(w, "m.txt")?; w.layr(Some(&w.main), ["merge", "topic", "--json"]) },
         cli: { DbOpens: 3, SqlStatements: 112, SqlWriteTxns: 2, FilesStat: 15 => 23, ObjectReads: 28, ExecTools: 1, Fsyncs: 1, ObjectBytesHashed: 4795 => 5084, ObjectBytesTranscoded: 4531 => 4820 },
         witness: [Json("/has_conflicts", Want::Bool(false)), FileExists("m.txt")],
     }
 
     row line_fork_legacy(leaf: LineFork, requires: TrustedCtime) {
-        scene: |w| {
-            w.warm_stat_cache()?;
-            w.layr(Some(&w.main), ["line", "fork", "legacy-child", "--json"])
-        },
+        scene: |w| { w.warm_stat_cache()?; w.layr(Some(&w.main), ["line", "fork", "legacy-child", "--json"]) },
         cli: { DbOpens: 3, SqlStatements: 70, SqlWriteTxns: 1, FilesHashed: 7 => 11, ObjectReads: 14, ExecTools: 2, Fsyncs: 1, BytesHashed: 128 => 232, ObjectBytesHashed: 2161 => 2739, ObjectBytesTranscoded: 2031 => 2609 },
         witness: [Json("/name", Want::Exact("legacy-child")), FileExists("../legacy-child/root.txt")],
     }
@@ -245,10 +243,7 @@ contract_rows! {
     }
 
     row git_ref_delete(leaf: GitRefDelete) {
-        scene: |w| {
-            w.setup_layr(Some(&w.main), ["git", "ref", "set", "refs/heads/delme", "@"])?;
-            w.layr(Some(&w.main), ["git", "ref", "delete", "refs/heads/delme", "--json"])
-        },
+        scene: |w| { w.setup_layr(Some(&w.main), ["git", "ref", "set", "refs/heads/delme", "@"])?; w.layr(Some(&w.main), ["git", "ref", "delete", "refs/heads/delme", "--json"]) },
         cli: { DbOpens: 3, SqlStatements: 36, SqlWriteTxns: 1, ExecTools: 3 },
         witness: [Json("/deleted", Want::Bool(true))],
     }
@@ -260,10 +255,7 @@ contract_rows! {
     }
 
     row git_ref_import(leaf: GitRefImport) {
-        scene: |w| {
-            w.sb.cmd("git", Some(&w.main), ["branch", "native-only"]).ok()?;
-            w.layr(Some(&w.main), ["git", "ref", "import", "refs/heads/native-only", "--json"])
-        },
+        scene: |w| { w.sb.cmd("git", Some(&w.main), ["branch", "native-only"]).ok()?; w.layr(Some(&w.main), ["git", "ref", "import", "refs/heads/native-only", "--json"]) },
         cli: { DbOpens: 3, SqlStatements: 72 => 92, SqlWriteTxns: 1, ExecTools: 5 },
         witness: [Json("/imported_refs/0/name", Want::Exact("refs/heads/native-only"))],
     }
@@ -275,12 +267,7 @@ contract_rows! {
     }
 
     row git_stash_push(leaf: GitStashPush, requires: TrustedCtime) {
-        scene: |w| {
-            w.warm_stat_cache()?;
-            fs::write(w.main.join("pkg/f_00.rs"), "pub const STASH: usize = 1;\n")?;
-            w.advance_tick()?;
-            w.layr(Some(&w.main), ["git", "stash", "push", "-m", "wip", "--json"])
-        },
+        scene: |w| { dirty_one_and_tick(w, "pub const STASH: usize = 1;\n")?; w.layr(Some(&w.main), ["git", "stash", "push", "-m", "wip", "--json"]) },
         cli: { DbOpens: 3, SqlStatements: 95, SqlWriteTxns: 4, FilesStat: 7 => 11, FilesHashed: 1, ObjectReads: 16, ObjectsWritten: 4, ExecTools: 2, Fsyncs: 2, BytesHashed: 36, ObjectBytesWritten: 571 => 679, ObjectBytesHashed: 3773 => 4639, ObjectBytesTranscoded: 2979 => 3701 },
         witness: [Json("/stash", Want::Contains("refs/stash/"))],
     }
@@ -333,10 +320,7 @@ contract_rows! {
     }
 
     row git_revert(leaf: GitRevert, requires: TrustedCtime) {
-        scene: |w| {
-            w.warm_stat_cache()?;
-            w.layr(Some(&w.main), ["git", "revert", "@", "--json"])
-        },
+        scene: |w| { w.warm_stat_cache()?; w.layr(Some(&w.main), ["git", "revert", "@", "--json"]) },
         cli: { DbOpens: 3, SqlStatements: 81, SqlWriteTxns: 3, FilesStat: 7 => 11, ObjectReads: 26, ObjectsWritten: 1, ObjectsDeduped: 1, ExecTools: 1, Fsyncs: 1, ObjectBytesWritten: 244, ObjectBytesHashed: 4603 => 5181, ObjectBytesTranscoded: 3914 => 4492 },
         witness: [Json("/commit_oid", Want::NonEmpty)],
     }

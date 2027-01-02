@@ -8,8 +8,16 @@ use layr_testkit::{Cost, fixtures};
 
 use crate::support::RepoFixture;
 
-fn has_trusted_ctime(fx: &RepoFixture) -> bool {
-    layr_objects::fsutil::path_has_trusted_ctime(&fx.main)
+fn require_trusted_ctime(fx: &RepoFixture, test_name: &str) -> bool {
+    if layr_objects::fsutil::path_has_trusted_ctime(&fx.main) {
+        return true;
+    }
+    assert!(
+        layr_testkit::TestConfig::current().tmpfs_lane,
+        "`{test_name}` requires a trusted-ctime filesystem (got {}); run on disk or under --profile ci-tmpfs",
+        fx.main.display()
+    );
+    false
 }
 
 fn advance_fs_tick(fx: &RepoFixture) {
@@ -24,7 +32,7 @@ fn advance_fs_tick(fx: &RepoFixture) {
 fn stat_cache_detects_immediate_changes_that_keep_size_and_mtime() {
     use std::os::unix::fs::PermissionsExt;
     let fx = RepoFixture::init("stat-cache-racy-edits", "demo");
-    if !has_trusted_ctime(&fx) {
+    if !require_trusted_ctime(&fx, "stat_cache_detects_immediate_changes_that_keep_size_and_mtime") {
         return;
     }
     fixtures::seed_synthetic_rs_tree(&fx.main, 20).unwrap();
@@ -138,7 +146,7 @@ fn directory_to_symlink_swap_undo_restores_directory_and_refuses_untracked_ances
 #[test]
 fn feature_line_layer_reroute_isolates_siblings_and_undo_restores_layers() {
     let fx = RepoFixture::init("reroute-isolation", "demo");
-    if !has_trusted_ctime(&fx) {
+    if !require_trusted_ctime(&fx, "feature_line_layer_reroute_isolates_siblings_and_undo_restores_layers") {
         return;
     }
     fs::create_dir_all(fx.main.join("docs/diagrams")).unwrap();
@@ -175,44 +183,40 @@ fn feature_line_layer_reroute_isolates_siblings_and_undo_restores_layers() {
 #[test]
 fn nested_cargo_workspace_glob_cache_promotion_rebuilds_zero_units() {
     let fx = RepoFixture::init("cargo-nested-glob", "demo");
-    if !has_trusted_ctime(&fx) || !std::process::Command::new("cargo").arg("--version").output().is_ok_and(|o| o.status.success())
+    if !require_trusted_ctime(&fx, "nested_cargo_workspace_glob_cache_promotion_rebuilds_zero_units")
+        || !std::process::Command::new("cargo").arg("--version").output().is_ok_and(|o| o.status.success())
     {
         return;
     }
-    fs::create_dir_all(fx.main.join("crates/domain/core_a/src")).unwrap();
-    fs::create_dir_all(fx.main.join("crates/app/bin_b/src")).unwrap();
-    fs::write(fx.main.join("layr.toml"), "[caches.cargo]\npath = \"target\"\nadapter = \"cargo\"\n").unwrap();
-    fs::write(fx.main.join("Cargo.toml"), "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*/*\"]\n").unwrap();
-    fs::write(
-        fx.main.join("crates/domain/core_a/Cargo.toml"),
-        "[package]\nname = \"core_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )
-    .unwrap();
-    fs::write(fx.main.join("crates/domain/core_a/src/lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
-    fs::write(
-        fx.main.join("crates/app/bin_b/Cargo.toml"),
+    let write = |rel: &str, body: &str| {
+        let p = fx.main.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, body).unwrap();
+    };
+    write("layr.toml", "[caches.cargo]\npath = \"target\"\nadapter = \"cargo\"\n");
+    write("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*/*\"]\n");
+    write("crates/domain/core_a/Cargo.toml", "[package]\nname = \"core_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write("crates/domain/core_a/src/lib.rs", "pub fn v() -> u32 { 1 }\n");
+    write(
+        "crates/app/bin_b/Cargo.toml",
         "[package]\nname = \"bin_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncore_a = { path = \"../../domain/core_a\" }\n",
-    )
-    .unwrap();
-    fs::write(fx.main.join("crates/app/bin_b/src/main.rs"), "fn main() { println!(\"{}\", core_a::v()); }\n").unwrap();
+    );
+    write("crates/app/bin_b/src/main.rs", "fn main() { println!(\"{}\", core_a::v()); }\n");
     fx.sb.cmd("cargo", Some(&fx.main), ["generate-lockfile", "--offline"]).ok().unwrap();
     fx.layr(&fx.main, ["snap", "-m", "init nested cargo workspace"]).ok().unwrap();
     fx.sb.cmd("cargo", Some(&fx.main), ["check", "--offline", "--workspace"]).ok().unwrap();
     fx.layr(&fx.main, ["cache", "save", "cargo", "--json"]).ok().unwrap();
 
-    let f1_out = fx.layr(&fx.main, ["fork", "f1", "--json"]).ok().unwrap();
-    assert_eq!(f1_out.json_value().unwrap()["caches"]["cargo"], "exact");
+    assert_eq!(fx.layr(&fx.main, ["fork", "f1", "--json"]).ok().unwrap().json_value().unwrap()["caches"]["cargo"], "exact");
     let f1 = fx.line("f1");
-    let tmp = f1.join("crates/domain/core_a/src/.lib.rs.tmp");
-    fs::write(&tmp, "pub fn v() -> u32 { 2 }\n").unwrap();
-    fs::rename(&tmp, f1.join("crates/domain/core_a/src/lib.rs")).unwrap();
+    fs::write(f1.join("crates/domain/core_a/src/.lib.rs.tmp"), "pub fn v() -> u32 { 2 }\n").unwrap();
+    fs::rename(f1.join("crates/domain/core_a/src/.lib.rs.tmp"), f1.join("crates/domain/core_a/src/lib.rs")).unwrap();
     fx.sb.cmd("cargo", Some(&f1), ["check", "--offline", "--workspace"]).ok().unwrap();
     fx.layr(&f1, ["snap", "-m", "bump core_a"]).ok().unwrap();
     fx.layr(&f1, ["cache", "save", "cargo", "--json"]).ok().unwrap();
     fx.layr(&f1, ["land", "--close", "--json"]).ok().unwrap();
 
-    let post_out = fx.layr(&fx.main, ["fork", "post", "--json"]).ok().unwrap();
-    assert_eq!(post_out.json_value().unwrap()["caches"]["cargo"], "exact");
+    assert_eq!(fx.layr(&fx.main, ["fork", "post", "--json"]).ok().unwrap().json_value().unwrap()["caches"]["cargo"], "exact");
     let check = fx.sb.cmd("cargo", Some(&fx.line("post")), ["check", "-v", "--offline", "--workspace"]).ok().unwrap();
     let rebuilt: Vec<_> = check
         .stderr
