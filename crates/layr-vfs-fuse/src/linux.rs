@@ -30,6 +30,7 @@
 //!   freeze + verified lazy detach + `fusectl` abort so busy CWDs never deadlock.
 
 use crate::{FuseMountConfig, UnmountStatus, parse_fuse_conf_allow_other};
+use DetachMode::*;
 use FileType::*;
 use MountOption::*;
 use MountOwnership::*;
@@ -300,7 +301,7 @@ fn abort_and_reap(
 ) -> Option<JoinHandle<()>> {
     let aborted = abort_fd.is_some_and(|mut f| io::Write::write_all(&mut f, b"1").is_ok());
     sess.disarm_mount();
-    let mode = force_mode.unwrap_or(if aborted { DetachMode::Dead } else { DetachMode::Closing });
+    let mode = force_mode.unwrap_or(if aborted { Dead } else { Closing });
     Builder::new()
         .name("fuse-reap".into())
         .spawn(move || {
@@ -1034,7 +1035,7 @@ impl FuseHub {
                     })
                     .flatten();
                 if let Some(dev) = dead_dev {
-                    abort_and_reap(None, bg, false, Some((mount_point.clone(), dev, name.clone())), Some(DetachMode::Dead));
+                    abort_and_reap(None, bg, false, Some((mount_point.clone(), dev, name.clone())), Some(Dead));
                 } else {
                     bg.disarm_mount();
                 }
@@ -1437,9 +1438,9 @@ enum DetachMode {
 
 fn verify_target_visible(target: &Path, dev: u64, mode: DetachMode) -> bool {
     match mode {
-        DetachMode::Live => device_of(target).is_ok_and(|d| d == dev),
-        DetachMode::Dead => is_enotconn(target),
-        DetachMode::Closing => {
+        Live => device_of(target).is_ok_and(|d| d == dev),
+        Dead => is_enotconn(target),
+        Closing => {
             let p = target.to_path_buf();
             match run_bounded("fuse-stat", Instant::now() + Duration::from_secs(2), &|| false, move || fs::symlink_metadata(&p)) {
                 Ok(Ok(m)) => m.dev() == dev,
@@ -1453,13 +1454,13 @@ fn verify_target_visible(target: &Path, dev: u64, mode: DetachMode) -> bool {
 /// Lazily detach every mount of live LayrFS connection `(dev, layr:<key>)` — bind/propagated
 /// aliases first and `point` last — confirming visible mount identity before every detach.
 pub fn detach_layr_mounts(point: &Path, dev: u64, key: &str) -> Result<()> {
-    detach_layr_mounts_inner(point, dev, key, DetachMode::Live)
+    detach_layr_mounts_inner(point, dev, key, Live)
 }
 
 /// Lazily detach every mount of a disconnected (`ENOTCONN`) LayrFS connection `(dev, layr:<key>)`,
 /// confirming `ENOTCONN` and uncovered mountinfo ownership before every detach.
 pub fn detach_dead_layr_mounts(point: &Path, dev: u64, key: &str) -> Result<()> {
-    detach_layr_mounts_inner(point, dev, key, DetachMode::Dead)
+    detach_layr_mounts_inner(point, dev, key, Dead)
 }
 
 /// True when the exact mount row `(target_id, target, dev, layr:<key>)` is still mounted at `target`.
@@ -1475,9 +1476,8 @@ fn detach_layr_mounts_inner(point: &Path, dev: u64, key: &str, mode: DetachMode)
             Owned => Ok(true),
         }
     };
-    let initial = mountinfo::read().context("read /proc/self/mountinfo")?;
-    let max_passes = initial.iter().filter(|r| r.is_layr(dev, key)).count().saturating_add(2);
-    let mut rows = initial;
+    let mut rows = mountinfo::read().context("read /proc/self/mountinfo")?;
+    let max_passes = rows.iter().filter(|r| r.is_layr(dev, key)).count().saturating_add(2);
     for _ in 0..max_passes {
         if !check_owned(&rows, "is ambiguous or overmounted")? {
             return Ok(());
@@ -1493,8 +1493,7 @@ fn detach_layr_mounts_inner(point: &Path, dev: u64, key: &str, mode: DetachMode)
             bail!("refusing to detach {}: visible mount identity did not match", target.display());
         }
         let mut last_err = String::new();
-        let flags = UnmountFlags::DETACH | UnmountFlags::NOFOLLOW;
-        if let Err(e) = rustix::mount::unmount(&target, flags)
+        if let Err(e) = rustix::mount::unmount(&target, UnmountFlags::DETACH | UnmountFlags::NOFOLLOW)
             && e != rustix::io::Errno::NOENT
         {
             let args = [OsStr::new("-u"), OsStr::new("-q"), OsStr::new("-z"), OsStr::new("--"), target.as_os_str()];
@@ -1513,9 +1512,8 @@ fn detach_layr_mounts_inner(point: &Path, dev: u64, key: &str, mode: DetachMode)
                 match run_cmd_bounded(bin, &args, Duration::from_secs(3)) {
                     Ok(()) => break,
                     Err(fe) => {
-                        let timed_out = fe.contains("timed out");
                         last_err = fe;
-                        if timed_out {
+                        if last_err.contains("timed out") {
                             break;
                         }
                     }
