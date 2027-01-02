@@ -75,6 +75,9 @@ pub struct CacheMountArgs {
     /// Skip workspace source mtime synchronization
     #[arg(long)]
     pub skip_git_mtime_sync: bool,
+    /// Opt-in Linux 5.10+ `overlayfs volatile` mode for disposable ephemeral pods (disables freeze)
+    #[arg(long)]
+    pub volatile: bool,
     /// Seconds to wait for peer `/v2/health` readiness before mounting (0 = do not wait)
     #[arg(long, default_value_t = 0)]
     pub peer_wait_secs: u64,
@@ -288,6 +291,7 @@ pub fn cmd_cache_mount(ctx: &CliCtx, args: CacheMountArgs) -> Result<()> {
         toolchain: args.toolchain.clone(),
         key,
         exact_key: args.exact_key,
+        volatile: args.volatile,
         ..Default::default()
     };
 
@@ -637,6 +641,7 @@ mod tests {
                 from_state: None,
                 extra_lower: Vec::new(),
                 skip_git_mtime_sync: true,
+                volatile: false,
                 peer_wait_secs: 0,
                 if_available: true,
             },

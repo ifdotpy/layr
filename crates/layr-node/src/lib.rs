@@ -709,19 +709,25 @@ mod tests {
         let deduped = build_overlay_lowerdirs(base, Some(state), &[state.to_path_buf(), extra1.clone(), base.to_path_buf()]);
         assert_eq!(deduped, vec![state.to_path_buf(), extra1, base.to_path_buf()]);
 
-        // Verify MountRequest serde with and without `from_state`.
+        // Verify MountRequest serde with and without `from_state` and `volatile`.
         let legacy_json = r#"{"project":"p","pod_id":"pod-1"}"#;
         let legacy_req: MountRequest = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(legacy_req.from_state, None);
-        let pr_json = r#"{"project":"p","pod_id":"pod-2","from_state":"deadbeef"}"#;
+        assert!(!legacy_req.volatile);
+        let pr_json = r#"{"project":"p","pod_id":"pod-2","from_state":"deadbeef","volatile":true}"#;
         let pr_req: MountRequest = serde_json::from_str(pr_json).unwrap();
         assert_eq!(pr_req.from_state.as_deref(), Some("deadbeef"));
+        assert!(pr_req.volatile);
 
         // 2. Verify DaemonState::resolve_from_state_dir materializes both EROFS & cache Tree states!
         let dir = tmp_dir("from-state");
         let rt = tokio::runtime::Runtime::new().unwrap();
         let cfg = test_node_cfg(&dir);
         let state_daemon = DaemonState::new(cfg.clone(), rt.handle().clone()).unwrap();
+        // Volatile disposable pods must refuse `freeze`.
+        state_daemon.insert_test_volatile_pod_mount("vol-pod", dir.join("vol-upper"));
+        let freeze_err = state_daemon.freeze_for_test("vol-pod").unwrap_err();
+        assert!(freeze_err.to_string().contains("cannot freeze volatile"), "{freeze_err:#}");
 
         // 2a. Frozen EROFS delta tree (`node freeze` format)
         let pr_upper = dir.join("pr-upper");

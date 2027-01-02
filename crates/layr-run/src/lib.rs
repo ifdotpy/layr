@@ -2374,12 +2374,7 @@ mod tests {
         let job = Arc::new(Job::new(&repo, None).unwrap());
         let res = run_workspace(
             &repo,
-            RunSpec {
-                job: Some(job.clone()),
-                rev: "main".into(),
-                check_name: Some("fast".into()),
-                ..Default::default()
-            },
+            RunSpec { job: Some(job.clone()), rev: "main".into(), check_name: Some("fast".into()), ..Default::default() },
         )
         .unwrap();
         assert_eq!(res.exit_code, 0);

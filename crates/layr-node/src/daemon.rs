@@ -122,6 +122,10 @@ pub struct MountRequest {
     /// When true with `key`, fail with cache miss instead of falling back to another key.
     #[serde(default)]
     pub exact_key: bool,
+    /// Opt-in Linux 5.10+ `overlayfs volatile` mode for disposable ephemeral pods (skips fsync/syncfs
+    /// on upperdir; cannot be frozen or remounted after host crash).
+    #[serde(default)]
+    pub volatile: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -255,6 +259,7 @@ impl Default for MountRequest {
             toolchain: None,
             key: None,
             exact_key: false,
+            volatile: false,
         }
     }
 }
@@ -325,6 +330,7 @@ struct PodMount {
     devices: Vec<Arc<ChunkedBlockDevice>>,
     ro_keys: Vec<String>,
     cow_dev: Option<AttachedBlockDevice>,
+    volatile: bool,
 }
 
 const META_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -626,10 +632,10 @@ impl DaemonState {
                 mode: req.mode.clone(),
                 mounted_at: layr_core::now_unix(),
             };
-            self.pod_mounts
-                .lock()
-                .unwrap()
-                .insert(req.pod_id.clone(), PodMount { info, merged_path, upper_path, pod_dir, devices, ro_keys, cow_dev });
+            self.pod_mounts.lock().unwrap().insert(
+                req.pod_id.clone(),
+                PodMount { info, merged_path, upper_path, pod_dir, devices, ro_keys, cow_dev, volatile: req.volatile },
+            );
             MountResponse {
                 ok: true,
                 pod_id: req.pod_id.clone(),
@@ -715,6 +721,8 @@ impl DaemonState {
             .collect();
 
         let (upper_dir, work_dir) = (pod_dir.join("upper"), pod_dir.join("work"));
+        // Always start from a clean workdir so a crash-left `incompat/volatile` marker never blocks remount.
+        let _ = fs::remove_dir_all(&work_dir);
         fs::create_dir_all(&upper_dir)?;
         fs::create_dir_all(&work_dir)?;
 
@@ -728,8 +736,16 @@ impl DaemonState {
         if lower_dirs.iter().any(|d| d.contains([',', ':'])) || upper_s.contains([',', ':']) || work_s.contains([',', ':']) {
             bail!("overlayfs mount path must not contain ',' or ':'");
         }
-        let opts = format!("lowerdir={},upperdir={},workdir={},index=off,metacopy=off", lower_dirs.join(":"), upper_s, work_s,);
-        mount_fs("overlay", Path::new("overlay"), &merged_path, &opts)?;
+        let opts = format!("lowerdir={},upperdir={},workdir={},index=off,metacopy=off", lower_dirs.join(":"), upper_s, work_s);
+        if req.volatile {
+            if mount_fs("overlay", Path::new("overlay"), &merged_path, &format!("{opts},volatile")).is_err() {
+                let _ = fs::remove_dir_all(&work_dir);
+                fs::create_dir_all(&work_dir)?;
+                mount_fs("overlay", Path::new("overlay"), &merged_path, &opts)?;
+            }
+        } else {
+            mount_fs("overlay", Path::new("overlay"), &merged_path, &opts)?;
+        }
 
         Ok(finish_mount(merged_path, Some(upper_dir), pod_dir, devices, ro_keys, None, &base_ro.manifest, ro_hit, prefetched))
     }
@@ -762,10 +778,12 @@ impl DaemonState {
         let t0 = Instant::now();
         let (upper, devices, ro_keys) = {
             let guard = self.pods_l();
-            guard
-                .get(&req.pod_id)
-                .and_then(|pm| Some((pm.upper_path.clone()?, pm.devices.clone(), pm.ro_keys.clone())))
-                .ok_or_else(|| anyhow!("no overlayfs upperdir mounted for pod '{}'", req.pod_id))?
+            let pm = guard.get(&req.pod_id).ok_or_else(|| anyhow!("no overlayfs upperdir mounted for pod '{}'", req.pod_id))?;
+            if pm.volatile {
+                bail!("cannot freeze volatile disposable pod '{}'; mount without --volatile to freeze", req.pod_id);
+            }
+            let upper = pm.upper_path.clone().ok_or_else(|| anyhow!("no overlayfs upperdir mounted for pod '{}'", req.pod_id))?;
+            (upper, pm.devices.clone(), pm.ro_keys.clone())
         };
         let base_mtime_cutoff = {
             let guard = self.engine.ro_mounts.lock().unwrap();
@@ -848,8 +866,41 @@ impl DaemonState {
                 devices: vec![],
                 ro_keys: vec!["deadbeef".into()],
                 cow_dev: None,
+                volatile: false,
             },
         );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_volatile_pod_mount(&self, pod_id: &str, upper: PathBuf) {
+        self.pods_l().insert(
+            pod_id.to_string(),
+            PodMount {
+                info: MountLeaseInfo {
+                    pod_id: pod_id.to_string(),
+                    project: "test".into(),
+                    cache_name: Some("target-erofs".into()),
+                    merged_path: upper.to_string_lossy().to_string(),
+                    upper_path: Some(upper.to_string_lossy().to_string()),
+                    tree_id: "deadbeef".into(),
+                    baseline_mtime: 0,
+                    mode: "erofs-overlay".into(),
+                    mounted_at: 0,
+                },
+                merged_path: upper.clone(),
+                upper_path: Some(upper),
+                pod_dir: PathBuf::new(),
+                devices: vec![],
+                ro_keys: vec!["deadbeef".into()],
+                cow_dev: None,
+                volatile: true,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn freeze_for_test(&self, pod_id: &str) -> Result<FreezeResponse> {
+        self.handle_freeze(FreezeRequest { project: "test".into(), pod_id: pod_id.into(), remote_url: None, push_to_peer: false })
     }
 
     #[cfg(test)]

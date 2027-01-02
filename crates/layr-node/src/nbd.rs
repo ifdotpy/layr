@@ -35,6 +35,18 @@ pub const NBD_FLAG_HAS_FLAGS: u64 = 1 << 0;
 pub const NBD_FLAG_READ_ONLY: u64 = 1 << 1;
 pub const NBD_FLAG_SEND_FLUSH: u64 = 1 << 2;
 
+/// Dispatch a blocking block-device read concurrently on Tokio's high-concurrency blocking pool
+/// (up to 512 in-flight kernel page faults) so network coalescing never starves `rayon` zstd
+/// workers; falls back to `rayon::spawn` when no Tokio runtime handle is attached.
+#[cfg(unix)]
+pub(crate) fn spawn_block_read(backend: &Arc<dyn BlockBackend>, task: impl FnOnce() + Send + 'static) {
+    if let Some(rt) = backend.runtime_handle() {
+        rt.spawn_blocking(task);
+    } else {
+        rayon::spawn(task);
+    }
+}
+
 /// Serve the Linux kernel NBD wire protocol over `stream` against `backend` until `NBD_CMD_DISC`
 /// or EOF. Works on both Linux and macOS (unit tests).
 #[cfg(unix)]
@@ -62,12 +74,9 @@ pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> R
         let err_code = match cmd_type {
             NBD_CMD_DISC => break,
             NBD_CMD_READ => {
-                // Dispatch reads concurrently on Tokio's high-concurrency blocking pool (up to 512
-                // in-flight kernel page faults) so network coalescing never starves `rayon` zstd
-                // workers; fall back to `rayon::spawn` when no Tokio handle is attached.
                 let b = backend.clone();
                 let w = writer.clone();
-                let task = move || {
+                spawn_block_read(&backend, move || {
                     let mut data = vec![0u8; length];
                     let err_code = nbd_errno(b.read_at(offset, &mut data));
                     let mut guard = w.lock().unwrap();
@@ -75,12 +84,7 @@ pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> R
                     if err_code == 0 {
                         let _ = guard.write_all(&data);
                     }
-                };
-                if let Some(rt) = backend.runtime_handle() {
-                    rt.spawn_blocking(task);
-                } else {
-                    rayon::spawn(task);
-                }
+                });
                 continue;
             }
             NBD_CMD_WRITE => {

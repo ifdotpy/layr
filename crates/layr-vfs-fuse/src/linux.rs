@@ -873,8 +873,9 @@ impl FuseHub {
                 Ok(session) => session,
                 Err(err) if try_allow_other && is_permission_denied(&err) => {
                     // Graceful fallback for unprivileged hosts without `user_allow_other`.
-                    make(false)
-                        .with_context(|| format!("{} (fallback without allow_other after: {err})", mount_ctx("failed to mount")))?
+                    make(false).with_context(|| {
+                        format!("{} (fallback without allow_other after: {err})", mount_ctx("failed to mount"))
+                    })?
                 }
                 Err(err) => return Err(anyhow::Error::from(err).context(mount_ctx("failed to mount"))),
             };

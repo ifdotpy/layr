@@ -328,7 +328,10 @@ impl fmt::Debug for UringEntryBuf {
 impl UringEntryBuf {
     pub(crate) fn new(payload_len: usize) -> Self {
         Self {
-            header: vec![0u64; HEADER / 8].into_boxed_slice().try_into().unwrap(),
+            header: vec![0u64; HEADER / 8]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
             payload: vec![0u8; payload_len].into_boxed_slice(),
             writable: false,
             replied: false,
@@ -503,7 +506,8 @@ pub(crate) fn spawn<FS: Filesystem>(
     let mut first_err: Option<io::Error> = None;
 
     for (q, &cpu) in cpus.iter().enumerate() {
-        let (fs, dev, in_flight, tx) = (fs.clone(), dev.clone(), in_flight.clone(), ready_tx.clone());
+        let (fs, dev, in_flight, tx) =
+            (fs.clone(), dev.clone(), in_flight.clone(), ready_tx.clone());
         match std::thread::Builder::new()
             .name(format!("fuser-uring-{q}"))
             .spawn(move || {
