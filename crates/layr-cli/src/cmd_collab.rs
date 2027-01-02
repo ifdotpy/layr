@@ -397,7 +397,14 @@ pub(crate) fn check_cache_source(
         return Ok(());
     }
     if let Some(line) = scope {
-        let dirty: Vec<_> = repo.workspace_changes(line)?.into_values().flatten().map(|c| format!("{:?}", c.path)).collect();
+        let in_cache = |p: &str| cfg.caches.values().any(|d| p == d.path || p.starts_with(&format!("{}/", d.path)));
+        let dirty: Vec<_> = repo
+            .workspace_changes(line)?
+            .into_values()
+            .flatten()
+            .filter(|c| !in_cache(&c.path))
+            .map(|c| format!("{:?}", c.path))
+            .collect();
         if !dirty.is_empty() {
             bail!(
                 "cannot save a build for HEAD with unsaved changes ({}); run `layr snap -m \"<message>\"`, then rebuild and save",
@@ -462,26 +469,23 @@ pub(crate) fn resolve_workspace_target(ctx: &CliCtx, ws: &Path) -> Result<(Repo,
         && let (Some(p), Some(l)) = (&ctx.project, &ctx.line)
     {
         Some((ctx.home.clone(), p.clone(), Some(l.clone())))
+    } else if let Some((p, l)) = crate::context::detect_from_cwd(&ctx.home, &root) {
+        Some((ctx.home.clone(), p, l))
+    } else if ctx.allow_home_infer {
+        crate::context::infer_home_from_cwd(&ctx.home, &root, None)?
     } else {
-        crate::context::detect_from_cwd(&ctx.home, &root).map(|(p, l)| (ctx.home.clone(), p, l)).or_else(|| {
-            layr_core::layr_home_env()
-                .is_none()
-                .then(|| crate::context::infer_home_from_cwd(&ctx.home, &root, ctx.explicit_project.as_deref()).ok().flatten())
-                .flatten()
-        })
+        None
     };
-    if let Some((home, proj, Some(line_name))) = detected {
+    if let Some((home, proj, Some(line_name))) = detected
+        && home.join("projects").join(&proj).join("meta.sqlite").exists()
+    {
         let repo = CliCtx::open_repo_with_cascade(&home, &proj)?;
         if let Some(line) = repo.get_line(&line_name)? {
             if same_dir(Path::new(&line.path), &root) {
-                if let Some(exp) = &ctx.explicit_project
-                    && exp != &proj
-                {
+                if let Some(exp) = ctx.explicit_project.as_deref().filter(|&e| e != proj) {
                     bail!("--workspace '{}' belongs to project '{proj}', not '{exp}'", root.display());
                 }
-                if let Some(exp_l) = &ctx.explicit_line
-                    && exp_l != &line_name
-                {
+                if let Some(exp_l) = ctx.explicit_line.as_deref().filter(|&e| e != line_name) {
                     bail!("--workspace '{}' belongs to line '{line_name}', not '{exp_l}'", root.display());
                 }
                 repo.check_line_git_head_synced(&line)?;

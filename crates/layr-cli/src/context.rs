@@ -58,6 +58,7 @@ pub struct CliCtx {
     pub explicit_line: Option<String>,
     pub json: bool,
     pub cwd: PathBuf,
+    pub allow_home_infer: bool,
 }
 
 impl CliCtx {
@@ -111,9 +112,8 @@ impl CliCtx {
         json: bool,
         cwd: PathBuf,
     ) -> Result<Self> {
-        let allow_infer = home_flag.is_none() && layr_home_env().is_none();
         let mut ctx = Self::explicit(home_flag, project_flag, line_flag, json, cwd)?;
-        ctx.discover_from_cwd(allow_infer)?;
+        ctx.discover_from_cwd(ctx.allow_home_infer)?;
         Ok(ctx)
     }
 
@@ -125,10 +125,20 @@ impl CliCtx {
         json: bool,
         cwd: PathBuf,
     ) -> Result<Self> {
+        let allow_home_infer = home.is_none() && layr_home_env().is_none();
         let home = Repo::abs_path_at(&cwd, &home.unwrap_or_else(layr_home))?;
         let project = project.or_else(|| env::var("LAYR_PROJECT").ok());
         let line = line.or_else(|| env::var("LAYR_LINE").ok());
-        Ok(Self { home, explicit_project: project.clone(), explicit_line: line.clone(), project, line, json, cwd })
+        Ok(Self {
+            home,
+            explicit_project: project.clone(),
+            explicit_line: line.clone(),
+            project,
+            line,
+            json,
+            cwd,
+            allow_home_infer,
+        })
     }
 
     /// Resolve a request-scoped context for an optional `cwd` override (used by `layr mcp serve`).

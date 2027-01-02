@@ -37,44 +37,33 @@ fn stat_cache_detects_immediate_changes_that_keep_size_and_mtime() {
     }
     fixtures::seed_synthetic_rs_tree(&fx.main, 20).unwrap();
     fx.layr(&fx.main, ["snap", "-m", "seed"]).ok().unwrap();
-    let warm = |fx: &RepoFixture| {
-        advance_fs_tick(fx);
+    let warm = || {
+        advance_fs_tick(&fx);
         fx.layr(&fx.main, ["status"]).ok().unwrap();
-        let (_, c) = fx.layr(&fx.main, ["status"]).measure().unwrap();
-        assert_eq!(c.get(Cost::FilesHashed), 0);
+        assert_eq!(fx.layr(&fx.main, ["status"]).measure().unwrap().1.get(Cost::FilesHashed), 0);
     };
-    let assert_dirty = |fx: &RepoFixture, rel: &str| {
-        let out = fx.layr(&fx.main, ["status"]).ok().unwrap().stdout;
-        assert!(out.contains(rel), "status must report {rel}:\n{out}");
-    };
-    let same_size_edit = |path: &std::path::Path, from: &str, to: &str| {
-        let mtime = fs::metadata(path).unwrap().modified().unwrap();
-        let text = fs::read_to_string(path).unwrap().replace(from, to);
-        fs::write(path, text).unwrap();
-        fs::File::options().write(true).open(path).unwrap().set_modified(mtime).unwrap();
-    };
+    let assert_dirty = |rel: &str| assert!(fx.layr(&fx.main, ["status"]).ok().unwrap().stdout.contains(rel), "missing {rel}");
 
-    warm(&fx);
+    warm();
     let a = fx.main.join("pkg_00/f_001.rs");
     let before = fs::metadata(&a).unwrap();
-    same_size_edit(&a, "= 1;", "= 9;");
+    fs::write(&a, fs::read_to_string(&a).unwrap().replace("= 1;", "= 9;")).unwrap();
+    fs::File::options().write(true).open(&a).unwrap().set_modified(before.modified().unwrap()).unwrap();
     let after = fs::metadata(&a).unwrap();
     assert_eq!((before.len(), before.modified().unwrap()), (after.len(), after.modified().unwrap()));
-    assert_dirty(&fx, "pkg_00/f_001.rs");
+    assert_dirty("pkg_00/f_001.rs");
 
-    warm(&fx);
-    let b = fx.main.join("pkg_00/f_002.rs");
-    fs::set_permissions(&b, fs::Permissions::from_mode(0o755)).unwrap();
-    assert_dirty(&fx, "pkg_00/f_002.rs");
+    warm();
+    fs::set_permissions(fx.main.join("pkg_00/f_002.rs"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_dirty("pkg_00/f_002.rs");
 
-    warm(&fx);
-    let c = fx.main.join("pkg_00/f_003.rs");
+    warm();
+    let (c, tmp) = (fx.main.join("pkg_00/f_003.rs"), fx.main.join("pkg_00/f_003.rs.tmp"));
     let mtime = fs::metadata(&c).unwrap().modified().unwrap();
-    let tmp = fx.main.join("pkg_00/f_003.rs.tmp");
     fs::write(&tmp, fs::read_to_string(&c).unwrap().replace("= 3;", "= 8;")).unwrap();
     fs::File::options().write(true).open(&tmp).unwrap().set_modified(mtime).unwrap();
     fs::rename(&tmp, &c).unwrap();
-    assert_dirty(&fx, "pkg_00/f_003.rs");
+    assert_dirty("pkg_00/f_003.rs");
 
     advance_fs_tick(&fx);
     fx.layr(&fx.main, ["status"]).ok().unwrap();
@@ -85,28 +74,32 @@ fn stat_cache_detects_immediate_changes_that_keep_size_and_mtime() {
     }
 }
 
+fn write_rel(base: &std::path::Path, rel: &str, body: &str) {
+    let p = base.join(rel);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, body).unwrap();
+}
+
 /// Same-head checkpoint rollback survives dirty `layr.toml` re-routing and preserves `0600` perms.
 #[test]
 fn same_heads_checkpoint_rollback_preserves_rerouted_files_and_private_perms() {
     use std::os::unix::fs::PermissionsExt;
     let fx = RepoFixture::init("cp-rb-safety", "demo");
-    fs::create_dir_all(fx.main.join("src")).unwrap();
-    fs::write(fx.main.join("src/a.txt"), "main-content\n").unwrap();
+    write_rel(&fx.main, "src/a.txt", "main-content\n");
     fx.layr(&fx.main, ["snap", "-m", "init"]).ok().unwrap();
     fx.layr(&fx.main, ["layer", "create", "sec", "--visibility", "private", "--paths", "secrets/**"]).ok().unwrap();
     fx.layr(&fx.main, ["snap", "-m", "add sec layer"]).ok().unwrap();
-    fs::create_dir_all(fx.main.join("secrets")).unwrap();
     let sec_file = fx.main.join("secrets/key.txt");
-    fs::write(&sec_file, "top-secret\n").unwrap();
+    write_rel(&fx.main, "secrets/key.txt", "top-secret\n");
     fs::set_permissions(&sec_file, fs::Permissions::from_mode(0o600)).unwrap();
     fx.layr(&fx.main, ["snap", "--layer", "sec", "-m", "commit secret"]).ok().unwrap();
-
     fx.layr(&fx.main, ["snap", "--checkpoint"]).ok().unwrap();
-    let mut cfg = fs::read_to_string(fx.main.join("layr.toml")).unwrap();
-    cfg.push_str("\n[layers.rerouted]\nvisibility = \"private\"\npaths = [\"src/**\"]\n");
+    let cfg = format!(
+        "{}\n[layers.rerouted]\nvisibility = \"private\"\npaths = [\"src/**\"]\n",
+        fs::read_to_string(fx.main.join("layr.toml")).unwrap()
+    );
     fs::write(fx.main.join("layr.toml"), cfg).unwrap();
     fs::remove_file(&sec_file).unwrap();
-
     fx.layr(&fx.main, ["undo", "--checkpoint", "1"]).ok().unwrap();
     assert_eq!(fs::read_to_string(fx.main.join("src/a.txt")).unwrap(), "main-content\n");
     assert_eq!(fs::read_to_string(&sec_file).unwrap(), "top-secret\n");
@@ -118,24 +111,23 @@ fn same_heads_checkpoint_rollback_preserves_rerouted_files_and_private_perms() {
 fn directory_to_symlink_swap_undo_restores_directory_and_refuses_untracked_ancestor() {
     use std::os::unix::fs::symlink;
     let fx = RepoFixture::init("dir-symlink-undo", "demo");
-    fs::create_dir_all(fx.main.join(".vscode/sub")).unwrap();
-    fs::create_dir_all(fx.main.join(".zed")).unwrap();
-    fs::write(fx.main.join(".vscode/extensions.json"), "{\"rec\":[\"a\"]}\n").unwrap();
-    fs::write(fx.main.join(".vscode/sub/nested.json"), "{\"n\":1}\n").unwrap();
-    fs::write(fx.main.join(".zed/extensions.json"), "{\"rec\":[\"z\"]}\n").unwrap();
-    fs::write(fx.main.join(".zed/sub"), "obstructing regular file in target\n").unwrap();
+    for (p, b) in [
+        (".vscode/extensions.json", "{\"rec\":[\"a\"]}\n"),
+        (".vscode/sub/nested.json", "{\"n\":1}\n"),
+        (".zed/extensions.json", "{\"rec\":[\"z\"]}\n"),
+        (".zed/sub", "obstructing regular file in target\n"),
+    ] {
+        write_rel(&fx.main, p, b);
+    }
     fx.layr(&fx.main, ["snap", "-m", "init dirs"]).ok().unwrap();
-
     fs::remove_dir_all(fx.main.join(".vscode")).unwrap();
     symlink(".zed", fx.main.join(".vscode")).unwrap();
     fx.layr(&fx.main, ["snap", "-m", "swap vscode dir to symlink"]).ok().unwrap();
-
     fx.layr(&fx.main, ["undo", "--json"]).ok().unwrap();
     let md = fx.main.join(".vscode").symlink_metadata().unwrap();
     assert!(md.is_dir() && !md.file_type().is_symlink());
     assert_eq!(fs::read_to_string(fx.main.join(".vscode/sub/nested.json")).unwrap(), "{\"n\":1}\n");
     assert!(fx.sb.cmd("git", Some(&fx.main), ["status", "--porcelain"]).ok().unwrap().stdout.trim().is_empty());
-
     fs::remove_dir_all(fx.main.join(".vscode")).unwrap();
     fx.layr(&fx.main, ["snap", "-m", "delete vscode"]).ok().unwrap();
     symlink(".zed", fx.main.join(".vscode")).unwrap();
@@ -149,34 +141,41 @@ fn feature_line_layer_reroute_isolates_siblings_and_undo_restores_layers() {
     if !require_trusted_ctime(&fx, "feature_line_layer_reroute_isolates_siblings_and_undo_restores_layers") {
         return;
     }
-    fs::create_dir_all(fx.main.join("docs/diagrams")).unwrap();
-    fs::write(fx.main.join("docs/diagrams/arch.mmd"), "graph TD; A-->B;\n").unwrap();
-    fx.layr(&fx.main, ["snap", "-m", "init docs"]).ok().unwrap();
-    fx.layr(&fx.main, ["layer", "create", "secrets", "--visibility", "private", "--paths", "secrets/**"]).ok().unwrap();
-    fx.layr(&fx.main, ["snap", "-m", "add secrets layer"]).ok().unwrap();
-
-    fx.layr(&fx.main, ["fork", "other"]).ok().unwrap();
-    fx.layr(&fx.main, ["fork", "rr"]).ok().unwrap();
+    write_rel(&fx.main, "docs/diagrams/arch.mmd", "graph TD; A-->B;\n");
+    for a in [
+        &["snap", "-m", "init docs"][..],
+        &["layer", "create", "secrets", "--visibility", "private", "--paths", "secrets/**"],
+        &["snap", "-m", "add secrets layer"],
+        &["fork", "other"],
+        &["fork", "rr"],
+    ] {
+        fx.layr(&fx.main, a).ok().unwrap();
+    }
     advance_fs_tick(&fx);
     fx.layr(&fx.line("other"), ["status", "--json"]).ok().unwrap();
-
     let rr = fx.line("rr");
-    let widened = "[layers.secrets]\nvisibility = \"private\"\npaths = [\"secrets/**\", \"docs/diagrams/**\"]\n";
-    fs::write(rr.join("layr.toml"), widened).unwrap();
+    fs::write(
+        rr.join("layr.toml"),
+        "[layers.secrets]\nvisibility = \"private\"\npaths = [\"secrets/**\", \"docs/diagrams/**\"]\n",
+    )
+    .unwrap();
     assert!(!fx.layr(&rr, ["snap", "--layer", "secrets", "-m", "partial"]).run().unwrap().success);
     fx.layr(&rr, ["snap", "--allow-mixed", "-m", "reroute"]).ok().unwrap();
     let (other_st, other_cost) = fx.layr(&fx.line("other"), ["status", "--json"]).measure().unwrap();
-    assert!(other_st.json_value().unwrap()["changes_by_layer"].as_object().unwrap().is_empty());
-    assert_eq!(other_cost.get(Cost::FilesHashed), 0);
-
+    assert!(
+        other_st.json_value().unwrap()["changes_by_layer"].as_object().unwrap().is_empty()
+            && other_cost.get(Cost::FilesHashed) == 0
+    );
     fx.layr(&rr, ["land", "--json"]).ok().unwrap();
     let leak_file = fx.line("other").join("docs/diagrams/uncommitted-secret.mmd");
     fs::write(&leak_file, "SECRET\n").unwrap();
-    let log = fx.layr(&fx.main, ["undo", "--log", "-n", "1", "--json"]).ok().unwrap().json_value().unwrap();
-    let land_op = log[0]["op_id"].as_str().unwrap();
-    assert!(fx.layr(&fx.main, ["undo", "--op", land_op]).fails().unwrap().stderr.contains("uncommitted-secret.mmd"));
+    let land_op = fx.layr(&fx.main, ["undo", "--log", "-n", "1", "--json"]).ok().unwrap().json_value().unwrap()[0]["op_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(fx.layr(&fx.main, ["undo", "--op", &land_op]).fails().unwrap().stderr.contains("uncommitted-secret.mmd"));
     fs::remove_file(&leak_file).unwrap();
-    fx.layr(&fx.main, ["undo", "--op", land_op, "--json"]).ok().unwrap();
+    fx.layr(&fx.main, ["undo", "--op", &land_op, "--json"]).ok().unwrap();
 }
 
 /// Multi-level Cargo workspace globs promote warm caches across `land` -> `fork` with 0 rebuilt units.
@@ -188,34 +187,31 @@ fn nested_cargo_workspace_glob_cache_promotion_rebuilds_zero_units() {
     {
         return;
     }
-    let write = |rel: &str, body: &str| {
-        let p = fx.main.join(rel);
-        fs::create_dir_all(p.parent().unwrap()).unwrap();
-        fs::write(p, body).unwrap();
-    };
-    write("layr.toml", "[caches.cargo]\npath = \"target\"\nadapter = \"cargo\"\n");
-    write("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*/*\"]\n");
-    write("crates/domain/core_a/Cargo.toml", "[package]\nname = \"core_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
-    write("crates/domain/core_a/src/lib.rs", "pub fn v() -> u32 { 1 }\n");
-    write(
-        "crates/app/bin_b/Cargo.toml",
-        "[package]\nname = \"bin_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncore_a = { path = \"../../domain/core_a\" }\n",
-    );
-    write("crates/app/bin_b/src/main.rs", "fn main() { println!(\"{}\", core_a::v()); }\n");
+    for (p, b) in [
+        ("layr.toml", "[caches.cargo]\npath = \"target\"\nadapter = \"cargo\"\n"),
+        ("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*/*\"]\n"),
+        ("crates/domain/core_a/Cargo.toml", "[package]\nname = \"core_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("crates/domain/core_a/src/lib.rs", "pub fn v() -> u32 { 1 }\n"),
+        (
+            "crates/app/bin_b/Cargo.toml",
+            "[package]\nname = \"bin_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncore_a = { path = \"../../domain/core_a\" }\n",
+        ),
+        ("crates/app/bin_b/src/main.rs", "fn main() { println!(\"{}\", core_a::v()); }\n"),
+    ] {
+        write_rel(&fx.main, p, b);
+    }
     fx.sb.cmd("cargo", Some(&fx.main), ["generate-lockfile", "--offline"]).ok().unwrap();
     fx.layr(&fx.main, ["snap", "-m", "init nested cargo workspace"]).ok().unwrap();
     fx.sb.cmd("cargo", Some(&fx.main), ["check", "--offline", "--workspace"]).ok().unwrap();
     fx.layr(&fx.main, ["cache", "save", "cargo", "--json"]).ok().unwrap();
-
     assert_eq!(fx.layr(&fx.main, ["fork", "f1", "--json"]).ok().unwrap().json_value().unwrap()["caches"]["cargo"], "exact");
     let f1 = fx.line("f1");
     fs::write(f1.join("crates/domain/core_a/src/.lib.rs.tmp"), "pub fn v() -> u32 { 2 }\n").unwrap();
     fs::rename(f1.join("crates/domain/core_a/src/.lib.rs.tmp"), f1.join("crates/domain/core_a/src/lib.rs")).unwrap();
     fx.sb.cmd("cargo", Some(&f1), ["check", "--offline", "--workspace"]).ok().unwrap();
-    fx.layr(&f1, ["snap", "-m", "bump core_a"]).ok().unwrap();
-    fx.layr(&f1, ["cache", "save", "cargo", "--json"]).ok().unwrap();
-    fx.layr(&f1, ["land", "--close", "--json"]).ok().unwrap();
-
+    for a in [&["snap", "-m", "bump core_a"][..], &["cache", "save", "cargo", "--json"], &["land", "--close", "--json"]] {
+        fx.layr(&f1, a).ok().unwrap();
+    }
     assert_eq!(fx.layr(&fx.main, ["fork", "post", "--json"]).ok().unwrap().json_value().unwrap()["caches"]["cargo"], "exact");
     let check = fx.sb.cmd("cargo", Some(&fx.line("post")), ["check", "-v", "--offline", "--workspace"]).ok().unwrap();
     let rebuilt: Vec<_> = check

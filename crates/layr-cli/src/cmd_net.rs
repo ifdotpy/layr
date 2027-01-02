@@ -1686,6 +1686,7 @@ mod tests {
             explicit_line: None,
             json: false,
             cwd: home.clone(),
+            ..Default::default()
         };
         cmd_gc(&ctx_foreign, true, 0, None).unwrap();
         {

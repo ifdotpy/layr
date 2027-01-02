@@ -12,6 +12,7 @@ fn test_ctx() -> CliCtx {
         explicit_line: Some("main".into()),
         json: false,
         cwd: PathBuf::from("."),
+        ..Default::default()
     }
 }
 
@@ -68,6 +69,7 @@ fn selectors_are_checked_before_side_effects() {
         explicit_line: None,
         json: true,
         cwd: cwd.clone(),
+        ..Default::default()
     };
     let call = |name, args| match dispatch_in_process(&ctx, name, args) {
         InProcessDispatch::Handled(Ok(text)) => Some(serde_json::from_str::<Value>(&text).unwrap()),
@@ -145,6 +147,7 @@ fn mcp_in_process_write_tools_fork_snap_run_land_and_undo() {
         explicit_line: None,
         json: true,
         cwd: main_dir.clone(),
+        ..Default::default()
     };
 
     // 1. Fork in-process
@@ -565,6 +568,7 @@ fn mcp_blame_sys_stats_amend_bisect_and_pickaxe() {
         explicit_line: None,
         json: true,
         cwd: cwd.clone(),
+        ..Default::default()
     };
     let send = |req: Value| -> Value {
         let raw = handle_mcp_line(&ctx, &req.to_string()).unwrap();

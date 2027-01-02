@@ -199,12 +199,6 @@ pub struct ChildPeer {
     pub peer_id: String,
 }
 
-impl ChildPeer {
-    pub fn snapshot(&self) -> HomeSnapshot {
-        self.ledger.read_snapshot()
-    }
-}
-
 impl Drop for ChildPeer {
     fn drop(&mut self) {
         let _ = stop_child(&mut self.child, Duration::from_secs(5));
@@ -475,28 +469,7 @@ impl World {
         } else {
             None
         };
-        Ok((daemon_before, self.peer.as_ref().map(ChildPeer::snapshot)))
-    }
-
-    fn collect_wire_and_peer(
-        &self,
-        peer_before: Option<HomeSnapshot>,
-    ) -> Result<(Option<HomeSnapshot>, WireStats, Option<u64>, Option<u64>)> {
-        let (mut wire, mut peer_snap, mut exp_acc, mut act_acc) = (WireStats::default(), None, None, None);
-        if let Some(p) = &self.peer {
-            p.ledger.wait_in_flight(Duration::from_secs(15))?;
-            peer_snap = Some(p.snapshot().checked_delta(&peer_before.unwrap_or_default())?);
-            let w = p.relay.snapshot();
-            (wire.sent, wire.received, wire.connects) =
-                (wire.sent + w.sent, wire.received + w.received, wire.connects + w.connects);
-        }
-        if let Some(m) = &self.relayed_mock {
-            let w = m.relay.snapshot();
-            (wire.sent, wire.received, wire.connects) =
-                (wire.sent + w.sent, wire.received + w.received, wire.connects + w.connects);
-            (exp_acc, act_acc) = (Some(w.connects), Some(m.mock.accepted_conns()));
-        }
-        Ok((peer_snap, wire, exp_acc, act_acc))
+        Ok((daemon_before, self.peer.as_ref().map(|p| p.ledger.read_snapshot())))
     }
 
     pub fn layr<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(&self, cwd: Option<&Path>, args: I) -> Result<Shot> {
@@ -522,7 +495,20 @@ impl World {
         peer_before: Option<HomeSnapshot>,
         abnormal_exit: Option<String>,
     ) -> Result<Shot> {
-        let (peer_snap, wire, expected_mock_accepted, actual_mock_accepted) = self.collect_wire_and_peer(peer_before)?;
+        let (mut wire, mut peer_snap, mut exp_acc, mut act_acc) = (WireStats::default(), None, None, None);
+        let add_wire = |dst: &mut WireStats, w: WireStats| {
+            (dst.sent, dst.received, dst.connects) = (dst.sent + w.sent, dst.received + w.received, dst.connects + w.connects);
+        };
+        if let Some(p) = &self.peer {
+            p.ledger.wait_in_flight(Duration::from_secs(15))?;
+            peer_snap = Some(p.ledger.read_snapshot().checked_delta(&peer_before.unwrap_or_default())?);
+            add_wire(&mut wire, p.relay.snapshot());
+        }
+        if let Some(m) = &self.relayed_mock {
+            let w = m.relay.snapshot();
+            add_wire(&mut wire, w);
+            (exp_acc, act_acc) = (Some(w.connects), Some(m.mock.accepted_conns()));
+        }
         Ok(Shot {
             outcome,
             work_dir: cwd.unwrap_or(&self.main).to_path_buf(),
@@ -530,8 +516,8 @@ impl World {
             peer_snap,
             wire,
             shim_execs: self.shims.executed_tools().len(),
-            expected_mock_accepted,
-            actual_mock_accepted,
+            expected_mock_accepted: exp_acc,
+            actual_mock_accepted: act_acc,
             abnormal_exit,
         })
     }

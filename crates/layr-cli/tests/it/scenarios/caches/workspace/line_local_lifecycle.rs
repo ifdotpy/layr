@@ -383,7 +383,33 @@ fn workspace_flag_on_registered_line_saves_managed_symlink_cache() -> Result<()>
     for a in [&["init", "-q"][..], &["add", "layr.toml"], &["commit", "-qm", "init"]] {
         git_in(&sb, &nested, a)?;
     }
+    fs::write(nested.join(".layr-project"), "markerproj:main\n")?;
+    sb.layr(&bin, Some(&nested), ["cache", "save", "build", "--workspace", "."]).ok()?;
     sb.layr(&bin, Some(sb.dir()), ["-p", "nest", "cache", "save", "build", "--workspace", nested.to_str().unwrap()]).ok()?;
+    // Implicit cache fallback without layr.toml or .gitignore, plus explicit --home isolation & non-default -p guard.
+    sb.layr(&bin, Some(sb.dir()), ["new", "plain"]).ok()?;
+    let plain_main = sb.home().join("projects/plain/lines/main");
+    fs::write(plain_main.join("src.rs"), "fn main() {}\n")?;
+    sb.layr(&bin, Some(&plain_main), ["snap", "-m", "init"]).ok()?;
+    fs::create_dir_all(plain_main.join("target/debug"))?;
+    fs::write(plain_main.join("target/debug/out.o"), b"obj")?;
+    sb.layr(&bin, Some(sb.dir()), ["cache", "save", "target", "--workspace", plain_main.to_str().unwrap()]).ok()?;
+    let (other_home, fake_user) = (sb.dir().join("home-b"), sb.dir().join("user-home"));
+    fs::create_dir_all(&other_home)?;
+    fs::create_dir_all(&fake_user)?;
+    layr_core::GlobalConfig::load_or_init(sb.home())?;
+    let _ = sb
+        .cmd(&bin, Some(sb.dir()), ["--home", other_home.to_str().unwrap(), "cache", "save", "build", "--workspace", feat_s])
+        .env("HOME", &fake_user)
+        .env_remove("LAYR_HOME")
+        .run()?;
+    assert!(!other_home.join("projects/demo").exists());
+    let mismatch = sb
+        .cmd(&bin, Some(sb.dir()), ["-p", "foreign", "cache", "save", "build", "--workspace", feat_s])
+        .env("HOME", &fake_user)
+        .env_remove("LAYR_HOME")
+        .run()?;
+    assert!(!mismatch.success && mismatch.stderr.contains("belongs to project 'demo'"), "mismatch: {}", mismatch.stderr);
     fs::write(feat_dir.join("sub/a.txt"), "v2")?;
     for a in [&["add", "sub/a.txt"][..], &["commit", "-qm", "native"]] {
         git_in(&sb, &feat_dir, a)?;

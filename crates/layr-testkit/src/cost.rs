@@ -100,52 +100,40 @@ impl LedgerHandle {
     fn wait_until(&self, timeout: Duration, require_flock: bool) -> Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
-            let (flock_free, in_flight) = if !require_flock {
-                (true, self.in_flight())
-            } else {
-                match self.file.try_lock() {
-                    Ok(()) => {
-                        // Hold `LOCK_EX` while checking `in_flight` so a child spawning in the
-                        // parent-exit/child-attach gap cannot slip between unlock and load.
-                        let inflight = self.in_flight();
-                        let _ = self.file.unlock();
-                        (true, inflight)
-                    }
-                    Err(fs::TryLockError::WouldBlock) => (false, self.in_flight()),
-                    Err(e) => return Err(e.into()),
+            let (flock_free, in_flight) = match require_flock.then(|| self.file.try_lock()) {
+                None => (true, self.in_flight()),
+                Some(Ok(())) => {
+                    // Hold `LOCK_EX` while reading `in_flight` to close the spawn-vs-attach gap.
+                    let inflight = self.in_flight();
+                    let _ = self.file.unlock();
+                    (true, inflight)
                 }
+                Some(Err(fs::TryLockError::WouldBlock)) => (false, self.in_flight()),
+                Some(Err(e)) => return Err(e.into()),
             };
             if flock_free && in_flight == 0 {
                 return Ok(());
             }
-            if Instant::now() >= deadline {
-                bail!(
-                    "ledger {} did not drain within {:?} (flock_free={flock_free}, in_flight={in_flight})",
-                    self.path.display(),
-                    timeout
-                );
-            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "ledger {} did not drain within {timeout:?} (flock_free={flock_free}, in_flight={in_flight})",
+                self.path.display()
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
     }
 
-    /// Wait until every attached Layr process releases `flock(LOCK_SH)` AND `in_flight == 0`.
     pub fn drain(&self, timeout: Duration) -> Result<()> {
         self.wait_until(timeout, true)
     }
-    /// Wait ONLY for `in_flight == 0` (used while a long-lived daemon intentionally stays running).
     pub fn wait_in_flight(&self, timeout: Duration) -> Result<()> {
         self.wait_until(timeout, false)
     }
     pub fn in_flight(&self) -> u64 {
         #[cfg(unix)]
-        {
-            self.ledger().in_flight.load(Acquire)
-        }
+        return self.ledger().in_flight.load(Acquire);
         #[cfg(not(unix))]
-        {
-            0
-        }
+        0
     }
     pub fn reset_leaf(&self) {
         #[cfg(unix)]
@@ -168,9 +156,7 @@ impl LedgerHandle {
             HomeSnapshot { leaf_hash: l.leaf.load(Acquire), banks, net_ops }
         }
         #[cfg(not(unix))]
-        {
-            HomeSnapshot::default()
-        }
+        HomeSnapshot::default()
     }
 }
 
@@ -185,17 +171,11 @@ impl Drop for LedgerHandle {
 }
 
 /// Complete snapshot of one `LAYR_HOME`'s mmap ledger (all 4 role banks + `NetOp` counts + root leaf).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HomeSnapshot {
     pub leaf_hash: u64,
     pub banks: [[u64; Cost::COUNT]; Bank::COUNT],
     pub net_ops: [[u64; NetOp::COUNT]; Bank::COUNT],
-}
-
-impl Default for HomeSnapshot {
-    fn default() -> Self {
-        Self { leaf_hash: 0, banks: [[0u64; Cost::COUNT]; Bank::COUNT], net_ops: [[0u64; NetOp::COUNT]; Bank::COUNT] }
-    }
 }
 
 impl HomeSnapshot {
@@ -366,12 +346,9 @@ pub enum Want {
     Int(i64),
     Bool(bool),
     NonEmpty,
-    WorldN,
     WorldNPlus(i64),
-    LenEqN,
     LenAtLeastN,
     LenEq(usize),
-    LenAtLeast(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -396,14 +373,6 @@ pub enum Requires {
     LinuxNodeRoot,
 }
 
-const fn validate_want(w: Want) {
-    match w {
-        Want::Exact(s) | Want::Contains(s) => assert!(!s.is_empty(), "Want::Exact/Contains cannot match an empty string"),
-        Want::LenAtLeast(k) => assert!(k > 0, "Want::LenAtLeast(0) is vacuous; require k >= 1"),
-        _ => {}
-    }
-}
-
 pub const fn validate_witnesses(ws: &[Witness]) {
     assert!(!ws.is_empty(), "contract row must declare at least one non-Exit Witness");
     let (mut has_functional, mut i) = (false, 0);
@@ -411,7 +380,9 @@ pub const fn validate_witnesses(ws: &[Witness]) {
         match ws[i] {
             Witness::Exit(_) => {}
             Witness::Json(_, want) | Witness::Stdout(want) | Witness::Stderr(want) => {
-                validate_want(want);
+                if let Want::Exact(s) | Want::Contains(s) = want {
+                    assert!(!s.is_empty(), "Want::Exact/Contains cannot match an empty string");
+                }
                 has_functional = true;
             }
             Witness::FileExists(rel) | Witness::FileAbsent(rel) => {
@@ -528,36 +499,23 @@ fn check_want_str(label: &str, actual: &str, want: Want, errors: &mut Vec<String
 }
 
 fn check_want_json(label: &str, val: &serde_json::Value, want: Want, world_n: usize, errors: &mut Vec<String>) {
-    let n = world_n as i64;
     let len_of = |v: &serde_json::Value| v.as_array().map(Vec::len).or_else(|| v.as_object().map(serde_json::Map::len));
-    match want {
-        Want::Exact(s) if val.as_str() != Some(s) => errors.push(format!("{label}: expected {s:?}, got {val}")),
-        Want::Contains(s) if !val.as_str().is_some_and(|a| a.contains(s)) => {
-            errors.push(format!("{label}: missing {s:?} in {val}"))
-        }
-        Want::Int(x) if val.as_i64() != Some(x) => errors.push(format!("{label}: expected {x}, got {val}")),
-        Want::Bool(b) if val.as_bool() != Some(b) => errors.push(format!("{label}: expected {b}, got {val}")),
-        Want::NonEmpty
-            if val.is_null()
-                || val.as_bool() == Some(false)
-                || val.as_str().is_some_and(|s| s.trim().is_empty())
-                || len_of(val) == Some(0) =>
-        {
-            errors.push(format!("{label}: expected non-empty JSON value, got {val}"));
-        }
-        Want::WorldN if val.as_i64() != Some(n) => errors.push(format!("{label}: expected WorldN={n}, got {val}")),
-        Want::WorldNPlus(off) if val.as_i64() != Some(n + off) => {
-            errors.push(format!("{label}: expected WorldN+{off}={}, got {val}", n + off))
-        }
-        Want::LenEqN if len_of(val) != Some(world_n) => errors.push(format!("{label}: expected len=={world_n}, got {val}")),
-        Want::LenAtLeastN if !len_of(val).is_some_and(|l| l >= world_n) => {
-            errors.push(format!("{label}: expected len>={world_n}, got {val}"))
-        }
-        Want::LenEq(k) if len_of(val) != Some(k) => errors.push(format!("{label}: expected len=={k}, got {val}")),
-        Want::LenAtLeast(k) if !len_of(val).is_some_and(|l| l >= k) => {
-            errors.push(format!("{label}: expected len>={k}, got {val}"))
-        }
-        _ => {}
+    let mismatch = match want {
+        Want::Exact(s) => (val.as_str() != Some(s)).then(|| format!("expected {s:?}")),
+        Want::Contains(s) => (!val.as_str().is_some_and(|a| a.contains(s))).then(|| format!("missing {s:?}")),
+        Want::Int(x) => (val.as_i64() != Some(x)).then(|| format!("expected {x}")),
+        Want::Bool(b) => (val.as_bool() != Some(b)).then(|| format!("expected {b}")),
+        Want::NonEmpty => (val.is_null()
+            || val.as_bool() == Some(false)
+            || val.as_str().is_some_and(|s| s.trim().is_empty())
+            || len_of(val) == Some(0))
+        .then(|| "expected non-empty JSON value".into()),
+        Want::WorldNPlus(off) => (val.as_i64() != Some(world_n as i64 + off)).then(|| format!("expected WorldN+{off}")),
+        Want::LenAtLeastN => (!len_of(val).is_some_and(|l| l >= world_n)).then(|| format!("expected len>={world_n}")),
+        Want::LenEq(k) => (len_of(val) != Some(k)).then(|| format!("expected len=={k}")),
+    };
+    if let Some(msg) = mismatch {
+        errors.push(format!("{label}: {msg}, got {val}"));
     }
 }
 
