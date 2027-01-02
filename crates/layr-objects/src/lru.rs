@@ -2,7 +2,6 @@
 //! block caches (`layr-node`).
 
 use std::{
-    borrow::Borrow,
     collections::{HashMap, VecDeque},
     hash::Hash,
 };
@@ -28,10 +27,7 @@ impl<K: Eq + Hash + Clone, V> StampedLru<K, V> {
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
-    pub fn contains_key<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> bool
-    where
-        K: Borrow<Q>,
-    {
+    pub fn contains_key(&self, key: &K) -> bool {
         self.map.contains_key(key)
     }
 
@@ -42,10 +38,7 @@ impl<K: Eq + Hash + Clone, V> StampedLru<K, V> {
     }
 
     /// Promote `key` to MRU and return a shared reference to its value if present.
-    pub fn touch<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> Option<&V>
-    where
-        K: Borrow<Q>,
-    {
+    pub fn touch(&mut self, key: &K) -> Option<&V> {
         let owned = self.map.get_key_value(key)?.0.clone();
         let stamp = self.alloc_stamp();
         self.order.push_back((owned, stamp));
@@ -65,10 +58,7 @@ impl<K: Eq + Hash + Clone, V> StampedLru<K, V> {
         old
     }
 
-    pub fn remove<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> Option<V>
-    where
-        K: Borrow<Q>,
-    {
+    pub fn remove(&mut self, key: &K) -> Option<V> {
         let removed = self.map.remove(key).map(|(v, _)| v);
         if removed.is_some() {
             self.compact_if_needed();

@@ -13,16 +13,18 @@ use anyhow::{Result, bail};
 use std::{
     io::{ErrorKind::UnexpectedEof, Read, Write},
     mem::DropGuard,
+    net::Shutdown,
     os::unix::net::UnixStream,
     sync::mpsc,
     thread,
+    time::Duration,
 };
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
 #[cfg(target_os = "linux")]
-use std::{sync::Mutex, thread::JoinHandle, time::Duration};
+use std::{sync::Mutex, thread::JoinHandle};
 
 pub const NBD_REQUEST_MAGIC: u32 = 0x2560_9513;
 pub const NBD_REPLY_MAGIC: u32 = 0x6744_6698;
@@ -43,6 +45,7 @@ pub const NBD_FLAG_SEND_FLUSH: u64 = 1 << 2;
 pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> Result<()> {
     let mut reader = stream.try_clone()?;
     let (reply_tx, reply_rx) = mpsc::channel::<Option<(u64, u32, Vec<u8>)>>();
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
     let writer_thread = thread::Builder::new().name("layr-nbd-tx".into()).spawn(move || {
         let mut w = stream;
         for msg in reply_rx {
@@ -53,6 +56,7 @@ pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> R
                 break;
             }
         }
+        let _ = done_tx.send(());
     })?;
     let mut hdr = [0u8; 28];
 
@@ -111,9 +115,13 @@ pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> R
             break;
         }
     }
-    // Signal stop so pending parked remote reads never stall teardown after DISC or EOF.
+    // Signal stop so parked remote reads never stall teardown; if the client stopped draining
+    // replies and blocked `write_all`, shut down the socket after a brief grace window.
     let _ = reply_tx.send(None);
     drop(reply_tx);
+    if done_rx.recv_timeout(Duration::from_millis(200)).is_err() {
+        let _ = reader.shutdown(Shutdown::Both);
+    }
     let _ = writer_thread.join();
     loop_res
 }

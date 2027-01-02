@@ -108,20 +108,22 @@ impl ReaddirCache {
         Self { capacity, inner: Mutex::new(StampedLru::with_capacity(capacity.min(64))) }
     }
 
+    fn inner_l(&self) -> std::sync::MutexGuard<'_, StampedLru<ListingKey, Arc<Vec<DirEntry>>>> {
+        self.inner.lock().unwrap()
+    }
+
     pub fn cached_dirs(&self) -> usize {
-        self.inner.lock().unwrap().len()
+        self.inner_l().len()
     }
 
     /// Drop every cached listing (for example on unmount or rollback).
     pub fn clear(&self) {
-        let drained = self.inner.lock().unwrap().drain_values();
-        drop(drained);
+        drop(self.inner_l().drain_values());
     }
 
     /// Drop the listings of every state of directory `dir_ino` (for example when its inode is freed).
     pub fn evict_dir(&self, dir_ino: u64) {
-        let drained = self.inner.lock().unwrap().remove_where(|k| k.0 == dir_ino);
-        drop(drained);
+        drop(self.inner_l().remove_where(|k| k.0 == dir_ino));
     }
 
     /// Return up to `max_entries` (0 = all) entries of the directory state `key` after `cookie`.
@@ -140,13 +142,13 @@ impl ReaddirCache {
         if cookie != 0 && !(FIRST_ENTRY_COOKIE..=MAX_VALID_COOKIE).contains(&cookie) {
             return Err(VfsError::InvalidCookie);
         }
-        let cached = if cookie == 0 { None } else { self.inner.lock().unwrap().touch(&key).cloned() };
+        let cached = if cookie == 0 { None } else { self.inner_l().touch(&key).cloned() };
         let listing = match cached {
             Some(l) => l,
             None => {
                 let l = Arc::new(assign_cookies(build()?)?);
                 let evicted = {
-                    let mut g = self.inner.lock().unwrap();
+                    let mut g = self.inner_l();
                     (g.insert(key, Arc::clone(&l)), g.evict_to_len(self.capacity))
                 };
                 drop(evicted);

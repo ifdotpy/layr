@@ -18,7 +18,8 @@ use RemoteTransport::*;
 use anyhow::{Context, Result, anyhow, bail};
 use http::{Method, StatusCode};
 use layr_core::{
-    git::{GitPushOutcome, PushMode, git_push_public_outcome, push_tracked, validate_strict_git_ref_name},
+    db::{advance_line_heads_tx, line_heads_json_conn},
+    git::{GitPushOutcome, PushMode, git_push_public_outcome, push_tracked, short_branch, validate_strict_git_ref_name},
     *,
 };
 use layr_objects::{
@@ -551,7 +552,7 @@ pub fn sync_push_git_layers_with_expect(
     };
     let git_layers = repo.sync_declared_layers_from_config(None)?;
     let mut report = GitLayerSyncReport::default();
-    let short_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+    let short_branch = short_branch(branch);
     for layer in git_layers {
         if explicit_layers.is_some_and(|ls| !ls.contains(&layer.name)) {
             continue;
@@ -591,7 +592,7 @@ pub fn sync_pull_git_layers(
     let line_path_buf =
         (line_name == MAIN_LAYER).then(|| repo.get_line(line_name)).transpose()?.flatten().map(|l| PathBuf::from(&l.path));
     let git_layers = repo.sync_declared_layers_with_remote_trust(line_path_buf.as_deref(), graceful_partial)?;
-    let short_branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+    let short_branch = short_branch(branch);
     let mut report = GitLayerSyncReport::default();
 
     for layer in git_layers {
@@ -638,12 +639,13 @@ pub fn sync_pull_git_layers(
                     repo.check_tree_transition_safe(&line, &old_heads, &line.layer_heads)?;
                 }
                 let updated_heads_map = repo.db.write(|tx| {
-                    let cur_json = layr_core::db::line_heads_json_conn(tx, &line.name)?.unwrap_or_default();
+                    let cur_json = line_heads_json_conn(tx, &line.name)?
+                        .ok_or_else(|| anyhow!("line '{}' disappeared during sync", line.name))?;
                     let mut cur: BTreeMap<_, _> = from_str(&cur_json).unwrap_or_default();
                     for (lname, oid) in &applied {
                         cur.insert(lname.clone(), oid.clone());
                     }
-                    layr_core::db::advance_line_heads_tx(tx, &line.name, &to_string(&cur)?, &cur_json)?;
+                    advance_line_heads_tx(tx, &line.name, &to_string(&cur)?, &cur_json)?;
                     Ok(cur)
                 })?;
                 line.layer_heads = updated_heads_map;

@@ -99,9 +99,9 @@ pub(crate) fn checkout_revisions(root: &Path, paths: &[&str]) -> Option<String> 
     let mut hash = blake3::Hasher::new();
     for rel in paths {
         let path = root.join(rel);
-        match path.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Ok(meta) if meta.is_file() && (1..=MAX_REVISION_FILE_BYTES).contains(&meta.len()) => {}
+        match layr_objects::fsutil::lstat_opt(&path) {
+            Ok(None) => continue,
+            Ok(Some(meta)) if meta.is_file() && (1..=MAX_REVISION_FILE_BYTES).contains(&meta.len()) => {}
             _ => return None,
         }
         hash.update(rel.as_bytes()).update(blake3::hash(&fs::read(path).ok()?).as_bytes());

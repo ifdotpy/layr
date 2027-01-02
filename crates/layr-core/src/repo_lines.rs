@@ -1,7 +1,7 @@
 //! Local line lifecycle (`line new/list/delete/attach/fork`) (ADR-0004).
 
 use crate::{
-    db::{CURRENT_SCHEMA_VERSION, ProjectDb, ref_is_protected_conn, require_utf8_path},
+    db::{CURRENT_SCHEMA_VERSION, ProjectDb, require_utf8_path},
     git::*,
     git_index,
     history::split_parent_suffix,
@@ -425,7 +425,7 @@ impl Repo {
         let abs_raw = if attach_path.is_absolute() { attach_path.to_path_buf() } else { env::current_dir()?.join(attach_path) };
         let abs_norm = resolve_path_with_symlinks(&abs_raw)?;
         let (mut cur, mut tail) = (abs_norm.as_path(), vec![]);
-        while cur.symlink_metadata().is_err() {
+        while !cur.lstat_exists() {
             let (Some(name), Some(par)) = (cur.file_name(), cur.parent()) else {
                 break;
             };
@@ -877,7 +877,7 @@ impl Repo {
             }
             return Ok(());
         }
-        if dg.join("index").symlink_metadata().is_err() {
+        if !dg.join("index").lstat_exists() {
             return Ok(());
         }
         let compare_oid = if require_synced {
@@ -1078,11 +1078,7 @@ impl Repo {
         while let Some((b, _)) = split_parent_suffix(base) {
             base = b.trim();
         }
-        if matches!(base, "@" | "HEAD" | "head") {
-            line_context.unwrap_or(MAIN_LAYER)
-        } else {
-            base.strip_prefix("refs/heads/").unwrap_or(base)
-        }
+        if matches!(base, "@" | "HEAD" | "head") { line_context.unwrap_or(MAIN_LAYER) } else { short_branch(base) }
     }
 
     /// If `rev` targets a line (including parent-suffix expressions like `@~1`, `feat ^`, or
@@ -1324,7 +1320,7 @@ impl Repo {
                 "cannot import active line branch '{rname}' from line '{line_name}'; run `layr snap -m ...` or move the native commit to another branch first"
             );
         }
-        if ref_is_protected_conn(conn, rname)? {
+        if conn.query_row("SELECT EXISTS(SELECT 1 FROM protections WHERE ref_name = ?1)", [rname], |r| r.get::<_, bool>(0))? {
             bail!("cannot import protected ref '{rname}' from line '{line_name}'");
         }
         let cur = Self::ref_state_conn(conn, MAIN_LAYER, rname)?;

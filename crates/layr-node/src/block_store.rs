@@ -528,13 +528,16 @@ impl HotsetRecorder {
     pub fn window(&self) -> Duration {
         self.window
     }
+    fn state_l(&self) -> MutexGuard<'_, HotsetRecorderState> {
+        self.state.lock().unwrap()
+    }
     #[cfg(test)]
     pub fn is_recording(&self) -> bool {
         self.recording_active.load(Relaxed)
     }
     #[cfg(test)]
     pub fn recorded_indices(&self) -> Vec<u32> {
-        self.state.lock().unwrap().order.clone()
+        self.state_l().order.clone()
     }
 
     fn spawn_peer_upload(&self, snapshot: Vec<u32>) {
@@ -565,7 +568,7 @@ impl HotsetRecorder {
 
         let mut start_timer = false;
         let to_persist: Option<Vec<u32>> = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state_l();
             if st.closed {
                 self.recording_active.store(false, Relaxed);
                 return false;
@@ -598,7 +601,7 @@ impl HotsetRecorder {
 
     fn persist_inner(&self, close_window: bool) -> Result<usize> {
         let snapshot = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state_l();
             if close_window {
                 st.closed = true;
                 self.recording_active.store(false, Relaxed);
@@ -611,7 +614,7 @@ impl HotsetRecorder {
 
         save_hotset_indices(&self.path(), &snapshot)?;
         self.spawn_peer_upload(snapshot.clone());
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state_l();
         st.persisted_len = st.persisted_len.max(snapshot.len());
         Ok(snapshot.len())
     }
@@ -651,6 +654,9 @@ impl ChunkIo {
     fn lru_l(&self) -> MutexGuard<'_, ChunkLru> {
         self.lru.lock().unwrap()
     }
+    fn inflight_l(&self) -> MutexGuard<'_, HashMap<ObjectId, Vec<ChunkReply>>> {
+        self.inflight.lock().unwrap()
+    }
     fn in_ram(&self, id: &ObjectId) -> bool {
         self.lru_l().contains(id)
     }
@@ -659,7 +665,7 @@ impl ChunkIo {
     /// flight, and return them for [`Self::spawn_batch`].
     fn reserve_missing(&self, candidates: &[ObjectId], limit: usize) -> Vec<ObjectId> {
         let lru = self.lru_l();
-        let mut inflight = self.inflight.lock().unwrap();
+        let mut inflight = self.inflight_l();
         let mut reserved = vec![];
         for id in candidates {
             if reserved.len() >= limit {
@@ -683,7 +689,7 @@ impl ChunkIo {
     }
 
     fn take_waiters(&self, id: &ObjectId) -> Vec<ChunkReply> {
-        self.inflight.lock().unwrap().remove(id).unwrap_or_default()
+        self.inflight_l().remove(id).unwrap_or_default()
     }
 
     /// Fetch in-flight chunks in one RPC, answer their waiters, then hand the frames to the NVMe worker.

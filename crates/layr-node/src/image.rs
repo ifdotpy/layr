@@ -18,7 +18,7 @@ use layr_net::{MeteredHttpClient, run_aws};
 use layr_objects::{
     ObjectPool,
     cost::NetOp,
-    fsutil::{LocalTool, local_tool_cmd, lossy, sha256_hex},
+    fsutil::{LocalTool, elapsed_ms, local_tool_cmd, lossy, sha256_hex},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, to_vec};
@@ -115,7 +115,7 @@ pub fn compose_and_publish_image(layr_home: &Path, pool: &ObjectPool, spec: &Ima
         let _ = fs::remove_dir_all(st);
     }
     let rep = build_res?;
-    let compose_ms = t0.elapsed().as_millis() as u64;
+    let compose_ms = elapsed_ms(t0);
 
     let t_push = Instant::now();
     let mut chunks_pushed = 0usize;
@@ -129,7 +129,7 @@ pub fn compose_and_publish_image(layr_home: &Path, pool: &ObjectPool, spec: &Ima
         .as_deref()
         .map(|oci_ref| push_layr_oci_manifest(oci_ref, spec, &rep.tree_id.to_hex(), rep.manifest.total_bytes))
         .transpose()?;
-    let push_ms = t_push.elapsed().as_millis() as u64;
+    let push_ms = elapsed_ms(t_push);
 
     Ok(ImageComposeReport {
         tree_id: rep.tree_id.to_hex(),

@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use layr_core::ProjectDb;
 use layr_objects::{
     ObjectPool,
-    fsutil::{FileStatKey, lossy, user_exec_cmd},
+    fsutil::{FileStatKey, elapsed_ms, lossy, user_exec_cmd},
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -461,7 +461,7 @@ pub fn seed_compdb(pool: &ObjectPool, db: &ProjectDb, entries: &[CompDbEntry], o
             }
         }
     }
-    report.elapsed_ms = started.elapsed().as_millis() as u64;
+    report.elapsed_ms = elapsed_ms(started);
     Ok(report)
 }
 

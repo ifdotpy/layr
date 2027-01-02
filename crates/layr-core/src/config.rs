@@ -4,7 +4,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use layr_objects::{
     decode_b64_array,
-    fsutil::{FileStatKey, lossy, lstat_opt, opt_io, write_file_atomic},
+    fsutil::{FileStatKey, LstatExt, lossy, lstat_opt, opt_io, write_file_atomic},
 };
 use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
@@ -513,7 +513,7 @@ impl RepoConfig {
             action_cache: ActionCacheDecl,
         }
         let read_one = |path: &Path| -> ActionCacheDecl {
-            if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            if !path.is_plain_file() {
                 return ActionCacheDecl::default();
             }
             let Ok(file) = fs::File::open(path) else {

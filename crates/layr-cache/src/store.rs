@@ -1358,9 +1358,7 @@ impl CacheManager {
         } else {
             validated_backing_dir(repo, scope, name, &decl.path)?
         };
-        if !matches!(work_path.symlink_metadata(), Err(e) if e.kind() == NotFound)
-            || !matches!(native_dir.symlink_metadata(), Err(e) if e.kind() == NotFound)
-        {
+        if !matches!(lstat_opt(&work_path), Ok(None)) || !matches!(lstat_opt(&native_dir), Ok(None)) {
             return Ok(false);
         }
         create_dir_all(&native_dir)?;
@@ -3462,10 +3460,9 @@ impl RestoreBatch {
     /// non-mtime is exempt; unknown, conflicting, pending-obligation, or unreadable siblings
     /// suppress lowering conservatively. Never trust sidecar `baseline_mtime` as a lower bound.
     pub fn preserve(&mut self, adapter: Option<&str>, dir: &Path, baseline: Option<i64>) {
-        match metadata(dir) {
-            Ok(m) if m.is_dir() => {}
+        match opt_io(metadata(dir)) {
+            Ok(Some(m)) if m.is_dir() => {}
             Ok(_) => return,
-            Err(e) if e.kind() == NotFound => return,
             Err(_) => {
                 self.live_floor = Some(0);
                 return;
@@ -3680,12 +3677,12 @@ fn discover_git_siblings(
             return;
         }
         let abs = root.join(rel);
-        match abs.join(CACHE_META_FILE).symlink_metadata() {
-            Ok(m) if m.is_file() => {
+        match lstat_opt(&abs.join(CACHE_META_FILE)) {
+            Ok(Some(m)) if m.is_file() => {
                 siblings.entry(rel.to_owned()).or_insert(None);
                 return;
             }
-            Err(e) if e.kind() == NotFound => {}
+            Ok(None) => {}
             _ => {
                 *unreadable = true;
                 return;
@@ -3754,11 +3751,11 @@ fn discover_git_siblings(
                         continue;
                     };
                     if norm != cache_norm && displaced.is_none_or(|d| d != norm) {
-                        match root.join(entry).symlink_metadata() {
-                            Ok(m) if m.is_file() => {
+                        match lstat_opt(&root.join(entry)) {
+                            Ok(Some(m)) if m.is_file() => {
                                 siblings.entry(norm).or_insert(None);
                             }
-                            Err(e) if e.kind() == NotFound => {}
+                            Ok(None) => {}
                             _ => {
                                 unreadable = true;
                             }

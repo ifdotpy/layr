@@ -7,7 +7,7 @@
 
 use crate::{git::clean_git_in, git_index::common_git_dir};
 use anyhow::{Result, bail};
-use layr_objects::fsutil::{fsync_file, lossy};
+use layr_objects::fsutil::{fsync_file, lossy, lstat_opt, opt_io};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
@@ -154,12 +154,11 @@ pub fn with_remotes(text: &str, remotes: &BTreeMap<String, String>) -> String {
 }
 
 fn read_non_symlink(path: &Path, label: &str) -> Result<Option<Vec<u8>>> {
-    match path.symlink_metadata() {
-        Ok(m) if m.is_symlink() => bail!("refusing to write through symlinked {label} '{}'", path.display()),
-        Ok(_) => Ok(Some(fs::read(path)?)),
-        Err(e) if e.kind() == NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+    let Some(m) = lstat_opt(path)? else { return Ok(None) };
+    if m.is_symlink() {
+        bail!("refusing to write through symlinked {label} '{}'", path.display());
     }
+    Ok(Some(fs::read(path)?))
 }
 
 fn write_atomic_replacing(
@@ -254,14 +253,14 @@ fn default_base_git_configs() -> Vec<PathBuf> {
 /// Byte-level check for active rules in a Git attributes file. Fails closed on read errors
 /// (other than `NotFound`) and handles non-UTF-8 comments/entries without dropping rules.
 pub(crate) fn attributes_file_has_rules(path: &Path) -> bool {
-    match fs::read(path) {
-        Ok(bytes) => bytes.split(|&b| b == b'\n').any(|line| {
-            let trimmed = line.trim_ascii();
-            !trimmed.is_empty() && !trimmed.starts_with(b"#")
-        }),
-        Err(e) if e.kind() == NotFound => false,
-        Err(_) => true,
-    }
+    opt_io(fs::read(path)).map_or(true, |o| {
+        o.is_some_and(|bytes| {
+            bytes.split(|&b| b == b'\n').any(|line| {
+                let trimmed = line.trim_ascii();
+                !trimmed.is_empty() && !trimmed.starts_with(b"#")
+            })
+        })
+    })
 }
 
 /// Single global Git config file matching `git config --global` precedence:
@@ -351,12 +350,10 @@ fn parse_git_bool(v: Option<&str>) -> Option<bool> {
 
 fn scan_git_config_paths(paths: &[PathBuf], mut f: impl FnMut(&str, &str, Option<&str>) -> bool) -> bool {
     for p in paths {
-        let raw = match fs::read_to_string(p) {
-            Ok(s) => s,
-            Err(e) if e.kind() == NotFound => continue,
-            Err(_) => return false,
-        };
-        if !scan_simple_git_config(&raw, &mut f) {
+        let Ok(opt) = opt_io(fs::read_to_string(p)) else { return false };
+        if let Some(raw) = opt
+            && !scan_simple_git_config(&raw, &mut f)
+        {
             return false;
         }
     }

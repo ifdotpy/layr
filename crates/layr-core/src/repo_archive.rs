@@ -31,7 +31,6 @@ use std::{
     collections::{BTreeMap, HashSet},
     ffi,
     fs::{self, create_dir_all, read_dir, rename},
-    io::ErrorKind,
     path::{Component, Path, PathBuf},
 };
 
@@ -389,13 +388,9 @@ impl Repo {
             let mut inside = location.starts_with(dir) || location.starts_with(&root);
             if !inside {
                 for path in location.ancestors() {
-                    match path.canonicalize() {
-                        Ok(p) => {
-                            inside = p.starts_with(&root);
-                            break;
-                        }
-                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                        Err(e) => return Err(e.into()),
+                    if let Some(p) = opt_io(path.canonicalize())? {
+                        inside = p.starts_with(&root);
+                        break;
                     }
                 }
             }

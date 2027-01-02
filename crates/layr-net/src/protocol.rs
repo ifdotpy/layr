@@ -40,10 +40,7 @@ use layr_core::{
     LayerVisibility::*,
     LocalPeerConfig, MAIN_LAYER, MirrorReconcile, PeerRecord, ProjectDb, RefRecord, Repo,
     SyncRefOutcome::*,
-    db::{
-        ATTACHMENT_SELECT_COLS, insert_attachment_ignore_tx, main_ref_oid_conn, next_queue_seq_tx, touch_action_cache_tx,
-        upsert_action_cache_tx,
-    },
+    db::{ATTACHMENT_SELECT_COLS, insert_attachment_ignore_tx, next_queue_seq_tx, upsert_action_cache_tx},
     git::validate_git_ref_name,
     layer::{strictly_widens_paths, validate_non_main_layer_name},
     now_unix, short_oid, verify_peer_signature,
@@ -1040,7 +1037,9 @@ pub(crate) fn apply_project_meta_reconcile(
     let res = repo.db.write(|tx| {
         // Atomic CAS precondition for `layr push --expect` checked inside the write transaction.
         if let Some(ref exp_main) = req.expected_main_oid {
-            let cur_main = main_ref_oid_conn(tx).ok().flatten();
+            let cur_main: Option<String> = tx
+                .query_row("SELECT target_oid FROM refs WHERE layer = 'main' AND name = 'refs/heads/main'", [], |r| r.get(0))
+                .ok();
             if cur_main.as_deref() != Some(exp_main.as_str()) {
                 bail!(
                     "push lease mismatch on refs/heads/main: expected {exp_main}, actual {}; remote untouched",
@@ -1250,11 +1249,9 @@ pub(crate) fn apply_project_meta_reconcile(
         let msg = e.to_string();
         if msg.contains("immutable") || msg.contains("protected ref") {
             forbidden(msg)
-        } else if msg.contains("invalid Git ref name")
-            || msg.contains("refusing ")
-            || msg.contains("cannot switch project")
-            || msg.contains("encrypted layer")
-            || msg.contains("missing git object")
+        } else if ["invalid Git ref name", "refusing ", "cannot switch project", "encrypted layer", "missing git object"]
+            .iter()
+            .any(|s| msg.contains(s))
         {
             bad_req(msg)
         } else if msg.contains("push lease mismatch") {
@@ -1854,7 +1851,10 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
                     state.metrics.action_hits_total.fetch_add(1, Relaxed);
                     let now = now_unix();
                     if now.saturating_sub(prev_used) >= ACTION_LAST_USED_MIN_UPDATE_SECS {
-                        let _ = repo.db.write(|tx| Ok(touch_action_cache_tx(tx, &[key], now)?));
+                        let _ = repo.db.write(|tx| {
+                            tx.execute("UPDATE action_cache SET last_used_at = ?1 WHERE key = ?2", params![now, key])?;
+                            Ok(())
+                        });
                     }
                     let mut resp = ok_reply(ct, body);
                     resp.headers_mut().insert(HEADER_OBJECT_ID, HeaderValue::from_str(&oid.to_hex()).expect("hex"));

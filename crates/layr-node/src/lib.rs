@@ -909,7 +909,7 @@ mod tests {
             fs::create_dir_all(states_root.join(format!("state-{i}"))).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
-        crate::daemon::prune_old_state_dirs(&states_root, 2);
+        crate::daemon::prune_old_state_dirs(&states_root, 2, &Default::default());
         assert!(states_root.join(".tmp-staging").is_dir());
         let kept: Vec<String> = fs::read_dir(&states_root)
             .unwrap()

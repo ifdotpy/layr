@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use layr_core::{ProjectDb, now_unix};
 use layr_objects::{
     ObjectId,
-    fsutil::{lstat_opt, open_nofollow, opt_io, write_file_atomic},
+    fsutil::{LstatExt, lstat_opt, open_nofollow, opt_io, write_file_atomic},
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -385,7 +385,7 @@ pub(crate) fn trace_symlink_queue(
     match res {
         Break(v) => v,
         Continue(cur) if is_ignored_dir(&cur) => None,
-        Continue(cur) if cur.symlink_metadata().is_ok_and(|m| m.is_dir()) => on_terminal_dir(&cur),
+        Continue(cur) if cur.is_plain_dir() => on_terminal_dir(&cur),
         Continue(_) => None,
     }
 }
@@ -542,7 +542,13 @@ pub(crate) fn run_passthrough(compiler: &str, args: &[String]) -> Result<i32> {
 
 pub(crate) fn touch_action_keys(db: &ProjectDb, keys: &[&str]) {
     let now = now_unix();
-    let _ = db.write(|tx| Ok(layr_core::db::touch_action_cache_tx(tx, keys, now)?));
+    let _ = db.write(|tx| {
+        let mut stmt = tx.prepare_cached("UPDATE action_cache SET last_used_at = ?1 WHERE key = ?2")?;
+        for k in keys {
+            stmt.execute(params![now, k])?;
+        }
+        Ok(())
+    });
 }
 
 pub(crate) fn is_native_executable_binary(path: &Path) -> bool {

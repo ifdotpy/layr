@@ -1,6 +1,7 @@
 //! SQLite owns line membership and layer heads. The journal owns edits, checkpoints
 //! and managed links. Persist only the mount properties that neither records.
 use super::*;
+use layr_objects::fsutil::LstatExt;
 use layr_vfs_core::MetadataJournal;
 
 const FILE: &str = "mount.json";
@@ -23,7 +24,7 @@ fn read_metadata(state: &Path) -> Result<MountMetadata> {
     if !path.symlink_metadata().context("missing mount metadata, cannot determine write policy")?.is_file() {
         bail!("invalid mount metadata");
     }
-    Ok(from_slice(&std::fs::read(path)?)?)
+    Ok(from_slice(&fs::read(path)?)?)
 }
 
 pub(super) fn save_baseline(vfs: &LineVfs) -> Result<()> {
@@ -71,7 +72,7 @@ fn empty_mount_inode(point: &Path) -> Result<u64> {
     if meta.dev() != point.parent().context("missing parent")?.metadata()?.dev() {
         bail!("already mounted: {}", point.display());
     }
-    if std::fs::read_dir(point)?.next().is_some() {
+    if fs::read_dir(point)?.next().is_some() {
         bail!("refusing to mount over nonempty directory {}", point.display());
     }
     Ok(meta.ino())
@@ -94,7 +95,7 @@ pub(crate) fn detach_dead_mount(point: &Path, key: &str) -> Result<()> {
     // (works both when `point` returns ENOTCONN and if `lines/<name>` was swapped for a symlink).
     let parent = point.parent().context("missing mount parent")?;
     let name = point.file_name().context("missing mount name")?;
-    let canonical = std::fs::canonicalize(parent)?.join(name);
+    let canonical = fs::canonicalize(parent)?.join(name);
     for _ in 0..8 {
         let rows = layr_objects::mountinfo::read().context("read /proc/self/mountinfo")?;
         let Some(top) = rows.iter().rfind(|r| r.mount_point == canonical) else {
@@ -181,9 +182,7 @@ pub fn status<'a>(home: &Path, st: &'a HostStateFile, mounted: &[String], comple
             Ok(Some(_)) if !live => Unmounted,
             Ok(Some(id)) => {
                 let root = dir.join("vfs-state");
-                if root.symlink_metadata().is_ok_and(|m| m.is_dir())
-                    && recovery_metadata(&root, &id.unwrap_or_default(), key, false).is_ok()
-                {
+                if root.is_plain_dir() && recovery_metadata(&root, &id.unwrap_or_default(), key, false).is_ok() {
                     Historical
                 } else {
                     RestartRisk

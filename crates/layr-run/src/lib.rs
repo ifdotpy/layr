@@ -14,6 +14,7 @@ use std::mem::DropGuard;
 use LeaseMode::*;
 use anyhow::{Context, Result, anyhow, bail};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use layr_api::RunInfo;
 use layr_cache::{adapters::check_tools, store::RestoreBatch, *};
 use layr_collab::*;
 use layr_core::{
@@ -24,7 +25,7 @@ use layr_net::{
     AttachmentRecord as NetAttachmentRecord, PeerClient, PushOptions, RemoteRunHandler, RemoteRunRequest, RemoteRunResponse,
     RemoteTransport, compute_allowed_layers, resolve_remote_policy, sync_push_with_options,
 };
-use layr_objects::fsutil::{fs_clock_marker, lossy, path_lossy, strip_win_verbatim, user_exec_cmd};
+use layr_objects::fsutil::{elapsed_ms, fs_clock_marker, lossy, path_lossy, strip_win_verbatim, user_exec_cmd};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, to_vec};
@@ -70,7 +71,7 @@ pub struct RunSpec {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunResult {
-    pub run: Option<layr_api::RunInfo>,
+    pub run: Option<RunInfo>,
     pub commit_oid: String,
     pub exit_code: i32,
     pub stdout: String,
@@ -581,7 +582,7 @@ fn run_local(
             (_, Exclusive) => "exclusive",
             _ => "shared",
         };
-        result.run = Some(layr_api::RunInfo {
+        result.run = Some(RunInfo {
             id: run_id.clone(),
             tree: tree.clone(),
             kind: if spec.work {
@@ -826,7 +827,7 @@ fn run_local(
         let output = cmd.output().with_context(|| format!("execute {:?}", spec.command))?;
         (exit_code(output.status), lossy(&output.stdout).into_owned(), lossy(&output.stderr).into_owned())
     };
-    let duration_ms = started.elapsed().as_millis() as u64;
+    let duration_ms = elapsed_ms(started);
     // Refuse to publish results from a detached or replaced mount.
     if let Some(host) = host {
         #[cfg(unix)]
@@ -889,9 +890,7 @@ fn run_local(
                     if !dir.try_exists()? {
                         return Ok(None);
                     }
-                    if layr_cache::adapter_evidence(&decl.adapter) == layr_cache::Evidence::None
-                        && dir_is_empty(&decl.adapter, &dir)
-                    {
+                    if adapter_evidence(&decl.adapter) == Evidence::None && dir_is_empty(&decl.adapter, &dir) {
                         return Ok(Some((dir, None)));
                     }
                     CacheManager::stage_cache(
@@ -963,7 +962,7 @@ fn run_local(
             .iter()
             .filter_map(|(name, decl, _, _)| {
                 (cold_caches.contains(name)
-                    && layr_cache::adapter_evidence(&decl.adapter) != layr_cache::Evidence::None
+                    && adapter_evidence(&decl.adapter) != Evidence::None
                     && CacheManager::declared_dir(repo, &run_root, Some(&run_id), name, decl)
                         .is_ok_and(|dir| dir.exists() && !dir_is_empty(&decl.adapter, &dir)))
                 .then_some(name.as_str())
@@ -1357,7 +1356,7 @@ pub fn drain_merge_queue_speculative(repo: &Repo, opts: SpeculativeQueueOptions)
     drain_queue(repo, Some(opts))
 }
 
-fn blocked(ch: &layr_collab::ChangeRecord, oid: Option<&str>, reason: String) -> QueueDrainOutcome {
+fn blocked(ch: &ChangeRecord, oid: Option<&str>, reason: String) -> QueueDrainOutcome {
     QueueDrainOutcome {
         change_id: ch.id.clone(),
         result_oid: oid.map(str::to_owned),
@@ -1369,7 +1368,7 @@ fn blocked(ch: &layr_collab::ChangeRecord, oid: Option<&str>, reason: String) ->
 }
 
 struct QueueCandidate {
-    change: layr_collab::ChangeRecord,
+    change: ChangeRecord,
     base: Option<String>,
     oid: String,
     union_merged: Vec<UnionMerge>,

@@ -6,6 +6,7 @@ use crate::{
     repo::Repo,
 };
 use anyhow::{Result, bail};
+use layr_objects::fsutil::LstatExt;
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -51,7 +52,7 @@ impl WorkspaceFilter {
         if self.cache_paths.contains(rel) || (is_dir && self.skip_dirs.contains(rel)) {
             return None;
         }
-        if is_dir && !self.tracked_main_or_dir.contains(rel) && path.join(".git").symlink_metadata().is_ok() {
+        if is_dir && !self.tracked_main_or_dir.contains(rel) && path.join(".git").lstat_exists() {
             return None;
         }
         let owner = router.layer_for_path(rel).to_string();

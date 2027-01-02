@@ -8,7 +8,7 @@ use layr_core::{GlobalConfig, now_unix, verify_peer_signature};
 use layr_net::PeerClient;
 use layr_objects::{
     ObjectId,
-    fsutil::{lossy, path_lossy, user_exec_cmd},
+    fsutil::{elapsed_ms, lossy, path_lossy, user_exec_cmd},
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -200,7 +200,7 @@ pub fn run_memoized_with_vfs_trace(
     } else {
         execute_with_vfs_trace(&workspace, &spec.command, &spec.exclude_prefixes, &env_with_home)?
     };
-    let exec_ms = exec_start.elapsed().as_millis() as u64;
+    let exec_ms = elapsed_ms(exec_start);
 
     // Combine explicit extra inputs + traced reads, excluding outputs written by the command itself.
     let mut read_candidates: Vec<_> = traced.read_paths.iter().filter(|p| !traced.written_paths.contains(*p)).cloned().collect();
@@ -285,7 +285,7 @@ impl MemoRunReport {
             action_seed: body.action_seed,
             attestation_id,
             exit_code: body.exit_code,
-            elapsed_ms: started.elapsed().as_millis() as u64,
+            elapsed_ms: elapsed_ms(started),
             original_duration_ms: body.duration_ms,
             read_file_count: body.read_files.len(),
             negative_path_count: body.negative_paths.len(),

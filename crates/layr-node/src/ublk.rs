@@ -9,7 +9,7 @@
 
 use crate::block_store::BlockBackend;
 use BlockBackendMode::*;
-use anyhow::{Result, bail};
+use anyhow::{Error, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt, io,
@@ -48,7 +48,7 @@ impl fmt::Display for BlockBackendMode {
 }
 
 impl FromStr for BlockBackendMode {
-    type Err = anyhow::Error;
+    type Err = Error;
 
     fn from_str(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
@@ -80,7 +80,7 @@ pub(crate) fn resolve_block_backend_with(requested: BlockBackendMode, has_ublk: 
 
 /// Returns `true` if `err` indicates `ublk` is unavailable or disallowed in this kernel/container
 /// (`ENOSYS`, `EPERM`, `EACCES`, `ENOENT`, `ENODEV`) and the daemon should fall back to NBD.
-pub fn is_ublk_fallback_error(err: &anyhow::Error) -> bool {
+pub fn is_ublk_fallback_error(err: &Error) -> bool {
     use io::ErrorKind::*;
     err.chain().filter_map(|cause| cause.downcast_ref::<io::Error>()).any(|e| {
         #[cfg(unix)]
@@ -926,7 +926,7 @@ mod linux_ublk {
 #[cfg(not(target_os = "linux"))]
 impl UblkServer {
     pub fn start(_backend: Arc<dyn BlockBackend>) -> Result<Self> {
-        Err(anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        Err(Error::new(io::Error::from(io::ErrorKind::Unsupported))
             .context("kernel ublk block device requires Linux 6.0+ with ublk_drv"))
     }
 

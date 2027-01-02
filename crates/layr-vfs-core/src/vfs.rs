@@ -25,7 +25,9 @@ use crate::{
 };
 use layr_objects::{
     EntryKind::{self, Symlink as EntrySym},
-    ObjectPool, TreeEntry,
+    GitObjKind, ObjectPool, TreeEntry,
+    fsutil::{fsync_data, fsync_file, path_ancestors},
+    git_hash_with, reflink_file,
 };
 #[cfg(unix)]
 use std::io;
@@ -305,11 +307,11 @@ impl LineVfs {
         if let Some(p) = upper {
             let f = File::open(&p)?;
             if datasync {
-                layr_objects::fsutil::fsync_data(&f)?;
+                fsync_data(&f)?;
             } else {
-                layr_objects::fsutil::fsync_file(&f)?;
+                fsync_file(&f)?;
                 if let Some(parent) = p.parent() {
-                    layr_objects::fsutil::fsync_file(&File::open(parent)?)?;
+                    fsync_file(&File::open(parent)?)?;
                 }
             }
         }
@@ -1584,9 +1586,7 @@ impl LineVfs {
             let open = self.open_writer_paths();
             let d = self.dirty_r();
             let p = rel_path.trim_matches('/');
-            std::iter::once(p)
-                .chain(layr_objects::fsutil::path_ancestors(p))
-                .any(|p| d.contains(p) || open.iter().any(|o| o == p))
+            std::iter::once(p).chain(path_ancestors(p)).any(|p| d.contains(p) || open.iter().any(|o| o == p))
         };
         Some((self.lower_root_trees(), dirty))
     }
@@ -1713,7 +1713,7 @@ impl LineVfs {
         let src_journal = self.state_dir.join("journal.bin");
         let dst_journal = dst_state_dir.join("journal.bin");
         if src_journal.is_file() {
-            layr_objects::reflink_file(&src_journal, &dst_journal)?;
+            reflink_file(&src_journal, &dst_journal)?;
         }
 
         let (ts, _) = wall_clock_now();
@@ -3827,7 +3827,7 @@ impl LineVfs {
                 let mut cur_bytes = fs::read(self.epochs_r().resolve_upper_path(&urel)).ok()?;
                 cur_bytes.truncate(usize::try_from(cur_sz).ok()?);
                 if let GitBlob(oid) = &new_lref {
-                    return (layr_objects::git_hash_with(oid.algo(), layr_objects::GitObjKind::Blob, &cur_bytes) == *oid)
+                    return (git_hash_with(oid.algo(), GitObjKind::Blob, &cur_bytes) == *oid)
                         .then_some((new_lref, cur_bytes.len() as u64));
                 }
                 let new_bytes = self.read_lower_blob(Some(&new_lref)).ok()?;

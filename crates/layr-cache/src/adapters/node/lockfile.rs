@@ -86,15 +86,14 @@ fn inputs(alias: &str, root: &Path, rel: Option<&Path>, algo: GitHashAlgo) -> Re
     let mut input_oids = BTreeMap::new();
     let mut feed = |dir: &Path, prefix: &str, name: &str| {
         let (path, key) = (dir.join(name), format!("{prefix}{name}"));
-        let bytes = match path.symlink_metadata() {
-            Ok(m) if m.is_file() => fs::read(&path).with_context(|| format!("read {}", path.display()))?,
-            Ok(_) => bail!("{} is not a regular file", path.display()),
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                input_oids.insert(key, None);
-                return Ok(None);
-            }
-            Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+        let Some(m) = lstat_opt(&path).with_context(|| format!("stat {}", path.display()))? else {
+            input_oids.insert(key, None);
+            return Ok(None);
         };
+        if !m.is_file() {
+            bail!("{} is not a regular file", path.display());
+        }
+        let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
         hasher.update(key.as_bytes()).update(&[0]).update(&(bytes.len() as u64).to_le_bytes()).update(&bytes);
         input_oids.insert(key, Some(git_hash_with(algo, GitObjKind::Blob, &bytes)));
         Ok(Some((path, bytes)))

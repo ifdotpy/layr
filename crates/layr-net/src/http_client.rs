@@ -133,10 +133,7 @@ impl MeteredHttpClient {
                     .iter()
                     .copied()
                     .filter(|(k, _)| {
-                        !k.eq_ignore_ascii_case("authorization")
-                            && !k.eq_ignore_ascii_case("x-layr-sig")
-                            && !k.eq_ignore_ascii_case("x-layr-peer")
-                            && !k.eq_ignore_ascii_case("x-layr-ts")
+                        ["authorization", "x-layr-sig", "x-layr-peer", "x-layr-ts"].iter().all(|h| !k.eq_ignore_ascii_case(h))
                     })
                     .collect()
             } else {

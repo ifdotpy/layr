@@ -33,7 +33,7 @@ use std::{
     str,
     sync::{LockResult, PoisonError},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 #[cfg(target_os = "linux")]
 use std::{
@@ -761,6 +761,11 @@ pub fn ensure_parent_dir(path: &Path) -> IoResult<()> {
         fs::create_dir_all(p)?;
     }
     Ok(())
+}
+
+/// Milliseconds elapsed since `t0`.
+pub fn elapsed_ms(t0: Instant) -> u64 {
+    t0.elapsed().as_millis() as u64
 }
 
 /// Current Unix timestamp in nanoseconds (0 if clock is before epoch).

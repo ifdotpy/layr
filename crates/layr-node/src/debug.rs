@@ -24,7 +24,10 @@ use layr_core::{
     git::{LocalGitSubcmd, local_git_cmd},
     now_unix, verify_peer_signature,
 };
-use layr_objects::{ObjectId, ObjectPool, Tree, fsutil::lossy};
+use layr_objects::{
+    ObjectId, ObjectPool, Tree,
+    fsutil::{elapsed_ms, lossy},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, to_vec, to_vec_pretty};
 use std::{
@@ -192,14 +195,7 @@ pub fn debug_freeze_with_managed(
         let _ = client.put_action_blocking(&spec.project, &format!("debug-snap:{state_id}"), &state_oid, &manifest_bytes);
     }
 
-    Ok(DebugFreezeReport {
-        state_id,
-        overlay_tree_id,
-        capture_tree_id,
-        total_bytes,
-        file_count,
-        elapsed_ms: t0.elapsed().as_millis() as u64,
-    })
+    Ok(DebugFreezeReport { state_id, overlay_tree_id, capture_tree_id, total_bytes, file_count, elapsed_ms: elapsed_ms(t0) })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -317,7 +313,7 @@ pub fn debug_restore(
         signature_verified: true,
         mounted_path,
         extracted_files,
-        elapsed_ms: t0.elapsed().as_millis() as u64,
+        elapsed_ms: elapsed_ms(t0),
         metadata: manifest.body,
     })
 }

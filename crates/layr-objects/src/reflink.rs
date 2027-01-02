@@ -3,13 +3,13 @@
 
 use crate::{
     cost::{Cost, add, inc},
-    fsutil::{self, create_symlink, ensure_parent_dir},
+    fsutil::{self, LstatExt, create_symlink, ensure_parent_dir, lstat_opt},
 };
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use std::{
     fs::{self, File, create_dir, metadata, read_dir, remove_dir_all, remove_file, set_permissions},
-    io::{self, ErrorKind},
+    io,
     path::{Component, Path, PathBuf, absolute},
     time::SystemTime,
 };
@@ -95,7 +95,7 @@ pub fn try_ficlone_fd(src: &File, dst: &File) -> io::Result<bool> {
 
 fn reflink_file_mode(src: &Path, dst: &Path, exact: bool) -> Result<()> {
     ensure_parent_dir(dst)?;
-    if dst.exists() || dst.symlink_metadata().is_ok() {
+    if dst.lstat_exists() {
         let _ = remove_file(dst);
     }
 
@@ -141,11 +141,11 @@ pub fn reflink_dir_no_replace(src: &Path, dst: &Path) -> Result<()> {
 
 fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool, keep_times: bool) -> Result<()> {
     ensure_parent_dir(dst)?;
-    if dst.symlink_metadata().is_ok() {
+    if let Some(m) = lstat_opt(dst)? {
         if !replace_existing {
             bail!("destination '{}' already exists", dst.display());
         }
-        if dst.is_dir() && !dst.symlink_metadata()?.file_type().is_symlink() {
+        if m.is_dir() {
             remove_dir_all(dst)?;
         } else {
             remove_file(dst)?;
@@ -413,18 +413,16 @@ impl CopyPlan {
         let mut source = canonical.clone();
         for part in rel {
             source.push(part);
-            match source.symlink_metadata() {
-                Ok(m) if m.is_symlink() => bail!("unsafe symlink in cache target {}", source.display()),
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    // Relative pnpm links can resolve only in the logical workspace.
-                    if self.roots.len() > 1 && target.is_relative() {
-                        return Ok(false);
-                    }
-                    create_dir(dst)?;
-                    return Ok(true);
+            let Some(m) = lstat_opt(&source)? else {
+                // Relative pnpm links can resolve only in the logical workspace.
+                if self.roots.len() > 1 && target.is_relative() {
+                    return Ok(false);
                 }
-                Err(e) => return Err(e.into()),
-                _ => {}
+                create_dir(dst)?;
+                return Ok(true);
+            };
+            if m.is_symlink() {
+                bail!("unsafe symlink in cache target {}", source.display());
             }
         }
         if source.is_file() {

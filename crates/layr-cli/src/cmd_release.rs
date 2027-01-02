@@ -9,8 +9,7 @@ use layr_net::{
 };
 use layr_objects::{
     cost::NetOp,
-    fsutil::lossy,
-    fsutil::{sha256_hex, user_exec_cmd},
+    fsutil::{lossy, sha256_hex, user_exec_cmd},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -457,8 +456,9 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
     if let Some(exe_name) = exe_path.file_name()
         && exe_name == "layr"
     {
+        use layr_objects::fsutil::LstatExt;
         let cc_link = exe_dir.join("layr-cc");
-        if fs::symlink_metadata(&cc_link).is_err() {
+        if !cc_link.lstat_exists() {
             let _ = std::os::unix::fs::symlink(exe_name, &cc_link);
         }
     }

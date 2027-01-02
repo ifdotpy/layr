@@ -4,6 +4,8 @@
 //!
 //! Shares a single `NodeImageEngine` with the optional in-process `containerd` snapshotter.
 
+#[cfg(unix)]
+use crate::engine::MAX_BLOCKING_OPS;
 use crate::{
     block_store::{
         BlockBackend, ChunkedBlockDevice, CowBlockDevice, RemoteChunkFetcher, peer_client_from_url, push_tree_closure_to_peer,
@@ -32,7 +34,7 @@ use layr_net::{CacheEntryRecord, ProjectMetaSnapshot, RemoteTransport, S3Store};
 use layr_objects::{
     ObjectId, ObjectPool, Tree,
     cost::{Cost, inc},
-    fsutil::{now_unix_nanos, path_lossy, unpoison},
+    fsutil::{elapsed_ms, now_unix_nanos, path_lossy, unpoison},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 #[cfg(unix)]
@@ -50,19 +52,14 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::{
-    net::TcpListener,
-    runtime::Handle,
-    spawn,
-    sync::{Mutex as AsyncMutex, Semaphore},
-    task::{JoinHandle, spawn_blocking},
-};
+use tokio::{net::TcpListener, runtime::Handle, spawn, sync::Mutex as AsyncMutex, task::JoinHandle};
 #[cfg(unix)]
 use tokio::{
     net::UnixListener,
     pin, select,
     signal::ctrl_c,
-    time::{MissedTickBehavior, interval, sleep},
+    task::spawn_blocking,
+    time::{MissedTickBehavior, interval, sleep, timeout},
 };
 
 pub use layr_net::PROMETHEUS_CONTENT_TYPE;
@@ -319,13 +316,12 @@ struct PodMount {
     devices: Vec<Arc<ChunkedBlockDevice>>,
     ro_keys: Vec<String>,
     cow_dev: Option<AttachedBlockDevice>,
+    /// Keeps the `from_state` entry pinned in `state_locks` so concurrent prunes skip active lowers.
+    _state_pin: Option<Arc<Mutex<()>>>,
 }
 
 const META_CACHE_TTL: Duration = Duration::from_secs(5);
 const MAX_CACHED_STATE_DIRS: usize = 16;
-/// Bound concurrent blocking mount/unmount/freeze operations well below Tokio's default 512
-/// blocking-pool threads so concurrent requests never starve NVMe reads or DNS resolution.
-const MAX_BLOCKING_OPS: usize = 64;
 
 pub struct DaemonState {
     cfg: NodeDaemonConfig,
@@ -333,7 +329,6 @@ pub struct DaemonState {
     draining: AtomicBool,
     state_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     pod_locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
-    blocking_ops: Arc<Semaphore>,
     pod_mounts: Mutex<HashMap<String, PodMount>>,
     meta_cache: Mutex<HashMap<String, (Instant, ProjectMetaSnapshot)>>,
 }
@@ -368,7 +363,6 @@ impl DaemonState {
             draining: AtomicBool::new(false),
             state_locks: Mutex::new(HashMap::new()),
             pod_locks: Mutex::new(HashMap::new()),
-            blocking_ops: Arc::new(Semaphore::new(MAX_BLOCKING_OPS)),
             pod_mounts: Mutex::new(HashMap::new()),
             meta_cache: Mutex::new(HashMap::new()),
         })
@@ -552,36 +546,50 @@ impl DaemonState {
     }
 
     pub fn resolve_from_state_dir(&self, state_id: &str, peer_url: Option<&str>, s3_url: Option<&str>) -> Result<PathBuf> {
+        self.resolve_from_state_dir_pinned(state_id, peer_url, s3_url).map(|(dir, _)| dir)
+    }
+
+    fn resolve_from_state_dir_pinned(
+        &self,
+        state_id: &str,
+        peer_url: Option<&str>,
+        s3_url: Option<&str>,
+    ) -> Result<(PathBuf, Arc<Mutex<()>>)> {
         let clean_id = Self::clean_state_id(state_id)?;
         let states_root = self.cfg.data_root.join("states");
         let state_dir = states_root.join(clean_id);
-        if state_dir.is_dir() {
-            return Ok(state_dir);
-        }
         let state_lock = keyed_lock(&self.state_locks, clean_id.to_owned());
-        let _guard = unpoison(state_lock.lock());
-        if state_dir.is_dir() {
-            return Ok(state_dir);
-        }
-        fs::create_dir_all(&states_root)?;
-        let (clean_id, target_tree_id, fetcher) = self.resolve_from_state_target(clean_id, peer_url, s3_url)?;
-        let nonce = now_unix_nanos();
-        let staging_dir = states_root.join(format!(".tmp-{clean_id}-{}-{nonce}", process::id()));
-        fs::create_dir_all(&staging_dir)?;
-        if let Err(err) = self.materialize_tree_to_dir(target_tree_id, &fetcher, &staging_dir) {
-            let _ = fs::remove_dir_all(&staging_dir);
-            return Err(err);
-        }
-        if let Err(err) = fs::rename(&staging_dir, &state_dir) {
-            let _ = fs::remove_dir_all(&staging_dir);
+        let materialized = {
+            let _guard = unpoison(state_lock.lock());
             if state_dir.is_dir() {
-                return Ok(state_dir);
+                false
+            } else {
+                fs::create_dir_all(&states_root)?;
+                let (clean_id, target_tree_id, fetcher) = self.resolve_from_state_target(clean_id, peer_url, s3_url)?;
+                let nonce = now_unix_nanos();
+                let staging_dir = states_root.join(format!(".tmp-{clean_id}-{}-{nonce}", process::id()));
+                fs::create_dir_all(&staging_dir)?;
+                if let Err(err) = self.materialize_tree_to_dir(target_tree_id, &fetcher, &staging_dir) {
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    return Err(err);
+                }
+                if let Err(err) = fs::rename(&staging_dir, &state_dir) {
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    if !state_dir.is_dir() {
+                        return Err(err).with_context(|| {
+                            format!("publish materialized state {} -> {}", staging_dir.display(), state_dir.display())
+                        });
+                    }
+                    false
+                } else {
+                    true
+                }
             }
-            return Err(err)
-                .with_context(|| format!("publish materialized state {} -> {}", staging_dir.display(), state_dir.display()));
+        };
+        if materialized {
+            prune_old_state_dirs(&states_root, MAX_CACHED_STATE_DIRS, &self.state_locks);
         }
-        prune_old_state_dirs(&states_root, MAX_CACHED_STATE_DIRS);
-        Ok(state_dir)
+        Ok((state_dir, state_lock))
     }
 
     pub fn resolve_from_state_erofs_tree_id(
@@ -622,6 +630,7 @@ impl DaemonState {
         let ensure_ro =
             |id, cache| self.engine.ensure_shared_ro_erofs(id, peer_url, s3_url, Some(&req.project), cache, Some(&lease_holder));
         let base_cache = req.cache_name.as_deref().or(Some(DEFAULT_CACHE_NAME));
+        let mut state_pin = None;
         let (merged_path, upper_path, pod_dir, devices, ro_keys, cow_dev, manifest, shared_ro_hit, metadata_chunks_fetched) =
             match req.mode.as_str() {
                 "erofs-ro" => {
@@ -674,7 +683,11 @@ impl DaemonState {
                             .filter(|s| !s.trim().is_empty())
                             .map(|s| match self.resolve_from_state_erofs_tree_id(s, peer_url, s3_url)? {
                                 Some(id) => add_ro(id),
-                                None => self.resolve_from_state_dir(s, peer_url, s3_url),
+                                None => {
+                                    let (dir, pin) = self.resolve_from_state_dir_pinned(s, peer_url, s3_url)?;
+                                    state_pin = Some(pin);
+                                    Ok(dir)
+                                }
                             })
                             .transpose()?;
                         let extra_lower_paths = req
@@ -758,7 +771,10 @@ impl DaemonState {
             mounted_at: now_unix(),
             volatile: req.volatile,
         };
-        self.pods_l().insert(req.pod_id.clone(), PodMount { info, merged_path, upper_path, pod_dir, devices, ro_keys, cow_dev });
+        self.pods_l().insert(
+            req.pod_id.clone(),
+            PodMount { info, merged_path, upper_path, pod_dir, devices, ro_keys, cow_dev, _state_pin: state_pin },
+        );
         *lease_guard = false;
         Ok(MountResponse {
             ok: true,
@@ -771,7 +787,7 @@ impl DaemonState {
             total_bytes: manifest.total_bytes,
             shared_ro_hit,
             metadata_chunks_fetched,
-            mount_ms: t0.elapsed().as_millis() as u64,
+            mount_ms: elapsed_ms(t0),
         })
     }
 
@@ -853,7 +869,7 @@ impl DaemonState {
             files: rep.manifest.file_count,
             bytes: rep.manifest.total_bytes,
             chunks_pushed,
-            freeze_ms: t0.elapsed().as_millis() as u64,
+            freeze_ms: elapsed_ms(t0),
         })
     }
 
@@ -902,6 +918,7 @@ impl DaemonState {
                 devices: vec![],
                 ro_keys: vec!["deadbeef".into()],
                 cow_dev: None,
+                _state_pin: None,
             },
         );
     }
@@ -929,6 +946,7 @@ impl DaemonState {
                 devices: vec![],
                 ro_keys: vec!["deadbeef".into()],
                 cow_dev: None,
+                _state_pin: None,
             },
         );
     }
@@ -1074,10 +1092,14 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
         }
     }
 
+    state.begin_drain();
+    drop(listener);
     eprintln!("Layr NodeDaemon shutting down cleanly...");
     for task in background_tasks {
         task.abort();
     }
+    // Wait for in-flight mount/unmount/snapshotter ops to finish publishing before snapshotting pods.
+    let _drain_ops = timeout(Duration::from_secs(5), state.engine.blocking_ops.acquire_many(MAX_BLOCKING_OPS as u32)).await;
     let pod_ids: Vec<_> = state.pods_l().keys().cloned().collect();
     for pid in pod_ids {
         let _g = state.pod_lock(&pid).lock_owned().await;
@@ -1139,13 +1161,13 @@ async fn post_blocking<Req: DeserializeOwned + Send + 'static, Resp: Serialize +
         Some(id_of) => Some(state.pod_lock(id_of(&body)).lock_owned().await),
         None => None,
     };
-    let op_permit = state.blocking_ops.clone().acquire_owned().await.map_err(|_| anyhow!("node daemon shutting down"))?;
-    let resp = spawn_blocking(move || {
-        let (_guard, _permit) = (pod_guard, op_permit);
-        f(state, body)
-    })
-    .await
-    .map_err(|e| anyhow!("{path} task panicked: {e}"))??;
+    let engine = state.engine().clone();
+    let resp = engine
+        .run_blocking(&path, move || {
+            let _guard = pod_guard;
+            f(state, body)
+        })
+        .await?;
     json_ok(&resp)
 }
 
@@ -1199,31 +1221,44 @@ pub(crate) async fn handle_http(
     Ok(build_http_resp(handle_http_inner(req, state).await))
 }
 
-pub(crate) fn prune_old_state_dirs(states_root: &Path, max_keep: usize) {
+pub(crate) fn prune_old_state_dirs(states_root: &Path, max_keep: usize, state_locks: &Mutex<HashMap<String, Weak<Mutex<()>>>>) {
     let Ok(rd) = fs::read_dir(states_root) else {
         return;
     };
-    let mut entries: Vec<(SystemTime, PathBuf)> = rd
+    let mut entries: Vec<(SystemTime, String, PathBuf)> = rd
         .filter_map(|e| e.ok())
         .filter_map(|e| {
-            let name = e.file_name();
-            if name.to_string_lossy().starts_with(".tmp-") {
+            let name = path_lossy(e.file_name());
+            if name.starts_with(".tmp-") {
                 return None;
             }
             let meta = e.metadata().ok()?;
             if !meta.is_dir() {
                 return None;
             }
-            Some((meta.modified().unwrap_or(UNIX_EPOCH), e.path()))
+            Some((meta.modified().unwrap_or(UNIX_EPOCH), name, e.path()))
         })
         .collect();
     if entries.len() <= max_keep {
         return;
     }
-    entries.sort_by_key(|(mtime, _)| *mtime);
+    entries.sort_by_key(|(mtime, _, _)| *mtime);
     let remove_count = entries.len() - max_keep;
-    for (_, path) in entries.into_iter().take(remove_count) {
-        let _ = fs::remove_dir_all(path);
+    for (_, name, path) in entries.into_iter().take(remove_count) {
+        let claim = {
+            let mut map = unpoison(state_locks.lock());
+            if map.get(&name).is_some_and(|w| w.strong_count() > 0) {
+                continue;
+            }
+            let lk = Arc::new(Mutex::new(()));
+            map.insert(name, Arc::downgrade(&lk));
+            lk
+        };
+        let _guard = unpoison(claim.lock());
+        // Re-check under the per-state mutex: if a concurrent resolver grabbed a pin, keep the dir.
+        if Arc::strong_count(&claim) == 1 {
+            let _ = fs::remove_dir_all(path);
+        }
     }
 }
 

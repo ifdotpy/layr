@@ -33,7 +33,7 @@ use crate::{FuseMountConfig, UnmountStatus, parse_fuse_conf_allow_other};
 use FileType::*;
 use MountOption::*;
 use MountOwnership::*;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use fuser::{
     BackgroundSession, Config as FuserConfig, Errno, FileAttr as FuseFileAttr, FileHandle, FileType as FuseFileType, Filesystem,
     FopenFlags, Generation, INodeNo, InitFlags, KernelConfig, LockOwner, Mode, MountOption, Notifier, OpenFlags, Owner,
@@ -49,6 +49,7 @@ use libc::{
     EACCES, EBUSY, ENODEV, ENOTCONN, EPERM, ESTALE, F_GETFL, F_SETFL, O_ACCMODE, O_NONBLOCK, O_RDONLY, RLIM_INFINITY,
     RLIMIT_NOFILE, SYS_io_uring_setup, close, fcntl, geteuid, getrlimit, major, minor, rlimit, statfs, syscall,
 };
+use rustix::mount::UnmountFlags;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -64,8 +65,9 @@ use std::{
     process::{Child, Command},
     slice,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard,
         atomic::{AtomicBool, AtomicU32, Ordering::*},
+        mpsc::{RecvTimeoutError::Timeout, sync_channel},
     },
     thread::{Builder, JoinHandle, available_parallelism, sleep},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -244,29 +246,30 @@ impl DirCursorCache {
     fn new() -> Self {
         Self { next_id: AtomicU32::new(1), inner: Mutex::new(StampedLru::with_capacity(64)) }
     }
-
-    fn get(&self, key: DirCursorKey) -> Option<DirSnapshot> {
-        self.inner.lock().unwrap().touch(&key).cloned()
+    fn inner_l(&self) -> MutexGuard<'_, StampedLru<DirCursorKey, DirSnapshot>> {
+        unpoison(self.inner.lock())
     }
-
+    fn get(&self, key: DirCursorKey) -> Option<DirSnapshot> {
+        self.inner_l().touch(&key).cloned()
+    }
     fn insert(&self, key: DirCursorKey, snapshot: DirSnapshot) {
         let evicted = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner_l();
             let old = g.insert(key, snapshot);
             (old, g.evict_to_len(DIR_CURSOR_CACHE_CAPACITY))
         };
         drop(evicted);
     }
-
     fn remove(&self, key: DirCursorKey) {
-        let removed = self.inner.lock().unwrap().remove(&key);
-        drop(removed);
+        drop(self.inner_l().remove(&key));
     }
-
     fn clear(&self) {
-        let drained = self.inner.lock().unwrap().drain_values();
-        drop(drained);
+        drop(self.inner_l().drain_values());
     }
+}
+
+fn silently(f: impl FnOnce()) {
+    let _ = catch_unwind(AssertUnwindSafe(f));
 }
 
 fn open_fuse_abort_fd(dev: u64) -> Option<fs::File> {
@@ -283,6 +286,7 @@ fn remove_matching_line(mounted: &RwLock<HashMap<String, MountedLine>>, name: &s
 fn abort_and_reap(
     abort_fd: Option<fs::File>,
     mut sess: BackgroundSession,
+    already_detached: bool,
     detach: Option<(PathBuf, u64, String)>,
 ) -> Option<JoinHandle<()>> {
     let aborted = abort_fd.is_some_and(|mut f| io::Write::write_all(&mut f, b"1").is_ok());
@@ -291,7 +295,8 @@ fn abort_and_reap(
     Builder::new()
         .name("fuse-reap".into())
         .spawn(move || {
-            let detached = detach.is_none_or(|(mp, dev, key)| detach_layr_mounts_inner(&mp, dev, &key, mode).is_ok());
+            let detached =
+                already_detached || detach.is_some_and(|(mp, dev, key)| detach_layr_mounts_inner(&mp, dev, &key, mode).is_ok());
             if aborted || detached {
                 let _ = sess.join();
             }
@@ -871,15 +876,19 @@ impl FuseHub {
         &self.overlap_registry
     }
 
+    fn mounted_r(&self) -> RwLockReadGuard<'_, HashMap<String, MountedLine>> {
+        unpoison(self.mounted.read())
+    }
+
     /// Mount `vfs` at `cfg.mount_point` under line name `name`, spawning the FUSE
     /// session and waiting until the mount is live and serving kernel requests.
     pub fn mount_line(&self, name: impl Into<String>, vfs: Arc<LineVfs>, cfg: FuseMountConfig) -> Result<()> {
         let name = name.into();
         if name.is_empty() {
-            return Err(anyhow!("line name must not be empty"));
+            bail!("line name must not be empty");
         }
         if cfg.mount_point.as_os_str().is_empty() {
-            return Err(anyhow!("mount_point must not be empty"));
+            bail!("mount_point must not be empty");
         }
 
         let try_allow_other = cfg.allow_other
@@ -894,9 +903,9 @@ impl FuseHub {
 
         // Serialize duplicate check + session handshake + mount identity verification + hub
         // registration so two mounts of the same name never race.
-        let _ml = self.mount_lock.lock().unwrap();
-        if self.mounted.read().unwrap().contains_key(&name) {
-            return Err(anyhow!("line '{name}' is already mounted"));
+        let _ml = unpoison(self.mount_lock.lock());
+        if self.mounted_r().contains_key(&name) {
+            bail!("line '{name}' is already mounted");
         }
         fs::create_dir_all(&cfg.mount_point)
             .with_context(|| format!("failed to create mount point directory {}", cfg.mount_point.display()))?;
@@ -922,18 +931,25 @@ impl FuseHub {
                     let (mounted_ref, name_ref, vfs_ref, start_abort) =
                         (Arc::clone(&self.mounted), name.clone(), Arc::clone(&vfs), Arc::clone(&startup_abort));
                     s.set_uring_fatal_handler(Arc::new(move || {
-                        let _ = catch_unwind(AssertUnwindSafe(|| {
-                            // Connection-specific abort + hub eviction without unverified pathname umount.
-                            vfs_ref.mark_closed_and_unmount();
+                        // Isolate each step so a panic in VFS cleanup never skips abort or hub eviction.
+                        silently(|| {
                             if let Some(mut f) = unpoison(start_abort.lock()).take() {
                                 let _ = io::Write::write_all(&mut f, b"1");
                             }
+                        });
+                        silently(|| vfs_ref.mark_closed_and_unmount());
+                        silently(|| {
                             if let Some(mut m) = remove_matching_line(&mounted_ref, &name_ref, &vfs_ref)
                                 && let Some(sess) = m.session.take()
                             {
-                                abort_and_reap(m.abort_fd.take(), sess, Some((m.mount_point, m.mount_dev, name_ref.clone())));
+                                abort_and_reap(
+                                    m.abort_fd.take(),
+                                    sess,
+                                    false,
+                                    Some((m.mount_point, m.mount_dev, name_ref.clone())),
+                                );
                             }
-                        }));
+                        });
                     }));
                 }
                 Ok(s)
@@ -960,7 +976,8 @@ impl FuseHub {
             Err((err, _)) => return Err(anyhow::Error::from(err).context(mount_ctx("failed to spawn session thread for"))),
         };
         let notifier = bg.notifier();
-        let abort_early = |ab, bg, dev| abort_and_reap(ab, bg, (dev != 0).then(|| (mount_point.clone(), dev, name.clone())));
+        let abort_early =
+            |ab, bg, dev| abort_and_reap(ab, bg, false, (dev != 0).then(|| (mount_point.clone(), dev, name.clone())));
 
         // Bind fusectl `abort_fd` via `/proc/self/mountinfo` BEFORE `wait_until_mount_ready` so a
         // fatal `io_uring` queue exit during startup aborts the connection instead of stalling `metadata()`.
@@ -975,11 +992,13 @@ impl FuseHub {
             })
             .unwrap_or(0);
         let early_abort = open_fuse_abort_fd(early_dev);
-        *unpoison(startup_abort.lock()) = early_abort.as_ref().and_then(|f| f.try_clone().ok());
+        let start_clone = early_abort.as_ref().and_then(|f| f.try_clone().ok());
+        let abort_armed = !negotiated_uring || start_clone.is_some();
+        *unpoison(startup_abort.lock()) = start_clone;
 
         // Wait until the kernel mount is actively answering `getattr(ROOT_INO)` before
         // returning to the caller.
-        if let Err(err) = wait_until_mount_ready(&mount_point, &vfs) {
+        if let Err(err) = wait_until_mount_ready(&mount_point, &vfs, abort_armed) {
             if vfs.is_closed() {
                 abort_early(early_abort, bg, early_dev);
                 return Err(err).with_context(|| mount_ctx("mount did not become ready for"));
@@ -992,23 +1011,33 @@ impl FuseHub {
         let mount_dev = device_of(&mount_point).unwrap_or(0);
         // Open fusectl abort fd while this session still holds `/dev/fuse` open, then verify
         // `(mount_dev, layr:<name>)` in mountinfo so `abort_fd` is bound to this kernel `fuse_conn`.
-        let abort_fd = if early_dev != 0 && early_dev == mount_dev { early_abort } else { open_fuse_abort_fd(mount_dev) };
+        let abort_fd = if early_dev != 0 && (mount_dev == 0 || early_dev == mount_dev) {
+            early_abort
+        } else {
+            open_fuse_abort_fd(mount_dev)
+        };
         let verified = mount_dev != 0
             && mountinfo::read_file(&mut mountinfo_file).is_ok_and(|rows| family_state(&rows, mount_dev, &name) == Owned)
             && device_of(&mount_point).is_ok_and(|dev| dev == mount_dev);
         if !verified {
-            drop(abort_fd);
-            // Permanently close VFS so an unverified session can never stay writable outside the hub.
-            vfs.mark_closed_and_unmount();
-            abort_and_reap(None, bg, None);
-            return Err(anyhow!("failed to verify LayrFS mount identity for line '{name}' at {}", mount_point.display()));
+            if vfs.is_closed() {
+                abort_early(abort_fd, bg, if mount_dev != 0 { mount_dev } else { early_dev });
+            } else {
+                drop(abort_fd);
+                // Permanently close VFS so an unverified session can never stay writable outside the hub.
+                vfs.mark_closed_and_unmount();
+                let mut bg = bg;
+                bg.disarm_mount();
+                drop(bg);
+            }
+            bail!("failed to verify LayrFS mount identity for line '{name}' at {}", mount_point.display());
         }
         let mut mounted = unpoison(self.mounted.write());
         drop(_clear_start);
         if vfs.is_closed() {
             drop(mounted);
             abort_early(abort_fd, bg, mount_dev);
-            return Err(anyhow!("FUSE io_uring queue failed during startup for line '{name}'"));
+            bail!("FUSE io_uring queue failed during startup for line '{name}'");
         }
         // Attach the hub's shared OverlapRegistry only after verification succeeds (under `mount_lock`)
         // so a failed or losing concurrent mount never sends dirty events.
@@ -1038,9 +1067,9 @@ impl FuseHub {
     }
 
     fn detach_inner(&self, name: &str, expected_token: Option<&str>) -> Result<(UnmountStatus, Option<JoinHandle<()>>)> {
-        let _detach_guard = self.detach_lock.lock().unwrap();
+        let _detach_guard = unpoison(self.detach_lock.lock());
         let Some((vfs, mount_point, mount_dev)) =
-            self.mounted.read().unwrap().get(name).map(|m| (m.vfs.clone(), m.mount_point.clone(), m.mount_dev))
+            self.mounted_r().get(name).map(|m| (m.vfs.clone(), m.mount_point.clone(), m.mount_dev))
         else {
             return Ok((UnmountStatus::NotMounted, None));
         };
@@ -1063,7 +1092,7 @@ impl FuseHub {
         let reap = mounted.and_then(|mut m| {
             let (sess, abort_fd) = (m.session.take()?, m.abort_fd.take());
             drop(m);
-            abort_and_reap(abort_fd, sess, None)
+            abort_and_reap(abort_fd, sess, true, None)
         });
         Ok((UnmountStatus::Detached { token_checked: expected_token.is_some() }, reap))
     }
@@ -1088,14 +1117,14 @@ impl FuseHub {
 
     /// Return deterministically sorted names of all currently mounted lines.
     pub fn list_mounted(&self) -> Vec<String> {
-        let mut names: Vec<_> = self.mounted.read().unwrap().keys().cloned().collect();
+        let mut names: Vec<_> = self.mounted_r().keys().cloned().collect();
         names.sort();
         names
     }
 
     /// Look up the live [`Arc<LineVfs>`] for a mounted line.
     pub fn get_line(&self, name: &str) -> Option<Arc<LineVfs>> {
-        self.mounted.read().unwrap().get(name).map(|m| m.vfs.clone())
+        self.mounted_r().get(name).map(|m| m.vfs.clone())
     }
 
     fn require_line(&self, name: &str) -> Result<Arc<LineVfs>> {
@@ -1188,17 +1217,37 @@ fn require_direct_io_mmap(caps: InitFlags) -> IoResult<()> {
     ))
 }
 
-fn wait_until_mount_ready(mount_point: &Path, vfs: &LineVfs) -> Result<()> {
+fn wait_until_mount_ready(mount_point: &Path, vfs: &LineVfs, abort_armed: bool) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
+    let probe = || -> Result<IoResult<fs::Metadata>> {
+        if abort_armed {
+            return Ok(fs::metadata(mount_point));
+        }
+        // Without a fusectl abort FD, probe off-thread so fatal io_uring exit or deadline stays bounded.
+        let (tx, rx) = sync_channel(1);
+        let mp = mount_point.to_path_buf();
+        Builder::new().name("fuse-ready".into()).spawn(move || {
+            let _ = tx.send(fs::metadata(&mp));
+        })?;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(res) => return Ok(res),
+                Err(Timeout) => {
+                    if vfs.is_closed() || Instant::now() >= deadline {
+                        bail!("FUSE mount {} did not become ready", mount_point.display());
+                    }
+                }
+                Err(_) => bail!("mount readiness probe failed"),
+            }
+        }
+    };
     loop {
         if vfs.is_closed() {
-            return Err(anyhow!("FUSE io_uring queue failed during startup"));
+            bail!("FUSE io_uring queue failed during startup");
         }
-        match fs::metadata(mount_point) {
+        match probe()? {
             Ok(meta) if meta.is_dir() => return Ok(()),
-            Ok(_) => {
-                return Err(anyhow!("mount point {} is not a directory", mount_point.display()));
-            }
+            Ok(_) => bail!("mount point {} is not a directory", mount_point.display()),
             Err(err) => {
                 if vfs.is_closed() || Instant::now() >= deadline {
                     return Err(err.into());
@@ -1400,10 +1449,10 @@ fn detach_layr_mounts_inner(point: &Path, dev: u64, key: &str, mode: DetachMode)
             .unwrap();
         let (target_id, target) = (chosen.mount_id, chosen.mount_point.clone());
         if !verify_target_visible(&target, dev, mode) {
-            return Err(anyhow!("refusing to detach {}: visible mount identity did not match", target.display()));
+            bail!("refusing to detach {}: visible mount identity did not match", target.display());
         }
         let mut last_err = String::new();
-        let flags = rustix::mount::UnmountFlags::DETACH | rustix::mount::UnmountFlags::NOFOLLOW;
+        let flags = UnmountFlags::DETACH | UnmountFlags::NOFOLLOW;
         if let Err(e) = rustix::mount::unmount(&target, flags)
             && e != rustix::io::Errno::NOENT
         {
@@ -1418,10 +1467,7 @@ fn detach_layr_mounts_inner(point: &Path, dev: u64, key: &str, mode: DetachMode)
                     break;
                 }
                 if !verify_target_visible(&target, dev, mode) {
-                    return Err(anyhow!(
-                        "refusing to detach {}: visible mount identity changed before fallback",
-                        target.display()
-                    ));
+                    bail!("refusing to detach {}: visible mount identity changed before fallback", target.display());
                 }
                 match run_cmd_bounded(bin, &args, Duration::from_secs(3)) {
                     Ok(()) => break,
@@ -1443,10 +1489,10 @@ fn detach_layr_mounts_inner(point: &Path, dev: u64, key: &str, mode: DetachMode)
             if last_err.is_empty() {
                 last_err = "detach succeeded but mount remained active".to_string();
             }
-            return Err(anyhow!("failed to detach FUSE mount point {}: {last_err}", target.display()));
+            bail!("failed to detach FUSE mount point {}: {last_err}", target.display());
         }
     }
-    Err(anyhow!("failed to detach all LayrFS mount aliases for {}", point.display()))
+    bail!("failed to detach all LayrFS mount aliases for {}", point.display())
 }
 
 #[cfg(test)]
@@ -2498,7 +2544,7 @@ mod tests {
             .expect("mount io_uring session");
         assert!(session.negotiated_uring(), "expected FUSE_OVER_IO_URING negotiation");
         let bg = session.spawn().expect("spawn io_uring session");
-        wait_until_mount_ready(&mp, &vfs).expect("mount ready");
+        wait_until_mount_ready(&mp, &vfs, true).expect("mount ready");
         bg.umount_and_join().expect("clean io_uring umount_and_join must return Ok(()) instead of ENOTCONN");
         vfs.unmount();
         let _ = fs::remove_dir_all(&dir);

@@ -11,13 +11,12 @@ use Component::*;
 use History::*;
 use anyhow::{Context, Result, bail};
 use layr_core::{CacheDecl, LineRecord, MAIN_LAYER, Repo, db::commit_parents_json_conn, now_unix};
-use layr_objects::fsutil::path_lossy;
+use layr_objects::fsutil::{lstat_opt, path_lossy};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ffi::OsString,
     fs,
-    io::ErrorKind,
     path::{Component, Path, PathBuf},
 };
 
@@ -110,10 +109,8 @@ fn verify_symlink_contained(root: &Path, rel_link: &Path) -> Result<()> {
         }
         let cur_rel: PathBuf = resolved.iter().collect();
         let cur_abs = root.join(&cur_rel);
-        let m = match cur_abs.symlink_metadata() {
-            Ok(m) => m,
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).with_context(|| format!("symlink_metadata {}", cur_rel.display())),
+        let Some(m) = lstat_opt(&cur_abs).with_context(|| format!("symlink_metadata {}", cur_rel.display()))? else {
+            continue;
         };
         if !m.is_symlink() {
             continue;
@@ -477,7 +474,7 @@ fn candidate_donor_lines(
     let Some(dst_head) = dst.layer_heads.get("main").map(String::as_str) else {
         return Ok(vec![]);
     };
-    let hint_name = from_hint.map(|r| r.strip_prefix("refs/heads/").unwrap_or(r));
+    let hint_name = from_hint.map(layr_core::git::short_branch);
     // Filter to lines that actually have a non-empty cache directory before walking commit ancestry.
     let eligible: Vec<_> = repo
         .list_lines()?

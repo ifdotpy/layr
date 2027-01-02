@@ -12,7 +12,7 @@ use layr_core::{
     git::{LocalGitSubcmd, local_git_cmd},
     normalize_repo_path, short_oid,
 };
-use layr_objects::fsutil::{FileStatKey, lossy, path_lossy};
+use layr_objects::fsutil::{FileStatKey, LstatExt, lossy, path_lossy};
 use layr_run::*;
 use serde_json::{from_str, json, to_value};
 use std::{
@@ -355,7 +355,7 @@ pub fn cmd_protect(ctx: &CliCtx, ref_name: Option<String>, checks: Vec<String>, 
         }
         let (next_checks, next_review) = if clear { (vec![], false) } else { (checks, require_review) };
         let mut rcfg = repo.load_project_local_config()?;
-        let short_branch = full.strip_prefix("refs/heads/").unwrap_or(&full).to_string();
+        let short_branch = layr_core::git::short_branch(&full).to_string();
         if clear {
             repo.unprotect_ref(&full)?;
             rcfg.protect.remove(&short_branch);
@@ -803,7 +803,7 @@ pub(crate) fn warm_line_mode(
     from_hint: Option<&str>,
     lowered_out: Option<&mut HashMap<String, (FileStatKey, FileStatKey, u32)>>,
 ) -> Result<CacheOutcomes> {
-    let cache_existed = !explicit && repo.project_dir.join("caches").join(&line.name).symlink_metadata().is_ok();
+    let cache_existed = !explicit && repo.project_dir.join("caches").join(&line.name).lstat_exists();
     let root = line.root();
     let config = repo.load_effective_config(Some(root))?;
     let mut outcomes = BTreeMap::new();

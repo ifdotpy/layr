@@ -10,13 +10,9 @@ use crate::{
     },
 };
 use anyhow::Result;
-use layr_core::{
-    MAIN_LAYER, Repo, WORK_SLOTS_DIR,
-    db::{commit_parents_json_conn, main_ref_oid_conn},
-    now_unix,
-};
+use layr_core::{MAIN_LAYER, Repo, WORK_SLOTS_DIR, db::commit_parents_json_conn, now_unix};
 use layr_objects::fsutil::path_lossy;
-use rusqlite::{Connection, Result as SqlResult};
+use rusqlite::{Connection, OptionalExtension, Result as SqlResult};
 use serde::{Deserialize, Serialize};
 use serde_json::from_str;
 use std::{
@@ -102,7 +98,10 @@ fn collect_root_commits(conn: &Connection) -> Result<(usize, BTreeSet<String>, H
         }
     }
 
-    if let Some(main_ref_oid) = main_ref_oid_conn(conn)? {
+    if let Some(main_ref_oid) = conn
+        .query_row("SELECT target_oid FROM refs WHERE layer = 'main' AND name = 'refs/heads/main'", [], |r| r.get::<_, String>(0))
+        .optional()?
+    {
         rollback_heads.insert(main_ref_oid.clone());
         root_commits.insert(main_ref_oid);
     }

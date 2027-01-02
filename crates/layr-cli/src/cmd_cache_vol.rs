@@ -23,7 +23,7 @@ use layr_node::{
 };
 use layr_objects::{
     ObjectId,
-    fsutil::{ensure_parent_dir, lossy, path_lossy},
+    fsutil::{elapsed_ms, ensure_parent_dir, lossy, path_lossy},
 };
 use serde_json::json;
 use std::{
@@ -244,7 +244,7 @@ pub fn cmd_cache_mount(ctx: &CliCtx, args: CacheMountArgs) -> Result<()> {
     let t0 = Instant::now();
     let emit_miss = |reason: &str| -> Result<()> {
         ctx.emit_or(
-            &json!({ "hit": false, "cache": args.name, "pod_id": args.pod_id, "reason": reason, "mount_ms": t0.elapsed().as_millis() as u64 }),
+            &json!({ "hit": false, "cache": args.name, "pod_id": args.pod_id, "reason": reason, "mount_ms": elapsed_ms(t0) }),
             || println!("Cache miss for '{}': {reason}", args.name),
         )
     };
@@ -336,7 +336,7 @@ pub fn cmd_cache_mount(ctx: &CliCtx, args: CacheMountArgs) -> Result<()> {
 
 pub fn cmd_cache_publish(ctx: &CliCtx, args: CachePublishArgs) -> Result<()> {
     let t0 = Instant::now();
-    let elapsed = || t0.elapsed().as_millis() as u64;
+    let elapsed = || elapsed_ms(t0);
     let fmt = args.format.to_ascii_lowercase();
     if fmt != CACHE_FORMAT_EROFS && fmt != CACHE_FORMAT_EXT4 {
         bail!("unsupported cache format '{}' (expected 'erofs' or 'ext4')", args.format);

@@ -866,6 +866,16 @@ fn is_host_unreachable(e: &io::Error) -> bool {
 }
 
 fn host_control_exchange(addr: &str, method: &str, path_and_query: &str, payload: &[u8]) -> io::Result<(StatusCode, Vec<u8>)> {
+    let loopback = || {
+        LocalLoopbackClient::new(Duration::from_millis(500), Duration::from_secs(10)).map_err(io::Error::other)?.exchange_raw(
+            method,
+            addr,
+            path_and_query,
+            None,
+            payload,
+            false,
+        )
+    };
     #[cfg(unix)]
     let (code, body) = {
         let sock = Path::new(addr);
@@ -874,17 +884,13 @@ fn host_control_exchange(addr: &str, method: &str, path_and_query: &str, payload
         } else if is_loopback_addr(addr) {
             // Client-only upgrade fallback so `daemon stop`/`restart`/`close` can cleanly drain a
             // running pre-UDS daemon (v2.25.0) while the new server binds strictly a `0600` UDS.
-            LocalLoopbackClient::new(Duration::from_millis(500), Duration::from_secs(10))
-                .map_err(io::Error::other)?
-                .exchange_raw(method, addr, path_and_query, None, payload, false)?
+            loopback()?
         } else {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("invalid control endpoint '{addr}'")));
         }
     };
     #[cfg(not(unix))]
-    let (code, body) = LocalLoopbackClient::new(Duration::from_millis(500), Duration::from_secs(10))
-        .map_err(io::Error::other)?
-        .exchange_raw(method, addr, path_and_query, None, payload, false)?;
+    let (code, body) = loopback()?;
     Ok((StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), body))
 }
 

@@ -245,7 +245,7 @@ async fn wait_for_shutdown_signal(home: &Path) -> Result<()> {
         let stop_file = lifecycle::stop_signal_path(home, std::process::id());
         let poll = async {
             loop {
-                if fs::symlink_metadata(&stop_file).is_ok() {
+                if stop_file.lstat_exists() {
                     let _ = fs::remove_file(&stop_file);
                     break;
                 }

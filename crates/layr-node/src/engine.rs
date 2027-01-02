@@ -39,6 +39,9 @@ pub(crate) fn keyed_lock<K: Eq + Hash, L: Default>(map: &Mutex<HashMap<K, Weak<L
 }
 
 pub const MAX_IDLE_RO_MOUNTS: usize = 8;
+/// Bound concurrent blocking mount/unmount/snapshotter operations well below Tokio's default 512
+/// blocking-pool threads so concurrent requests never starve NVMe reads or DNS resolution.
+pub(crate) const MAX_BLOCKING_OPS: usize = 64;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RoLeaseRequest {
@@ -115,6 +118,7 @@ pub struct NodeImageEngine {
     pub(crate) nvme_pool_bytes: Arc<AtomicU64>,
     pub(crate) max_idle_ro_mounts: usize,
     pub(crate) max_nvme_bytes: u64,
+    pub(crate) blocking_ops: Arc<tokio::sync::Semaphore>,
     ro_tree_locks: Mutex<HashMap<ObjectId, Weak<Mutex<()>>>>,
     ro_use_seq: AtomicU64,
     pub(crate) ro_mounts: Mutex<HashMap<String, Arc<SharedRoMount>>>,
@@ -158,12 +162,27 @@ impl NodeImageEngine {
             nvme_pool_bytes: Arc::new(AtomicU64::new(0)),
             max_idle_ro_mounts: MAX_IDLE_RO_MOUNTS,
             max_nvme_bytes: 0,
+            blocking_ops: Arc::new(tokio::sync::Semaphore::new(MAX_BLOCKING_OPS)),
             ro_tree_locks: Mutex::new(HashMap::new()),
             ro_use_seq: AtomicU64::new(1),
             ro_mounts: Mutex::new(HashMap::new()),
             ro_leases: Mutex::new(HashMap::new()),
             peer_clients: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub(crate) async fn run_blocking<T: Send + 'static>(
+        &self,
+        label: &str,
+        f: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let permit = self.blocking_ops.clone().acquire_owned().await.map_err(|_| anyhow!("node engine shutting down"))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            f()
+        })
+        .await
+        .map_err(|e| anyhow!("{label} task panicked: {e}"))?
     }
 
     pub fn with_limits(mut self, max_idle_ro_mounts: usize, max_nvme_bytes: u64) -> Self {
@@ -425,7 +444,8 @@ impl NodeImageEngine {
             bail!("expected EROFS image for shared RO mount, got {:?}", manifest.kind);
         }
 
-        let mount_point = self.mount_root.join("ro").join(&key);
+        let seq = self.ro_use_seq.fetch_add(1, Relaxed);
+        let mount_point = self.mount_root.join("ro").join(format!("{key}-{seq}"));
         create_dir_all(&mount_point)?;
         let block_dev = self.attach_block_device(dev.clone())?;
         mount_fs("erofs", block_dev.dev_path(), &mount_point, "ro")?;
@@ -435,7 +455,7 @@ impl NodeImageEngine {
             mount_point,
             manifest,
             device: dev,
-            last_used_seq: AtomicU64::new(self.ro_use_seq.fetch_add(1, Relaxed)),
+            last_used_seq: AtomicU64::new(seq),
             _block_dev: block_dev,
         });
         let entry = {
@@ -502,23 +522,35 @@ impl NodeImageEngine {
 
     /// Evict least-recently-used RO EROFS mounts not referenced by any active lease holder.
     pub fn evict_idle_ro_mounts(&self, keep_idle: usize) {
-        let evicted: Vec<Arc<SharedRoMount>> = {
-            // Consistent `ro_mounts` -> `ro_leases` lock order prevents evicting a mount being acquired.
-            let mut ro_map = self.mounts_l();
+        let mut candidates: Vec<(u64, String)> = {
+            let ro_map = self.mounts_l();
             let leases = self.leases_l();
-            let mut idle: Vec<_> = ro_map
+            ro_map
                 .iter()
                 .filter(|(k, _)| !leases.contains_key(*k))
                 .map(|(k, v)| (v.last_used_seq.load(Relaxed), k.clone()))
-                .collect();
-            if idle.len() <= keep_idle {
-                return;
-            }
-            idle.sort_by_key(|(seq, _)| *seq);
-            let remove_count = idle.len() - keep_idle;
-            idle.into_iter().take(remove_count).filter_map(|(_, key)| ro_map.remove(&key)).collect()
+                .collect()
         };
-        for ro in evicted {
+        if candidates.len() <= keep_idle {
+            return;
+        }
+        candidates.sort_by_key(|(seq, _)| *seq);
+        let mut to_evict = candidates.len() - keep_idle;
+        for (_, key) in candidates {
+            if to_evict == 0 {
+                break;
+            }
+            let Ok(tree_id) = ObjectId::from_hex(&key) else { continue };
+            let tree_lock = keyed_lock(&self.ro_tree_locks, tree_id);
+            let Ok(_tg) = tree_lock.try_lock() else { continue };
+            // Re-check under consistent `ro_mounts` -> `ro_leases` order while holding the tree lock.
+            let victim = {
+                let mut ro_map = self.mounts_l();
+                let leases = self.leases_l();
+                (!leases.contains_key(&key)).then(|| ro_map.remove(&key)).flatten()
+            };
+            let Some(ro) = victim else { continue };
+            to_evict -= 1;
             let _ = ro.device.flush_hotset();
             let _ = umount_lazy(&ro.mount_point);
             let mount_point = ro.mount_point.clone();

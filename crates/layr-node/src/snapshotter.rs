@@ -259,10 +259,11 @@ async fn handle_grpc(
         "Prepare" | "View" => {
             let (kind, (key, parent, labels), st) =
                 (if method == "Prepare" { 2 } else { 1 }, decode_key_pair_labels_req(msg), state.clone());
-            let r = tokio::task::spawn_blocking(move || st.prepare_or_view(key, parent, labels, kind))
-                .await
-                .map_err(|e| anyhow!("panic: {e}"))
-                .and_then(|r| r);
+            let work = move || st.prepare_or_view(key, parent, labels, kind);
+            let r = match &state.engine {
+                Some(eng) => eng.run_blocking(method, work).await,
+                None => tokio::task::spawn_blocking(work).await.map_err(|e| anyhow!("panic: {e}")).and_then(|r| r),
+            };
             grpc_res(r, 13, |m| encode_mounts_resp(&m))
         }
         "Mounts" => {

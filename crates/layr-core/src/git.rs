@@ -27,6 +27,11 @@ use std::{
     thread,
 };
 
+/// Strip a leading `"refs/heads/"` prefix from a branch ref name if present.
+pub fn short_branch(r: &str) -> &str {
+    r.strip_prefix("refs/heads/").unwrap_or(r)
+}
+
 pub(crate) fn parse_oid(hex: &str) -> Result<GitOid> {
     GitOid::from_hex(hex)
 }

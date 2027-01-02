@@ -15,7 +15,7 @@ use layr_core::{
 };
 use layr_objects::{
     ObjectPool,
-    fsutil::{lossy, now_unix_nanos},
+    fsutil::{elapsed_ms, lossy, now_unix_nanos},
     materialize_cache_tree,
 };
 use serde::{Deserialize, Serialize};
@@ -83,7 +83,7 @@ pub fn stream_fetch_and_warm_cache(
     let miss_report = |t: Instant| StreamWarmReport {
         cache_dir: target_dir.clone(),
         transport: label.clone(),
-        total_ms: t.elapsed().as_millis() as u64,
+        total_ms: elapsed_ms(t),
         ..Default::default()
     };
     let snap = match &backend {
@@ -146,7 +146,7 @@ pub fn stream_fetch_and_warm_cache(
     .inspect_err(|_| {
         let _ = fs::remove_dir_all(&tmp_dir);
     })?;
-    let fetch_and_unpack_ms = t_fetch.elapsed().as_millis() as u64;
+    let fetch_and_unpack_ms = elapsed_ms(t_fetch);
     let t_reloc = Instant::now();
     let (warm_hit, exact_hit, cold_fallback, diagnostic) = match layr_cache::store::install_git_cache(
         &tmp_dir,
@@ -172,8 +172,8 @@ pub fn stream_fetch_and_warm_cache(
         blobs_fetched,
         bytes_written,
         fetch_and_unpack_ms,
-        relocate_ms: t_reloc.elapsed().as_millis() as u64,
-        total_ms: t_total.elapsed().as_millis() as u64,
+        relocate_ms: elapsed_ms(t_reloc),
+        total_ms: elapsed_ms(t_total),
         transport: label,
         diagnostic,
     })

@@ -20,7 +20,7 @@ use layr_objects::{
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
 const MAX_PREFETCH_IN_FLIGHT: usize = 4;
@@ -110,10 +110,23 @@ impl TreeCache {
         &self.chunk_cache
     }
 
+    fn trees_r(&self) -> RwLockReadGuard<'_, HashMap<TreeKey, Arc<Tree>>> {
+        unpoison(self.trees.read())
+    }
+    fn trees_w(&self) -> RwLockWriteGuard<'_, HashMap<TreeKey, Arc<Tree>>> {
+        unpoison(self.trees.write())
+    }
+    fn sizes_r(&self) -> RwLockReadGuard<'_, HashMap<GitOid, u64>> {
+        unpoison(self.git_blob_sizes.read())
+    }
+    fn sizes_w(&self) -> RwLockWriteGuard<'_, HashMap<GitOid, u64>> {
+        unpoison(self.git_blob_sizes.write())
+    }
+
     /// Fetch (or decode/decrypt on miss) an immutable `Arc<Tree>` shared across all lines.
     pub fn get_tree(&self, pool: &ObjectPool, tree_ref: &LowerTreeRef) -> VfsResult<Arc<Tree>> {
         let key = tree_ref.cache_key();
-        if let Some(hit) = self.trees.read().unwrap().get(&key).cloned() {
+        if let Some(hit) = self.trees_r().get(&key).cloned() {
             self.tree_hits.fetch_add(1, Relaxed);
             return Ok(hit);
         }
@@ -133,7 +146,7 @@ impl TreeCache {
         };
 
         let arc = Arc::new(decoded);
-        let mut w = self.trees.write().unwrap();
+        let mut w = self.trees_w();
         for (sub_key, sub_tree) in virtual_subtrees {
             w.entry(sub_key).or_insert(sub_tree);
         }
@@ -217,11 +230,11 @@ impl TreeCache {
 
     /// Resolve exact byte length of a canonical Git blob, caching it process-wide.
     pub fn git_blob_size(&self, pool: &ObjectPool, oid: &GitOid) -> VfsResult<u64> {
-        if let Some(&sz) = self.git_blob_sizes.read().unwrap().get(oid) {
+        if let Some(&sz) = self.sizes_r().get(oid) {
             return Ok(sz);
         }
         let sz = pool.git_object_size(oid)?;
-        self.git_blob_sizes.write().unwrap().insert(*oid, sz);
+        self.sizes_w().insert(*oid, sz);
         Ok(sz)
     }
 
@@ -231,7 +244,7 @@ impl TreeCache {
             return;
         }
         let missing: Vec<GitOid> = {
-            let sizes = self.git_blob_sizes.read().unwrap();
+            let sizes = self.sizes_r();
             oids.iter().copied().filter(|oid| !sizes.contains_key(oid)).collect()
         };
         if missing.len() < 8 {
@@ -241,7 +254,7 @@ impl TreeCache {
         if resolved.is_empty() {
             return;
         }
-        let mut sizes = self.git_blob_sizes.write().unwrap();
+        let mut sizes = self.sizes_w();
         for (oid, sz) in resolved {
             sizes.entry(oid).or_insert(sz);
         }
@@ -301,8 +314,8 @@ impl TreeCache {
     pub fn read_git_blob_cached(&self, pool: &ObjectPool, oid: &GitOid) -> VfsResult<Arc<Vec<u8>>> {
         let arc = self.chunk_cache.get_or_load(ChunkCacheKey::Git(*oid), || git_object_of_kind(pool, oid, GitObjKind::Blob))?;
         let sz = arc.len() as u64;
-        if self.git_blob_sizes.read().unwrap().get(oid).copied() != Some(sz) {
-            self.git_blob_sizes.write().unwrap().insert(*oid, sz);
+        if self.sizes_r().get(oid).copied() != Some(sz) {
+            self.sizes_w().insert(*oid, sz);
         }
         Ok(arc)
     }
@@ -334,8 +347,8 @@ impl TreeCache {
 
     pub fn stats(&self) -> TreeCacheStats {
         TreeCacheStats {
-            cached_trees: self.trees.read().unwrap().len(),
-            cached_git_blob_sizes: self.git_blob_sizes.read().unwrap().len(),
+            cached_trees: self.trees_r().len(),
+            cached_git_blob_sizes: self.sizes_r().len(),
             tree_hits: self.tree_hits.load(Relaxed),
             tree_misses: self.tree_misses.load(Relaxed),
         }

@@ -13,7 +13,10 @@ use crate::{
     util::project_db_path,
 };
 use anyhow::{Context, Result, bail};
-use layr_core::{CacheSyncPolicy, GlobalConfig, LayerVisibility, PeerRecord, RemotePolicyConfig, Repo, now_unix};
+use layr_core::{
+    CacheSyncPolicy, GlobalConfig, LayerRecord, LayerVisibility, MAIN_LAYER, PeerRecord, RemotePolicyConfig, Repo,
+    layer::validate_non_main_layer_name, now_unix,
+};
 use layr_objects::{WrappedLayerKey, unwrap_layer_key};
 use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
@@ -416,7 +419,7 @@ pub async fn pair_with_peer_async(
     let mut unlocked_layers = vec![];
 
     for gl in &pair_resp.granted_layers {
-        layr_core::layer::validate_non_main_layer_name(&gl.layer_name)?;
+        validate_non_main_layer_name(&gl.layer_name)?;
         if !requested_layers.is_empty() && !requested_layers.contains(&gl.layer_name) {
             bail!("server granted unrequested layer '{}'", gl.layer_name);
         }
@@ -447,7 +450,7 @@ pub async fn pair_with_peer_async(
     // Also include any valid layer:<name> capabilities returned by server (e.g. zero-knowledge sync)
     for cap in &pair_resp.granted_caps {
         if let Some(lname) = cap.strip_prefix("layer:")
-            && (lname == layr_core::MAIN_LAYER || layr_core::layer::validate_non_main_layer_name(lname).is_ok())
+            && (lname == MAIN_LAYER || validate_non_main_layer_name(lname).is_ok())
         {
             layers_allowed.insert(lname.to_string());
         }
@@ -490,8 +493,8 @@ pub async fn pair_with_peer_async(
 }
 
 fn upsert_wrapped_layer(repo: &Repo, gl: &PairGrantedLayer) -> Result<()> {
-    let vis = if gl.visibility.is_encrypted() { gl.visibility.clone() } else { layr_core::LayerVisibility::Private };
-    let rec = layr_core::LayerRecord {
+    let vis = if gl.visibility.is_encrypted() { gl.visibility.clone() } else { LayerVisibility::Private };
+    let rec = LayerRecord {
         name: gl.layer_name.clone(),
         visibility: vis,
         key_id: gl.key_id.clone(),

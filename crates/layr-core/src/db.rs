@@ -5,7 +5,7 @@
 use anyhow::{Context, Error, Result, anyhow, bail};
 use layr_objects::{
     cost::{self, Cost, inc},
-    fsutil::{ensure_parent_dir, unpoison},
+    fsutil::{LstatExt, ensure_parent_dir, unpoison},
 };
 use rusqlite::{
     Connection, ErrorCode, MAIN_DB, OpenFlags, OptionalExtension, Params, Result as SqlResult, Row, Transaction,
@@ -146,39 +146,12 @@ pub struct WarmCacheAttach {
     pub bytes: u64,
 }
 
-/// Update `last_used_at` for one or more `action_cache` keys inside an active write transaction.
-pub fn touch_action_cache_tx(tx: &Transaction<'_>, keys: &[&str], now: i64) -> SqlResult<()> {
-    let mut stmt = tx.prepare_cached("UPDATE action_cache SET last_used_at = ?1 WHERE key = ?2")?;
-    for k in keys {
-        stmt.execute(params![now, k])?;
-    }
-    Ok(())
-}
-
 pub fn commit_parents_json_conn(conn: &Connection, oid: &str) -> SqlResult<Option<String>> {
     conn.prepare_cached("SELECT parents_json FROM commits WHERE oid = ?1")?.query_row([oid], |r| r.get(0)).optional()
 }
 
-pub fn layer_visibility_conn(conn: &Connection, name: &str) -> SqlResult<Option<String>> {
-    conn.prepare_cached("SELECT visibility FROM layers WHERE name = ?1")?.query_row([name], |r| r.get(0)).optional()
-}
-
 pub fn line_heads_json_conn(conn: &Connection, name: &str) -> SqlResult<Option<String>> {
     conn.prepare_cached("SELECT layer_heads_json FROM lines WHERE name = ?1")?.query_row([name], |r| r.get(0)).optional()
-}
-
-pub fn ref_is_protected_conn(conn: &Connection, ref_name: &str) -> SqlResult<bool> {
-    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM protections WHERE ref_name = ?1)")?.query_row([ref_name], |r| r.get(0))
-}
-
-pub fn main_ref_oid_conn(conn: &Connection) -> SqlResult<Option<String>> {
-    conn.prepare_cached("SELECT target_oid FROM refs WHERE layer = 'main' AND name = 'refs/heads/main'")?
-        .query_row([], |r| r.get(0))
-        .optional()
-}
-
-pub fn update_line_active_epoch_tx(tx: &Transaction<'_>, name: &str, epoch: i64) -> SqlResult<usize> {
-    tx.execute("UPDATE lines SET active_epoch = ?1 WHERE name = ?2", params![epoch, name])
 }
 
 /// Delete one `(commit_oid, cache_name, os, arch, toolchain)` row from `cache_entries`.
@@ -982,7 +955,7 @@ impl ProjectDb {
             bail!("corrupt or truncated sqlite database {}", path.display());
         }
         let real = canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let wal_existed = sidecar_path_for(&real, "-wal").symlink_metadata().is_ok();
+        let wal_existed = sidecar_path_for(&real, "-wal").lstat_exists();
         let before_ids = db_ids(path);
         #[expect(clippy::disallowed_methods)]
         let mut conn = Connection::open_with_flags(path, RW_EXISTING_FLAGS)

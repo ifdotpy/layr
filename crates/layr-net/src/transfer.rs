@@ -10,7 +10,10 @@ use crate::{
 };
 use WireObject::*;
 use anyhow::{Result, anyhow, bail};
-use layr_objects::{EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, decode_git_tree_with};
+use layr_core::{LayerRecord, LocalPeerConfig, MAIN_LAYER, Repo};
+use layr_objects::{
+    EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, decode_git_commit, decode_git_tag, decode_git_tree_with,
+};
 use rayon::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -89,7 +92,7 @@ pub(crate) enum ObjectBackend {
     S3(Arc<S3Store>),
 }
 impl ObjectBackend {
-    pub(crate) fn connect(t: &RemoteTransport, peer: layr_core::LocalPeerConfig, tok: Option<String>) -> Result<Self> {
+    pub(crate) fn connect(t: &RemoteTransport, peer: LocalPeerConfig, tok: Option<String>) -> Result<Self> {
         match t {
             RemoteTransport::Peer { base_url } | RemoteTransport::LayrCloud { base_url } => {
                 Ok(Self::Peer(Arc::new(PeerClient::new(base_url.clone(), peer)?.with_bearer_token(tok))))
@@ -363,12 +366,8 @@ pub(crate) async fn fetch_raw_blob_frames(
 fn is_git_commit(c: &WireCommitRecord, gl: &HashSet<String>) -> bool {
     gl.contains(&c.layer) || c.oid.len() == 40
 }
-fn git_backed_layers<'a>(ls: impl IntoIterator<Item = &'a layr_core::LayerRecord>) -> HashSet<String> {
-    ls.into_iter()
-        .filter(|l| l.visibility.is_git_backed())
-        .map(|l| l.name.clone())
-        .chain([layr_core::MAIN_LAYER.into()])
-        .collect()
+fn git_backed_layers<'a>(ls: impl IntoIterator<Item = &'a LayerRecord>) -> HashSet<String> {
+    ls.into_iter().filter(|l| l.visibility.is_git_backed()).map(|l| l.name.clone()).chain([MAIN_LAYER.into()]).collect()
 }
 fn private_tree_blobs(pool: &ObjectPool, keys: &BTreeMap<String, Vec<LayerKey>>, layer: &str, tree: &ObjectId) -> Vec<ObjectId> {
     keys.get(layer)
@@ -497,7 +496,7 @@ fn collect_cache_tree_closure(pool: &ObjectPool, id: &ObjectId, out: &mut BTreeM
 }
 
 pub(crate) fn collect_push_objects(
-    repo: &layr_core::Repo,
+    repo: &Repo,
     snap: &ProjectMetaSnapshot,
     caches: bool,
     common: &[String],
@@ -593,7 +592,7 @@ pub(crate) fn collect_push_objects(
                 GitObjKind::Tree => diff_git_tree_local(pool, tgt, &[], &mut seen_t, &mut git, &mut skipped),
                 GitObjKind::Commit => {
                     git.insert(tgt);
-                    let parsed = layr_objects::decode_git_commit(&pool.get_git_object(&tgt)?.1)?;
+                    let parsed = decode_git_commit(&pool.get_git_object(&tgt)?.1)?;
                     let bases: Vec<_> = parsed
                         .parents
                         .iter()
@@ -959,7 +958,7 @@ impl ObjectPull {
             for o in self.ensure_git(mem::take(&mut tags)).await? {
                 match self.pool.get_git_object(&o) {
                     Ok((GitObjKind::Tag, r)) => {
-                        let (t, _) = layr_objects::decode_git_tag(&r)?;
+                        let (t, _) = decode_git_tag(&r)?;
                         req.insert(t);
                         if seen_r.insert(t) {
                             tags.push(t);
@@ -1016,7 +1015,7 @@ impl ObjectPull {
 }
 
 pub(crate) fn pull_missing_objects_parallel(
-    repo: &layr_core::Repo,
+    repo: &Repo,
     snap: &ProjectMetaSnapshot,
     eager: bool,
     backend: ObjectBackend,

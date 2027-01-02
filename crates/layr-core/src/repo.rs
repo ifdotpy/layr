@@ -12,7 +12,7 @@ use crate::{
     ConflictStop,
     config::{GlobalConfig, LayerDecl, RepoConfig, verify_peer_signature},
     conflict::{Diff, contains_conflict_markers, extract_conflict_hunks},
-    db::{ProjectDb, WarmCacheAttach, commit_parents_json_conn, layer_visibility_conn, line_heads_json_conn, require_utf8_path},
+    db::{ProjectDb, WarmCacheAttach, commit_parents_json_conn, line_heads_json_conn, require_utf8_path},
     git::*,
     git_index::*,
     git_remotes::*,
@@ -814,7 +814,7 @@ impl Repo {
     /// True if `layer_name` stores canonical Git SHA-1 commits/trees/blobs (`main` or any
     /// `visibility = "git"` stacked access layer per ADR-0009).
     pub fn layer_uses_git_objects(&self, layer_name: &str) -> bool {
-        self.db.read(|conn| Self::is_git_layer_tx(conn, layer_name)).unwrap_or(false)
+        layer_name == MAIN_LAYER || self.db.read(|conn| Self::is_git_layer_tx(conn, layer_name)).unwrap_or(false)
     }
 
     fn create_layer_inner(
@@ -917,7 +917,8 @@ impl Repo {
             None
         };
         let db_res = self.db.write(|tx| {
-            let existing = layer_visibility_conn(tx, &rec.name)?;
+            let existing: Option<String> =
+                tx.query_row("SELECT visibility FROM layers WHERE name = ?1", params![&rec.name], |r| r.get(0)).optional()?;
             if let Some(ref cur) = existing {
                 check_vis(&LayerVisibility::from_str(cur), cur)?;
                 if !visibility.is_git_backed() {
@@ -6397,7 +6398,7 @@ pub(crate) fn push_unique<T: PartialEq>(dst: &mut Vec<T>, src: impl IntoIterator
 }
 
 fn split_branch_ref(branch: &str) -> (&str, String) {
-    let short = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+    let short = short_branch(branch);
     let full = if branch.starts_with("refs/") { branch.to_string() } else { format!("refs/heads/{short}") };
     (short, full)
 }
