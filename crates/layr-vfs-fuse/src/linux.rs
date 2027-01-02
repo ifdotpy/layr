@@ -46,8 +46,8 @@ use layr_objects::{
 };
 use layr_vfs_core::*;
 use libc::{
-    EACCES, EBUSY, ENODEV, ENOTCONN, EPERM, ESTALE, F_GETFL, F_SETFL, O_ACCMODE, O_NONBLOCK, O_RDONLY, RLIM_INFINITY,
-    RLIMIT_NOFILE, SYS_io_uring_setup, close, fcntl, geteuid, getrlimit, major, minor, rlimit, statfs, syscall,
+    EACCES, ENODEV, ENOTCONN, EPERM, ESTALE, F_GETFL, F_SETFL, O_ACCMODE, O_NONBLOCK, O_RDONLY, RLIM_INFINITY, RLIMIT_NOFILE,
+    SYS_io_uring_setup, close, fcntl, geteuid, getrlimit, major, minor, rlimit, statfs, syscall,
 };
 use rustix::mount::UnmountFlags;
 use std::{
@@ -1018,14 +1018,23 @@ impl FuseHub {
         // Wait until the kernel mount is actively answering `getattr(ROOT_INO)` before
         // returning to the caller.
         if let Err(err) = wait_until_mount_ready(&mount_point, abort_armed, &is_fatal) {
-            if is_fatal() {
-                abort_early(early_abort, bg, early_dev);
-                return Err(err).with_context(|| mount_ctx("mount did not become ready for"));
-            }
-            // Permanently close VFS before unmount so a failed/detached unmount never stays writable.
             silently(|| vfs.mark_closed_and_unmount());
-            // Bounded unmount+join; a session that refused `init` reports why.
-            let err = bg.umount_and_join().err().filter(|e| e.raw_os_error() != Some(EBUSY)).map_or(err, Into::into);
+            let err = if early_dev != 0 {
+                let ab = write_abort(early_abort);
+                bg.disarm_mount();
+                let mode = if ab { DetachMode::Dead } else { DetachMode::Closing };
+                let _ = detach_layr_mounts_inner(&mount_point, early_dev, &name, mode);
+                if bg.connection_ended(Duration::from_millis(200)) {
+                    let je = bg.join().err();
+                    if is_fatal() { err } else { je.map_or(err, Into::into) }
+                } else {
+                    err
+                }
+            } else {
+                drop(early_abort);
+                bg.disarm_mount();
+                err
+            };
             return Err(err).with_context(|| mount_ctx("mount did not become ready for"));
         }
 
@@ -1034,9 +1043,8 @@ impl FuseHub {
             bounded_stat(&mount_point, false, d, abort_armed, &is_fatal).ok().and_then(IoResult::ok).map(|m| m.dev())
         };
         let mount_dev = stat_dev().unwrap_or(0);
-        let verified = mount_dev != 0
-            && mount_dev != pre_mount_dev.unwrap_or(0)
-            && (early_dev == 0 || mount_dev == early_dev)
+        let verified = early_dev != 0
+            && mount_dev == early_dev
             && mountinfo::read_file(&mut mountinfo_file).is_ok_and(|rows| family_state(&rows, mount_dev, &name) == Owned)
             && stat_dev().is_some_and(|dev| dev == mount_dev);
         if !verified {

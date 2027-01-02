@@ -36,7 +36,9 @@ use layr_objects::{
     reflink_dir, reflink_dir_no_replace,
 };
 use rayon::prelude::*;
-use rusqlite::{Connection, OptionalExtension, Result as SqlResult, Row, Transaction, params};
+use rusqlite::{
+    Connection, Error as SqlError, OptionalExtension, Params, Result as SqlResult, Row, Transaction, params, types::Type,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
@@ -73,8 +75,8 @@ pub const ENTRY_COLUMNS: &str =
 
 pub fn cache_entry_from_row(r: &Row<'_>) -> SqlResult<CacheEntryRecord> {
     let tid_s: String = r.get(5)?;
-    let tree_id = ObjectId::from_hex(&tid_s)
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, e.into_boxed_dyn_error()))?;
+    let tree_id =
+        ObjectId::from_hex(&tid_s).map_err(|e| SqlError::FromSqlConversionFailure(5, Type::Text, e.into_boxed_dyn_error()))?;
     Ok(CacheEntryRecord {
         commit_oid: r.get(0)?,
         cache_name: r.get(1)?,
@@ -90,11 +92,7 @@ pub fn cache_entry_from_row(r: &Row<'_>) -> SqlResult<CacheEntryRecord> {
     })
 }
 
-pub(crate) fn query_cache_entries(
-    conn: &Connection,
-    sql_tail: &str,
-    p: impl rusqlite::Params,
-) -> SqlResult<Vec<CacheEntryRecord>> {
+pub(crate) fn query_cache_entries(conn: &Connection, sql_tail: &str, p: impl Params) -> SqlResult<Vec<CacheEntryRecord>> {
     conn.prepare(&format!("SELECT {ENTRY_COLUMNS} FROM cache_entries{sql_tail}"))?.query_map(p, cache_entry_from_row)?.collect()
 }
 
