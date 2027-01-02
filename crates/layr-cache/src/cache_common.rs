@@ -12,6 +12,7 @@ use layr_objects::{
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{from_str, to_vec};
 use std::{
     borrow::Cow,
     collections::VecDeque,
@@ -22,6 +23,7 @@ use std::{
         ErrorKind::{self, *},
         Read,
     },
+    iter, mem,
     ops::ControlFlow,
     path::{Component, Path, PathBuf},
 };
@@ -138,7 +140,7 @@ pub(crate) fn tokenize_makefile_prereqs(rest: &str, ninja: bool, mut on_tok: imp
             cur.pop();
         }
         if !cur.is_empty() {
-            on_tok(std::mem::take(cur));
+            on_tok(mem::take(cur));
         }
     };
     while let Some(ch) = iter.next() {
@@ -149,7 +151,7 @@ pub(crate) fn tokenize_makefile_prereqs(rest: &str, ninja: bool, mut on_tok: imp
                     iter.next();
                     n += 1;
                 }
-                let push_bs = |cur: &mut String, k: usize| cur.extend(std::iter::repeat_n('\\', k));
+                let push_bs = |cur: &mut String, k: usize| cur.extend(iter::repeat_n('\\', k));
                 match iter.as_str().chars().next() {
                     Some(' ') if n % 2 == 1 => {
                         push_bs(&mut cur, n / 2);
@@ -202,7 +204,7 @@ pub(crate) fn tokenize_makefile_prereqs(rest: &str, ninja: bool, mut on_tok: imp
 /// Iterate Makefile `.d` prerequisites across continuation-joined lines (stopping early when `f` returns `true`).
 pub(crate) fn for_each_makefile_prereq(text: &str, ninja: bool, first_rule_only: bool, mut f: impl FnMut(&str) -> bool) {
     let mut cont = String::new();
-    for raw_line in text.lines().chain(std::iter::once("")) {
+    for raw_line in text.lines().chain(iter::once("")) {
         let trimmed = raw_line.trim_end_matches('\r');
         if let Some(stripped) = trimmed.strip_suffix('\\') {
             cont.push_str(stripped);
@@ -213,7 +215,7 @@ pub(crate) fn for_each_makefile_prereq(text: &str, ninja: bool, first_rule_only:
             trimmed.to_owned()
         } else {
             cont.push_str(trimmed);
-            std::mem::take(&mut cont)
+            mem::take(&mut cont)
         };
         if line.trim_start().starts_with('#') {
             continue;
@@ -573,11 +575,11 @@ pub(crate) fn write_output_file_atomic(path: &Path, bytes: &[u8], tag: &str) -> 
 }
 
 pub(crate) fn read_json_file<T: DeserializeOwned + Default>(path: &Path) -> T {
-    fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    fs::read_to_string(path).ok().and_then(|s| from_str(&s).ok()).unwrap_or_default()
 }
 
 pub(crate) fn write_json_file<T: Serialize>(path: &Path, value: &T, tag: &str) {
-    if let Ok(bytes) = serde_json::to_vec(value) {
+    if let Ok(bytes) = to_vec(value) {
         let _ = write_output_file_atomic(path, &bytes, tag);
     }
 }
