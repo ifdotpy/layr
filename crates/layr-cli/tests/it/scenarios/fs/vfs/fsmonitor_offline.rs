@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -23,8 +23,12 @@ fn git(dir: &Path, args: &[&str]) -> String {
 /// generation with no recorded change. `tracks` says whether it lists files open for writing.
 /// Returns the request lines it saw.
 fn fresh_host(home: &Path, tracks: bool) -> Arc<Mutex<Vec<String>>> {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let sock = layr_objects::fsutil::short_uds_path(home, &format!("host-fresh-{}-{seq}.sock", std::process::id()), "layr-fh");
+    let _ = fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).unwrap();
+    let addr = sock.to_string_lossy().into_owned();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&seen);
     std::thread::spawn(move || {
@@ -48,7 +52,7 @@ fn fresh_host(home: &Path, tracks: bool) -> Arc<Mutex<Vec<String>>> {
         }
     });
     let state = serde_json::json!({
-        "pid": std::process::id(), "listen_addr": addr, "control_addr": addr,
+        "pid": std::process::id(), "listen_addr": "127.0.0.1:0", "control_addr": addr,
         "vfs_backend": "fuse", "uring_available": false, "started_at": 0,
     });
     fs::write(home.join("host.json"), serde_json::to_vec(&state).unwrap()).unwrap();

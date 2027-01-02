@@ -7,23 +7,25 @@ use crate::{
     repo::{FlatFile, Repo},
 };
 use anyhow::Result;
-#[cfg(unix)]
-use layr_objects::fsutil;
 use layr_objects::{
     GitHashAlgo, GitObjKind, GitOid,
     cost::{self, Cost},
-    fsutil::FileStatKey,
-    git_hash_with, hash_git_blob_file_with,
+    fsutil::{self, FileStatKey},
+    git_hash_with, hash_git_blob_file_with, hash_git_blob_open_with,
 };
 use rusqlite::{Connection, Result as SqlResult, Row, Transaction, params, params_from_iter, types::Value};
 use serde_json::to_string;
-use std::{collections::HashMap, fs::Metadata, path::Path};
+use std::{collections::HashMap, fs::Metadata, io::Read, path::Path};
 #[cfg(unix)]
 use std::{
     fs::File,
     io,
     os::unix::fs::{MetadataExt, PermissionsExt},
 };
+
+/// Sentinel row marking a `stat_cache` table whose rows were stored with `F_SETLEASE` writer checks.
+/// Legacy rows created without lease checks are ignored and overwritten on the first scan.
+const STAT_CACHE_LEASE_SENTINEL: &str = "__layr_lease_v1__";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StatEntry {
@@ -217,11 +219,23 @@ impl Repo {
             return HashMap::new();
         }
         match self.db.query_vec(
-            "SELECT path, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, mode, git_oid FROM stat_cache WHERE line_name = ?1",
-            params![line_name],
-            StatEntry::from_row,
+            "SELECT path, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, mode, git_oid, line_name \
+             FROM stat_cache WHERE line_name IN (?1, ?2)",
+            params![line_name, STAT_CACHE_LEASE_SENTINEL],
+            |r| Ok((r.get::<_, String>(10)?, StatEntry::from_row(r)?)),
         ) {
-            Ok(rows) => rows.into_iter().collect(),
+            Ok(rows) => {
+                let mut has_sentinel = false;
+                let mut out = HashMap::with_capacity(rows.len());
+                for (ln, (path, entry)) in rows {
+                    if ln == STAT_CACHE_LEASE_SENTINEL {
+                        has_sentinel = true;
+                    } else {
+                        out.insert(path, entry);
+                    }
+                }
+                if has_sentinel { out } else { HashMap::new() }
+            }
             Err(e) => {
                 eprintln!("warning: cannot read the stat cache of line '{line_name}', so every file is hashed: {e:#}");
                 HashMap::new()
@@ -229,8 +243,84 @@ impl Repo {
         }
     }
 
-    /// Hash one workspace file, or take its hash from a settled cache entry. Returns the entry to
-    /// store when the stat is settled and the bytes read have the size the stat reported.
+    /// Fast `lstat`-only lookup in `stat_cache` (zero extra syscalls on cache hits).
+    pub(crate) fn stat_cache_hit(
+        algo: GitHashAlgo,
+        meta: &Metadata,
+        rel: &str,
+        stat_map: &HashMap<String, StatEntry>,
+        fence: Option<StatFence>,
+    ) -> Option<(u32, GitOid)> {
+        let stat = StatEntry::from_meta(meta, String::new());
+        let settled = meta.is_file() && fence.is_some_and(|f| stat.settled(&f));
+        if settled
+            && let Some(e) = stat_map.get(rel).filter(|e| e.matches(&stat))
+            && let Ok(oid) = GitOid::from_hex(&e.git_oid)
+            && oid.algo() == algo
+        {
+            cost::inc(Cost::StatCacheHits);
+            return Some((stat.mode(), oid));
+        }
+        None
+    }
+
+    /// Hash one workspace file after a `stat_cache` miss. When `fence` allows caching, verifies
+    /// `file_has_no_live_writer` (`F_SETLEASE`) and unchanged `fstat` across the read so a process
+    /// holding an active writable `MAP_SHARED` mapping cannot poison `stat_cache`.
+    pub(crate) fn hash_workspace_file_with(
+        algo: GitHashAlgo,
+        path: &Path,
+        meta: &Metadata,
+        fence: Option<StatFence>,
+        keep_bytes: bool,
+    ) -> Result<(u32, GitOid, Option<Vec<u8>>, Option<StatEntry>)> {
+        let stat = StatEntry::from_meta(meta, String::new());
+        let settled = meta.is_file() && fence.is_some_and(|f| stat.settled(&f));
+        if meta.is_file() {
+            if let Ok(mut f) = fsutil::open_nofollow(path, false, false) {
+                let lease_ok = settled && fsutil::file_has_no_live_writer(&f, false);
+                let before = lease_ok.then(|| f.metadata().ok()).flatten().map(|m| StatEntry::from_meta(&m, String::new()));
+                let before_ok = before.as_ref().is_some_and(|b| b.matches(&stat) && fence.is_some_and(|fc| b.settled(&fc)));
+                if !keep_bytes
+                    && let Some((oid, len)) = hash_git_blob_open_with(algo, &mut f, meta.len())?
+                {
+                    cost::inc(Cost::FilesHashed);
+                    cost::add(Cost::BytesHashed, len);
+                    let after_ok = before_ok
+                        && f.metadata().ok().is_some_and(|m| StatEntry::from_meta(&m, String::new()).matches(&stat));
+                    let update = after_ok.then(|| StatEntry { git_oid: oid.to_hex(), ..stat });
+                    return Ok((FlatFile::mode(meta), oid, None, update));
+                }
+                if keep_bytes {
+                    let mut bytes = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
+                    f.read_to_end(&mut bytes)?;
+                    let len = bytes.len() as u64;
+                    cost::inc(Cost::FilesHashed);
+                    cost::add(Cost::BytesHashed, len);
+                    let oid = git_hash_with(algo, GitObjKind::Blob, &bytes);
+                    let after_ok = before_ok
+                        && len == meta.len()
+                        && f.metadata().ok().is_some_and(|m| StatEntry::from_meta(&m, String::new()).matches(&stat));
+                    let update = after_ok.then(|| StatEntry { git_oid: oid.to_hex(), ..stat });
+                    return Ok((FlatFile::mode(meta), oid, Some(bytes), update));
+                }
+            }
+            if !keep_bytes {
+                let (oid, len) = hash_git_blob_file_with(algo, path, meta.len())?;
+                cost::inc(Cost::FilesHashed);
+                cost::add(Cost::BytesHashed, len);
+                return Ok((FlatFile::mode(meta), oid, None, None));
+            }
+        }
+        let file = FlatFile::read(path, meta)?;
+        let len = file.bytes.len() as u64;
+        cost::inc(Cost::FilesHashed);
+        cost::add(Cost::BytesHashed, len);
+        let oid = git_hash_with(algo, GitObjKind::Blob, &file.bytes);
+        Ok((file.mode, oid, keep_bytes.then_some(file.bytes), None))
+    }
+
+    /// Hash one workspace file, or take its hash from a settled cache entry.
     pub(crate) fn stat_hash_file_with(
         algo: GitHashAlgo,
         path: &Path,
@@ -240,30 +330,10 @@ impl Repo {
         fence: Option<StatFence>,
         keep_bytes: bool,
     ) -> Result<(u32, GitOid, Option<Vec<u8>>, Option<StatEntry>)> {
-        let stat = StatEntry::from_meta(meta, String::new());
-        let settled = meta.is_file() && fence.is_some_and(|f| stat.settled(&f));
-        if settled
-            && let Some(e) = stat_map.get(rel).filter(|e| e.matches(&stat))
-            && let Ok(oid) = GitOid::from_hex(&e.git_oid)
-            && oid.algo() == algo
-        {
-            cost::inc(Cost::StatCacheHits);
-            return Ok((stat.mode(), oid, None, None));
+        if let Some((mode, oid)) = Self::stat_cache_hit(algo, meta, rel, stat_map, fence) {
+            return Ok((mode, oid, None, None));
         }
-        let update =
-            |oid: &GitOid, len: u64| (settled && len == meta.len()).then(|| StatEntry { git_oid: oid.to_hex(), ..stat.clone() });
-        if !keep_bytes && meta.is_file() {
-            let (oid, len) = hash_git_blob_file_with(algo, path, meta.len())?;
-            cost::inc(Cost::FilesHashed);
-            cost::add(Cost::BytesHashed, len);
-            return Ok((FlatFile::mode(meta), oid, None, update(&oid, len)));
-        }
-        let file = FlatFile::read(path, meta)?;
-        let len = file.bytes.len() as u64;
-        cost::inc(Cost::FilesHashed);
-        cost::add(Cost::BytesHashed, len);
-        let oid = git_hash_with(algo, GitObjKind::Blob, &file.bytes);
-        Ok((file.mode, oid, keep_bytes.then_some(file.bytes), update(&oid, len)))
+        Self::hash_workspace_file_with(algo, path, meta, fence, keep_bytes)
     }
 
     #[cfg(test)]
@@ -290,7 +360,8 @@ impl Repo {
         let verb = if replace { "INSERT OR REPLACE" } else { "INSERT OR IGNORE" };
         // Multi-row VALUES batches (500 rows × 10 per-row params + ?1 line_name = 5,001 params,
         // well under SQLite's 32,766 limit) keep bulk seeding / cold scans at O(1) SQL statements.
-        for chunk in entries.chunks(500) {
+        // Also record the lease-v1 sentinel in the first batch so legacy pre-lease rows are cleared once.
+        for (batch_idx, chunk) in entries.chunks(500).enumerate() {
             let mut sql = format!(
                 "{verb} INTO stat_cache(line_name, path, dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, mode, git_oid) VALUES "
             );
@@ -299,6 +370,11 @@ impl Repo {
                     sql.push(',');
                 }
                 sql.push_str("(?1,?,?,?,?,?,?,?,?,?,?)");
+            }
+            if batch_idx == 0 {
+                sql.push_str(",('");
+                sql.push_str(STAT_CACHE_LEASE_SENTINEL);
+                sql.push_str("','',0,0,0,0,0,0,0,0,'')");
             }
             let mut stmt = tx.prepare(&sql)?;
             let mut values: Vec<Value> = Vec::with_capacity(1 + chunk.len() * 10);
@@ -531,6 +607,48 @@ mod tests {
         // Out-of-range nanoseconds are never settled.
         let bad = StatEntry { ctime_nsec: 1_000_000_000, ..stat };
         assert!(!bad.settled(&late));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_mmap_writer_never_poisons_stat_cache_on_btrfs_or_ext4() {
+        let d = tmp("live-mmap");
+        let ws = d.join("ws");
+        let Some(dev) = trusted_device(&ws) else { return };
+        let f = ws.join("a.txt");
+        fs::write(&f, "AAAA").unwrap();
+        let rw = fs::OpenOptions::new().read(true).write(true).open(&f).unwrap();
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                std::os::unix::io::AsRawFd::as_raw_fd(&rw),
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        // Dirty page once, close writer fd while keeping mapping alive, then advance fence.
+        unsafe { std::ptr::write_volatile(ptr as *mut u8, b'B') };
+        drop(rw);
+        let meta = fs::metadata(&f).unwrap();
+        let stat = StatEntry::from_meta(&meta, String::new());
+        let late = StatFence { dev, before: (stat.ctime_sec + 1, 0) };
+        let (_, oid1, _, update1) = Repo::stat_hash_file(&f, &meta, "a.txt", &HashMap::new(), Some(late), false).unwrap();
+        assert_eq!(oid1, layr_objects::git_hash(GitObjKind::Blob, b"BAAA"));
+        assert!(update1.is_none(), "stat_cache must refuse to store a key while a writable MAP_SHARED mapping is open");
+
+        // Second store into the already-dirty page does not fault; because nothing was cached, a later scan sees it.
+        unsafe {
+            std::ptr::write_volatile(ptr as *mut u8, b'C');
+            libc::munmap(ptr, 4);
+        }
+        let meta2 = fs::metadata(&f).unwrap();
+        let (_, oid2, _, update2) = Repo::stat_hash_file(&f, &meta2, "a.txt", &HashMap::new(), Some(late), false).unwrap();
+        assert_eq!(oid2, layr_objects::git_hash(GitObjKind::Blob, b"CAAA"));
+        assert!(update2.is_some(), "after writer unmaps, stat_cache may store the settled key");
         let _ = fs::remove_dir_all(&d);
     }
 }

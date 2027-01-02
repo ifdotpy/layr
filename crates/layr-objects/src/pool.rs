@@ -1539,10 +1539,12 @@ impl ObjectPool {
 
         // Phase 2: parallel file read + FastCDC chunking + zstd compression + atomic blob store,
         // skipping files whose trusted stat key matches the stat index and whose blob exists.
-        let read: Vec<Option<(ObjectId, u64)>> = all_files
+        // On a miss, require `file_has_no_live_writer` + unchanged `fstat` before indexing the key
+        // so an active `MAP_SHARED` writer cannot poison the stat index.
+        let read: Vec<Option<(ObjectId, u64, bool)>> = all_files
             .par_iter()
             .enumerate()
-            .map(|(i, pf)| -> Result<Option<(ObjectId, u64)>> {
+            .map(|(i, pf)| -> Result<Option<(ObjectId, u64, bool)>> {
                 if source[i] != i {
                     return Ok(None);
                 }
@@ -1551,9 +1553,18 @@ impl ObjectPool {
                     && *key == pf.stat
                     && self.touch_blob_closure_if_present(oid)
                 {
-                    return Ok(Some((*oid, pf.stat.size)));
+                    return Ok(Some((*oid, pf.stat.size, true)));
                 }
-                let bytes = fs::read(&pf.path).with_context(|| format!("read {}", pf.path.display()))?;
+                let mut f = crate::fsutil::open_nofollow(&pf.path, false, false)
+                    .with_context(|| format!("open {}", pf.path.display()))?;
+                let lease_ok = pf.trusted
+                    && crate::fsutil::file_has_no_live_writer(&f, false)
+                    && f.metadata().ok().is_some_and(|m| FileStatKey::of(&m) == pf.stat);
+                let mut bytes = Vec::with_capacity(pf.stat.size.min(64 * 1024 * 1024) as usize);
+                f.read_to_end(&mut bytes).with_context(|| format!("read {}", pf.path.display()))?;
+                let indexable = lease_ok
+                    && bytes.len() as u64 == pf.stat.size
+                    && f.metadata().ok().is_some_and(|m| FileStatKey::of(&m) == pf.stat);
                 let len = bytes.len() as u64;
                 let oid = if bytes.len() > CHUNK_THRESHOLD {
                     let slices = fastcdc_chunks(&bytes);
@@ -1563,10 +1574,15 @@ impl ObjectPool {
                 } else {
                     self.put_blob(&bytes)?
                 };
-                Ok(Some((oid, len)))
+                Ok(Some((oid, len, indexable)))
             })
             .collect::<Result<Vec<_>>>()?;
-        let file_results: Vec<_> = source.iter().map(|&p| read[p].context("missing hard link source")).collect::<Result<_>>()?;
+        let mut file_results = Vec::with_capacity(all_files.len());
+        for (i, pf) in all_files.iter_mut().enumerate() {
+            let (oid, len, indexable) = read[source[i]].context("missing hard link source")?;
+            pf.trusted &= indexable;
+            file_results.push((oid, len));
+        }
 
         save_stat_index(&idx_path, &all_files, &file_results);
 

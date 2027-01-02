@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::io::BufReader;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,12 +19,7 @@ use tokio::sync::oneshot;
 
 /// Select the release-versioned IPC path (shortening Unix socket paths for macOS's 104-byte limit).
 pub(super) fn cc_socket_path(home: &Path) -> PathBuf {
-    let direct = home.join(concat!("cc-", env!("CARGO_PKG_VERSION"), ".sock"));
-    if direct.as_os_str().len() <= 96 {
-        return direct;
-    }
-    let tag = &layr_objects::fsutil::sha256_hex(direct.as_os_str().as_encoded_bytes())[..16];
-    std::env::temp_dir().join(format!("layr-cc-{tag}.sock"))
+    layr_objects::fsutil::short_uds_path(home, concat!("cc-", env!("CARGO_PKG_VERSION"), ".sock"), "layr-cc")
 }
 
 pub fn spawn_cc_uds_server(home: PathBuf) -> Result<(PathBuf, oneshot::Sender<()>)> {
@@ -71,30 +67,6 @@ pub(super) fn spawn_cc_uds_server_with(
     Ok((ret, tx))
 }
 
-fn peer_uid_matches(stream: &UnixStream, uid: libc::uid_t) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        let (mut c, mut l) = (libc::ucred { pid: 0, uid: u32::MAX, gid: u32::MAX }, size_of::<libc::ucred>() as _);
-        unsafe {
-            libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut c as *mut libc::ucred).cast(), &mut l)
-                == 0
-                && c.uid == uid
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::io::AsRawFd;
-        let (mut u, mut g): (libc::uid_t, libc::gid_t) = (u32::MAX, u32::MAX);
-        unsafe { libc::getpeereid(stream.as_raw_fd(), &mut u, &mut g) == 0 && u == uid }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (stream, uid);
-        true
-    }
-}
-
 pub fn try_exec_via_cc_daemon(home: &Path, project: &str, args: &[String]) -> Option<i32> {
     if skip_daemon(args) {
         return None;
@@ -104,7 +76,7 @@ pub fn try_exec_via_cc_daemon(home: &Path, project: &str, args: &[String]) -> Op
     if fs::symlink_metadata(&sock).ok()?.uid() != uid {
         return None;
     }
-    let mut s = UnixStream::connect(&sock).ok().filter(|s| peer_uid_matches(s, uid))?;
+    let mut s = UnixStream::connect(&sock).ok().filter(|s| layr_objects::fsutil::unix_peer_uid_matches(s.as_raw_fd(), uid))?;
     let _ = (s.set_read_timeout(Some(CLIENT_IO_TIMEOUT)), s.set_write_timeout(Some(CLIENT_IO_TIMEOUT)));
     let mut r = BufReader::new(s.try_clone().ok()?);
     run_cc_client(&mut s, &mut r, project, args)

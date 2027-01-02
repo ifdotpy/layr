@@ -106,10 +106,12 @@ fn control_reply(repo: &Repo, route: &'static str, body: serde_json::Value) -> R
 fn who_else_ignores_only_untrusted_predecessors() -> Result<()> {
     let (repo, _, _) = setup()?;
     let host = |name: &'static str, tracks: bool| {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
+        let sock = layr_objects::fsutil::short_uds_path(&repo.home, &format!("host-test-{name}.sock"), "layr-ht");
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let addr = sock.to_string_lossy().into_owned();
         let state = serde_json::json!({
-            "pid": std::process::id(), "listen_addr": addr, "control_addr": addr,
+            "pid": std::process::id(), "listen_addr": "127.0.0.1:0", "control_addr": addr,
             "vfs_backend": "linux-fuse3", "uring_available": false, "started_at": 0,
         });
         let server = std::thread::spawn(move || {
@@ -120,6 +122,7 @@ fn who_else_ignores_only_untrusted_predecessors() -> Result<()> {
                     "covered_lines": [name], "dirty_lines": [name], "tracks_writable_opens": tracks,
                 }),
             );
+            let _ = std::fs::remove_file(sock);
         });
         (state, server)
     };
@@ -422,4 +425,13 @@ fn legacy_fskit_host_without_keep_baseline_advances_baseline_and_manifest() -> R
 
     std::fs::remove_dir_all(&repo.home)?;
     Ok(())
+}
+
+#[test]
+fn unix_host_control_rejects_unauthenticated_tcp_addresses() {
+    let err = host_control_exchange("127.0.0.1:1", "GET", "/_host/health", &[]).err().expect("TCP addr must fail");
+    assert!(
+        err.to_string().contains("non-UDS control"),
+        "expected UDS rejection for TCP control_addr, got: {err:#}"
+    );
 }

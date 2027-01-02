@@ -59,7 +59,7 @@ impl Control {
 }
 
 fn launch(ctx: &CliCtx, opts: &UnifiedRunOptions) -> Result<Value> {
-    let mut cmd = layr_objects::fsutil::user_exec_cmd(std::env::current_exe()?);
+    let mut cmd = layr_objects::fsutil::layr_self_cmd()?;
     cmd.arg("--home")
         .arg(&ctx.home)
         .arg("-p")

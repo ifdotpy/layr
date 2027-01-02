@@ -2439,7 +2439,7 @@ fn compiler_version_fingerprint(db: &ProjectDb, compiler: &str, cwd: &Path, env:
     let res = canonicalize(path).ok()?;
     let mut f = File::open(&res).ok()?;
     let sk = FileStatKey::of(&f.metadata().ok()?);
-    let safe = sk.settled(now_unix());
+    let safe = sk.trusted(&f, now_unix());
     let native = is_native_executable_binary(&res);
     let cp = db.path().with_file_name(COMPILER_DIGESTS_FILE_NAME);
     let pk = format!("{compiler}\0{}", res.display());

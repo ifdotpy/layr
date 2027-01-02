@@ -35,15 +35,16 @@ fn a_check_after_an_edit_stays_warm_and_a_build_takes_the_edit() -> Result<()> {
     fx.layr(&fx.main, ["snap", "-m", "A"]).ok()?;
     fx.layr(&fx.main, ["cache", "warm", "target"]).ok()?;
     cargo(&fx.main, &["build"]);
-    fx.layr(&fx.main, ["cache", "save", "target"]).ok()?;
+    let first_save = fx.layr(&fx.main, ["cache", "save", "target"]).run()?;
+    if !durable(&fx) {
+        assert!(!first_save.success && first_save.stdout.contains("Skipped"), "{}", first_save.stdout);
+        return Ok(());
+    }
+    first_save.ensure_success()?;
     print("B")?;
     fx.layr(&fx.main, ["snap", "-m", "B"]).ok()?;
     cargo(&fx.main, &["check"]);
     let save = fx.layr(&fx.main, ["cache", "save", "target"]).ok()?;
-    if !durable(&fx) {
-        assert!(save.stdout.contains("Skipped"), "{}", save.stdout);
-        return Ok(());
-    }
     assert!(save.stdout.contains("Saved"), "{}", save.stdout);
     fs::remove_dir_all(fx.main.join("target"))?;
     let fork = fx.layr(&fx.main, ["fork", "next", "--mount", "target", "--json"]).ok()?;
@@ -82,14 +83,16 @@ fn a_partial_ninja_build_keeps_its_order_and_a_reverted_input_rebuilds() -> Resu
         rule consume\n  command = cp $in $out\nbuild gen: gen ../input\nbuild result: consume gen\n",
     )?;
     ninja(&fx.main, &[]);
-    fx.layr(&fx.main, ["cache", "save", "graph"]).ok()?;
+    let first_save = fx.layr(&fx.main, ["cache", "save", "graph"]).run()?;
+    if !durable(&fx) {
+        assert!(!first_save.success && first_save.stdout.contains("Skipped"), "{}", first_save.stdout);
+        return Ok(());
+    }
+    first_save.ensure_success()?;
     input("B")?;
     fx.layr(&fx.main, ["snap", "-m", "B"]).ok()?;
     ninja(&fx.main, &["gen"]);
     let save = fx.layr(&fx.main, ["cache", "save", "graph"]).ok()?;
-    if !durable(&fx) {
-        return Ok(());
-    }
     assert!(save.stdout.contains("Saved"), "{}", save.stdout);
     fs::remove_dir_all(fx.main.join("out"))?;
     fx.layr(&fx.main, ["fork", "next", "--mount", "graph"]).ok()?;

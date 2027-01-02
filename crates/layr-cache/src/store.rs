@@ -851,6 +851,13 @@ impl CacheManager {
             return Ok(Publish(None, BTreeMap::new()));
         };
         let owed = if let Some(root) = root {
+            // `Evidence::History` relies on `ctime`/`mtime` bounds to detect source edits since
+            // outputs were built. On filesystems where read-then-write `MAP_SHARED` stores stay
+            // invisible to `ctime` (e.g. Linux `tmpfs`), a build can look clean after a mapped
+            // source edit, so fail closed and skip publishing.
+            if !layr_objects::fsutil::dir_tracks_mapped_writes(root) {
+                return skip(Unknown, "workspace filesystem does not advance ctime on mapped writes");
+            }
             let Ok(listing) = history.listing(head) else {
                 return skip(Unknown, "cannot read tracked inputs for HEAD commit");
             };
@@ -1437,7 +1444,7 @@ impl CacheManager {
         run_root: &Path,
         batch: &mut RestoreBatch,
     ) -> Result<std::result::Result<Option<MaterializeReport>, String>> {
-        if !work_slot_eligible(&decl.adapter) {
+        if !work_slot_eligible(&decl.adapter) || !layr_objects::fsutil::dir_tracks_mapped_writes(run_root) {
             return Ok(Ok(None));
         }
         validate_rel(run_root, &decl.path)?;
@@ -1522,6 +1529,7 @@ impl CacheManager {
     ) -> Result<bool> {
         let handler = adapter_for_name(&decl.adapter);
         if !work_slot_eligible(&decl.adapter)
+            || !layr_objects::fsutil::dir_tracks_mapped_writes(run_root)
             || (exit_code != 0 && !(exit_code > 0 && exit_code < 128 && handler.allows_partial_work_cache()))
         {
             return Ok(false);

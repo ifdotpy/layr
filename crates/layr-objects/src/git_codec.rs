@@ -149,33 +149,37 @@ pub fn decode_loose_git_with(algo: GitHashAlgo, compressed: &[u8]) -> Result<(Gi
     Ok((kind, oid, raw))
 }
 
+/// Stream an already-opened regular file from offset 0 to compute its canonical Git blob ID.
+/// Returns `Ok(None)` if the byte count read does not match `expected_len` (concurrent resize).
+pub fn hash_git_blob_open_with(algo: GitHashAlgo, f: &mut File, expected_len: u64) -> Result<Option<(GitOid, u64)>> {
+    let mut buf = [0u8; 64 * 1024];
+    let mut hasher = GitHasher::new(algo);
+    hasher.update(format!("blob {expected_len}\0").as_bytes());
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > expected_len {
+            return Ok(None);
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok((total == expected_len).then(|| (hasher.finalize(), total)))
+}
+
 /// Stream a regular file in 64 KiB chunks to compute its canonical Git blob ID using `algo`.
 pub fn hash_git_blob_file_with(algo: GitHashAlgo, path: &Path, expected_len: u64) -> Result<(GitOid, u64)> {
     let mut len = expected_len;
-    let mut buf = [0u8; 64 * 1024];
     for attempt in 0..3 {
         let mut f = File::open(path)?;
         if attempt > 0 {
             len = f.metadata()?.len();
         }
-        let mut hasher = GitHasher::new(algo);
-        hasher.update(format!("blob {len}\0").as_bytes());
-        let mut total = 0u64;
-        let mut mismatch = false;
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            total += n as u64;
-            if total > len {
-                mismatch = true;
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        if !mismatch && total == len {
-            return Ok((hasher.finalize(), total));
+        if let Some(res) = hash_git_blob_open_with(algo, &mut f, len)? {
+            return Ok(res);
         }
     }
     bail!("file '{}' changed size repeatedly while hashing", path.display())

@@ -15,7 +15,7 @@ pub use crypto::{LayerKey, WrappedLayerKey, decode_b64_array, is_encrypted_envel
 pub use git_codec::{
     GitCommitData, GitObjKind, GitTreeEntry, decode_git_commit, decode_git_tag, decode_git_tree_with, decode_loose_git_with,
     encode_git_commit, encode_git_tree, encode_loose_git_with, find_git_tree_entry_with, git_digest, git_hash, git_hash_with,
-    git_tree_entries_with, hash_git_blob_file_with, sha1_digest, sha256_digest,
+    git_tree_entries_with, hash_git_blob_file_with, hash_git_blob_open_with, sha1_digest, sha256_digest,
 };
 pub use id::{GitHashAlgo, GitOid, ObjectId};
 pub use pack::{
