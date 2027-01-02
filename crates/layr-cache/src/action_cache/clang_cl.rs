@@ -256,26 +256,14 @@ fn is_c_ident(s: &str) -> bool {
     b.next().is_some_and(|c| c.is_ascii_alphabetic() || c == b'_') && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
-fn valid_o(rest: &str) -> bool {
+fn valid_flag_seq(rest: &str, plain: &[u8], toggle: &[u8], allow_b02: bool) -> bool {
     let (b, mut i) = (rest.as_bytes(), 0);
     while i < b.len() {
-        if b"d12xst".contains(&b[i]) {
+        if plain.contains(&b[i]) {
             i += 1;
-        } else if b[i] == b'b' && matches!(b.get(i + 1), Some(b'0'..=b'2')) {
+        } else if allow_b02 && b[i] == b'b' && matches!(b.get(i + 1), Some(b'0'..=b'2')) {
             i += 2;
-        } else if b"iyg".contains(&b[i]) {
-            i += 1 + usize::from(b.get(i + 1) == Some(&b'-'));
-        } else {
-            return false;
-        }
-    }
-    !b.is_empty()
-}
-
-fn valid_eh(rest: &str) -> bool {
-    let (b, mut i) = (rest.as_bytes(), 0);
-    while i < b.len() {
-        if b"sacr".contains(&b[i]) {
+        } else if toggle.contains(&b[i]) {
             i += 1 + usize::from(b.get(i + 1) == Some(&b'-'));
         } else {
             return false;
@@ -287,8 +275,8 @@ fn valid_eh(rest: &str) -> bool {
 fn is_allowed_msvc(f: &str) -> bool {
     ALLOWED_EXACT.contains(&f)
         || f.starts_with("Fd")
-        || f.strip_prefix('O').is_some_and(valid_o)
-        || f.strip_prefix("EH").is_some_and(valid_eh)
+        || f.strip_prefix('O').is_some_and(|r| valid_flag_seq(r, b"d12xst", b"iyg", true))
+        || f.strip_prefix("EH").is_some_and(|r| valid_flag_seq(r, b"", b"sacr", false))
         || WARN_PREFIX.iter().any(|p| f.strip_prefix(p).is_some_and(digits))
         || f.strip_prefix("Gs").is_some_and(digits)
         || f.strip_prefix("Zp").is_some_and(|r| ["1", "2", "4", "8", "16"].contains(&r))

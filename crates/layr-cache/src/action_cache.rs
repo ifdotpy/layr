@@ -42,7 +42,6 @@ use clang::{Search, TRACE_FLAGS, TraceErr, TraceState, normalize_lexical, suppor
 use layr_core::{ProjectDb, now_unix};
 use layr_objects::{
     ObjectId, ObjectPool,
-    cost::{Cost, inc},
     fsutil::{FileStatKey, user_exec_cmd},
 };
 use serde::{Deserialize, Serialize};
@@ -816,21 +815,10 @@ fn lookup_thinlto(
         return Ok(ActionLookupOutcome::Hit { key, object_id, show_includes: None });
     }
     Ok(ActionLookupOutcome::Miss(Box::new(PreparedCompileMiss {
-        response_files: parsed.response_files.clone(),
-        action_key: key,
-        cwd: ctx.cwd.clone(),
-        input_file: parsed.input_file.clone(),
-        output_file: parsed.output_file.clone(),
-        source_hash: p_hash.to_hex().to_string(),
-        source_stat: Some(p_stat),
         headers,
         header_stats,
         direct_prep: DirectPrep::Disabled,
-        profile_inputs: parsed.profile_inputs.clone(),
-        profile_stats: parsed.profile_stats.clone(),
-        profile_link_stats: parsed.profile_link_stats.clone(),
-        action_cache_max_bytes: ctx.action_cache_max_bytes,
-        ..Default::default()
+        ..PreparedCompileMiss::base(parsed, ctx, key, p_hash.to_hex().to_string(), p_stat)
     })))
 }
 
@@ -905,16 +893,22 @@ fn split_dd(args: &[String]) -> (&[String], &[String]) {
     args.iter().position(|a| a == "--").map_or((args, &[]), |p| (&args[..p], &args[p..]))
 }
 
+fn init_preprocess_cmd(compiler: &str, parsed: &ParsedCompile, ctx: &ActionExecCtx) -> Command {
+    #[expect(clippy::disallowed_methods)]
+    let mut cmd = user_exec_cmd(compiler);
+    cmd.current_dir(&ctx.cwd).arg(if parsed.is_clang_cl { "/E" } else { "-E" });
+    ActionExecCtx::apply_env(&mut cmd, &ctx.env);
+    cmd
+}
+
 fn run_clang_rewrite_includes(compiler: &str, parsed: &ParsedCompile, ctx: &ActionExecCtx) -> Result<Vec<u8>, TraceErr> {
     let pfx = if parsed.is_clang_cl { "/clang:" } else { "" };
     let (pre, post) = split_dd(&parsed.preprocess_args);
-    let mut cmd = user_exec_cmd(compiler);
-    cmd.current_dir(&ctx.cwd).args([if parsed.is_clang_cl { "/E" } else { "-E" }, &format!("{pfx}-frewrite-includes")]);
-    ActionExecCtx::apply_env(&mut cmd, &ctx.env);
-    for a in strip_warning_overrides(pre, parsed.is_clang_cl) {
-        cmd.arg(a);
-    }
-    cmd.arg(format!("{pfx}-Wno-everything")).args(post);
+    let mut cmd = init_preprocess_cmd(compiler, parsed, ctx);
+    cmd.arg(format!("{pfx}-frewrite-includes"))
+        .args(strip_warning_overrides(pre, parsed.is_clang_cl))
+        .arg(format!("{pfx}-Wno-everything"))
+        .args(post);
     let out = cmd.output().map_err(|_| TraceErr::Retryable)?;
     if !out.status.success() {
         return Err(TraceErr::Uncacheable);
@@ -1101,22 +1095,12 @@ impl PreparedCompileMiss {
             }
         }
         PrepOutcome::Ready(Box::new(Self {
-            response_files: parsed.response_files.clone(),
-            action_key: scan.action_key,
             direct_key,
-            cwd: ctx.cwd.clone(),
-            input_file: parsed.input_file.clone(),
-            output_file: parsed.output_file.clone(),
-            source_hash: source_hash.to_hex().to_string(),
-            source_stat: Some(source_stat),
             headers: scan.headers,
             header_stats: scan.header_stats,
             direct_prep: dp,
             dep_file: parsed.dep_file.clone(),
             depfile,
-            profile_inputs: parsed.profile_inputs.clone(),
-            profile_stats: parsed.profile_stats.clone(),
-            profile_link_stats: parsed.profile_link_stats.clone(),
             show_includes: parsed.show_includes.map(|_| clang_cl::extract_show_includes(&pp.stderr)),
             plugin_inputs: parsed
                 .plugin_args
@@ -1124,8 +1108,31 @@ impl PreparedCompileMiss {
                 .filter(|(f, v, _)| f != "-add-plugin" && !v.is_empty())
                 .map(|(_, v, fs)| (v.clone(), fs.clone()))
                 .collect(),
-            action_cache_max_bytes: ctx.action_cache_max_bytes,
+            ..Self::base(parsed, ctx, scan.action_key, source_hash.to_hex().to_string(), source_stat)
         }))
+    }
+
+    fn base(
+        parsed: &ParsedCompile,
+        ctx: &ActionExecCtx,
+        action_key: String,
+        source_hash: String,
+        source_stat: FileStatKey,
+    ) -> Self {
+        Self {
+            response_files: parsed.response_files.clone(),
+            action_key,
+            cwd: ctx.cwd.clone(),
+            input_file: parsed.input_file.clone(),
+            output_file: parsed.output_file.clone(),
+            source_hash,
+            source_stat: Some(source_stat),
+            profile_inputs: parsed.profile_inputs.clone(),
+            profile_stats: parsed.profile_stats.clone(),
+            profile_link_stats: parsed.profile_link_stats.clone(),
+            action_cache_max_bytes: ctx.action_cache_max_bytes,
+            ..Default::default()
+        }
     }
 }
 
@@ -1870,9 +1877,7 @@ fn preprocess(
         };
     };
     let (pre, post) = split_dd(&parsed.preprocess_args);
-    let mut cmd = user_exec_cmd(compiler);
-    cmd.current_dir(&ctx.cwd).arg(if parsed.is_clang_cl { "/E" } else { "-E" });
-    ActionExecCtx::apply_env(&mut cmd, &ctx.env);
+    let mut cmd = init_preprocess_cmd(compiler, parsed, ctx);
     if trace {
         TRACE_FLAGS.iter().for_each(|f| arg(&mut cmd, f));
         if clang_pp {
@@ -2451,6 +2456,7 @@ fn compiler_version_fingerprint(db: &ProjectDb, compiler: &str, cwd: &Path, env:
     {
         return Some(format!("blake3:{}\n{v}", e.blake3));
     }
+    #[expect(clippy::disallowed_methods)]
     let mut cmd = user_exec_cmd(compiler);
     cmd.current_dir(cwd).arg("--version");
     ActionExecCtx::apply_env(&mut cmd, env);
@@ -2513,12 +2519,6 @@ fn apply_remote_errors(c: &mut ActionCacheStats, errors: &RemoteActionErrors) {
 }
 
 fn bump_counter(db: &ProjectDb, kind: CounterKind<'_>) -> Result<()> {
-    match kind {
-        Hit { .. } => inc(Cost::ActionHits),
-        Miss => inc(Cost::ActionMisses),
-        Passthrough(_) => inc(Cost::ActionPassthroughs),
-        RemoteError(..) => {}
-    }
     update_counters(db, |c| match kind {
         Hit { direct, remote } => {
             c.hits += 1;

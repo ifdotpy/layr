@@ -13,11 +13,7 @@ use crate::erofs::{BlockImageManifest, erofs_file_chunk_ranges};
 use anyhow::{Context, Result, anyhow, bail};
 use layr_core::GlobalConfig;
 use layr_net::{PeerClient, RemoteTransport, S3Store};
-use layr_objects::{
-    DecodedBlobFrame, ObjectId, ObjectPool,
-    cost::{self, Cost},
-    decode_and_verify_blob_frame,
-};
+use layr_objects::{DecodedBlobFrame, ObjectId, ObjectPool, decode_and_verify_blob_frame, fsutil::fsync_data};
 use rayon::prelude::*;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
@@ -186,7 +182,6 @@ async fn fetch_peer_frames(peer: &PeerClient, ids: &[ObjectId]) -> Result<Tiered
                 next.extend_from_slice(chunk);
                 continue;
             };
-            cost::add(Cost::NetObjectsReceived, frames.len() as u64);
             let mut got = HashSet::with_capacity(frames.len());
             for (kind, id_hex, frame) in frames {
                 if kind == layr_net::protocol::BATCH_KIND_BLOB
@@ -212,7 +207,6 @@ async fn fetch_peer_frames(peer: &PeerClient, ids: &[ObjectId]) -> Result<Tiered
     }
     for id in rem {
         if let Some(frame) = retry_peer_op("get_blob", || peer.get_blob(&id)).await? {
-            cost::inc(Cost::NetObjectsReceived);
             out.insert(id, (frame, FetchTier::Peer));
         }
     }
@@ -1304,37 +1298,24 @@ impl BlockBackend for CowBlockDevice {
         false
     }
 
-    fn read_at(&self, offset: u64, mut buf: &mut [u8]) -> Result<()> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         let bs = self.block_size as u64;
-        let mut pos = offset;
-        while !buf.is_empty() {
-            let blk_idx = pos / bs;
-            let in_blk = (pos % bs) as usize;
-            let take = buf.len().min(self.block_size - in_blk);
+        for_each_block(self.block_size, offset, buf.len(), |pos, off, blk_idx, in_blk, take| {
+            let chunk = &mut buf[off..off + take];
             let st = self.state_l();
             if let Some(slot) = st.map.get(&blk_idx) {
-                #[cfg(unix)]
-                st.file.read_exact_at(&mut buf[..take], slot * bs + in_blk as u64)?;
-                #[cfg(not(unix))]
-                file_read_exact_at(&st.file, &mut buf[..take], slot * bs + in_blk as u64)?;
+                file_read_exact_at(&st.file, chunk, slot * bs + in_blk as u64)?;
             } else {
                 drop(st);
-                self.base.read_at(pos, &mut buf[..take])?;
+                self.base.read_at(pos, chunk)?;
             }
-            buf = &mut buf[take..];
-            pos += take as u64;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
-    fn write_at(&self, offset: u64, mut data: &[u8]) -> Result<()> {
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<()> {
         let bs = self.block_size as u64;
-        let mut pos = offset;
-        while !data.is_empty() {
-            let blk_idx = pos / bs;
-            let in_blk = (pos % bs) as usize;
-            let take = data.len().min(self.block_size - in_blk);
-
+        for_each_block(self.block_size, offset, data.len(), |_pos, off, blk_idx, in_blk, take| {
             let mut st = self.state_l();
             let slot = if let Some(&existing) = st.map.get(&blk_idx) {
                 existing
@@ -1351,33 +1332,41 @@ impl BlockBackend for CowBlockDevice {
                 } else {
                     let s = st.next_slot;
                     st.next_slot += 1;
-                    #[cfg(unix)]
-                    st.file.write_all_at(&full_blk, s * bs)?;
-                    #[cfg(not(unix))]
                     file_write_all_at(&st.file, &full_blk, s * bs)?;
                     st.map.insert(blk_idx, s);
                     s
                 }
             };
-            #[cfg(unix)]
-            st.file.write_all_at(&data[..take], slot * bs + in_blk as u64)?;
-            #[cfg(not(unix))]
-            file_write_all_at(&st.file, &data[..take], slot * bs + in_blk as u64)?;
-
-            data = &data[take..];
-            pos += take as u64;
-        }
-        Ok(())
+            file_write_all_at(&st.file, &data[off..off + take], slot * bs + in_blk as u64)?;
+            Ok(())
+        })
     }
 
     fn flush(&self) -> Result<()> {
-        self.state_l().file.sync_data()?;
+        fsync_data(&self.state_l().file)?;
         Ok(())
     }
 
     fn runtime_handle(&self) -> Option<Handle> {
         self.base.runtime_handle()
     }
+}
+
+fn for_each_block(
+    block_size: usize,
+    mut pos: u64,
+    total: usize,
+    mut f: impl FnMut(u64, usize, u64, usize, usize) -> Result<()>,
+) -> Result<()> {
+    let (bs, mut off) = (block_size as u64, 0);
+    while off < total {
+        let (blk_idx, in_blk) = (pos / bs, (pos % bs) as usize);
+        let take = (total - off).min(block_size - in_blk);
+        f(pos, off, blk_idx, in_blk, take)?;
+        pos += take as u64;
+        off += take;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -1402,16 +1391,28 @@ fn file_io_all(
     Ok(())
 }
 
-#[cfg(windows)]
 fn file_read_exact_at(file: &File, buf: &mut [u8], off: u64) -> std::io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    file_io_all(buf.len(), off, std::io::ErrorKind::UnexpectedEof, |p, o| file.seek_read(&mut buf[p..], o))
+    #[cfg(unix)]
+    {
+        file.read_exact_at(buf, off)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        file_io_all(buf.len(), off, std::io::ErrorKind::UnexpectedEof, |p, o| file.seek_read(&mut buf[p..], o))
+    }
 }
 
-#[cfg(windows)]
 fn file_write_all_at(file: &File, buf: &[u8], off: u64) -> std::io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    file_io_all(buf.len(), off, std::io::ErrorKind::WriteZero, |p, o| file.seek_write(&buf[p..], o))
+    #[cfg(unix)]
+    {
+        file.write_all_at(buf, off)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        file_io_all(buf.len(), off, std::io::ErrorKind::WriteZero, |p, o| file.seek_write(&buf[p..], o))
+    }
 }
 
 #[cfg(test)]

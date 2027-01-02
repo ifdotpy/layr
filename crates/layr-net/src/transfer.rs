@@ -10,11 +10,7 @@ use crate::{
 };
 use WireObject::*;
 use anyhow::{Result, anyhow, bail};
-use layr_objects::{
-    EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree,
-    cost::{Cost, add, inc},
-    decode_git_tree_with,
-};
+use layr_objects::{EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, decode_git_tree_with};
 use rayon::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -286,7 +282,6 @@ where
                             }
                         }
                         let Some((frames, absent)) = c.batch_get(&bs, &gs).await? else { return Ok((None, ch, false)) };
-                        add(Cost::NetObjectsReceived, frames.len() as u64);
                         let (r, got) = h(frames).await?;
                         Ok((
                             Some(r),
@@ -324,7 +319,6 @@ where
                 let (b, h) = (b.clone(), h.clone());
                 async move {
                     let Some(d) = b.get(w).await? else { return Ok(None) };
-                    inc(Cost::NetObjectsReceived);
                     let kind = if w.is_blob() { BATCH_KIND_BLOB } else { BATCH_KIND_GIT };
                     Ok(Some(h(vec![(kind, w.hex(), d)]).await?.0))
                 }
@@ -518,8 +512,37 @@ pub(crate) fn collect_push_objects(
         .filter_map(|c| Some((c.oid.as_str(), parse_oid(&c.tree_id).ok()?)))
         .collect();
     let delta: Vec<_> = snap.commits.iter().filter(|c| !c_anc.contains(c.oid.as_str())).cloned().collect();
+    // Visit commits parents-before-children so same-second commits deterministically hit parent
+    // trees in `seen_t` instead of depending on random SHA-1 primary-key tie-breaking.
+    let by_oid: HashMap<&str, usize> = delta.iter().enumerate().map(|(i, c)| (c.oid.as_str(), i)).collect();
+    let (mut order, mut visited, mut stack) = (Vec::with_capacity(delta.len()), vec![false; delta.len()], Vec::new());
+    for start in 0..delta.len() {
+        if visited[start] {
+            continue;
+        }
+        stack.push((start, false));
+        while let Some((idx, done)) = stack.pop() {
+            if done {
+                order.push(idx);
+                continue;
+            }
+            if visited[idx] {
+                continue;
+            }
+            visited[idx] = true;
+            stack.push((idx, true));
+            for p in delta[idx].parents.iter().rev() {
+                if let Some(&pi) = by_oid.get(p.as_str())
+                    && !visited[pi]
+                {
+                    stack.push((pi, false));
+                }
+            }
+        }
+    }
     let (mut coids, mut seen_t) = (HashSet::new(), HashSet::new());
-    for c in &delta {
+    for idx in order {
+        let c = &delta[idx];
         if is_git_commit(c, &gl) {
             if let Ok(o) = parse_oid(&c.oid) {
                 coids.insert(o);
@@ -622,7 +645,6 @@ pub(crate) async fn push_objects_s3(
             }
             let Some((_, f)) = load_single(obj, p).await? else { return Ok(None) };
             s.put_bytes_async(&key, f).await?;
-            inc(Cost::NetObjectsSent);
             Ok(Some((obj, true)))
         }
     })
@@ -689,7 +711,6 @@ async fn flush_put_batch(
     let ok = *sup != Some(false) && c.batch_put(&batch_frames).await?;
     *sup = Some(ok);
     if ok {
-        add(Cost::NetObjectsSent, batch_frames.len() as u64);
         pushed.extend(batch_objs);
     } else {
         singles.extend(batch_objs);
@@ -803,7 +824,6 @@ pub(crate) async fn push_objects_peer(
                     Blob(id, pr) => c.put_blob(&id, &f, pr).await?,
                     Git(o) => c.put_git(&o, &f).await?,
                 }
-                inc(Cost::NetObjectsSent);
                 Ok(Some(obj))
             }
         })

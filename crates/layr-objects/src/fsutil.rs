@@ -1,7 +1,10 @@
 //! Single source of truth for local filesystem magic constants and `ctime` trust probes.
 
+use crate::cost::{Cost, inc};
 use ErrorKind::*;
 use anyhow::{Context, Result};
+#[cfg(unix)]
+use libc::{c_int, statfs};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 #[cfg(unix)]
@@ -12,17 +15,21 @@ use std::os::{
     unix::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawFd,
+        io::{AsRawFd, RawFd},
     },
 };
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     ffi::OsStr,
     fs::{self, File, Metadata, OpenOptions},
     io::{Error as IoError, ErrorKind, Read, Result as IoResult, Write},
+    mem::zeroed,
     path::{Component, Path, PathBuf},
-    process::Command,
+    process::{self, Command},
+    ptr::null_mut,
     sync::{LockResult, Mutex, OnceLock, PoisonError},
+    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -65,14 +72,30 @@ impl LocalTool {
 
 /// Spawn a fixed, non-network local system tool (cannot launch `env`, `sh`, `curl`, `aws`, `git`).
 pub fn local_tool_cmd(tool: LocalTool) -> Command {
+    inc(Cost::ExecTools);
     #[expect(clippy::disallowed_methods)]
     Command::new(tool.program())
 }
 
 /// Spawn an explicit user-configured command (`layr run`, `layr memo`, compiler wrapper, editor).
 pub fn user_exec_cmd(program: impl AsRef<OsStr>) -> Command {
+    inc(Cost::ExecTools);
     #[expect(clippy::disallowed_methods)]
     Command::new(program)
+}
+
+/// Metered `File::sync_all` wrapper (production code uses this instead of raw `sync_all`).
+pub fn fsync_file(file: &File) -> IoResult<()> {
+    inc(Cost::Fsyncs);
+    #[expect(clippy::disallowed_methods)]
+    file.sync_all()
+}
+
+/// Metered `File::sync_data` wrapper (production code uses this instead of raw `sync_data`).
+pub fn fsync_data(file: &File) -> IoResult<()> {
+    inc(Cost::Fsyncs);
+    #[expect(clippy::disallowed_methods)]
+    file.sync_data()
 }
 
 /// Re-execute the current `layr` binary (detached trash reaper, daemon restart, background worker).
@@ -94,16 +117,19 @@ pub fn short_uds_path(home: &Path, filename: &str, tmp_prefix: &str) -> PathBuf 
     std::env::temp_dir().join(format!("{tmp_prefix}-{tag}.sock"))
 }
 
+/// True if `s` contains any ASCII control byte (`< 0x20` or `0x7f`).
+pub fn has_ctrl_byte(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 /// Verify that the peer on a connected Unix stream socket runs as `uid`.
 #[cfg(unix)]
-pub fn unix_peer_uid_matches(fd: std::os::unix::io::RawFd, uid: libc::uid_t) -> bool {
+pub fn unix_peer_uid_matches(fd: RawFd, uid: libc::uid_t) -> bool {
     #[cfg(target_os = "linux")]
     {
-        let (mut c, mut l) = (libc::ucred { pid: 0, uid: u32::MAX, gid: u32::MAX }, size_of::<libc::ucred>() as _);
-        unsafe {
-            libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut c as *mut libc::ucred).cast(), &mut l) == 0
-                && c.uid == uid
-        }
+        use libc::*;
+        let (mut c, mut l) = (ucred { pid: 0, uid: u32::MAX, gid: u32::MAX }, size_of::<ucred>() as _);
+        unsafe { getsockopt(fd, SOL_SOCKET, SO_PEERCRED, (&mut c as *mut ucred).cast(), &mut l) == 0 && c.uid == uid }
     }
     #[cfg(target_os = "macos")]
     {
@@ -186,12 +212,12 @@ fn strip_win_verbatim_str(s: &str) -> Option<String> {
 /// Strip Windows verbatim prefixes when safe (`\\?\X:\...` or `\\?\UNC\server\share\...`,
 /// `< 248` chars, no trailing dots/spaces or reserved DOS device names) so external tools
 /// (`git.exe`, `cmd.exe`) accept canonicalized paths.
-pub fn strip_win_verbatim(path: &Path) -> std::borrow::Cow<'_, Path> {
+pub fn strip_win_verbatim(path: &Path) -> Cow<'_, Path> {
     #[cfg(windows)]
     if let Some(stripped) = path.to_str().and_then(strip_win_verbatim_str) {
-        return std::borrow::Cow::Owned(std::path::PathBuf::from(stripped));
+        return Cow::Owned(PathBuf::from(stripped));
     }
-    std::borrow::Cow::Borrowed(path)
+    Cow::Borrowed(path)
 }
 
 /// Open `path` without following symlinks (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix;
@@ -251,14 +277,18 @@ fn open_nofollow_with(path: &Path, writable: bool, dir: bool, mtime: bool) -> Io
 
 #[cfg(target_os = "linux")]
 #[allow(clippy::unnecessary_cast)]
-fn statfs_trusted_ctime(st: &libc::statfs) -> bool {
+fn statfs_trusted_ctime(st: &statfs) -> bool {
     matches!(st.f_type as i64, EXT_SUPER_MAGIC | BTRFS_SUPER_MAGIC | XFS_SUPER_MAGIC | ZFS_SUPER_MAGIC)
 }
 
 #[cfg(target_os = "macos")]
-fn statfs_trusted_ctime(st: &libc::statfs) -> bool {
-    let name = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) }.to_string_lossy().to_ascii_lowercase();
-    matches!(name.as_str(), "apfs" | "hfs")
+fn statfs_fstype(st: &statfs) -> String {
+    unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) }.to_string_lossy().to_ascii_lowercase()
+}
+
+#[cfg(target_os = "macos")]
+fn statfs_trusted_ctime(st: &statfs) -> bool {
+    matches!(statfs_fstype(st).as_str(), "apfs" | "hfs")
 }
 
 /// Where a stat was read: an open descriptor, or a path.
@@ -281,17 +311,22 @@ pub enum StatAt<'a> {
 /// - Note on macOS: HFS+ updates timestamps lazily at page-out; APFS is closed-source.
 /// - Note on Windows: `MapViewOfFile` timestamps are not guaranteed to advance -> always `false`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn has_trusted_ctime(at: StatAt<'_>) -> bool {
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: the descriptor is open, the path is NUL-terminated and `st` is writable POD memory.
+fn statfs_of(at: StatAt<'_>) -> Option<statfs> {
+    let mut st: statfs = unsafe { zeroed() };
+    // SAFETY: open fd or NUL-terminated path, `st` is writable POD memory.
     let rc = match at {
         StatAt::File(file) => unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) },
         StatAt::Path(path) => {
-            let Some(cpath) = CString::new(path.as_os_str().as_bytes()).ok() else { return false };
+            let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
             unsafe { libc::statfs(cpath.as_ptr(), &mut st) }
         }
     };
-    rc == 0 && statfs_trusted_ctime(&st)
+    (rc == 0).then_some(st)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn has_trusted_ctime(at: StatAt<'_>) -> bool {
+    statfs_of(at).is_some_and(|st| statfs_trusted_ctime(&st))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -335,34 +370,23 @@ pub fn file_has_no_live_writer(file: &File, allow_foreign_readonly: bool) -> boo
     let fd = file.as_raw_fd();
     // SAFETY: valid sigset_t operations on stack memory and valid open `fd`.
     unsafe {
-        let mut sigio: sigset_t = std::mem::zeroed();
+        let (mut sigio, mut old_mask, mut pre_pending): (sigset_t, sigset_t, sigset_t) = zeroed();
         sigemptyset(&mut sigio);
         sigaddset(&mut sigio, SIGIO);
-        let mut old_mask: sigset_t = std::mem::zeroed();
         if pthread_sigmask(SIG_BLOCK, &sigio, &mut old_mask) != 0 {
             return false;
         }
-        let mut pre_pending: sigset_t = std::mem::zeroed();
         let had_sigio = sigpending(&mut pre_pending) == 0 && sigismember(&pre_pending, SIGIO) == 1;
-        let tid = syscall(SYS_gettid) as pid_t;
-        let owner = FOwnerEx { kind: F_OWNER_TID, pid: tid };
-        let setown_ok = fcntl(fd, F_SETOWN_EX, &owner as *const FOwnerEx) == 0;
-        let ok = if setown_ok && fcntl(fd, F_SETLEASE, F_RDLCK) == 0 {
+        let owner = FOwnerEx { kind: F_OWNER_TID, pid: syscall(SYS_gettid) as pid_t };
+        let ok = if fcntl(fd, F_SETOWN_EX, &owner as *const FOwnerEx) == 0 && fcntl(fd, F_SETLEASE, F_RDLCK) == 0 {
             let _ = fcntl(fd, F_SETLEASE, F_UNLCK);
-            if had_sigio {
-                true
-            } else {
-                let zero = timespec { tv_sec: 0, tv_nsec: 0 };
-                let got = sigtimedwait(&sigio, std::ptr::null_mut(), &zero);
-                got != SIGIO
-            }
+            had_sigio || sigtimedwait(&sigio, null_mut(), &timespec { tv_sec: 0, tv_nsec: 0 }) != SIGIO
         } else {
-            let err = IoError::last_os_error().raw_os_error();
-            matches!(err, Some(EACCES | EPERM))
+            matches!(IoError::last_os_error().raw_os_error(), Some(EACCES | EPERM))
                 && allow_foreign_readonly
                 && file.metadata().ok().is_some_and(|m| m.uid() != geteuid() && (m.mode() & 0o022) == 0)
         };
-        let _ = pthread_sigmask(SIG_SETMASK, &old_mask, std::ptr::null_mut());
+        let _ = pthread_sigmask(SIG_SETMASK, &old_mask, null_mut());
         ok
     }
 }
@@ -392,11 +416,7 @@ pub fn dir_tracks_mapped_writes(dir: &Path) -> bool {
     if !meta.is_dir() {
         return false;
     }
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    let Some(cpath) = CString::new(dir.as_os_str().as_bytes()).ok() else { return false };
-    if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } != 0 {
-        return false;
-    }
+    let Some(st) = statfs_of(StatAt::Path(dir)) else { return false };
     if statfs_trusted_ctime(&st) {
         return true;
     }
@@ -405,60 +425,54 @@ pub fn dir_tracks_mapped_writes(dir: &Path) -> bool {
         return false;
     }
     static CACHE: OnceLock<Mutex<HashMap<u64, bool>>> = OnceLock::new();
-    let dev = meta.dev();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(&cached) = unpoison(cache.lock()).get(&dev) {
+    if let Some(&cached) = unpoison(cache.lock()).get(&meta.dev()) {
         return cached;
     }
     let tracked = probe_read_first_mmap_ctime(dir);
-    unpoison(cache.lock()).insert(dev, tracked);
+    unpoison(cache.lock()).insert(meta.dev(), tracked);
     tracked
 }
 
 #[cfg(target_os = "linux")]
 fn probe_read_first_mmap_ctime(dir: &Path) -> bool {
-    let nonce = rand::random::<u64>();
-    let path = dir.join(format!(".layr-mmap-probe.{}.{nonce:016x}", std::process::id()));
-    let marker = dir.join(format!(".layr-mmap-tick.{}.{nonce:016x}", std::process::id()));
+    use libc::{MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE, mmap, munmap};
+    use std::ptr::{read_volatile, write_volatile};
+    let tag = format!("{}.{:016x}", process::id(), rand::random::<u64>());
+    let (path, marker) = (dir.join(format!(".layr-mmap-probe.{tag}")), dir.join(format!(".layr-mmap-tick.{tag}")));
     let res = (|| -> Option<bool> {
-        let mut f = OpenOptions::new().create_new(true).read(true).write(true).open(&path).ok()?;
+        let mut o = OpenOptions::new();
+        o.create_new(true).read(true).write(true);
+        let mut f = o.open(&path).ok()?;
         f.write_all(b"a").ok()?;
         // Flush so the initial page is clean before mapping (disk FSes only fault on clean pages).
-        f.sync_all().ok()?;
+        fsync_file(&f).ok()?;
         let before = FileStatKey::of(&f.metadata().ok()?);
         // Advance the filesystem clock strictly past `before` using a separate marker file so
         // `path`'s own `ctime` is untouched prior to the mapped store.
-        let _ = OpenOptions::new().create_new(true).read(true).write(true).open(&marker).ok()?;
-        let _ = advance_clock_marker(&marker)?;
+        let _ = o.open(&marker).ok()?;
+        advance_clock_marker(&marker)?;
         // SAFETY: `f` is a 1-byte writable regular file; mapping is unmapped before `f` closes.
-        let ptr =
-            unsafe { libc::mmap(std::ptr::null_mut(), 1, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, f.as_raw_fd(), 0) };
-        if ptr == libc::MAP_FAILED {
+        let ptr = unsafe { mmap(null_mut(), 1, PROT_READ | PROT_WRITE, MAP_SHARED, f.as_raw_fd(), 0) };
+        if ptr == MAP_FAILED {
             return Some(false);
         }
         unsafe {
             // Read fault FIRST: exposes filesystems lacking `page_mkwrite` (e.g. tmpfs / tmpfs-backed overlayfs).
-            let v = std::ptr::read_volatile(ptr as *const u8);
-            std::ptr::write_volatile(ptr as *mut u8, v.wrapping_add(1));
-            libc::munmap(ptr, 1);
+            let v = read_volatile(ptr.cast::<u8>());
+            write_volatile(ptr.cast::<u8>(), v.wrapping_add(1));
+            munmap(ptr, 1);
         }
         let after = FileStatKey::of(&f.metadata().ok()?);
         Some((after.ctime_secs, after.ctime_nanos) > (before.ctime_secs, before.ctime_nanos))
     })();
-    let _ = fs::remove_file(&path);
-    let _ = fs::remove_file(&marker);
+    let _ = (fs::remove_file(&path), fs::remove_file(&marker));
     res.unwrap_or(false)
 }
 
 #[cfg(target_os = "macos")]
 pub fn dir_tracks_mapped_writes(dir: &Path) -> bool {
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    let Some(cpath) = CString::new(dir.as_os_str().as_bytes()).ok() else { return false };
-    if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } != 0 {
-        return false;
-    }
-    let name = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) }.to_string_lossy().to_ascii_lowercase();
-    matches!(name.as_str(), "apfs" | "hfs" | "layrfs")
+    statfs_of(StatAt::Path(dir)).is_some_and(|st| matches!(statfs_fstype(&st).as_str(), "apfs" | "hfs" | "layrfs"))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -501,26 +515,30 @@ pub fn fs_clock_marker(path: &Path) -> Option<(i64, u32)> {
     clock_stamp(&File::open(path).ok()?)
 }
 
+/// Poll `read` (up to 50 ms at 1 ms steps) until the monotonic clock strictly advances past `start`.
+pub fn poll_clock_advance<T: Ord>(start: T, mut read: impl FnMut() -> Option<T>) -> Option<T> {
+    for _ in 0..50 {
+        let cur = read()?;
+        if cur > start {
+            return Some(cur);
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    None
+}
+
 /// Wait until the filesystem `ctime` clock on `path` strictly advances past its current tick
 /// (zero sleep on multigrain kernels; 1–4 ms on coarse-jiffy kernels) so earlier writes are
 /// strictly older than the returned marker. Returns `None` if the clock did not advance.
 pub fn advance_clock_marker(path: &Path) -> Option<(i64, u32)> {
     let file = File::open(path).ok()?;
-    let start = clock_stamp(&file)?;
-    for _ in 0..50 {
-        let cur = clock_stamp(&file)?;
-        if cur > start {
-            return Some(cur);
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    None
+    poll_clock_advance(clock_stamp(&file)?, || clock_stamp(&file))
 }
 
 /// Whether the running Linux kernel version is at least `(min_major, min_minor)`.
 #[cfg(target_os = "linux")]
 pub fn linux_kernel_at_least(min_major: u32, min_minor: u32) -> bool {
-    let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+    let mut uts: libc::utsname = unsafe { zeroed() };
     // SAFETY: `uts` is valid writable memory.
     if unsafe { libc::uname(&mut uts) } != 0 {
         return false;
@@ -651,7 +669,7 @@ impl DirCursor {
     }
 
     /// Open `name` in the deepest open directory.
-    fn open_child(&self, name: &OsStr, kind: libc::c_int) -> Option<File> {
+    fn open_child(&self, name: &OsStr, kind: c_int) -> Option<File> {
         use libc::*;
         let parent = self.stack.last().map_or(&self.root, |(_, f)| f);
         let c = CString::new(name.as_bytes()).ok()?;
@@ -679,8 +697,13 @@ impl DirCursor {
     }
 }
 
+/// Iterate parent directory prefixes of a slash-separated relative path (`"a/b/c"` -> `"a/b"`, `"a"`).
+pub fn path_ancestors(p: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(p.rsplit_once('/').map(|(d, _)| d), |d| d.rsplit_once('/').map(|(x, _)| x))
+}
+
 /// Decode raw bytes as UTF-8, replacing invalid sequences with U+FFFD.
-pub fn lossy(b: &[u8]) -> std::borrow::Cow<'_, str> {
+pub fn lossy(b: &[u8]) -> Cow<'_, str> {
     String::from_utf8_lossy(b)
 }
 
@@ -690,7 +713,7 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8], tag: &str, mode: Option<u32>
     const MAX_TEMP_ATTEMPTS: usize = 8;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).with_context(|| format!("create parent dir {}", parent.display()))?;
-    let pid = std::process::id();
+    let pid = process::id();
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
     #[cfg(unix)]
@@ -709,7 +732,7 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8], tag: &str, mode: Option<u32>
             Err(e) => return Err(e).with_context(|| format!("create temp {}", cand.display())),
         }
     };
-    let res = file.write_all(bytes).and_then(|()| if sync { file.sync_all() } else { Ok(()) });
+    let res = file.write_all(bytes).and_then(|()| if sync { fsync_file(&file) } else { Ok(()) });
     drop(file);
     if let Err(e) = res.and_then(|()| fs::rename(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
@@ -780,23 +803,20 @@ fn percent_decode_with(s: &str, plus_as_space: bool) -> String {
     lossy(&out).into_owned()
 }
 
-pub fn parse_query(query: &str) -> BTreeMap<String, String> {
+fn parse_query_with(query: &str, form: bool) -> BTreeMap<String, String> {
     query
         .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .map(|(k, v)| (percent_decode_with(k, false), percent_decode_with(v, false)))
+        .filter_map(|p| if form { (!p.is_empty()).then(|| p.split_once('=').unwrap_or((p, ""))) } else { p.split_once('=') })
+        .map(|(k, v)| (percent_decode_with(k, form), percent_decode_with(v, form)))
         .collect()
 }
 
+pub fn parse_query(query: &str) -> BTreeMap<String, String> {
+    parse_query_with(query, false)
+}
+
 pub fn parse_query_form(query: &str) -> BTreeMap<String, String> {
-    query
-        .split('&')
-        .filter(|p| !p.is_empty())
-        .map(|pair| {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            (percent_decode_with(k, true), percent_decode_with(v, true))
-        })
-        .collect()
+    parse_query_with(query, true)
 }
 
 /// Blocking HTTP/1.1 JSON request/response exchange over any local `Read + Write` stream.

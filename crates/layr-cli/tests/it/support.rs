@@ -380,15 +380,29 @@ pub fn seed_peer_commit(peer: &CostPeer, files: &[(&str, &[u8])], single_tag: bo
     oid
 }
 
-/// Minimal loopback HTTP/1.1 mock server for S3, OCI, Release, and dumb-HTTP Git net contracts.
+/// Minimal loopback HTTP/1.1 mock server for S3, OCI, Release, and Smart-HTTP Git contracts.
 #[allow(dead_code)]
 pub struct MockHttp {
     pub addr: String,
+    socket_addr: std::net::SocketAddr,
+    accepted: std::sync::Arc<std::sync::atomic::AtomicU64>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[allow(dead_code)]
 impl MockHttp {
+    pub fn socket_addr(&self) -> std::net::SocketAddr {
+        self.socket_addr
+    }
+
+    pub fn accepted_conns(&self) -> u64 {
+        self.accepted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn reset_accepted(&self) {
+        self.accepted.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn start(
         handler: impl Fn(&str, &str, &[u8]) -> (u16, Vec<(&'static str, String)>, Vec<u8>) + Send + Sync + 'static,
     ) -> Self {
@@ -403,14 +417,17 @@ impl MockHttp {
     ) -> Self {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
+        let socket_addr = listener.local_addr().unwrap();
+        let addr = socket_addr.to_string();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (stop_bg, handler) = (stop.clone(), std::sync::Arc::new(handler));
+        let (stop_bg, acc_bg, handler) = (stop.clone(), accepted.clone(), std::sync::Arc::new(handler));
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 if stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
+                acc_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let h = handler.clone();
                 std::thread::spawn(move || {
                     let mut r = BufReader::new(stream);
@@ -452,7 +469,7 @@ impl MockHttp {
                 });
             }
         });
-        Self { addr, stop }
+        Self { addr, socket_addr, accepted, stop }
     }
 
     pub fn url(&self, path: &str) -> String {

@@ -140,30 +140,35 @@ impl SyncCoordinator {
 
     /// Spawn the background Tokio sync task.
     ///
-    /// Runs an initial cycle on startup to discover continuous peer remotes immediately,
-    /// then waits on either a VFS dirty notification (debounced 2.5s) or the periodic
-    /// interval (`LAYR_SYNC_INTERVAL_SECS`, default 15s).
+    /// Runs an initial cycle on startup (unless `LAYR_SYNC_INTERVAL_SECS=0`, which enters wake-only
+    /// mode for deterministic tests), then waits on either a VFS dirty notification (debounced 2.5s)
+    /// or the periodic interval (`LAYR_SYNC_INTERVAL_SECS`, default 15s).
     pub fn spawn(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
-        let interval_secs = env::var("LAYR_SYNC_INTERVAL_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_SYNC_INTERVAL_SECS);
-        let interval = Duration::from_secs(interval_secs);
+        let parsed = env::var("LAYR_SYNC_INTERVAL_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let interval = match parsed {
+            Some(0) => None,
+            Some(s) => Some(Duration::from_secs(s)),
+            None => Some(Duration::from_secs(DEFAULT_SYNC_INTERVAL_SECS)),
+        };
         let debounce = Duration::from_millis(DIRTY_DEBOUNCE_MS);
 
         tokio::spawn(async move {
-            // Initial scan so `/_host/health` reflects configured continuous projects immediately.
-            let initial = self.clone();
-            let _ = spawn_blocking(move || initial.run_cycle_blocking()).await;
-
+            if interval.is_some() {
+                let initial = self.clone();
+                let _ = spawn_blocking(move || initial.run_cycle_blocking()).await;
+            }
             loop {
-                let woken_by_dirty = tokio::select! {
-                    _ = self.notify.notified() => true,
-                    _ = sleep(interval) => false,
+                let woken_by_dirty = match interval {
+                    Some(d) => tokio::select! {
+                        _ = self.notify.notified() => true,
+                        _ = sleep(d) => false,
+                    },
+                    None => {
+                        self.notify.notified().await;
+                        true
+                    }
                 };
                 if woken_by_dirty {
-                    // Coalesce bursty VFS writes over a 2.5s debounce window.
                     sleep(debounce).await;
                 }
                 let coord = self.clone();
@@ -174,6 +179,7 @@ impl SyncCoordinator {
 
     /// Execute one complete continuous-sync pass synchronously (called inside `spawn_blocking`).
     pub fn run_cycle_blocking(&self) -> SyncStatusSnapshot {
+        let _flight = layr_objects::cost::enter_in_flight();
         let projects = Repo::list_projects(&self.home).unwrap_or_default();
         let (mut synced_projects, mut last_error, mut counts, mut seen) = (vec![], None, CycleCounts::default(), vec![]);
         let mut pairs = unpoison(self.pairs.lock());

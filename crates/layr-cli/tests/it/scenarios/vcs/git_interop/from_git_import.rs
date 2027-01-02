@@ -61,8 +61,10 @@ fn from_git_bulk_import_writes_one_pack_matching_source_tree_and_files() {
     git(&src, &["commit", "-q", "-m", "loose objects on top of the pack"]);
 
     let home = tmp_dir("from-git-pack-home");
-    let cost_path = home.join("import.cost.json");
-    layr_ok(&home, None, &["--cost-out", cost_path.to_str().unwrap(), "new", "--from-git", src.to_str().unwrap(), "imp"]);
+    let ledger = layr_testkit::LedgerHandle::create(&home).unwrap();
+    layr_ok(&home, None, &["new", "--from-git", src.to_str().unwrap(), "imp"]);
+    ledger.drain(std::time::Duration::from_secs(30)).unwrap();
+    let cost = ledger.read_snapshot().total_cost_snapshot();
     let line = home.join("projects/imp/lines/main");
 
     // Same commit and tree hash as the source.
@@ -93,11 +95,9 @@ fn from_git_bulk_import_writes_one_pack_matching_source_tree_and_files() {
 
     // One pack holds the whole reachable history; no loose objects were written for it.
     let reachable = git(&src, &["rev-list", "--objects", "HEAD"]).lines().count();
-    let cost: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cost_path).unwrap()).unwrap();
-    let counter = |name: &str| cost["counters"][name].as_u64().unwrap_or(0);
-    assert_eq!(counter("GitPacksWritten"), 1, "{cost}");
-    assert_eq!(counter("GitObjectsPacked"), reachable as u64, "{cost}");
-    assert_eq!(counter("ObjectsWritten"), 0, "{cost}");
+    assert_eq!(cost.get(layr_testkit::Cost::GitPacksWritten), 1, "{cost:?}");
+    assert_eq!(cost.get(layr_testkit::Cost::GitObjectsPacked), reachable as u64, "{cost:?}");
+    assert_eq!(cost.get(layr_testkit::Cost::ObjectsWritten), 0, "{cost:?}");
     let pack_dir = home.join("objects/git/pack");
     let idx: Vec<_> = fs::read_dir(&pack_dir)
         .unwrap()

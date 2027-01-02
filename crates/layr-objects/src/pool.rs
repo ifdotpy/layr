@@ -36,8 +36,7 @@ use std::{
     path::{Path, PathBuf},
     process, str,
     sync::{Arc, MutexGuard, OnceLock, atomic::Ordering::Relaxed},
-    thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use zstd_safe::{CCtx, DCtx, InBuffer, OutBuffer, ResetDirective, WriteBuf, compress_bound, get_error_name};
 
@@ -349,9 +348,9 @@ impl ObjectPool {
 
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
-        create_dir_all(root.join("blobs"))?;
-        create_dir_all(root.join("git"))?;
-        create_dir_all(root.join("tmp"))?;
+        for sub in ["blobs", "git", "tmp"] {
+            create_dir_all(root.join(sub))?;
+        }
         let packs = PackStore::open(root.join("packs"), root.join("tmp"))?;
         Ok(Self::from_parts(root, packs))
     }
@@ -479,13 +478,19 @@ impl ObjectPool {
         };
         let t0 = sample()?;
         if grace.is_zero() {
-            let deadline = Instant::now() + Duration::from_millis(25);
-            while Instant::now() < deadline {
-                let t1 = sample()?;
-                if t1 > t0 {
-                    return Ok(t1);
+            let mut err = None;
+            let advanced = crate::fsutil::poll_clock_advance(t0, || match sample() {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    err = Some(e);
+                    None
                 }
-                thread::sleep(Duration::from_millis(1));
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+            if let Some(t1) = advanced {
+                return Ok(t1);
             }
         }
         Ok(t0)
@@ -833,16 +838,18 @@ impl ObjectPool {
         Ok(())
     }
 
+    fn fold_blob_frames(data: &[u8], mut emit: impl FnMut(&[u8; 4], &[u8]) -> Result<ObjectId>) -> Result<ObjectId> {
+        if data.len() > CHUNK_THRESHOLD {
+            let chunks = data.chunks(CHUNK_SIZE).map(|c| emit(b"RAW1", c)).collect::<Result<_>>()?;
+            let manifest = to_vec(&ChunkManifest { total_len: data.len() as u64, chunks, chunk_lens: vec![] })?;
+            return emit(b"CHK1", &manifest);
+        }
+        emit(b"RAW1", data)
+    }
+
     /// Compute the exact content-addressed `ObjectId` that `put_blob(data)` produces without writing to disk.
     pub fn blob_object_id(data: &[u8]) -> Result<ObjectId> {
-        if data.len() > CHUNK_THRESHOLD {
-            let chunks: Vec<_> = data.chunks(CHUNK_SIZE).map(|c| ObjectId::hash_tagged(b"RAW1", c)).collect();
-            return Ok(ObjectId::hash_tagged(
-                b"CHK1",
-                &to_vec(&ChunkManifest { total_len: data.len() as u64, chunks, chunk_lens: vec![] })?,
-            ));
-        }
-        Ok(ObjectId::hash_tagged(b"RAW1", data))
+        Self::fold_blob_frames(data, |tag, payload| Ok(ObjectId::hash_tagged(tag, payload)))
     }
 
     /// Store raw bytes in `~/.layr/objects/blobs/` (zstd-compressed; chunked if > 1 MiB).
@@ -945,12 +952,7 @@ impl ObjectPool {
     }
 
     fn put_blob_inner(&self, data: &[u8], private: bool) -> Result<ObjectId> {
-        if data.len() > CHUNK_THRESHOLD {
-            let chunks = data.chunks(CHUNK_SIZE).map(|c| self.put_raw_frame(b"RAW1", c, private)).collect::<Result<_>>()?;
-            let manifest = to_vec(&ChunkManifest { total_len: data.len() as u64, chunks, chunk_lens: vec![] })?;
-            return self.put_raw_frame(b"CHK1", &manifest, private);
-        }
-        self.put_raw_frame(b"RAW1", data, private)
+        Self::fold_blob_frames(data, |tag, payload| self.put_raw_frame(tag, payload, private))
     }
 
     fn put_raw_frame(&self, magic: &[u8; 4], payload: &[u8], private: bool) -> Result<ObjectId> {

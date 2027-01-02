@@ -1,18 +1,25 @@
-# Type-resolved enforcement of the single metered network & subprocess boundary.
-# Production code (`--lib --bins`) may never construct raw HTTP clients, raw sockets,
-# or unguarded subprocesses; `tests/it/meta/hygiene.rs` is the SSOT for gateway allowlists.
+# Type-resolved enforcement of the single metered network, IPC, SQLite, fsync & subprocess boundary.
+# Production code (`--lib --bins`) may never construct raw HTTP clients, raw sockets, raw SQLite
+# connections, unguarded fsyncs, or unguarded subprocesses without an audited `#[expect]`.
 disallowed-methods = [
   "std::process::Command::new",
   "tokio::process::Command::new",
+  "layr_objects::fsutil::user_exec_cmd",
   "std::net::TcpStream::connect",
   "std::net::TcpStream::connect_timeout",
   "std::net::UdpSocket::bind",
+  "std::os::unix::net::UnixStream::connect",
   "tokio::net::TcpStream::connect",
   "tokio::net::TcpSocket::connect",
   "tokio::net::TcpSocket::new_v4",
   "tokio::net::TcpSocket::new_v6",
   "tokio::net::TcpSocket::from_std_stream",
   "tokio::net::UdpSocket::bind",
+  "tokio::net::UnixStream::connect",
+  "rusqlite::Connection::open",
+  "rusqlite::Connection::open_with_flags",
+  "std::fs::File::sync_all",
+  "std::fs::File::sync_data",
   "hyper_util::client::legacy::Client::builder",
   "reqwest::get",
   "reqwest::Client::builder",

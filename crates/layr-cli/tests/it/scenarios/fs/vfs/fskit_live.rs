@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::support::{layr_bin, sandbox_for};
-use layr_testkit::{Backend, MeasuredCost, Sandbox, TestConfig, assert_cost};
+use layr_testkit::{Backend, Cost, CostSnapshot, Sandbox, TestConfig};
 
 struct Mount(PathBuf);
 
@@ -133,7 +133,7 @@ fn host_is_current(sb: &Sandbox, line: &Path) -> bool {
     false
 }
 
-fn status(sb: &Sandbox, dir: &Path) -> (serde_json::Value, MeasuredCost) {
+fn status(sb: &Sandbox, dir: &Path) -> (serde_json::Value, CostSnapshot) {
     let (out, cost) = sb.layr(layr_bin(), Some(dir), ["--json", "status"]).measure().unwrap();
     (serde_json::from_str(&out.stdout).unwrap(), cost)
 }
@@ -204,10 +204,11 @@ fn fskit_live_lines_list_everything_and_status_reads_only_dirty_files() {
     let (v, cost) = status(&sb, &live);
     assert!(changes(&v).is_empty(), "{v}");
     assert!(v["full_scan_reason"].is_null(), "{v}");
-    assert_cost!(cost, { FilesHashed == 0, FilesStat == 0 });
+    assert_eq!((cost.get(Cost::FilesHashed), cost.get(Cost::FilesStat)), (0, 0));
     // The head tree comes from its flattened copy, not one object per directory.
     let (_, cost) = status(&sb, &live);
-    assert_cost!(cost, { FilesHashed == 0, FilesStat == 0, ObjectReads <= 8 });
+    assert_eq!((cost.get(Cost::FilesHashed), cost.get(Cost::FilesStat)), (0, 0));
+    assert!(cost.get(Cost::ObjectReads) <= 8, "{cost:?}");
     // A new line's index trusts the host: Git checks no file until the host reports a write.
     let git = |args: &[&str]| {
         let out = Command::new("git").current_dir(&live).args(args).env("LAYR_HOME", sb.home()).output().unwrap();
@@ -242,10 +243,10 @@ fn fskit_live_lines_list_everything_and_status_reads_only_dirty_files() {
     drop(f);
     let (v, cost) = status(&sb, &live);
     assert_eq!(changes(&v), BTreeSet::from([("README.md".to_owned(), "Modified".to_owned())]));
-    assert_cost!(cost, { FilesHashed == 1, FilesStat == 1 });
+    assert_eq!((cost.get(Cost::FilesHashed), cost.get(Cost::FilesStat)), (1, 1));
     let (out, cost) = sb.layr(layr_bin(), Some(&live), ["snap", "-m", "edit"]).measure().unwrap();
     assert!(out.success, "{}", out.stderr);
-    assert_cost!(cost, { FilesHashed == 1, FilesStat == 1 });
+    assert_eq!((cost.get(Cost::FilesHashed), cost.get(Cost::FilesStat)), (1, 1));
     let head = repo.get_line("live").unwrap().unwrap().layer_heads["main"].clone();
     let c = repo.get_commit(&head).unwrap().unwrap();
     let files: BTreeSet<String> = repo.read_commit_files(&c).unwrap().into_keys().collect();
@@ -268,13 +269,13 @@ fn fskit_live_lines_list_everything_and_status_reads_only_dirty_files() {
     let lines: BTreeSet<&str> = who["matches"].as_array().unwrap().iter().map(|m| m["line"].as_str().unwrap()).collect();
     assert_eq!(lines, BTreeSet::from(["sib1", "sib2"]), "{who}");
     assert!(who["uncovered_lines"].as_array().is_none_or(Vec::is_empty), "{who}");
-    assert_cost!(cost, { FilesHashed == 0, FilesStat == 0 });
+    assert_eq!((cost.get(Cost::FilesHashed), cost.get(Cost::FilesStat)), (0, 0));
     // `status` of a dirty line reads every sibling's dirty set in one request (`/_host/live-dirty`).
     fs::write(live.join("README.md"), "live again\n").unwrap();
     let (v, cost) = status(&sb, &live);
     assert_eq!(v["overlaps"]["README.md"], serde_json::json!(["sib1", "sib2"]), "{v}");
     assert!(v["uncovered_lines"].as_array().is_none_or(Vec::is_empty), "{v}");
-    assert_cost!(cost, { FilesHashed == 1, FilesStat == 1 });
+    assert_eq!((cost.get(Cost::FilesHashed), cost.get(Cost::FilesStat)), (1, 1));
 }
 
 /// A shared writable mapping of `path`, `len` bytes long, and its descriptor.

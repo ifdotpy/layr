@@ -11,6 +11,12 @@ pub const API_MAJOR: u32 = 1;
 /// Layr release version compiled into this `layr-api` crate.
 pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
 
+macro_rules! api_dto {
+    ($($(#[$meta:meta])* pub struct $name:ident { $($body:tt)* })*) => {
+        $(#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)] $(#[$meta])* pub struct $name { $($body)* })*
+    };
+}
+
 // =============================================================================
 // Status & working copy
 // =============================================================================
@@ -23,38 +29,34 @@ pub enum FileChangeKind {
     Conflicted,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+api_dto! {
 pub struct FileStatus {
     pub path: String,
     pub layer: String,
     pub kind: FileChangeKind,
 }
 
-fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CompactCommit {
     pub oid: String,
     pub subject: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckpointBrief {
     pub epoch: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckBrief {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConflictHunk {
     pub path: String,
     /// 1-based start line of the conflict marker block in the merged file.
@@ -69,7 +71,7 @@ pub struct ConflictHunk {
     pub after: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Default)]
 pub struct StatusReport {
     pub line: String,
     pub layer_heads: BTreeMap<String, String>,
@@ -119,6 +121,7 @@ pub struct StatusReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_scan_reason: Option<String>,
 }
+}
 
 // =============================================================================
 // Exact-state reads (`layr show <rev>:<path>`, `layr blame --rev`)
@@ -131,7 +134,7 @@ pub enum FileEncoding {
     Base64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+api_dto! {
 pub struct FileAtRev {
     pub oid: String,
     pub layer: String,
@@ -146,7 +149,6 @@ pub struct FileAtRev {
     pub truncated: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BlameRow {
     /// Full origin commit OID (40-char Git SHA-1 or 64-char private ObjectId), or `"unknown"` when unresolved.
     pub oid: String,
@@ -159,7 +161,6 @@ pub struct BlameRow {
     pub unresolved: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BlameAtRev {
     pub oid: String,
     pub layer: String,
@@ -167,6 +168,7 @@ pub struct BlameAtRev {
     pub rows: Vec<BlameRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated_reason: Option<String>,
+}
 }
 
 // =============================================================================
@@ -188,13 +190,12 @@ pub enum WhoElseSource {
     LastStatus,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+api_dto! {
 pub struct WhoElseEntry {
     pub line: String,
     pub source: WhoElseSource,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WhoElseReport {
     pub path: String,
     pub active_line: String,
@@ -206,6 +207,7 @@ pub struct WhoElseReport {
     /// Recorded path-scoped notes (e.g. `rejected` / `decision`) attached to this path.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<WhyNoteEvidence>,
+}
 }
 
 // =============================================================================
@@ -229,13 +231,13 @@ pub enum WhyBasis {
     Unrecorded,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+api_dto! {
+#[derive(Copy)]
 pub struct WhySpan {
     pub start_line: usize,
     pub end_line: usize,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WhyChangeLink {
     pub id: String,
     pub change_id: String,
@@ -252,7 +254,6 @@ pub struct WhyChangeLink {
     pub basis: WhyBasis,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WhyNoteEvidence {
     pub attachment_id: String,
     /// Note category: `"decision"`, `"rejected"`, or `"note"`.
@@ -269,7 +270,6 @@ pub struct WhyNoteEvidence {
     pub basis: WhyBasis,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WhyReviewEvidence {
     pub attachment_id: String,
     pub target_kind: String,
@@ -282,7 +282,6 @@ pub struct WhyReviewEvidence {
     pub basis: WhyBasis,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WhyCheckEvidence {
     pub attachment_id: String,
     pub tested_oid: String,
@@ -297,7 +296,7 @@ pub struct WhyCheckEvidence {
     pub basis: WhyBasis,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Default)]
 pub struct WhyOrigin {
     #[serde(default, skip_serializing_if = "Not::not")]
     pub merge: bool,
@@ -324,7 +323,6 @@ pub struct WhyOrigin {
     pub notes: Vec<WhyNoteEvidence>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WhyReport {
     #[serde(default)]
     pub attribution_mode: String,
@@ -349,12 +347,7 @@ pub struct WhyReport {
     pub truncated_reason: Option<String>,
 }
 
-// =============================================================================
-// Compact run output digest (`layr run --json` & MCP `layr_run`)
-// =============================================================================
-
 /// Identity of one local attempt. Private layer names and lease tokens stay local.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunInfo {
     pub id: String,
     pub kind: String,
@@ -372,7 +365,6 @@ pub struct RunInfo {
 
 /// Token-compact execution summary. Full combined output is stored in the local
 /// content-addressed object pool under `log_ref` and can be read on demand.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunDigest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<RunInfo>,
@@ -402,7 +394,6 @@ pub struct RunDigest {
 
 /// A build cache a save left unpublished: the revision it was asked for, the revision its outputs
 /// answer for (if known), and why.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkippedSave {
     pub cache_name: String,
     pub requested_commit: String,
@@ -410,6 +401,7 @@ pub struct SkippedSave {
     pub reason: SkipReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

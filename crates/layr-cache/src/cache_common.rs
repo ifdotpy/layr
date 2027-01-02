@@ -543,6 +543,7 @@ impl ResponseFiles {
 }
 
 pub(crate) fn run_passthrough(compiler: &str, args: &[String]) -> Result<i32> {
+    #[expect(clippy::disallowed_methods)]
     let status = layr_objects::fsutil::user_exec_cmd(compiler)
         .args(args)
         .status()

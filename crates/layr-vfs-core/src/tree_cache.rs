@@ -15,10 +15,7 @@ use EntryKind::*;
 use LowerTreeRef::*;
 use Ordering::*;
 use layr_objects::{
-    EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, TreeEntry,
-    cost::{self, Cost},
-    decode_git_tree_with,
-    fsutil::unpoison,
+    EntryKind, GitObjKind, GitOid, LayerKey, ObjectId, ObjectPool, Tree, TreeEntry, decode_git_tree_with, fsutil::unpoison,
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -82,11 +79,7 @@ pub struct TreeCache {
     tree_misses: AtomicU64,
 }
 
-impl std::fmt::Debug for TreeCache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TreeCache").field("stats", &self.stats()).finish()
-    }
-}
+crate::impl_debug_fields!(TreeCache, |s| "stats" => &s.stats());
 
 impl Default for TreeCache {
     fn default() -> Self {
@@ -122,12 +115,10 @@ impl TreeCache {
         let key = tree_ref.cache_key();
         if let Some(hit) = self.trees.read().unwrap().get(&key).cloned() {
             self.tree_hits.fetch_add(1, Relaxed);
-            cost::inc(Cost::TreeCacheHits);
             return Ok(hit);
         }
 
         self.tree_misses.fetch_add(1, Relaxed);
-        cost::inc(Cost::TreeCacheMisses);
         // Perform all disk I/O, decompression, and decryption OUTSIDE the write lock.
         let (decoded, virtual_subtrees) = match tree_ref {
             Git(oid) => (Self::decode_git_tree_from_pool(pool, oid)?, vec![]),
@@ -391,8 +382,7 @@ mod cost_contract_tests {
         assert_eq!(st.tree_misses, 1, "cold lookup must miss once");
         assert_eq!(st.tree_hits, 2, "warm lookups must hit without re-decoding");
         let after = cost::snapshot();
-        assert!(after.get(Cost::TreeCacheMisses) > before.get(Cost::TreeCacheMisses));
-        assert!(after.get(Cost::TreeCacheHits) >= before.get(Cost::TreeCacheHits) + 2);
+        assert_eq!(after.get(Cost::ObjectReads) - before.get(Cost::ObjectReads), 1, "warm tree hits must read 0 objects");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -32,7 +32,6 @@ use std::io;
 use std::mem::take;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    fmt,
     fs::{self, File, OpenOptions, remove_file},
     io::Write,
     mem,
@@ -171,15 +170,7 @@ pub struct LineVfs {
     retired_symlinks: Mutex<HashSet<(String, String, bool)>>,
 }
 
-impl fmt::Debug for LineVfs {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LineVfs")
-            .field("line_name", &self.line_name())
-            .field("state_dir", &self.state_dir)
-            .field("live_inodes", &self.slab.live_count())
-            .finish()
-    }
-}
+crate::impl_debug_fields!(LineVfs, |s| "line_name" => &s.line_name(), "state_dir" => &s.state_dir, "live_inodes" => &s.slab.live_count());
 
 impl LineVfs {
     /// `write_policy` is `cfg.write_policy` compiled, or the compiled policy a fork inherits.
@@ -314,11 +305,11 @@ impl LineVfs {
         if let Some(p) = upper {
             let f = File::open(&p)?;
             if datasync {
-                f.sync_data()?;
+                layr_objects::fsutil::fsync_data(&f)?;
             } else {
-                f.sync_all()?;
+                layr_objects::fsutil::fsync_file(&f)?;
                 if let Some(parent) = p.parent() {
-                    File::open(parent)?.sync_all()?;
+                    layr_objects::fsutil::fsync_file(&File::open(parent)?)?;
                 }
             }
         }
@@ -784,18 +775,20 @@ impl LineVfs {
         Ok((ino, node.generation.load(Acquire)))
     }
 
-    /// The value of extended attribute `name` of `ino`.
-    pub fn getxattr(&self, ino: u64, name: &str) -> VfsResult<Vec<u8>> {
+    fn with_xattrs<T>(&self, ino: u64, f: impl FnOnce(Option<&BTreeMap<String, Vec<u8>>>) -> T) -> VfsResult<T> {
         let _eg = self.read_epoch();
         let key = self.xattr_key(ino)?;
-        self.xattrs_l().get(&key).and_then(|m| m.get(name)).cloned().ok_or(NoXattr)
+        Ok(f(self.xattrs_l().get(&key)))
+    }
+
+    /// The value of extended attribute `name` of `ino`.
+    pub fn getxattr(&self, ino: u64, name: &str) -> VfsResult<Vec<u8>> {
+        self.with_xattrs(ino, |m| m.and_then(|m| m.get(name)).cloned())?.ok_or(NoXattr)
     }
 
     /// The names of the extended attributes of `ino`, sorted.
     pub fn listxattr(&self, ino: u64) -> VfsResult<Vec<String>> {
-        let _eg = self.read_epoch();
-        let key = self.xattr_key(ino)?;
-        Ok(self.xattrs_l().get(&key).map(|m| m.keys().cloned().collect()).unwrap_or_default())
+        self.with_xattrs(ino, |m| m.map(|m| m.keys().cloned().collect()).unwrap_or_default())
     }
 
     /// Set (`value = Some`) or remove (`XattrPolicy::Delete`) extended attribute `name` of `ino`.
@@ -1568,7 +1561,9 @@ impl LineVfs {
         let dirty = {
             let open = self.open_writer_paths();
             let d = self.dirty_r();
-            std::iter::successors(Some(rel_path.trim_matches('/')), |p| p.rsplit_once('/').map(|(parent, _)| parent))
+            let p = rel_path.trim_matches('/');
+            std::iter::once(p)
+                .chain(layr_objects::fsutil::path_ancestors(p))
                 .any(|p| d.contains(p) || open.iter().any(|o| o == p))
         };
         Some((self.lower_root_trees(), dirty))
@@ -1599,22 +1594,23 @@ impl LineVfs {
         Some(self.dirty_paths())
     }
 
-    /// Native `git fsmonitor` query in `O(dirty)`.
-    pub fn fsmonitor_since(&self, token: u64) -> (u64, Vec<String>) {
+    fn fsmonitor_with<T>(&self, query: impl FnOnce(&FsMonitorLog) -> (T, Vec<String>)) -> (T, Vec<String>) {
         let _eg = self.read_epoch();
         let open = self.open_writer_paths();
-        let (now, paths) = self.fsmonitor.fsmonitor_since(token);
-        (now, Self::with_open_writers(paths, open))
+        let (tok, paths) = query(&self.fsmonitor);
+        (tok, Self::with_open_writers(paths, open))
+    }
+
+    /// Native `git fsmonitor` query in `O(dirty)`.
+    pub fn fsmonitor_since(&self, token: u64) -> (u64, Vec<String>) {
+        self.fsmonitor_with(|log| log.fsmonitor_since(token))
     }
 
     /// Native `git fsmonitor` v2 string-token query (`"layr:<gen>:<clock>"`) in `O(dirty)`.
     /// Files open for writing are always listed: a write through a shared mapping reaches the
     /// volume only when the kernel flushes it, so no change log entry marks it.
     pub fn fsmonitor_query_v2(&self, token: &str) -> (String, Vec<String>) {
-        let _eg = self.read_epoch();
-        let open = self.open_writer_paths();
-        let (tok, paths) = self.fsmonitor.fsmonitor_query_v2(token);
-        (tok, Self::with_open_writers(paths, open))
+        self.fsmonitor_with(|log| log.fsmonitor_query_v2(token))
     }
 
     /// 1-ms checkpoint: freezes the active upper epoch read-only and opens a fresh empty
@@ -2405,31 +2401,29 @@ impl LineVfs {
         }
     }
 
-    fn check_inode_write_allowed(&self, rel_path: Option<&str>) -> VfsResult<()> {
+    fn check_policy(&self, check: impl FnOnce(&CompiledWritePolicy) -> bool) -> VfsResult<()> {
         self.ensure_writable()?;
         if !self.has_write_policy.load(Acquire) {
             return Ok(());
         }
         let policy = self.wp_r();
-        if policy.is_read_only() || rel_path.is_some_and(|rel| !policy.is_write_allowed(rel)) {
+        if policy.is_read_only() || !check(&policy) {
             return Err(ReadOnly);
         }
         Ok(())
     }
 
+    fn check_inode_write_allowed(&self, rel_path: Option<&str>) -> VfsResult<()> {
+        self.check_policy(|p| rel_path.is_none_or(|rel| p.is_write_allowed(rel)))
+    }
+
     fn check_child_write_allowed(&self, parent: u64, name: &str, is_mkdir: bool) -> VfsResult<()> {
-        self.ensure_writable()?;
-        if !self.has_write_policy.load(Acquire) {
-            return Ok(());
-        }
-        let policy = self.wp_r();
-        if policy.is_read_only() {
-            return Err(ReadOnly);
-        }
-        let parent_rel = self.slab.path_of(parent).ok_or(ReadOnly)?;
-        let child_rel = join_rel(&parent_rel, name);
-        let allowed = if is_mkdir { policy.is_mkdir_allowed(&child_rel) } else { policy.is_write_allowed(&child_rel) };
-        if allowed { Ok(()) } else { Err(ReadOnly) }
+        self.check_policy(|p| {
+            self.slab.path_of(parent).is_some_and(|parent_rel| {
+                let child_rel = join_rel(&parent_rel, name);
+                if is_mkdir { p.is_mkdir_allowed(&child_rel) } else { p.is_write_allowed(&child_rel) }
+            })
+        })
     }
 
     /// Collect all affected `(parent_ino, name, ino)` targets BEFORE tearing down the slab
@@ -2933,7 +2927,7 @@ impl LineVfs {
         old_syms: &mut Vec<(String, String)>,
         new_syms: &mut Vec<(String, String)>,
     ) -> VfsResult<()> {
-        if same_bindings(old, new) {
+        if lower_dirs_same(old, new) {
             return Ok(());
         }
         for name in self.lower_names::<BTreeSet<_>>(old.iter().chain(new), |_| true)? {
@@ -4370,20 +4364,6 @@ enum SymView {
     Leaf,
     Folder,
     Link(String),
-}
-
-/// Whether two lower stacks name the same trees in the same order.
-fn same_bindings(a: &[LowerDirBinding], b: &[LowerDirBinding]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(x, y)| {
-            x.layer_name == y.layer_name
-                && match (&x.tree_ref, &y.tree_ref) {
-                    (Git(p), Git(q)) => p == q,
-                    (Plain(p), Plain(q)) => p == q,
-                    (Encrypted { id: p, .. }, Encrypted { id: q, .. }) => p == q,
-                    _ => false,
-                }
-        })
 }
 
 fn mount_prefix_strings(path: &Path) -> Vec<String> {

@@ -13,12 +13,7 @@ use layr_cache::{
     action_cache::{MAX_REMOTE_ERROR_BYTES, truncate_diagnostic},
 };
 use layr_core::{CacheSyncPolicy, GlobalConfig, RemotePolicyConfig, Repo, now_unix};
-use layr_objects::{
-    GitOid, ObjectId, ObjectPool, ReadThroughFetcher,
-    cost::{self, Cost},
-    fsutil::unpoison,
-    fsutil::write_file_atomic,
-};
+use layr_objects::{GitOid, ObjectId, ObjectPool, ReadThroughFetcher, fsutil::unpoison, fsutil::write_file_atomic};
 use std::mem::DropGuard;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -157,7 +152,6 @@ impl ReadThroughCascade {
             let backend = remote.backend.clone();
             match block_on_net(async move { backend.get(key).await }) {
                 Ok(Some(bytes)) if !key.is_blob() || validate_raw_blob_frame(&bytes).is_ok() => {
-                    cost::inc(Cost::NetObjectsReceived);
                     hits.fetch_add(1, Relaxed);
                     return Ok(Some(bytes));
                 }

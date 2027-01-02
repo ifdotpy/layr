@@ -44,7 +44,7 @@ use std::{
         remove_dir_all, remove_file, rename,
     },
     io::{self, Error as IoError, ErrorKind::*, Result as IoResult},
-    iter::{once, successors},
+    iter::once,
     mem,
     path::{Component, Path, PathBuf},
     process, slice,
@@ -988,6 +988,36 @@ impl CacheManager {
         bail!("unsafe cache dir {}", dir.display())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn admit_declared(
+        repo: &Repo,
+        root: &Path,
+        dir: &Path,
+        in_line: bool,
+        head: &str,
+        name: &str,
+        decl: &CacheDecl,
+        platform: &PlatformKey,
+        checks: &mut InstallChecks,
+    ) -> Result<(Admission, Option<CacheOriginMeta>)> {
+        let origin = if adapter_evidence(&decl.adapter) == Evidence::None { None } else { load_origin(dir)? };
+        let history = if in_line { Layr(repo) } else { Git(root) };
+        let adm = Self::admit(
+            &decl.adapter,
+            name,
+            dir,
+            Some(root),
+            Path::new(&decl.path),
+            platform,
+            origin.as_ref(),
+            history,
+            head,
+            None,
+            checks,
+        )?;
+        Ok((adm, origin))
+    }
+
     /// Check whether `dir` is eligible to publish as a clean, zero-obligation EROFS image.
     #[allow(clippy::too_many_arguments)]
     pub fn can_publish_clean_image(
@@ -1001,13 +1031,9 @@ impl CacheManager {
         platform: &PlatformKey,
         checks: &mut InstallChecks,
     ) -> Result<bool> {
-        let evidence = adapter_evidence(&decl.adapter);
-        let origin = if evidence == Evidence::None { None } else { load_origin(dir)? };
-        let history = if in_line { Layr(repo) } else { Git(root) };
-        Ok(matches!(
-            Self::admit(&decl.adapter, name, dir, Some(root), Path::new(&decl.path), platform, origin.as_ref(), history, head, None, checks)?,
-            Publish(_, owed) if owed.is_empty()
-        ))
+        Ok(
+            matches!(Self::admit_declared(repo, root, dir, in_line, head, name, decl, platform, checks)?.0, Publish(_, owed) if owed.is_empty()),
+        )
     }
 
     /// Save the declared cache at `dir` (from `declared_dir`) under the shared snapshot barrier.
@@ -1024,19 +1050,24 @@ impl CacheManager {
         platform: &PlatformKey,
         checks: &mut InstallChecks,
     ) -> Result<SaveOutcome> {
-        let evidence = adapter_evidence(&decl.adapter);
-        let origin = if evidence == Evidence::None { None } else { load_origin(dir)? };
-        let rel = Path::new(&decl.path);
-        let history = if in_line { Layr(repo) } else { Git(root) };
-        let (install_ids, owed) =
-            match Self::admit(&decl.adapter, name, dir, Some(root), rel, platform, origin.as_ref(), history, head, None, checks)?
-            {
-                Publish(identity, owed) => (identity, owed),
-                Skip(skip) => return Ok(SaveOutcome::Skipped(skip)),
-            };
+        let (adm, origin) = Self::admit_declared(repo, root, dir, in_line, head, name, decl, platform, checks)?;
+        let (install_ids, owed) = match adm {
+            Publish(identity, owed) => (identity, owed),
+            Skip(skip) => return Ok(SaveOutcome::Skipped(skip)),
+        };
         let _barrier = repo.pool.lock_gc_shared()?;
-        let (entry, mut meta) =
-            Self::ingest(repo, head, name, dir, &decl.adapter, platform, Some(root), Some(rel), install_ids, owed)?;
+        let (entry, mut meta) = Self::ingest(
+            repo,
+            head,
+            name,
+            dir,
+            &decl.adapter,
+            platform,
+            Some(root),
+            Some(Path::new(&decl.path)),
+            install_ids,
+            owed,
+        )?;
         if adapter_for_name(&decl.adapter).executable(&decl.adapter).is_some() {
             // Preserve the workspace's post-lowering marker across saves so unchanged lowered
             // sources are not misclassified as modified on subsequent saves.
@@ -1332,7 +1363,6 @@ impl CacheManager {
         {
             return Ok(false);
         }
-        inc(Cost::CacheMiss);
         create_dir_all(&native_dir)?;
         if !physical {
             install_managed_symlink(&native_dir, &work_path)?;
@@ -1814,7 +1844,6 @@ impl CacheManager {
                     if uses_mtime { rep.replayed_obligations = batch.restored_graph(eff_baseline, newest); }
                     rep.warm_hit = true;
                     rep.exact_hit = entry.commit_oid == commit_oid;
-                    inc(if rep.exact_hit { Cost::CacheHitExact } else { Cost::CacheHitAncestor });
                     rep.inherited_from = Some(entry.commit_oid);
                     rep.tree_id = Some(entry.tree_id);
                     rep.baseline_mtime = Some(eff_baseline);
@@ -1846,10 +1875,6 @@ impl CacheManager {
         }
         // Any fallthrough past the warm-hit return above is a cache miss (empty,
         // incompatible toolchain, or failed relocation).
-        inc(Cost::CacheMiss);
-
-        // Never report an incompatible old build as usable on an explicit
-        // warm. A newly forked line has already isolated rejected live copies.
         if link && is_real_dir(&rep.symlink_path) {
             // A physical directory can exist before the first managed link.
             // Report the files we actually kept so their timestamps participate.
@@ -3854,7 +3879,7 @@ fn raise_time(times: &mut BTreeMap<String, SystemTime>, path: &str, time: System
 }
 
 fn ancestors(rel: &str) -> impl Iterator<Item = &str> {
-    successors(Some(rel), |p| (!p.is_empty()).then(|| p.rfind('/').map_or("", |i| &p[..i]))).skip(1)
+    layr_objects::fsutil::path_ancestors(rel).chain(std::iter::once("").filter(|_| !rel.is_empty()))
 }
 
 /// The directories whose entries changed between `old` and `new` for the changed `paths`: the
@@ -4424,6 +4449,7 @@ impl CacheManager {
     }
 
     /// Save `src_dir` as a clean build of `commit_oid`, past the gate.
+    #[cfg(test)]
     pub(crate) fn save_seed(
         repo: &Repo,
         commit_oid: &str,

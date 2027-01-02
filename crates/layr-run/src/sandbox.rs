@@ -22,24 +22,19 @@ use std::{
 
 /// Process-level sandbox configuration for `layr2 run --sandbox`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SandboxPolicy {
     /// Enable OS-level process sandboxing (macOS Seatbelt / Linux Landlock).
-    #[serde(default)]
     pub enabled: bool,
     /// Hide private/encrypted layers from the ephemeral workspace (VFS isolation).
-    #[serde(default)]
     pub no_private: bool,
     /// Block outbound/inbound network access inside the sandbox (supported on macOS Seatbelt).
-    #[serde(default)]
     pub no_network: bool,
     /// Additional writable host paths (e.g. native cache directories linked into the workspace).
-    #[serde(default)]
     pub extra_rw_paths: Vec<PathBuf>,
     /// Additional read-only host paths allowed inside the sandbox.
-    #[serde(default)]
     pub extra_ro_paths: Vec<PathBuf>,
     /// Sensitive host paths explicitly denied from reading (in addition to defaults like `~/.ssh`).
-    #[serde(default)]
     pub deny_read_paths: Vec<PathBuf>,
 }
 
@@ -52,6 +47,7 @@ pub fn build_sandboxed_command(
     policy: &SandboxPolicy,
 ) -> Result<Command> {
     let mut cmd = if !policy.enabled {
+        #[expect(clippy::disallowed_methods)]
         let mut c = user_exec_cmd(program);
         c.args(args);
         c
@@ -239,6 +235,7 @@ fn build_linux_landlock_command(
     let dev_rw_files = canonical_cpaths(["/dev/null", "/dev/tty"].map(Path::new));
     let dev_file_access = (ACCESS_READ_FILE | ACCESS_WRITE_FILE | ACCESS_TRUNCATE) & handled_fs;
 
+    #[expect(clippy::disallowed_methods)]
     let mut cmd = user_exec_cmd(program);
     cmd.args(args);
 

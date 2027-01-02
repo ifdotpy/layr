@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail};
 use http::{Method, StatusCode};
 use layr_core::{ProjectDb, Repo};
-use layr_objects::{ObjectPool, cost::net_op::peer, fsutil::unpoison};
+use layr_objects::{ObjectPool, cost::NetOp, fsutil::unpoison};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, json, to_vec};
 use std::result::Result as StdResult;
@@ -20,34 +20,78 @@ use std::{
 };
 use tokio::sync::Notify;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+macro_rules! admin_dto {
+    ($($(#[$meta:meta])* pub struct $name:ident { $($body:tt)* })*) => {
+        $(#[derive(Clone, Debug, Serialize, Deserialize)] $(#[$meta])* pub struct $name { $($body)* })*
+    };
+}
+
+admin_dto! {
+#[serde(default)]
 pub struct StorePolicy {
-    #[serde(default)]
     pub keep_cache_entries: usize,
-    #[serde(default)]
     pub max_action_cache_bytes: u64,
-    #[serde(default)]
     pub max_pool_bytes: u64,
     /// Reject single cache entries larger than this limit on `POST /v2/projects/{p}/push` (0 = unlimited).
-    #[serde(default)]
     pub max_entry_bytes: u64,
     /// Per-project cache quota enforced during GC so one repo cannot evict others (0 = unlimited).
-    #[serde(default)]
     pub max_project_bytes: u64,
-    #[serde(default)]
     pub gc_interval_secs: u64,
-    #[serde(default = "default_gc_grace_secs")]
     pub gc_grace_secs: u64,
     /// Trigger an immediate GC cycle when pool usage reaches this percentage of `max_pool_bytes` (0 = off).
-    #[serde(default = "default_gc_watermark_percent")]
     pub gc_watermark_percent: u8,
 }
 
-fn default_gc_grace_secs() -> u64 {
-    600
+pub struct AdminCacheGroup {
+    pub cache_name: String,
+    pub format: String,
+    pub toolchain: String,
+    pub entries: usize,
+    pub bytes: u64,
 }
-fn default_gc_watermark_percent() -> u8 {
-    85
+
+pub struct AdminProjectSummary {
+    pub project: String,
+    pub total_cache_bytes: u64,
+    pub caches: Vec<AdminCacheGroup>,
+}
+
+pub struct AdminGcResponse {
+    pub pruned_entries: usize,
+    pub corrupt_pruned: usize,
+    pub scanned_objects: u64,
+    pub deleted_objects: u64,
+    pub freed_bytes: u64,
+    pub kept_bytes: u64,
+}
+
+pub struct AdminStatusResponse {
+    pub pool_blobs: u64,
+    pub pool_bytes: u64,
+    pub policy: StorePolicy,
+    pub projects: Vec<AdminProjectSummary>,
+    #[serde(default)]
+    pub last_gc: Option<AdminGcResponse>,
+}
+
+pub struct AdminPruneRequest {
+    pub project: String,
+    #[serde(default)]
+    pub cache_name: Option<String>,
+    #[serde(default)]
+    pub run_gc: bool,
+    #[serde(default)]
+    pub delete_project: bool,
+}
+
+pub struct AdminPruneResponse {
+    pub project: String,
+    pub pruned_entries: usize,
+    #[serde(default)]
+    pub project_deleted: bool,
+    #[serde(default)]
+    pub gc: Option<AdminGcResponse>,
+}
 }
 
 impl Default for StorePolicy {
@@ -59,67 +103,10 @@ impl Default for StorePolicy {
             max_entry_bytes: 0,
             max_project_bytes: 0,
             gc_interval_secs: 0,
-            gc_grace_secs: default_gc_grace_secs(),
-            gc_watermark_percent: default_gc_watermark_percent(),
+            gc_grace_secs: 600,
+            gc_watermark_percent: 85,
         }
     }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AdminCacheGroup {
-    pub cache_name: String,
-    pub format: String,
-    pub toolchain: String,
-    pub entries: usize,
-    pub bytes: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AdminProjectSummary {
-    pub project: String,
-    pub total_cache_bytes: u64,
-    pub caches: Vec<AdminCacheGroup>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AdminGcResponse {
-    pub pruned_entries: usize,
-    pub corrupt_pruned: usize,
-    pub scanned_objects: u64,
-    pub deleted_objects: u64,
-    pub freed_bytes: u64,
-    pub kept_bytes: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AdminStatusResponse {
-    pub pool_blobs: u64,
-    pub pool_bytes: u64,
-    pub policy: StorePolicy,
-    pub projects: Vec<AdminProjectSummary>,
-    #[serde(default)]
-    pub last_gc: Option<AdminGcResponse>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AdminPruneRequest {
-    pub project: String,
-    #[serde(default)]
-    pub cache_name: Option<String>,
-    #[serde(default)]
-    pub run_gc: bool,
-    #[serde(default)]
-    pub delete_project: bool,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AdminPruneResponse {
-    pub project: String,
-    pub pruned_entries: usize,
-    #[serde(default)]
-    pub project_deleted: bool,
-    #[serde(default)]
-    pub gc: Option<AdminGcResponse>,
 }
 
 /// Shared runtime handle holding the peer's `StorePolicy`, watermark trigger, and last GC summary.
@@ -393,7 +380,7 @@ fn prune_oldest_home_cache_entry_keeping_one(home: &Path) -> Result<bool> {
 
 impl PeerClient {
     pub async fn admin_status(&self) -> Result<AdminStatusResponse> {
-        self.send_signed(peer::ADMIN_STATUS, Method::GET, "/v2/admin/status", vec![], None)
+        self.send_signed(NetOp::PeerAdminStatus, Method::GET, "/v2/admin/status", vec![], None)
             .await?
             .ensure_ok("GET /v2/admin/status")
             .await?
@@ -402,10 +389,10 @@ impl PeerClient {
             .context("decode AdminStatusResponse")
     }
     pub async fn admin_gc(&self) -> Result<AdminGcResponse> {
-        self.post_signed_json(peer::ADMIN_GC, "/v2/admin/gc", &json!({}), "decode AdminGcResponse").await
+        self.post_signed_json(NetOp::PeerAdminGc, "/v2/admin/gc", &json!({}), "decode AdminGcResponse").await
     }
     pub async fn admin_prune(&self, req: &AdminPruneRequest) -> Result<AdminPruneResponse> {
-        self.post_signed_json(peer::ADMIN_PRUNE, "/v2/admin/prune", req, "decode AdminPruneResponse").await
+        self.post_signed_json(NetOp::PeerAdminPrune, "/v2/admin/prune", req, "decode AdminPruneResponse").await
     }
     pub fn admin_status_blocking(&self) -> Result<AdminStatusResponse> {
         let me = self.clone();

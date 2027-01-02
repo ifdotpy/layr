@@ -21,7 +21,7 @@ pub mod wire;
 pub use cascade::{CascadeStats, PeerActionCache, ReadThroughCascade};
 pub use fetch_warm::{StreamWarmReport, stream_fetch_and_warm_cache};
 pub use gc_coord::GcCoordinator;
-pub use http_client::{LocalLoopbackClient, LoopbackError, LoopbackResponse, MeteredBufferedResponse, MeteredHttpClient};
+pub use http_client::{LocalLoopbackClient, MeteredBufferedResponse, MeteredHttpClient};
 pub use pairing::{
     ConsumedPairGrant, DEFAULT_PAIR_TTL_SECS, PairGrantedLayer, PairOutcome, PairRequest, PairResponse, PeerPairState,
     caps_for_role, generate_pair_code, handle_pair_request, pair_with_peer, pair_with_peer_async,
@@ -5410,16 +5410,22 @@ mod tests {
             let lr = repo.line_fork("main", "leaf").unwrap();
             std::fs::write(std::path::PathBuf::from(&lr.path).join("leaf.txt"), "leaf\n").unwrap();
             repo.commit("leaf", CommitOptions { message: "leaf edit".into(), ..Default::default() }).unwrap();
-            let before = layr_objects::cost::snapshot();
-            let ops_before = layr_objects::cost::net_ops_snapshot();
+            let ops_before = |op| layr_objects::cost::net_op_count(op);
+            let (meta0, has0, put0, push0) = (
+                ops_before(layr_objects::cost::NetOp::PeerMeta),
+                ops_before(layr_objects::cost::NetOp::PeerHas),
+                ops_before(layr_objects::cost::NetOp::PeerBatchPut),
+                ops_before(layr_objects::cost::NetOp::PeerPush),
+            );
             let rep = sync_push(&repo, "hub", Some(false)).unwrap();
             assert_eq!(rep.synced_commits, 1);
-            let after = layr_objects::cost::snapshot();
-            let reqs = after.get(layr_objects::cost::Cost::NetRequests) - before.get(layr_objects::cost::Cost::NetRequests);
-            let new_ops: std::collections::BTreeSet<_> =
-                layr_objects::cost::net_ops_snapshot().difference(&ops_before).cloned().collect();
-            assert!(reqs <= 3, "expected <= 3 requests on 110-branch 1-commit push, got reqs={reqs} new_ops={new_ops:?}");
-            assert!(!new_ops.contains("peer/has"), "small 1-commit push on 110-branch repo should bypass /has: {new_ops:?}");
+            let has_delta = layr_objects::cost::net_op_count(layr_objects::cost::NetOp::PeerHas) - has0;
+            let total_ops = (layr_objects::cost::net_op_count(layr_objects::cost::NetOp::PeerMeta) - meta0)
+                + has_delta
+                + (layr_objects::cost::net_op_count(layr_objects::cost::NetOp::PeerBatchPut) - put0)
+                + (layr_objects::cost::net_op_count(layr_objects::cost::NetOp::PeerPush) - push0);
+            assert!(total_ops <= 3, "expected <= 3 requests on 110-branch 1-commit push, got total_ops={total_ops}");
+            assert_eq!(has_delta, 0, "small 1-commit push on 110-branch repo should bypass /has");
 
             // 2. Server advances `main`; `pull --fetch-only` reuses `have` (delta, not full 110-commit meta),
             // then `pull` fast-forwards `main` without stale 304, then repeat `pull` gets 304 (0 bytes)!
@@ -5443,8 +5449,8 @@ mod tests {
             assert_eq!(idle.synced_commits, 0);
             let after_idle = layr_objects::cost::snapshot();
             assert_eq!(
-                after_idle.get(layr_objects::cost::Cost::NetBytesReceived)
-                    - before_idle.get(layr_objects::cost::Cost::NetBytesReceived),
+                after_idle.get(layr_objects::cost::Cost::ObjectsWritten)
+                    - before_idle.get(layr_objects::cost::Cost::ObjectsWritten),
                 0
             );
         })
@@ -5719,16 +5725,16 @@ mod tests {
                 let _ = s.write_all(reply.as_bytes()).await;
             }
         });
-        let before = layr_objects::cost::snapshot().get(layr_objects::cost::Cost::NetRequests);
+        let before = layr_objects::cost::net_op_count(layr_objects::cost::NetOp::PeerHealth);
         let client = MeteredHttpClient::default_client().unwrap();
         let resp = client
-            .send(layr_objects::cost::net_op::peer::HEALTH, http::Method::GET, &format!("http://{addr}/step/0"), &[], Vec::new())
+            .send(layr_objects::cost::NetOp::PeerHealth, http::Method::GET, &format!("http://{addr}/step/0"), &[], Vec::new())
             .await
             .unwrap();
         assert_eq!(resp.text().await.unwrap(), "ok");
-        let after = layr_objects::cost::snapshot().get(layr_objects::cost::Cost::NetRequests);
+        let after = layr_objects::cost::net_op_count(layr_objects::cost::NetOp::PeerHealth);
         assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 4);
-        assert!(after - before >= 4, "every redirect hop must increment NetRequests (delta={})", after - before);
+        assert!(after - before >= 4, "every redirect hop must record its NetOp (delta={})", after - before);
     }
 
     #[test]

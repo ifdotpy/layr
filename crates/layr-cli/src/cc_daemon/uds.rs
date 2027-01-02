@@ -26,27 +26,36 @@ pub fn spawn_cc_uds_server(home: PathBuf) -> Result<(PathBuf, oneshot::Sender<()
     spawn_cc_uds_server_with(home, DEFAULT_MAX_PENDING, IDLE_READ_TIMEOUT)
 }
 
+/// Bind a `0600` owner-only Unix domain listener atomically (removing any stale socket first).
+pub(crate) fn bind_uds_0600(sock: &Path, label: &str, backlog: u32) -> Result<tokio::net::UnixListener> {
+    if let Some(p) = sock.parent() {
+        fs::create_dir_all(p)?;
+    }
+    let _ = fs::remove_file(sock);
+    let bind_err = || format!("bind {label} {}", sock.display());
+    #[cfg(target_os = "linux")]
+    let listener = {
+        let s = tokio::net::UnixSocket::new_stream().with_context(|| format!("create {label}"))?;
+        s.set_permissions(tokio::net::unix::Permissions::from_mode(0o600)).with_context(|| format!("chmod 0600 {label}"))?;
+        s.bind(sock).with_context(bind_err)?;
+        s.listen(backlog).with_context(|| format!("listen {label} {}", sock.display()))?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let listener = {
+        let _ = backlog;
+        UnixListener::bind(sock).with_context(bind_err)?
+    };
+    let _ = fs::set_permissions(sock, fs::Permissions::from_mode(0o600));
+    Ok(listener)
+}
+
 pub(super) fn spawn_cc_uds_server_with(
     home: PathBuf,
     max_pending: usize,
     idle_timeout: Duration,
 ) -> Result<(PathBuf, oneshot::Sender<()>)> {
     let sock = cc_socket_path(&home);
-    if let Some(p) = sock.parent() {
-        fs::create_dir_all(p)?;
-    }
-    let _ = fs::remove_file(&sock);
-    let bind_err = || format!("bind layr-cc UDS {}", sock.display());
-    #[cfg(target_os = "linux")]
-    let listener = {
-        let s = tokio::net::UnixSocket::new_stream().context("create layr-cc UDS socket")?;
-        s.set_permissions(tokio::net::unix::Permissions::from_mode(0o600)).context("set 0600 on layr-cc UDS")?;
-        s.bind(&sock).with_context(bind_err)?;
-        s.listen(u32::MAX).with_context(|| format!("listen layr-cc UDS {}", sock.display()))?
-    };
-    #[cfg(not(target_os = "linux"))]
-    let listener = UnixListener::bind(&sock).with_context(bind_err)?;
-    let _ = fs::set_permissions(&sock, fs::Permissions::from_mode(0o600));
+    let listener = bind_uds_0600(&sock, "layr-cc UDS", u32::MAX)?;
     let (st, (tx, rx)) = (Arc::new(CcDaemonState::with_pending_cap(home, max_pending)), oneshot::channel());
     let ret = sock.clone();
     tokio::spawn(async move {
@@ -67,17 +76,28 @@ pub(super) fn spawn_cc_uds_server_with(
     Ok((ret, tx))
 }
 
+/// Connect to a local Unix stream socket, optionally verifying both socket inode UID and kernel
+/// peer credentials (`SO_PEERCRED`/`getpeereid`) match our effective UID.
+pub(crate) fn connect_uds_checked(sock: &Path, check_uid: bool, timeout: Duration) -> std::io::Result<UnixStream> {
+    use std::io::{Error, ErrorKind::PermissionDenied};
+    let uid = unsafe { libc::geteuid() };
+    if check_uid && fs::symlink_metadata(sock)?.uid() != uid {
+        return Err(Error::new(PermissionDenied, "socket owned by another UID"));
+    }
+    #[expect(clippy::disallowed_methods)]
+    let s = UnixStream::connect(sock)?;
+    if check_uid && !layr_objects::fsutil::unix_peer_uid_matches(s.as_raw_fd(), uid) {
+        return Err(Error::new(PermissionDenied, "socket peer UID mismatch"));
+    }
+    let _ = (s.set_read_timeout(Some(timeout)), s.set_write_timeout(Some(timeout)));
+    Ok(s)
+}
+
 pub fn try_exec_via_cc_daemon(home: &Path, project: &str, args: &[String]) -> Option<i32> {
     if skip_daemon(args) {
         return None;
     }
-    let sock = cc_socket_path(home);
-    let uid = unsafe { libc::geteuid() };
-    if fs::symlink_metadata(&sock).ok()?.uid() != uid {
-        return None;
-    }
-    let mut s = UnixStream::connect(&sock).ok().filter(|s| layr_objects::fsutil::unix_peer_uid_matches(s.as_raw_fd(), uid))?;
-    let _ = (s.set_read_timeout(Some(CLIENT_IO_TIMEOUT)), s.set_write_timeout(Some(CLIENT_IO_TIMEOUT)));
+    let mut s = connect_uds_checked(&cc_socket_path(home), true, CLIENT_IO_TIMEOUT).ok()?;
     let mut r = BufReader::new(s.try_clone().ok()?);
     run_cc_client(&mut s, &mut r, project, args)
 }

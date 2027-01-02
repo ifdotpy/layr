@@ -590,7 +590,7 @@ impl IndexLock {
     fn commit(mut self, bytes: &[u8]) -> Result<()> {
         let mut f = self.file.take().unwrap();
         f.write_all(bytes)?;
-        f.sync_all()?;
+        layr_objects::fsutil::fsync_file(&f)?;
         drop(f);
         fs::rename(&self.lock_path, &self.index_path).with_context(|| format!("write {}", self.index_path.display()))
     }

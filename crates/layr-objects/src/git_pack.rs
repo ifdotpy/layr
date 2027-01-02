@@ -975,7 +975,7 @@ pub fn encode_pack_entry(kind: GitObjKind, body: &[u8]) -> Result<Vec<u8>> {
 /// flush; its rename is already durable once the call returns on NTFS.
 pub fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
-    File::open(dir).and_then(|d| d.sync_all()).with_context(|| format!("fsync directory {}", dir.display()))?;
+    File::open(dir).and_then(|d| crate::fsutil::fsync_file(&d)).with_context(|| format!("fsync directory {}", dir.display()))?;
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
@@ -1092,7 +1092,7 @@ impl GitPackWriter {
             sum
         };
         file.write_all(sum.as_bytes())?;
-        file.sync_all()?;
+        crate::fsutil::fsync_file(&file)?;
         drop(file);
 
         let mut entries = self.entries;
@@ -1136,7 +1136,7 @@ impl GitPackWriter {
         let tmp_idx = self.tmp_pack.with_extension("idx");
         let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp_idx)?;
         f.write_all(&idx)?;
-        f.sync_all()?;
+        crate::fsutil::fsync_file(&f)?;
         drop(f);
 
         if !pack_dir.is_dir() {

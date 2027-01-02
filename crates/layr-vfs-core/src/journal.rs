@@ -266,7 +266,7 @@ impl MetadataJournal {
 
     pub fn sync(&mut self) -> Result<()> {
         self.file.flush()?;
-        self.file.sync_data()?;
+        layr_objects::fsutil::fsync_data(&self.file)?;
         Ok(())
     }
 
@@ -295,7 +295,7 @@ impl MetadataJournal {
                 total_bytes = total_bytes.saturating_add(frame.len() as u64);
             }
             tmp.flush()?;
-            tmp.sync_data()?;
+            layr_objects::fsutil::fsync_data(&tmp)?;
             fs::rename(&tmp_path, &self.path)?;
             Ok(())
         })();
@@ -309,7 +309,7 @@ impl MetadataJournal {
         self.offset = total_bytes;
         self.record_count = ops.len() as u64;
         self.torn = false;
-        File::open(parent)?.sync_all()?;
+        layr_objects::fsutil::fsync_file(&File::open(parent)?)?;
         Ok(())
     }
 }
@@ -334,7 +334,7 @@ fn preserve_corrupt_journal(path: &Path, raw: &[u8], reason: &str) -> VfsError {
     let backup = path.with_file_name(format!("{fname}.corrupt.{}.{}", std::process::id(), rand::random::<u32>()));
     let note = match OpenOptions::new().create_new(true).write(true).open(&backup).and_then(|mut f| {
         f.write_all(raw)?;
-        f.sync_data()
+        layr_objects::fsutil::fsync_data(&f)
     }) {
         Ok(()) => format!("preserved copy at {}", backup.display()),
         Err(e) => format!("failed to save backup copy at {}: {e}", backup.display()),

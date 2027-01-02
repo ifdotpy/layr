@@ -21,7 +21,7 @@ use layr_core::{git::validate_git_ref_name, layer::strictly_widens_paths, now_un
 use layr_objects::fsutil::lossy;
 use layr_objects::{
     GitOid, ObjectPool, WrappedLayerKey,
-    cost::{NetOp, net_op},
+    cost::NetOp,
     fsutil::{percent_encode, sha256_hex},
 };
 use sha2::{Digest, Sha256};
@@ -163,7 +163,7 @@ impl SigV4S3Client {
     }
 
     pub async fn head_object(&self, key: &str) -> Result<bool> {
-        let resp = self.send_signed(net_op::s3::HEAD, Method::HEAD, key, vec![], &[]).await?;
+        let resp = self.send_signed(NetOp::S3Head, Method::HEAD, key, vec![], &[]).await?;
         let status = resp.status();
         resp.drain_body().await;
         if status == StatusCode::NOT_FOUND {
@@ -176,7 +176,7 @@ impl SigV4S3Client {
     }
 
     pub async fn get_object_with_etag(&self, key: &str) -> Result<Option<(Vec<u8>, Option<String>)>> {
-        let resp = self.send_signed(net_op::s3::GET, Method::GET, key, vec![], &[]).await?;
+        let resp = self.send_signed(NetOp::S3Get, Method::GET, key, vec![], &[]).await?;
         if resp.status() == StatusCode::NOT_FOUND {
             resp.drain_body().await;
             return Ok(None);
@@ -197,7 +197,7 @@ impl SigV4S3Client {
             Some(e) => &[("if-match", e)][..],
             None => &[],
         };
-        let resp = self.send_signed(net_op::s3::PUT, Method::PUT, key, bytes, extra).await?;
+        let resp = self.send_signed(NetOp::S3Put, Method::PUT, key, bytes, extra).await?;
         if cond.is_some() && matches!(resp.status(), StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT) {
             resp.drain_body().await;
             return Ok(false);

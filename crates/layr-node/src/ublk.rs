@@ -146,9 +146,14 @@ pub const UBLK_ATTR_VOLATILE_CACHE: u32 = 1 << 2;
 pub const UBLK_IO_RES_OK: i32 = 0;
 pub const UBLKSRV_CMD_BUF_OFFSET: u64 = 0;
 
+macro_rules! c_uapi {
+    ($($(#[$meta:meta])* pub struct $name:ident { $($body:tt)* })*) => {
+        $(#[repr(C)] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] $(#[$meta])* pub struct $name { $($body)* })*
+    };
+}
+
+c_uapi! {
 /// Control command payload passed in `io_uring_sqe::cmd` to `/dev/ublk-control` (32 bytes).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UblksrvCtrlCmd {
     pub dev_id: u32,
     pub queue_id: u16,
@@ -161,8 +166,6 @@ pub struct UblksrvCtrlCmd {
 }
 
 /// Device registration metadata exchanged with `UBLK_U_CMD_ADD_DEV` / `GET_DEV_INFO` (64 bytes).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UblksrvCtrlDevInfo {
     pub nr_hw_queues: u16,
     pub queue_depth: u16,
@@ -181,13 +184,60 @@ pub struct UblksrvCtrlDevInfo {
 }
 
 /// Per-tag IO descriptor written by the kernel into the `mmap`'d `/dev/ublkc<id>` ring (24 bytes).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UblksrvIoDesc {
     pub op_flags: u32,
     pub nr_sectors: u32,
     pub start_sector: u64,
     pub addr: u64,
+}
+
+/// IO completion/fetch command submitted in `io_uring_sqe::cmd` to `/dev/ublkc<id>` (16 bytes).
+pub struct UblksrvIoCmd {
+    pub q_id: u16,
+    pub tag: u16,
+    pub result: i32,
+    pub addr: u64,
+}
+
+/// Basic block geometry parameters for `UblkParams` (32 bytes).
+pub struct UblkParamBasic {
+    pub attrs: u32,
+    pub logical_bs_shift: u8,
+    pub physical_bs_shift: u8,
+    pub io_opt_shift: u8,
+    pub io_min_shift: u8,
+    pub max_sectors: u32,
+    pub chunk_sectors: u32,
+    pub dev_sectors: u64,
+    pub virt_boundary_mask: u64,
+}
+
+/// Discard/trim parameters for `UblkParams` (20 bytes).
+pub struct UblkParamDiscard {
+    pub discard_alignment: u32,
+    pub discard_granularity: u32,
+    pub max_discard_sectors: u32,
+    pub max_write_zeroes_sectors: u32,
+    pub max_discard_segments: u16,
+    pub reserved0: u16,
+}
+
+/// Char/block device major/minor numbers returned by `GET_PARAMS` (16 bytes).
+pub struct UblkParamDevt {
+    pub char_major: u32,
+    pub char_minor: u32,
+    pub disk_major: u32,
+    pub disk_minor: u32,
+}
+
+/// Full block device parameter payload negotiated via `UBLK_U_CMD_SET_PARAMS` (80 bytes).
+pub struct UblkParams {
+    pub len: u32,
+    pub types: u32,
+    pub basic: UblkParamBasic,
+    pub discard: UblkParamDiscard,
+    pub devt: UblkParamDevt,
+}
 }
 
 impl UblksrvIoDesc {
@@ -202,64 +252,6 @@ impl UblksrvIoDesc {
     pub fn len_bytes(&self) -> usize {
         (self.nr_sectors as usize).saturating_mul(512)
     }
-}
-
-/// IO completion/fetch command submitted in `io_uring_sqe::cmd` to `/dev/ublkc<id>` (16 bytes).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct UblksrvIoCmd {
-    pub q_id: u16,
-    pub tag: u16,
-    pub result: i32,
-    pub addr: u64,
-}
-
-/// Basic block geometry parameters for `UblkParams` (32 bytes).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct UblkParamBasic {
-    pub attrs: u32,
-    pub logical_bs_shift: u8,
-    pub physical_bs_shift: u8,
-    pub io_opt_shift: u8,
-    pub io_min_shift: u8,
-    pub max_sectors: u32,
-    pub chunk_sectors: u32,
-    pub dev_sectors: u64,
-    pub virt_boundary_mask: u64,
-}
-
-/// Discard/trim parameters for `UblkParams` (20 bytes).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct UblkParamDiscard {
-    pub discard_alignment: u32,
-    pub discard_granularity: u32,
-    pub max_discard_sectors: u32,
-    pub max_write_zeroes_sectors: u32,
-    pub max_discard_segments: u16,
-    pub reserved0: u16,
-}
-
-/// Char/block device major/minor numbers returned by `GET_PARAMS` (16 bytes).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct UblkParamDevt {
-    pub char_major: u32,
-    pub char_minor: u32,
-    pub disk_major: u32,
-    pub disk_minor: u32,
-}
-
-/// Full block device parameter payload negotiated via `UBLK_U_CMD_SET_PARAMS` (80 bytes).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct UblkParams {
-    pub len: u32,
-    pub types: u32,
-    pub basic: UblkParamBasic,
-    pub discard: UblkParamDiscard,
-    pub devt: UblkParamDevt,
 }
 
 impl UblkParams {
@@ -360,9 +352,14 @@ mod linux_ublk {
     const DEFAULT_QUEUE_DEPTH: u16 = 128;
     const DEFAULT_MAX_IO_BUF_BYTES: u32 = 512 * 1024;
 
-    #[repr(C)]
-    #[allow(dead_code)]
-    #[derive(Clone, Copy, Default)]
+    macro_rules! ring_c {
+        ($($(#[$meta:meta])* struct $name:ident { $($body:tt)* })*) => {
+            $(#[repr(C)] #[allow(dead_code)] #[derive(Clone, Copy)] $(#[$meta])* struct $name { $($body)* })*
+        };
+    }
+
+    ring_c! {
+    #[derive(Default)]
     struct IoSqringOffsets {
         head: u32,
         tail: u32,
@@ -375,9 +372,7 @@ mod linux_ublk {
         user_addr: u64,
     }
 
-    #[repr(C)]
-    #[allow(dead_code)]
-    #[derive(Clone, Copy, Default)]
+    #[derive(Default)]
     struct IoCqringOffsets {
         head: u32,
         tail: u32,
@@ -390,9 +385,7 @@ mod linux_ublk {
         user_addr: u64,
     }
 
-    #[repr(C)]
-    #[allow(dead_code)]
-    #[derive(Clone, Copy, Default)]
+    #[derive(Default)]
     struct IoUringParams {
         sq_entries: u32,
         cq_entries: u32,
@@ -406,9 +399,6 @@ mod linux_ublk {
         cq_off: IoCqringOffsets,
     }
 
-    #[repr(C)]
-    #[allow(dead_code)]
-    #[derive(Clone, Copy)]
     struct IoUringSqe64 {
         opcode: u8,
         flags: u8,
@@ -426,29 +416,23 @@ mod linux_ublk {
         cmd: [u8; 16],
     }
 
-    #[repr(C)]
-    #[allow(dead_code)]
-    #[derive(Clone, Copy)]
     struct IoUringSqe128 {
         base: IoUringSqe64,
         extra: [u8; 64],
     }
 
-    #[repr(C)]
-    #[allow(dead_code)]
-    #[derive(Clone, Copy, Default)]
+    #[derive(Default)]
     struct IoUringCqe16 {
         user_data: u64,
         res: i32,
         flags: u32,
     }
 
-    #[repr(C)]
-    #[allow(dead_code)]
-    #[derive(Clone, Copy, Default)]
+    #[derive(Default)]
     struct IoUringCqe32 {
         base: IoUringCqe16,
         big_cqe: [u64; 2],
+    }
     }
 
     /// Owned shared mapping of an `io_uring` or `ublkc` region, unmapped on drop.

@@ -247,12 +247,10 @@ pub struct InvalidationTarget {
 ///    (plus intermediate parent directories for `mkdir`) are permitted; all others return `-EROFS`.
 /// 4. Otherwise all writes are allowed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WritePolicy {
-    #[serde(default)]
     pub read_only: bool,
-    #[serde(default)]
     pub allow_write: Vec<String>,
-    #[serde(default)]
     pub deny_write: Vec<String>,
 }
 

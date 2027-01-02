@@ -22,6 +22,7 @@ use layr_core::now_unix;
 use layr_objects::fsutil::http1_exchange;
 use layr_objects::{
     GitOid, ObjectId, ObjectPool,
+    cost::{Cost, inc},
     fsutil::{parse_query, percent_encode},
 };
 use layr_vfs_core::{
@@ -33,13 +34,13 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, from_slice, from_str, from_value, json, to_string, to_vec, to_vec_pretty};
 use std::fs::File;
 use std::fs::create_dir_all;
-use std::process::id;
-use std::result::Result as StdResult;
 #[cfg(not(unix))]
 use std::net::SocketAddr;
+use std::process::id;
+use std::result::Result as StdResult;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    env, fmt, fs,
+    env, fmt, fs, io,
     path::{Path, PathBuf},
     process::Stdio,
     sync::atomic::{AtomicBool, Ordering},
@@ -401,7 +402,7 @@ pub fn host_control_socket_path(home: &Path, pid: u32) -> PathBuf {
 ///   peer-UID verification on every connection (closing unauthenticated `127.0.0.1` local access).
 /// - On Windows: loopback TCP (`127.0.0.1:0`).
 pub async fn bind_host_control_server(state: Arc<VfsHostState>) -> Result<(String, oneshot::Sender<()>)> {
-    let (tx, mut rx) = oneshot::channel::<()>();
+    let (tx, rx) = oneshot::channel::<()>();
 
     // Dedicated low-priority OS thread draining `<project>/.layr-trash/*` (never touches Tokio
     // worker threads and cancels cleanly without blocking host shutdown).
@@ -444,52 +445,20 @@ pub async fn bind_host_control_server(state: Arc<VfsHostState>) -> Result<(Strin
 
     #[cfg(unix)]
     let local_addr = {
-        use std::os::unix::{fs::PermissionsExt, io::AsRawFd};
+        use std::os::unix::io::AsRawFd;
         let sock = host_control_socket_path(&state.home, id());
-        if let Some(p) = sock.parent() {
-            create_dir_all(p)?;
-        }
-        let _ = fs::remove_file(&sock);
-        let bind_err = || format!("bind layr host control UDS {}", sock.display());
-        #[cfg(target_os = "linux")]
-        let listener = {
-            let s = tokio::net::UnixSocket::new_stream().context("create layr host control UDS")?;
-            s.set_permissions(tokio::net::unix::Permissions::from_mode(0o600)).context("set 0600 on host control UDS")?;
-            s.bind(&sock).with_context(bind_err)?;
-            s.listen(128).with_context(|| format!("listen layr host control UDS {}", sock.display()))?
-        };
-        #[cfg(not(target_os = "linux"))]
-        let listener = tokio::net::UnixListener::bind(&sock).with_context(bind_err)?;
-        let _ = fs::set_permissions(&sock, fs::Permissions::from_mode(0o600));
+        let listener = crate::cc_daemon::uds::bind_uds_0600(&sock, "layr host control UDS", 128)?;
         let uid = unsafe { libc::geteuid() };
         let addr_str = sock.to_string_lossy().into_owned();
         tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = &mut rx => {
-                        state.trash_reaper.shutdown();
-                        let _ = state.hub.unmount_all();
-                        break;
-                    }
-                    accepted = listener.accept() => {
-                        let Ok((stream, _)) = accepted else { continue };
-                        if !layr_objects::fsutil::unix_peer_uid_matches(stream.as_raw_fd(), uid) {
-                            continue;
-                        }
-                        let st = state.clone();
-                        tokio::spawn(async move {
-                            let io = TokioIo::new(stream);
-                            let svc = service_fn(move |req: Request<Incoming>| {
-                                let st = st.clone();
-                                async move { Ok::<_, !>(handle_control_req(st, req).await) }
-                            });
-                            let _ = hyper::server::conn::http1::Builder::new()
-                                .serve_connection(io, svc)
-                                .await;
-                        });
-                    }
+            serve_control_loop(state, rx, || async {
+                let (s, _) = listener.accept().await?;
+                if !layr_objects::fsutil::unix_peer_uid_matches(s.as_raw_fd(), uid) {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "peer UID mismatch"));
                 }
-            }
+                Ok(s)
+            })
+            .await;
             let _ = fs::remove_file(&sock);
         });
         addr_str
@@ -499,35 +468,37 @@ pub async fn bind_host_control_server(state: Arc<VfsHostState>) -> Result<(Strin
     let local_addr = {
         let listener = TcpListener::bind("127.0.0.1:0").await.context("bind layr2 host control server on 127.0.0.1:0")?;
         let addr_str = listener.local_addr()?.to_string();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = &mut rx => {
-                        state.trash_reaper.shutdown();
-                        let _ = state.hub.unmount_all();
-                        break;
-                    }
-                    accepted = listener.accept() => {
-                        let Ok((stream, _)) = accepted else { continue };
-                        let st = state.clone();
-                        tokio::spawn(async move {
-                            let io = TokioIo::new(stream);
-                            let svc = service_fn(move |req: Request<Incoming>| {
-                                let st = st.clone();
-                                async move { Ok::<_, !>(handle_control_req(st, req).await) }
-                            });
-                            let _ = hyper::server::conn::http1::Builder::new()
-                                .serve_connection(io, svc)
-                                .await;
-                        });
-                    }
-                }
-            }
-        });
+        tokio::spawn(serve_control_loop(state, rx, move || async move { Ok(listener.accept().await?.0) }));
         addr_str
     };
 
     Ok((local_addr, tx))
+}
+
+async fn serve_control_loop<S, F>(state: Arc<VfsHostState>, mut rx: oneshot::Receiver<()>, mut accept: impl FnMut() -> F)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    F: std::future::Future<Output = io::Result<S>>,
+{
+    loop {
+        tokio::select! {
+            _ = &mut rx => {
+                state.trash_reaper.shutdown();
+                let _ = state.hub.unmount_all();
+                break;
+            }
+            Ok(stream) = accept() => {
+                let st = state.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let st = st.clone();
+                        async move { Ok::<_, !>(handle_control_req(st, req).await) }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
+                });
+            }
+        }
+    }
 }
 
 fn json_resp<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<Bytes>> {
@@ -566,6 +537,11 @@ fn project_mounted_lines(hub: &FuseHub, project: &str) -> Vec<(String, Arc<LineV
 async fn handle_control_req(state: Arc<VfsHostState>, req: Request<Incoming>) -> Response<Full<Bytes>> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    // Exclude readiness-probe polling (`GET /_host/health`) from `Served` so restart spin-waits
+    // remain timing-independent while every state/query RPC is counted exactly.
+    if !(method == http::Method::GET && path == "/_host/health") {
+        inc(Cost::Served);
+    }
     let query = req.uri().query().unwrap_or("").to_string();
     let body_bytes = match req.into_body().collect().await {
         Ok(b) => b.to_bytes(),
@@ -706,6 +682,13 @@ async fn handle_control_req(state: Arc<VfsHostState>, req: Request<Incoming>) ->
                 Err(e) => err_resp(StatusCode::NOT_FOUND, e),
             }
         }
+        ("POST", "/_host/sync") => {
+            let sync = state.sync.clone();
+            match spawn_blocking(move || sync.run_cycle_blocking()).await {
+                Ok(snap) => ok_resp(&snap),
+                Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+            }
+        }
         _ => err_resp(StatusCode::NOT_FOUND, format!("unknown control route {path}")),
     }
 }
@@ -822,42 +805,6 @@ pub fn save_host_state(home: &Path, st: &HostStateFile) -> Result<()> {
     write_file_atomic(&home.join("host.json"), &to_vec_pretty(st)?)
 }
 
-struct HostControlResp {
-    status: StatusCode,
-    body: Vec<u8>,
-}
-
-impl HostControlResp {
-    fn status(&self) -> StatusCode {
-        self.status
-    }
-    fn text(self) -> Result<String> {
-        Ok(String::from_utf8_lossy(&self.body).into_owned())
-    }
-    fn json<T: DeserializeOwned>(self) -> Result<T> {
-        Ok(from_slice(&self.body)?)
-    }
-}
-
-#[derive(Debug)]
-struct HostControlError(std::io::Error);
-impl HostControlError {
-    fn is_connect(&self) -> bool {
-        use std::io::ErrorKind::*;
-        matches!(self.0.kind(), ConnectionRefused | NotFound | NotConnected)
-    }
-    fn is_timeout(&self) -> bool {
-        use std::io::ErrorKind::*;
-        matches!(self.0.kind(), TimedOut | WouldBlock)
-    }
-}
-impl fmt::Display for HostControlError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-impl std::error::Error for HostControlError {}
-
 fn has_control_endpoint(st: &HostStateFile) -> bool {
     #[cfg(unix)]
     {
@@ -869,61 +816,43 @@ fn has_control_endpoint(st: &HostStateFile) -> bool {
     }
 }
 
-fn host_control_exchange(
-    addr: &str,
+#[cfg(unix)]
+fn unix_uds_http(
+    sock: &Path,
+    check_uid: bool,
+    timeout: Duration,
     method: &str,
     path_and_query: &str,
     payload: &[u8],
-) -> StdResult<HostControlResp, HostControlError> {
-    #[cfg(unix)]
-    {
-        use std::io::{Error, ErrorKind};
-        use std::os::unix::{fs::MetadataExt, io::AsRawFd, net::UnixStream};
-        let sock = Path::new(addr);
-        if !sock.is_absolute() {
-            return Err(HostControlError(Error::new(ErrorKind::PermissionDenied, format!("non-UDS control '{addr}'"))));
-        }
-        let uid = unsafe { libc::geteuid() };
-        let meta = fs::symlink_metadata(sock).map_err(HostControlError)?;
-        if meta.uid() != uid {
-            return Err(HostControlError(Error::new(ErrorKind::PermissionDenied, "host control socket owned by another UID")));
-        }
-        let mut s = UnixStream::connect(sock).map_err(HostControlError)?;
-        if !layr_objects::fsutil::unix_peer_uid_matches(s.as_raw_fd(), uid) {
-            return Err(HostControlError(Error::new(ErrorKind::PermissionDenied, "host control peer UID mismatch")));
-        }
-        let timeout = Duration::from_secs(10);
-        let _ = (s.set_read_timeout(Some(timeout)), s.set_write_timeout(Some(timeout)));
-        let (code, body) = http1_exchange(&mut s, method, path_and_query, None, payload, false).map_err(HostControlError)?;
-        Ok(HostControlResp { status: StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), body })
-    }
-    #[cfg(not(unix))]
-    {
-        let client = layr_net::LocalLoopbackClient::new(Duration::from_millis(500), Duration::from_secs(10))
-            .map_err(|e| HostControlError(std::io::Error::other(e)))?;
-        let (code, body) = client
-            .exchange_raw(method, addr, path_and_query, None, payload, false)
-            .map_err(|e| {
-                let kind = if e.is_connect() {
-                    std::io::ErrorKind::ConnectionRefused
-                } else if e.is_timeout() {
-                    std::io::ErrorKind::TimedOut
-                } else {
-                    std::io::ErrorKind::Other
-                };
-                HostControlError(std::io::Error::new(kind, e))
-            })?;
-        Ok(HostControlResp { status: StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), body })
-    }
+    verify_cl: bool,
+) -> io::Result<(u16, Vec<u8>)> {
+    let mut s = crate::cc_daemon::uds::connect_uds_checked(sock, check_uid, timeout)?;
+    http1_exchange(&mut s, method, path_and_query, None, payload, verify_cl)
 }
 
-fn host_control_post_json<B: Serialize + ?Sized>(
-    addr: &str,
-    path: &str,
-    body: &B,
-) -> StdResult<HostControlResp, HostControlError> {
-    let payload = to_vec(body).map_err(|e| HostControlError(std::io::Error::other(e)))?;
-    host_control_exchange(addr, "POST", path, &payload)
+fn is_host_unreachable(e: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    matches!(e.kind(), ConnectionRefused | NotFound | NotConnected)
+}
+
+fn host_control_exchange(addr: &str, method: &str, path_and_query: &str, payload: &[u8]) -> io::Result<(StatusCode, Vec<u8>)> {
+    #[cfg(unix)]
+    let (code, body) = {
+        let sock = Path::new(addr);
+        if !sock.is_absolute() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("non-UDS control '{addr}'")));
+        }
+        unix_uds_http(sock, true, Duration::from_secs(10), method, path_and_query, payload, false)?
+    };
+    #[cfg(not(unix))]
+    let (code, body) = layr_net::LocalLoopbackClient::new(Duration::from_millis(500), Duration::from_secs(10))
+        .map_err(io::Error::other)?
+        .exchange_raw(method, addr, path_and_query, None, payload, false)?;
+    Ok((StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), body))
+}
+
+fn host_control_post_json<B: Serialize + ?Sized>(addr: &str, path: &str, body: &B) -> io::Result<(StatusCode, Vec<u8>)> {
+    host_control_exchange(addr, "POST", path, &to_vec(body).map_err(io::Error::other)?)
 }
 
 fn line_owner(home: &Path, project: &str, line: &str) -> Option<HostStateFile> {
@@ -974,12 +903,9 @@ pub fn has_live_vfs_control(home: &Path, project: &str) -> bool {
 /// live macOS FSKit `LayrFS2Volume` instances without remounting!
 #[cfg(unix)]
 fn unix_http_raw(sock: &Path, method: &str, path_and_query: &str, payload: &[u8]) -> Option<(u16, Vec<u8>)> {
-    use std::os::unix::net::UnixStream;
     let timeout = Duration::from_secs(5);
     if sock.exists() {
-        let mut s = UnixStream::connect(sock).ok()?;
-        let _ = (s.set_read_timeout(Some(timeout)), s.set_write_timeout(Some(timeout)));
-        http1_exchange(&mut s, method, path_and_query, None, payload, true).ok()
+        unix_uds_http(sock, false, timeout, method, path_and_query, payload, true).ok()
     } else {
         let info: Value = from_slice(&fs::read(sock.with_extension("ctl")).ok()?).ok()?;
         let client = layr_net::http_client::LocalLoopbackClient::new(timeout, timeout).ok()?;
@@ -1089,9 +1015,9 @@ fn host_post_fuse_ok(st: Option<HostStateFile>, path: &str, body: &impl Serializ
     let Some(st) = st.filter(HostStateFile::is_linux_fuse3) else {
         return Ok(false);
     };
-    let resp = host_control_post_json(&st.control_addr, path, body)?;
-    if !resp.status().is_success() {
-        bail!("{what} ({}): {}", resp.status(), resp.text().unwrap_or_default());
+    let (status, raw) = host_control_post_json(&st.control_addr, path, body)?;
+    if !status.is_success() {
+        bail!("{what} ({status}): {}", String::from_utf8_lossy(&raw));
     }
     Ok(true)
 }
@@ -1170,24 +1096,23 @@ pub fn host_unmount_checked(home: &Path, project: &str, line_name: &str, expecte
             bail!("running layr host does not support checked unmount; restart `layr host` or pass --force");
         }
         // Preserve legacy forced-close semantics against an older host (500 on absent line).
-        return Ok(if host_control_post_json(&st.control_addr, "/_host/unmount", &payload).is_ok_and(|r| r.status().is_success()) {
+        return Ok(if host_control_post_json(&st.control_addr, "/_host/unmount", &payload).is_ok_and(|(s, _)| s.is_success()) {
             Unchecked
         } else {
             Absent
         });
     }
-    let resp = match host_control_post_json(&st.control_addr, "/_host/unmount", &payload) {
+    let (status, raw) = match host_control_post_json(&st.control_addr, "/_host/unmount", &payload) {
         Ok(r) => r,
-        Err(e) if e.is_connect() => return Ok(Absent),
-        Err(e) if e.is_timeout() => {
+        Err(e) if is_host_unreachable(&e) => return Ok(Absent),
+        Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
             let key = hub_key(project, line_name);
             let h = health_at(&st);
             return reconcile_timeout_health(h.as_ref().map(|h| h.mounted_lines.as_slice()), &key, line_name);
         }
         Err(e) => bail!("failed to reach layr host to unmount '{line_name}': {e}"),
     };
-    let status = resp.status().as_u16();
-    map_detach_reply(line_name, status, resp.json::<Value>().ok().as_ref())
+    map_detach_reply(line_name, status.as_u16(), from_slice::<Value>(&raw).ok().as_ref())
 }
 
 /// Ask a running Linux FUSE3 host to strictly recover (remount) an offline line before close.
@@ -1195,23 +1120,22 @@ pub fn host_try_recover_line(home: &Path, project: &str, line_name: &str) -> Res
     let Some(st) = load_host_state(home).filter(HostStateFile::is_linux_fuse3).filter(|s| health_at(s).is_some()) else {
         return Ok(false);
     };
-    let resp = match host_control_post_json(
+    let (status, raw) = match host_control_post_json(
         &st.control_addr,
         "/_host/recover",
         &RecoverLineRequest { project: project.into(), line_name: line_name.into() },
     ) {
         Ok(r) => r,
-        Err(e) if e.is_connect() => return Ok(false),
+        Err(e) if is_host_unreachable(&e) => return Ok(false),
         Err(e) => bail!("failed to reach layr host to recover '{line_name}': {e}"),
     };
-    if resp.status().is_success() {
+    if status.is_success() {
         return Ok(true);
     }
-    if resp.status() == StatusCode::NOT_FOUND {
+    if status == StatusCode::NOT_FOUND {
         return Ok(false);
     }
-    let detail = resp
-        .json::<Value>()
+    let detail = from_slice::<Value>(&raw)
         .ok()
         .and_then(|v| v["error"].as_str().map(ToOwned::to_owned))
         .unwrap_or_else(|| "recovery failed".into());
@@ -1224,7 +1148,7 @@ pub fn host_notify_reap(home: &Path) -> bool {
         return false;
     };
     has_control_endpoint(&st)
-        && host_control_exchange(&st.control_addr, "POST", "/_host/reap", &[]).is_ok_and(|r| r.status().is_success())
+        && host_control_exchange(&st.control_addr, "POST", "/_host/reap", &[]).is_ok_and(|(s, _)| s.is_success())
 }
 
 /// Drain `<project>/.layr-trash` asynchronously via the live host reaper, or a detached
@@ -1247,12 +1171,18 @@ pub fn trigger_trash_reap(home: &Path) {
     }
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let handoff = layr_objects::cost::handoff_in_flight(true);
+    if handoff {
+        cmd.env("LAYR_COST_HANDOFF", "1");
+    }
     // Reap asynchronously so long-lived callers (e.g. `layr mcp serve`) never accumulate zombies,
     // while short-lived CLI processes exit immediately and let init/subreaper reap the worker.
     if let Ok(mut child) = cmd.spawn() {
         let _ = thread::Builder::new().name("layr-trash-reap".into()).spawn(move || {
             let _ = child.wait();
         });
+    } else if handoff {
+        layr_objects::cost::handoff_in_flight(false);
     }
 }
 
@@ -1272,14 +1202,17 @@ fn fskit_try_json<Req: Serialize, Resp: DeserializeOwned>(
     None
 }
 
+fn parse_ok_json<Resp: DeserializeOwned>(res: io::Result<(StatusCode, Vec<u8>)>) -> Option<Resp> {
+    let (s, raw) = res.ok()?;
+    s.is_success().then(|| from_slice(&raw).ok()).flatten()
+}
+
 fn host_get_json<Resp: DeserializeOwned>(st: &HostStateFile, path_and_query: &str) -> Option<Resp> {
-    let resp = host_control_exchange(&st.control_addr, "GET", path_and_query, &[]).ok()?;
-    resp.status().is_success().then(|| resp.json().ok()).flatten()
+    parse_ok_json(host_control_exchange(&st.control_addr, "GET", path_and_query, &[]))
 }
 
 fn host_post_json<Req: Serialize, Resp: DeserializeOwned>(st: &HostStateFile, path: &str, body: &Req) -> Option<Resp> {
-    let resp = host_control_post_json(&st.control_addr, path, body).ok()?;
-    resp.status().is_success().then(|| resp.json().ok()).flatten()
+    parse_ok_json(host_control_post_json(&st.control_addr, path, body))
 }
 
 fn fskit_or_host_epoch<Req: Serialize>(
@@ -1477,8 +1410,8 @@ pub fn host_try_switch_base(
             clear_paths,
         },
     ) {
-        Ok(r) if r.status().is_success() => Switched,
-        Ok(r) if r.status() == StatusCode::NOT_FOUND => NotMounted,
+        Ok((s, _)) if s.is_success() => Switched,
+        Ok((StatusCode::NOT_FOUND, _)) => NotMounted,
         _ => Failed,
     }
 }

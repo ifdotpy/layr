@@ -1,6 +1,18 @@
 //! `layr-vfs-core`: platform-independent LayrFS core shared by macOS FSKit,
 //! Linux FUSE, and Windows ProjFS adapters (ADR-0005).
 
+macro_rules! impl_debug_fields {
+    ($ty:ty, |$self:ident| $($name:literal => $val:expr),+ $(,)?) => {
+        impl std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let $self = self;
+                f.debug_struct(stringify!($ty))$(.field($name, $val))+.finish()
+            }
+        }
+    };
+}
+pub(crate) use impl_debug_fields;
+
 pub mod chunk_cache;
 pub mod epoch;
 pub mod fd_cache;

@@ -8,7 +8,7 @@ use layr_net::{
     peer::{HEADER_PEER, HEADER_SIG, HEADER_TS, sign_request},
 };
 use layr_objects::{
-    cost::net_op::release,
+    cost::NetOp,
     fsutil::lossy,
     fsutil::{sha256_hex, user_exec_cmd},
 };
@@ -172,7 +172,7 @@ struct ReleasePublisher {
 impl ReleasePublisher {
     async fn put_once(&self, url: &str, hdrs: &[(&str, &str)], bytes: Vec<u8>) -> Result<(u16, String)> {
         let resp =
-            self.client.send(release::UPLOAD, Method::PUT, url, hdrs, bytes).await.with_context(|| format!("PUT {url}"))?;
+            self.client.send(NetOp::ReleaseUpload, Method::PUT, url, hdrs, bytes).await.with_context(|| format!("PUT {url}"))?;
         let code = resp.status().as_u16();
         let body = if upload_ok(code) {
             resp.drain_body().await;
@@ -284,7 +284,7 @@ pub fn cmd_release_publish(
         let mut merged_state = state;
         if append {
             let list_get_url = format!("{}/p/{}/release/{}", pub_ctx.origin, pub_ctx.project, pub_ctx.tag);
-            if let Ok(r) = pub_ctx.client.send(release::LIST, Method::GET, &list_get_url, GET_JSON_HDRS, vec![]).await
+            if let Ok(r) = pub_ctx.client.send(NetOp::ReleaseList, Method::GET, &list_get_url, GET_JSON_HDRS, vec![]).await
                 && r.status().is_success()
                 && let Ok(existing) = r.json::<PublicReleaseList>().await
             {
@@ -364,7 +364,7 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
     let manifest_url = format!("{base}/release/{}", release_ref(version.as_deref()));
     let client = MeteredHttpClient::new(Duration::from_secs(60), None)?;
     let resp = client
-        .send_blocking(release::LIST, Method::GET, &manifest_url, GET_JSON_HDRS, vec![])
+        .send_blocking(NetOp::ReleaseList, Method::GET, &manifest_url, GET_JSON_HDRS, vec![])
         .with_context(|| format!("GET {manifest_url}"))?;
     if !resp.status().is_success() {
         bail!("failed to query release metadata at {manifest_url}: HTTP {}", resp.status().as_u16());
@@ -409,7 +409,7 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
         .ok_or_else(|| anyhow!("release {} has no archive for platform {platform}", list.version))?;
     let download_url = format!("{base}/release/{}/{}", list.version, asset.name);
     let dl = client
-        .send_blocking(release::DOWNLOAD, Method::GET, &download_url, &[], vec![])
+        .send_blocking(NetOp::ReleaseDownload, Method::GET, &download_url, &[], vec![])
         .with_context(|| format!("downloading {download_url}"))?;
     if !dl.status().is_success() {
         bail!("failed to download {download_url}: HTTP {}", dl.status().as_u16());
@@ -435,6 +435,7 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
         fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755))?;
     }
     let verify = (|| -> Result<()> {
+        #[expect(clippy::disallowed_methods)]
         let out =
             user_exec_cmd(&tmp_path).arg("version").output().context("executing downloaded layr binary for verification")?;
         if !out.status.success() {

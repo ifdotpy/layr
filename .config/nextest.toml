@@ -33,3 +33,9 @@ inherits = "ci"
 
 [profile.ci-apfs]
 inherits = "ci"
+
+[profile.ci-tmpfs]
+inherits = "ci"
+
+[profile.ci-node]
+inherits = "ci"

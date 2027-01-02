@@ -135,7 +135,7 @@ impl Sandbox {
         cwd: Option<&Path>,
         prefix_args: Vec<OsString>,
         args: I,
-        cost_file_dir: Option<PathBuf>,
+        cost_home: Option<PathBuf>,
     ) -> Cmd
     where
         I: IntoIterator<Item = S>,
@@ -147,7 +147,7 @@ impl Sandbox {
             cmd.current_dir(dir);
         }
         let user_args = args.into_iter().map(|a| a.as_ref().to_os_string()).collect();
-        Cmd { cmd, prefix_args, user_args, stdin_bytes: None, label: String::new(), cost_file_dir }
+        Cmd { cmd, prefix_args, user_args, stdin_bytes: None, label: String::new(), cost_home }
     }
 
     /// Build a command targeting the `layr` binary with isolated `HOME`, `LAYR_HOME`,
@@ -158,7 +158,7 @@ impl Sandbox {
         S: AsRef<OsStr>,
     {
         let prefix = vec![OsString::from("--home"), self.home.clone().into_os_string()];
-        self.build_cmd(bin.as_ref().as_os_str(), cwd, prefix, args, Some(self.root.clone()))
+        self.build_cmd(bin.as_ref().as_os_str(), cwd, prefix, args, Some(self.home.clone()))
     }
 
     /// Build an arbitrary command inheriting this sandbox's isolated environment.
@@ -202,7 +202,7 @@ pub struct Cmd {
     user_args: Vec<OsString>,
     stdin_bytes: Option<Vec<u8>>,
     label: String,
-    cost_file_dir: Option<PathBuf>,
+    cost_home: Option<PathBuf>,
 }
 
 impl Cmd {
@@ -290,32 +290,31 @@ impl Cmd {
         Ok(out)
     }
 
-    /// Run a `layr` command with `--cost-out <tmp>` placed **before** the subcommand
-    /// (so `--` and child commands never swallow it), returning `(Outcome, MeasuredCost)`
+    /// Run a `layr` command with a fresh per-home `MAP_SHARED` cost ledger attached via
+    /// `LAYR_HOME/.cost-ledger` (no `--cost-out` CLI flag), returning `(Outcome, CostSnapshot)`
     /// regardless of exit code. Fails immediately if called on a non-`layr` `Sandbox::cmd()`.
-    pub fn measure_any(mut self) -> Result<(Outcome, crate::MeasuredCost)> {
-        let Some(dir) = self.cost_file_dir.clone() else {
+    pub fn measure_any(self) -> Result<(Outcome, crate::CostSnapshot)> {
+        let (out, home_snap) = self.measure_home_any()?;
+        Ok((out, home_snap.total_cost_snapshot()))
+    }
+
+    /// Run a `layr` command with a fresh per-home `LedgerHandle`, draining `flock(LOCK_EX)` and
+    /// `in_flight == 0` before returning `(Outcome, HomeSnapshot)` with per-bank and `NetOp` counts.
+    pub fn measure_home_any(self) -> Result<(Outcome, crate::cost::HomeSnapshot)> {
+        let Some(home) = self.cost_home.clone() else {
             bail!("Cmd::measure() can only be called on Sandbox::layr(), not arbitrary Sandbox::cmd()");
         };
-        verify_real_layr_binary(Path::new(self.cmd.get_program()), &dir)?;
-        let cost_path = dir.join(format!(".cost-{}.json", uuid::Uuid::now_v7().simple()));
-        self.prefix_args.push(OsString::from("--cost-out"));
-        self.prefix_args.push(cost_path.clone().into_os_string());
-        let out_res = self.run();
-        let report_res = fs::read_to_string(&cost_path)
-            .with_context(|| format!("read cost report {}", cost_path.display()))
-            .and_then(|s| from_str::<layr_objects::cost::CostReport>(&s).map_err(Into::into));
-        let _ = fs::remove_file(&cost_path);
-        let (out, report) = (out_res?, report_res?);
-        let audit_ok =
-            out.success || (report.command == "daemon status" && out.json_value().is_ok_and(|v| v.get("running").is_some()));
-        let measured =
-            crate::cost::record_measured(report.counters, report.net_ops, report.net_op_counts, &report.command, audit_ok);
-        Ok((out, measured))
+        let root = home.parent().unwrap_or(&home);
+        verify_real_layr_binary(Path::new(self.cmd.get_program()), root)?;
+        let ledger = crate::cost::LedgerHandle::create(&home)?;
+        let out = self.run()?;
+        ledger.drain(std::time::Duration::from_secs(30))?;
+        let snap = ledger.read_snapshot();
+        Ok((out, snap))
     }
 
     /// Like `measure_any`, additionally asserting exit status 0.
-    pub fn measure(self) -> Result<(Outcome, crate::MeasuredCost)> {
+    pub fn measure(self) -> Result<(Outcome, crate::CostSnapshot)> {
         let (out, snap) = self.measure_any()?;
         Ok((out.ensure_success()?, snap))
     }
@@ -329,7 +328,7 @@ impl Cmd {
     }
 }
 
-fn verify_real_layr_binary(prog: &Path, sandbox_root: &Path) -> Result<()> {
+pub fn verify_real_layr_binary(prog: &Path, sandbox_root: &Path) -> Result<()> {
     if !prog.is_absolute() {
         bail!("Cmd::measure() requires an absolute path to the compiled `layr` binary, got {}", prog.display());
     }

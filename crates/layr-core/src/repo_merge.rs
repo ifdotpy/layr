@@ -1088,9 +1088,7 @@ impl Repo {
         } else {
             walk_workspace_dir(root, root, &filter, &router, &mut record)?
         }
-        fn above(p: &str) -> impl Iterator<Item = &str> {
-            std::iter::successors(p.rsplit_once('/').map(|(d, _)| d), |d| d.rsplit_once('/').map(|(d, _)| d))
-        }
+        use layr_objects::fsutil::path_ancestors as above;
         let unseen: HashSet<_> = tracked_files
             .iter()
             .filter(|p| !visited.contains(*p) && !filter.skip_dirs.contains(*p))
@@ -1251,32 +1249,21 @@ impl Repo {
         })?;
         // Hash cache misses in parallel on multi-file cold/tmpfs scans (keeps 0–1 file edits serial
         // with zero rayon wake overhead; cuts 20k-file tmpfs scan from ~250ms to ~62ms).
-        if to_hash.len() <= 1 {
-            for (rel, owner, path, meta) in to_hash {
-                let (mode, oid, bytes, update) = Self::hash_workspace_file_with(algo, &path, &meta, fence, keep_bytes)?;
-                if let Some(u) = update {
-                    stat_updates.push((rel.clone(), u));
-                }
-                if let Some(files) = scan.git.get_mut(&owner) {
-                    files.insert(rel, (GitTreeLeaf::from_git_mode(mode, oid), bytes));
-                }
-            }
+        let hash_one = |(rel, owner, path, meta): (String, String, PathBuf, fs::Metadata)| {
+            Ok::<_, anyhow::Error>((rel, owner, Self::hash_workspace_file_with(algo, &path, &meta, fence, keep_bytes)?))
+        };
+        let hashed: Vec<_> = if to_hash.len() <= 1 {
+            to_hash.into_iter().map(hash_one).collect::<Result<_>>()?
         } else {
             use rayon::prelude::*;
-            let hashed: Vec<_> = to_hash
-                .into_par_iter()
-                .map(|(rel, owner, path, meta)| {
-                    let res = Self::hash_workspace_file_with(algo, &path, &meta, fence, keep_bytes)?;
-                    Ok::<_, anyhow::Error>((rel, owner, res))
-                })
-                .collect::<Result<_>>()?;
-            for (rel, owner, (mode, oid, bytes, update)) in hashed {
-                if let Some(u) = update {
-                    stat_updates.push((rel.clone(), u));
-                }
-                if let Some(files) = scan.git.get_mut(&owner) {
-                    files.insert(rel, (GitTreeLeaf::from_git_mode(mode, oid), bytes));
-                }
+            to_hash.into_par_iter().map(hash_one).collect::<Result<_>>()?
+        };
+        for (rel, owner, (mode, oid, bytes, update)) in hashed {
+            if let Some(u) = update {
+                stat_updates.push((rel.clone(), u));
+            }
+            if let Some(files) = scan.git.get_mut(&owner) {
+                files.insert(rel, (GitTreeLeaf::from_git_mode(mode, oid), bytes));
             }
         }
 

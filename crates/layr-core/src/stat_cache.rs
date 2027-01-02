@@ -188,14 +188,7 @@ pub(crate) fn clock_marker(root: &Path, dev: i64, advance: bool) -> Option<(i64,
         if !advance {
             return Some(start);
         }
-        for _ in 0..50 {
-            let cur = read()?;
-            if cur > start {
-                return Some(cur);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        None
+        fsutil::poll_clock_advance(start, read)
     }
     #[cfg(not(unix))]
     {
@@ -258,7 +251,6 @@ impl Repo {
             && let Ok(oid) = GitOid::from_hex(&e.git_oid)
             && oid.algo() == algo
         {
-            cost::inc(Cost::StatCacheHits);
             return Some((stat.mode(), oid));
         }
         None
@@ -278,31 +270,26 @@ impl Repo {
         let settled = meta.is_file() && fence.is_some_and(|f| stat.settled(&f));
         if meta.is_file() {
             if let Ok(mut f) = fsutil::open_nofollow(path, false, false) {
-                let lease_ok = settled && fsutil::file_has_no_live_writer(&f, false);
-                let before = lease_ok.then(|| f.metadata().ok()).flatten().map(|m| StatEntry::from_meta(&m, String::new()));
-                let before_ok = before.as_ref().is_some_and(|b| b.matches(&stat) && fence.is_some_and(|fc| b.settled(&fc)));
-                if !keep_bytes
-                    && let Some((oid, len)) = hash_git_blob_open_with(algo, &mut f, meta.len())?
-                {
+                let before_ok = settled
+                    && fsutil::file_has_no_live_writer(&f, false)
+                    && f.metadata().ok().is_some_and(|m| {
+                        let b = StatEntry::from_meta(&m, String::new());
+                        b.matches(&stat) && fence.is_some_and(|fc| b.settled(&fc))
+                    });
+                let hashed = if keep_bytes {
+                    let mut buf = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
+                    f.read_to_end(&mut buf)?;
+                    Some((git_hash_with(algo, GitObjKind::Blob, &buf), buf.len() as u64, Some(buf)))
+                } else {
+                    hash_git_blob_open_with(algo, &mut f, meta.len())?.map(|(oid, len)| (oid, len, None))
+                };
+                if let Some((oid, len, bytes)) = hashed {
                     cost::inc(Cost::FilesHashed);
                     cost::add(Cost::BytesHashed, len);
-                    let after_ok = before_ok
-                        && f.metadata().ok().is_some_and(|m| StatEntry::from_meta(&m, String::new()).matches(&stat));
-                    let update = after_ok.then(|| StatEntry { git_oid: oid.to_hex(), ..stat });
-                    return Ok((FlatFile::mode(meta), oid, None, update));
-                }
-                if keep_bytes {
-                    let mut bytes = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
-                    f.read_to_end(&mut bytes)?;
-                    let len = bytes.len() as u64;
-                    cost::inc(Cost::FilesHashed);
-                    cost::add(Cost::BytesHashed, len);
-                    let oid = git_hash_with(algo, GitObjKind::Blob, &bytes);
                     let after_ok = before_ok
                         && len == meta.len()
                         && f.metadata().ok().is_some_and(|m| StatEntry::from_meta(&m, String::new()).matches(&stat));
-                    let update = after_ok.then(|| StatEntry { git_oid: oid.to_hex(), ..stat });
-                    return Ok((FlatFile::mode(meta), oid, Some(bytes), update));
+                    return Ok((FlatFile::mode(meta), oid, bytes, after_ok.then(|| StatEntry { git_oid: oid.to_hex(), ..stat })));
                 }
             }
             if !keep_bytes {
@@ -313,11 +300,9 @@ impl Repo {
             }
         }
         let file = FlatFile::read(path, meta)?;
-        let len = file.bytes.len() as u64;
         cost::inc(Cost::FilesHashed);
-        cost::add(Cost::BytesHashed, len);
-        let oid = git_hash_with(algo, GitObjKind::Blob, &file.bytes);
-        Ok((file.mode, oid, keep_bytes.then_some(file.bytes), None))
+        cost::add(Cost::BytesHashed, file.bytes.len() as u64);
+        Ok((file.mode, git_hash_with(algo, GitObjKind::Blob, &file.bytes), keep_bytes.then_some(file.bytes), None))
     }
 
     /// Hash one workspace file, or take its hash from a settled cache entry.

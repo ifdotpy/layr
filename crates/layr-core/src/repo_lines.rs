@@ -292,10 +292,14 @@ impl Repo {
         }
     }
 
-    pub(crate) fn resolve_line(&self, mut l: LineRecord) -> LineRecord {
+    fn resolve_line_for(home: &Path, project_dir: &Path, mut l: LineRecord) -> LineRecord {
         (l.path, l.is_attached) =
-            Self::resolve_line_path_for(&self.home, &self.project_dir, &l.name, &l.path, l.storage_id.as_deref(), l.is_attached);
+            Self::resolve_line_path_for(home, project_dir, &l.name, &l.path, l.storage_id.as_deref(), l.is_attached);
         l
+    }
+
+    pub(crate) fn resolve_line(&self, l: LineRecord) -> LineRecord {
+        Self::resolve_line_for(&self.home, &self.project_dir, l)
     }
 
     pub fn get_line(&self, name: &str) -> Result<Option<LineRecord>> {
@@ -316,12 +320,7 @@ impl Repo {
     }
 
     fn list_lines_for_conn(home: &Path, project_dir: &Path, conn: &Connection) -> Result<Vec<LineRecord>> {
-        let mut rows = Self::raw_lines_conn(conn)?;
-        for l in &mut rows {
-            (l.path, l.is_attached) =
-                Self::resolve_line_path_for(home, project_dir, &l.name, &l.path, l.storage_id.as_deref(), l.is_attached);
-        }
-        Ok(rows)
+        Ok(Self::raw_lines_conn(conn)?.into_iter().map(|l| Self::resolve_line_for(home, project_dir, l)).collect())
     }
 
     pub(crate) fn list_lines_conn(&self, conn: &Connection) -> Result<Vec<LineRecord>> {
@@ -335,12 +334,11 @@ impl Repo {
     /// Validate a workspace line name so it can never traverse outside `<project_dir>/lines/`.
     pub fn validate_line_name(name: &str) -> Result<()> {
         if name.is_empty()
-            || name == "."
-            || name == ".."
+            || matches!(name, "." | "..")
             || name.starts_with(crate::WORK_SLOTS_DIR)
             || name.starts_with('-')
             || name.contains(['/', '\\'])
-            || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || layr_objects::fsutil::has_ctrl_byte(name)
         {
             bail!(
                 "invalid line name '{name}': must be a single safe path segment without '/', '\\\\', leading '-', or control characters"
@@ -1270,6 +1268,7 @@ impl Repo {
         let (active, archived) = Self::load_lines_for_native_scan(&home, &project_dir, &db)?;
         let mut out = vec![];
         let mut seen_shared = HashSet::new();
+        let mut checked_shared = HashSet::new();
         let scan_set = match line_name {
             Some(target) => {
                 if let Some(l) = active.into_iter().find(|l| l.name == target) {
@@ -1283,7 +1282,8 @@ impl Repo {
             None => active.into_iter().map(|l| (l, false)).chain(archived.into_iter().map(|l| (l, true))).collect(),
         };
         for (line, is_archived) in &scan_set {
-            for item in Self::scan_line_native_only_refs_conn(&project_dir, &pool, &db, line, *is_archived, false)? {
+            let skip = line_name.is_none().then_some(&mut checked_shared);
+            for item in Self::scan_line_native_only_refs_conn(&project_dir, &pool, &db, line, *is_archived, false, skip)? {
                 if line_name.is_none() && !is_private_worktree_ref(&item.info.name) && !seen_shared.insert(item.info.name.clone())
                 {
                     continue;
@@ -1307,7 +1307,7 @@ impl Repo {
         let (active, _) = Self::load_lines_for_native_scan(&home, &project_dir, &db)?;
         let active_names: HashSet<_> = active.iter().map(|l| l.name.clone()).collect();
         let line = active.into_iter().find(|l| l.name == line_name).ok_or_else(|| anyhow!("line '{line_name}' not found"))?;
-        let native = Self::scan_line_native_only_refs_conn(&project_dir, &pool, &db, &line, false, false)?;
+        let native = Self::scan_line_native_only_refs_conn(&project_dir, &pool, &db, &line, false, false, None)?;
         let chosen = Self::select_and_validate_native_refs_conn(&db, line_name, &active_names, native, selected)?;
         Ok(NativeRefImportReport::from_chosen(line_name, true, chosen, 0, 0))
     }
@@ -1548,7 +1548,15 @@ impl Repo {
         allow_repair_alternates: bool,
     ) -> Result<Vec<ScannedNativeRef>> {
         self.db.read(|conn| {
-            Self::scan_line_native_only_refs_conn(&self.project_dir, &self.pool, conn, line, archived, allow_repair_alternates)
+            Self::scan_line_native_only_refs_conn(
+                &self.project_dir,
+                &self.pool,
+                conn,
+                line,
+                archived,
+                allow_repair_alternates,
+                None,
+            )
         })
     }
 
@@ -1610,6 +1618,7 @@ impl Repo {
         line: &LineRecord,
         archived: bool,
         allow_repair_alternates: bool,
+        mut checked_shared: Option<&mut HashSet<String>>,
     ) -> Result<Vec<ScannedNativeRef>> {
         let name = &line.name;
         let mut out = vec![];
@@ -1620,6 +1629,15 @@ impl Repo {
         let mut ref_stmt = conn.prepare_cached("SELECT target_oid, immutable FROM refs WHERE layer = ?1 AND name = ?2")?;
         for r in Self::read_raw_git_refs(&dg, name)? {
             if r.name.starts_with("refs/remotes/") {
+                continue;
+            }
+            // Shared `common.git` refs (other than a line's own branch) are identical across every
+            // worktree; skip repeats before querying SQLite so multi-line scans stay O(L + R), not O(L*R).
+            if let Some(seen) = checked_shared.as_deref_mut()
+                && !is_private_worktree_ref(&r.name)
+                && r.name != own_ref
+                && !seen.insert(r.name.clone())
+            {
                 continue;
             }
             let actual_git = parse_oid(&r.oid)?;

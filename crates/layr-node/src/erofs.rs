@@ -22,7 +22,7 @@ use std::{
     fs,
     io::Read,
     mem,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 pub const EROFS_SUPER_MAGIC_V1: u32 = 0xE0F5_E1E2;
@@ -867,17 +867,6 @@ impl<'a> ErofsReader<'a> {
     }
 }
 
-fn validate_erofs_entry_name(name: &str) -> Result<()> {
-    if name.is_empty() || name.contains('/') || (cfg!(windows) && name.contains('\\')) || name.contains('\0') {
-        bail!("unsafe EROFS entry name: '{name}'");
-    }
-    let mut comps = Path::new(name).components();
-    match (comps.next(), comps.next()) {
-        (Some(Component::Normal(_)), None) => Ok(()),
-        _ => bail!("unsafe EROFS entry name: '{name}'"),
-    }
-}
-
 /// Read one file from an EROFS v1 image, with strict checks and without a mount.
 #[cfg(test)]
 pub(crate) fn verify_erofs_bytes(img: &[u8], rel_path: &str) -> Result<Vec<u8>> {
@@ -919,7 +908,7 @@ pub fn extract_erofs_bytes(img: &[u8], dst: &Path) -> Result<u64> {
             if name == "." || name == ".." || name.is_empty() {
                 return Ok(true);
             }
-            validate_erofs_entry_name(name.as_ref())?;
+            layr_objects::validate_single_segment_name(name.as_ref())?;
             let child_path = out_dir.join(name.as_ref());
             let (cmode, csize, cblk) = r.inode(enid)?;
             match cmode & 0o170000 {

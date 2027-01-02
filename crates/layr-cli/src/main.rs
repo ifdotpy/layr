@@ -54,7 +54,7 @@ use cmd_surface::*;
 use context::CliCtx;
 use layr_core::{AmendRefused, Repo, git::set_layr_exe, layr_home, layr_home_env, shell_quote_arg};
 use layr_node::client::DEFAULT_NODE_SOCKET;
-use layr_objects::cost::{self, Cost};
+use layr_objects::cost::{self, Bank};
 use layr_run::LeaseMode;
 use std::{
     env, fs,
@@ -87,10 +87,6 @@ struct Cli {
     /// JSON output
     #[arg(long, global = true)]
     json: bool,
-
-    /// Write deterministic cost counters JSON snapshot to `<path>` on exit
-    #[arg(long = "cost-out", global = true, hide = true)]
-    cost_out: Option<PathBuf>,
 
     #[command(subcommand)]
     cmd: Cmd,
@@ -957,6 +953,7 @@ fn exit_code(code: i32) -> ExitCode {
 }
 
 /// Run `argv` unchanged and pass its exit code on; `launch_failure` when it cannot start.
+#[expect(clippy::disallowed_methods)]
 fn passthrough<A: AsRef<std::ffi::OsStr>>(argv: &[A], launch_failure: u8) -> ExitCode {
     let Some((program, args)) = argv.split_first() else { return ExitCode::from(launch_failure) };
     ExitCode::from(
@@ -975,6 +972,8 @@ fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
     if !matches!(stem.strip_suffix(".exe").unwrap_or(&stem), "layr-cc" | "layr2-cc") {
         return None;
     }
+    cost::attach(&layr_home(), Bank::Cc);
+    cost::record_leaf("layr-cc");
     let raw_args: Vec<_> = args.collect();
     let Some(compiler_args) = raw_args.iter().map(|a| a.to_str().map(str::to_owned)).collect::<Option<Vec<String>>>() else {
         // Non-UTF-8 arguments cannot go through the text cache protocol; run unchanged without lossy mangling.
@@ -1015,6 +1014,8 @@ layr sys stats      shows the top passthrough reasons of the project"
             Err(_) => (layr_home(), None),
         }
     };
+    cost::attach(&home, Bank::Cc);
+    cost::record_leaf("layr-cc");
 
     if let Some(project) = &project_opt
         && let Some(code) = cc_daemon::try_exec_via_cc_daemon(&home, project, &compiler_args)
@@ -1036,12 +1037,12 @@ fn skip_global_flags(argv: &[String], mut i: usize) -> Option<usize> {
         if a == "--" {
             return None;
         }
-        if matches!(a, "--home" | "--project" | "-p" | "--line" | "-l" | "-C" | "--cwd" | "--cost-out") {
+        if matches!(a, "--home" | "--project" | "-p" | "--line" | "-l" | "-C" | "--cwd") {
             i += 2;
             continue;
         }
         if a == "--json"
-            || ["--home=", "--project=", "--line=", "--cwd=", "--cost-out="].iter().any(|p| a.starts_with(p))
+            || ["--home=", "--project=", "--line=", "--cwd="].iter().any(|p| a.starts_with(p))
             || (a.len() > 2 && ["-p", "-l", "-C"].iter().any(|p| a.starts_with(p)))
         {
             i += 1;
@@ -1082,13 +1083,10 @@ fn next_subcmd(argv: &[String], from: usize, help: &mut bool) -> Option<usize> {
 }
 
 /// Rewrite 1:1 legacy aliases into their canonical v2.3 subcommand paths before clap parses.
-/// Keeps 100% backwards compatibility without duplicating subcommand trees in `enum Cmd`.
-/// `help <alias>` names the same path, without the flags that an alias implies.
 fn normalize_legacy_argv(mut argv: Vec<String>) -> Vec<String> {
     let mut help = false;
     let Some(i) = next_subcmd(&argv, 1, &mut help) else { return argv };
     let sub = argv[i].as_str();
-    // Normalize Git-style `layr log -5` -> `layr log -n 5`.
     if sub == "log" {
         for j in (i + 1..argv.len()).rev() {
             if let Some(digits) = argv[j].strip_prefix('-')
@@ -1125,9 +1123,7 @@ fn normalize_legacy_argv(mut argv: Vec<String>) -> Vec<String> {
     if matches!(sub, "op" | "change" | "peer" | "host" | "node" | "line" | "checkpoint" | "queue") {
         let next_j = next_subcmd(&argv, i + 1, &mut help);
         let help_req = help || argv[i + 1..].iter().any(|a| a == "-h" || a == "--help");
-        let Some(j) = next_j else {
-            return argv;
-        };
+        let Some(j) = next_j else { return argv };
         let has_flag = |flag: &str| argv[j + 1..].iter().any(|a| a == flag || a.starts_with(&format!("{flag}=")));
         let has_line_new_name = || {
             let mut k = j + 1;
@@ -1186,6 +1182,24 @@ fn normalize_legacy_argv(mut argv: Vec<String>) -> Vec<String> {
         }
     }
     argv
+}
+
+fn bank_for_cmd(cmd: &Cmd) -> Bank {
+    match cmd {
+        Cmd::Daemon { sub: DaemonCmd::Start(opts) } if opts.role == "node" => Bank::Node,
+        Cmd::Daemon { sub: DaemonCmd::Start(_) } | Cmd::Trust { sub: TrustCmd::Pair(_) | TrustCmd::Invite { .. } } => Bank::Host,
+        Cmd::Snapshotter { .. } => Bank::Node,
+        _ => Bank::Cli,
+    }
+}
+
+fn matched_leaf_path(mut m: &clap::ArgMatches) -> String {
+    let mut parts = vec![];
+    while let Some((name, sub)) = m.subcommand() {
+        parts.push(name);
+        m = sub;
+    }
+    parts.join(" ")
 }
 
 fn run_cli(mut cli: Cli) -> Result<i32> {
@@ -1502,15 +1516,6 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
     Ok(code)
 }
 
-fn matched_leaf_path(mut m: &clap::ArgMatches) -> String {
-    let mut parts = vec![];
-    while let Some((name, sub)) = m.subcommand() {
-        parts.push(name);
-        m = sub;
-    }
-    parts.join(" ")
-}
-
 fn main() -> ExitCode {
     if let Some(code) = maybe_dispatch_layr_cc() {
         return code;
@@ -1522,14 +1527,12 @@ fn main() -> ExitCode {
     refuse_git_commit(&argv);
     let matches = Cli::command().get_matches_from(&argv);
     let matched_cmd = matched_leaf_path(&matches);
-    let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let json_mode = cli.json;
     JSON_MODE.store(json_mode, Ordering::Relaxed);
-    let cost_out = cli.cost_out.take();
-    if cost_out.is_some() {
-        cost::enable();
-        cost::inc(Cost::CliInvocations);
-    }
+    let early_home = cli.home.clone().unwrap_or_else(layr_home);
+    cost::attach(&early_home, bank_for_cmd(&cli.cmd));
+    cost::record_leaf(&matched_cmd);
     let res = run_cli(cli).and_then(|code| {
         if let Some(err) = OUTPUT_ERROR.get()
             && err.kind() != io::ErrorKind::BrokenPipe
@@ -1538,12 +1541,6 @@ fn main() -> ExitCode {
         }
         Ok(code)
     });
-    if let Some(ref path) = cost_out
-        && let Err(e) = cost::write_report(path, &matched_cmd)
-    {
-        eprintln!("error: write --cost-out {}: {e:#}", path.display());
-        return ExitCode::from(1);
-    }
     match res {
         Ok(code) => exit_code(code),
         Err(err) => {
@@ -1561,13 +1558,9 @@ fn main() -> ExitCode {
 mod surface_tests {
     use super::*;
     use clap::CommandFactory;
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::collections::BTreeSet;
 
-    fn manifest_dir() -> PathBuf {
-        std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
-    }
+    include!("../tests/it/contracts/leaves.rs");
 
     /// Collect EVERY executable leaf path in `Cli::command()`, including hidden commands,
     /// plus executable non-leaf commands (like bare `layr review <id>`).
@@ -1598,67 +1591,14 @@ mod surface_tests {
         }
     }
 
-    fn collect_cost_leaves(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
-        let Ok(entries) = fs::read_dir(dir) else { return };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if p.is_dir() {
-                collect_cost_leaves(root, &p, out);
-            } else if name != "mod.rs" && p.extension().and_then(|e| e.to_str()) == Some("rs") {
-                let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
-                let stem = rel.strip_suffix(".rs").unwrap();
-                let mut parts: Vec<String> = stem.split('/').map(|s| s.replace('_', "-")).collect();
-                if parts.last().map(String::as_str) == Some("-self") {
-                    parts.pop();
-                }
-                out.insert(parts.join(" "));
-            }
-        }
-    }
-
     #[test]
-    fn every_cli_leaf_has_cost_contract_or_exemption() {
+    fn every_cli_leaf_matches_leaf_enum() {
         let cmd = Cli::command();
-        let mut leaves = BTreeSet::new();
-        collect_all_cli_leaves(&cmd, &[], &mut leaves);
-        assert!(!leaves.is_empty(), "Cli::command() returned no subcommands");
-
-        let costs_dir = manifest_dir().join("tests/it/costs");
-        let mut covered = BTreeSet::new();
-        collect_cost_leaves(&costs_dir, &costs_dir, &mut covered);
-
-        #[derive(serde::Deserialize)]
-        struct ExemptFile {
-            exempt: BTreeMap<String, String>,
-        }
-        let exempt_path = costs_dir.join("exempt.toml");
-        let exempt_raw = fs::read_to_string(&exempt_path).unwrap_or_else(|e| panic!("read {}: {e}", exempt_path.display()));
-        let exempt_map =
-            toml::from_str::<ExemptFile>(&exempt_raw).unwrap_or_else(|e| panic!("parse {}: {e}", exempt_path.display())).exempt;
-        const MAX_EXEMPT_LEAVES: usize = 14;
-        assert!(
-            exempt_map.len() <= MAX_EXEMPT_LEAVES,
-            "exempt.toml grew past cap ({} > {MAX_EXEMPT_LEAVES}); write real cost contracts under tests/it/costs/ instead",
-            exempt_map.len(),
-        );
-        for (leaf, reason) in &exempt_map {
-            assert!(!reason.trim().is_empty(), "exempt.toml entry `{leaf}` must give a non-empty reason");
-        }
-        let exempt: BTreeSet<String> = exempt_map.into_keys().collect();
-
-        let overlap: Vec<&String> = covered.intersection(&exempt).collect();
-        assert!(overlap.is_empty(), "leaves in BOTH tests/it/costs/ and exempt.toml: {overlap:?}");
-
-        let actual: BTreeSet<String> = covered.union(&exempt).cloned().collect();
-        let missing: Vec<&String> = leaves.difference(&actual).collect();
-        let stale: Vec<&String> = actual.difference(&leaves).collect();
-        assert!(
-            missing.is_empty() && stale.is_empty(),
-            "tests/it/costs/ + exempt.toml must match Cli::command() leaves 1:1.\nMissing ({}): {missing:#?}\nStale ({}): {stale:#?}",
-            missing.len(),
-            stale.len()
-        );
+        let mut clap_leaves = BTreeSet::new();
+        collect_all_cli_leaves(&cmd, &[], &mut clap_leaves);
+        let enum_leaves: BTreeSet<String> =
+            Leaf::ALL.iter().filter(|&&l| l != Leaf::LayrCc).map(|l| l.path().to_string()).collect();
+        assert_eq!(clap_leaves, enum_leaves, "Cli::command() leaves drifted from layr_cli::Leaf::ALL");
     }
 
     /// Verify that `layr --help`'s `Commands:` listing stays 1:1 with `Cli::command()`'s

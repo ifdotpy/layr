@@ -6,10 +6,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use crate::support::{Host, layr_bin, sandbox_for};
-use layr_testkit::{Backend, MeasuredCost, Sandbox, assert_cost};
+use layr_testkit::{Backend, Cost, CostSnapshot, Sandbox};
 
 /// `(path, kind)` of every change `status` reports in `dir`, and what it cost.
-fn status(sb: &Sandbox, dir: &Path) -> (BTreeSet<(String, String)>, MeasuredCost) {
+fn status(sb: &Sandbox, dir: &Path) -> (BTreeSet<(String, String)>, CostSnapshot) {
     let (out, cost) = sb.layr(layr_bin(), Some(dir), ["--json", "status"]).measure().unwrap();
     assert!(out.success, "{}\n{}", out.stdout, out.stderr);
     let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
@@ -51,7 +51,7 @@ fn status_reads_only_written_paths(backend: Backend) {
     let (changes, cost) = status(&sb, &live);
     assert!(changes.is_empty(), "{changes:?}");
     // A clean live line stats nothing: every file is its head entry.
-    assert_cost!(cost, { FilesHashed == 0, FilesStat == 0 });
+    assert_eq!((cost.get(Cost::FilesHashed), cost.get(Cost::FilesStat)), (0, 0));
 
     // A newly created directory whose leaves are snapped must leave dirty_paths empty
     // so an immediate second `status` stats and hashes zero files.
@@ -60,7 +60,7 @@ fn status_reads_only_written_paths(backend: Backend) {
     sb.layr(layr_bin(), Some(&live), ["snap", "-m", "add fresh_dir"]).ok().unwrap();
     let (changes, cost) = status(&sb, &live);
     assert!(changes.is_empty(), "expected clean line after snapping new dir, got {changes:?}");
-    assert_cost!(cost, { FilesHashed == 0, FilesStat == 0 });
+    assert_eq!((cost.get(Cost::FilesHashed), cost.get(Cost::FilesStat)), (0, 0));
 
     fs::write(live.join("edit"), "B").unwrap();
     fs::remove_file(live.join("gone")).unwrap();
@@ -89,7 +89,7 @@ fn status_reads_only_written_paths(backend: Backend) {
     let (changes, cost) = status(&sb, &live);
     assert_eq!(changes, written);
     // edit, new, moved/a, moved/b, untracked, keep.sh, link and src/f0: not the 200 others.
-    assert_cost!(cost, { FilesHashed == 8, FilesStat == 8 });
+    assert_eq!((cost.get(Cost::FilesHashed), cost.get(Cost::FilesStat)), (8, 8));
 
     // The line's head moves without the host: its dirty paths no longer say what differs. The
     // line's ref moves with it, as any head move does, so a snap may advance it.
@@ -112,7 +112,7 @@ fn status_reads_only_written_paths(backend: Backend) {
     expected.insert(("fresh_dir/nested/x.txt".into(), "Added".into()));
     expected.insert(("src/f1".into(), "Modified".into()));
     assert_eq!(changes, expected);
-    assert_cost!(cost, { FilesHashed >= 208, FilesStat >= 208 });
+    assert!(cost.get(Cost::FilesHashed) >= 208 && cost.get(Cost::FilesStat) >= 208, "{cost:?}");
     // `snap` reads every file too, and says why instead of falling back without a word.
     let out = sb.layr(layr_bin(), Some(&live), ["snap", "-m", "after the head moved"]).ok().unwrap();
     assert!(

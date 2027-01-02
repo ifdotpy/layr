@@ -393,7 +393,7 @@ pub async fn pair_with_peer_async(
     let client = MeteredHttpClient::default_client()?;
     let body = serde_json::to_vec(&req_body)?;
     let resp = client
-        .send(layr_objects::cost::net_op::peer::PAIR, http::Method::POST, &url, &[("content-type", "application/json")], body)
+        .send(layr_objects::cost::NetOp::PeerPair, http::Method::POST, &url, &[("content-type", "application/json")], body)
         .await
         .with_context(|| format!("POST {url}"))?;
     let status = resp.status();

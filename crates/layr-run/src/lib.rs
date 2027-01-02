@@ -323,6 +323,7 @@ pub fn try_reuse_unchanged_check(
 
 /// Single unified ephemeral execution entrypoint (`ADR-0007`).
 /// Handles local ad-hoc runs, named `--check` runs, and `--on <peer>` LAN offload.
+#[cfg(test)]
 pub fn run_workspace(repo: &Repo, spec: RunSpec) -> Result<RunResult> {
     run_with_host(repo, spec, None, None)
 }
@@ -615,6 +616,7 @@ fn run_local(
             {
                 return None;
             }
+            #[expect(clippy::disallowed_methods)]
             let mut probe = layr_objects::fsutil::user_exec_cmd(bin);
             probe.current_dir(repo.get_line(name).ok()??.path);
             Some(probe)

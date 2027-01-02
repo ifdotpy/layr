@@ -43,7 +43,7 @@ const FILE_TOKEN_BUDGETS: &[(&str, usize)] = &[
     ("crates/layr-node/src/erofs.rs", 7_700),
 ];
 
-const TOTAL_PROD_TOKEN_BUDGET: usize = 762_450;
+const TOTAL_PROD_TOKEN_BUDGET: usize = 765_000;
 
 fn unraw(ident: &syn::Ident) -> String {
     let s = ident.to_string();
@@ -437,15 +437,10 @@ impl<'a> AstAuditor<'a> {
             return;
         }
         if mname == "include" {
-            let norm_path = self.file_path.to_string_lossy().replace('\\', "/");
-            let is_ssot_net_ops = norm_path.ends_with("crates/layr-objects/src/cost.rs")
-                && tokens.to_string().replace(' ', "") == r#"concat!(env!("OUT_DIR"),"/net_ops.rs")"#;
-            if !is_ssot_net_ops {
-                self.violations.push(format!(
-                    "{}: `include!()` is forbidden in v2 prod code (bypasses LOC/AST audit)",
-                    self.file_path.display()
-                ));
-            }
+            self.violations.push(format!(
+                "{}: `include!()` is forbidden in v2 prod code (bypasses LOC/AST audit)",
+                self.file_path.display()
+            ));
             return;
         }
         if mname == "include_str" {

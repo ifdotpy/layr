@@ -429,9 +429,6 @@ fn legacy_fskit_host_without_keep_baseline_advances_baseline_and_manifest() -> R
 
 #[test]
 fn unix_host_control_rejects_unauthenticated_tcp_addresses() {
-    let err = host_control_exchange("127.0.0.1:1", "GET", "/_host/health", &[]).err().expect("TCP addr must fail");
-    assert!(
-        err.to_string().contains("non-UDS control"),
-        "expected UDS rejection for TCP control_addr, got: {err:#}"
-    );
+    let err = host_control_exchange("127.0.0.1:1", "GET", "/_host/health", &[]).expect_err("TCP addr must fail");
+    assert!(err.to_string().contains("non-UDS control"), "expected UDS rejection for TCP control_addr, got: {err:#}");
 }

@@ -1,627 +1,621 @@
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
-use std::ops::Deref;
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+//! Strictly-typed, closed-vector cost & network contract engine.
+//!
+//! Replaces `assert_cost!`, `assert_scaling!`, `assert_cost_golden`, `exempt.toml`, and `build.rs`
+//! with one uniform `Row` model verified across `N` and `2N`:
+//! - Every unlisted budgeted meter MUST be `0`; validation kind belongs strictly to the meter.
+//! - Compile-time `const` checks reject `X: 0`, `a => a`, superlinear growth without `debt`,
+//!   duplicate meters, `Substrate` meters in rows, and empty or exit-only witnesses.
+//! - Measurements come from a fresh `MAP_SHARED` `Ledger` inode per `(row, size)` with kernel
+//!   `flock(LOCK_SH)`/`LOCK_EX` liveness, plus an external [`CountingRelay`].
+
+use std::fs::{self, File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::{Acquire, Release};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-pub use layr_objects::cost::{Cost, CostSnapshot};
+pub use layr_objects::cost::{Bank, Cost, CostSnapshot, LEDGER_FILE, Ledger, NetOp};
 
-/// Upper ceiling for a bound or slack to count as non-vacuous in runtime cost audits.
-const MAX_NON_VACUOUS_BOUND: u64 = 10_000;
-const MAX_NON_VACUOUS_NET_REQUESTS_BOUND: u64 = 64;
-const MAX_NON_VACUOUS_BYTE_BOUND: u64 = 16 << 20;
+use crate::Outcome;
+use crate::relay::WireStats;
 
-/// Process-wide unique audit ID counter so `MeasuredCost` instances sent across threads
-/// can never collide with another thread's audit table entries.
-static NEXT_AUDIT_ID: AtomicU64 = AtomicU64::new(1);
-
-mod sealed {
-    pub trait Sealed {}
-    impl Sealed for super::CostSnapshot {}
-    impl Sealed for super::MeasuredCost {}
-    impl<T: Sealed + ?Sized> Sealed for &T {}
+/// Validation semantics owned by each meter (never overridden per contract row).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CostKind {
+    Exact,
+    Tight,
+    Substrate,
 }
 
-/// Unforgeable measured cost snapshot returned by `Cmd::measure()` / `Cmd::measure_any()`.
-/// Derefs to `CostSnapshot` for counter inspection, while carrying a private per-invocation
-/// audit ID so assertions credit only the exact CLI execution that produced it.
-#[derive(Debug)]
-pub struct MeasuredCost {
-    snap: CostSnapshot,
-    net_ops: BTreeSet<String>,
-    net_op_counts: BTreeMap<String, u64>,
-    audit_id: Option<u64>,
-}
-
-impl MeasuredCost {
-    pub fn net_ops(&self) -> &BTreeSet<String> {
-        &self.net_ops
-    }
-    pub fn net_op_count(&self, op: &str) -> u64 {
-        self.net_op_counts.get(op).copied().unwrap_or(0)
+pub const fn cost_kind(c: Cost) -> CostKind {
+    match c {
+        Cost::BytesHashed | Cost::ObjectBytesWritten | Cost::ObjectBytesHashed | Cost::ObjectBytesTranscoded => CostKind::Tight,
+        Cost::ReflinkFiles | Cost::ReflinkDirs | Cost::CopyFallbackFiles | Cost::CopyFallbackBytes => CostKind::Substrate,
+        _ => CostKind::Exact,
     }
 }
 
-impl Deref for MeasuredCost {
-    type Target = CostSnapshot;
-    fn deref(&self) -> &Self::Target {
-        &self.snap
-    }
+pub const fn is_budgeted(c: Cost) -> bool {
+    !matches!(cost_kind(c), CostKind::Substrate)
 }
 
-impl AsRef<CostSnapshot> for MeasuredCost {
-    fn as_ref(&self) -> &CostSnapshot {
-        &self.snap
-    }
+/// Fresh per-`LAYR_HOME` shared-memory cost ledger owned by the test harness.
+pub struct LedgerHandle {
+    path: PathBuf,
+    file: File,
+    #[cfg(unix)]
+    ptr: *mut Ledger,
 }
 
-/// Sealed trait allowing `assert_cost!` / `assert_scaling!` to accept both plain
-/// `CostSnapshot` (never credited in audits) and `MeasuredCost` (credited by unique ID).
-#[doc(hidden)]
-pub trait CostAssertionArg: sealed::Sealed {
-    fn cost_snapshot(&self) -> &CostSnapshot;
-    fn cost_audit_id(&self) -> Option<u64>;
-}
-
-impl CostAssertionArg for CostSnapshot {
-    fn cost_snapshot(&self) -> &CostSnapshot {
-        self
-    }
-    fn cost_audit_id(&self) -> Option<u64> {
-        None
-    }
-}
-
-impl CostAssertionArg for MeasuredCost {
-    fn cost_snapshot(&self) -> &CostSnapshot {
-        &self.snap
-    }
-    fn cost_audit_id(&self) -> Option<u64> {
-        self.audit_id
-    }
-}
-
-impl<T: CostAssertionArg + ?Sized> CostAssertionArg for &T {
-    fn cost_snapshot(&self) -> &CostSnapshot {
-        (**self).cost_snapshot()
-    }
-    fn cost_audit_id(&self) -> Option<u64> {
-        (**self).cost_audit_id()
-    }
-}
-
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug)]
-pub enum CostOp {
-    Eq,
-    Le,
-    Ge,
-    Lt,
-    Gt,
-}
-
-impl CostOp {
-    #[doc(hidden)]
-    pub fn from_token(tok: &str) -> Self {
-        match tok {
-            "==" => Self::Eq,
-            "<=" => Self::Le,
-            ">=" => Self::Ge,
-            "<" => Self::Lt,
-            ">" => Self::Gt,
-            other => panic!("unsupported cost comparison operator: {other}"),
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Eq => "==",
-            Self::Le => "<=",
-            Self::Ge => ">=",
-            Self::Lt => "<",
-            Self::Gt => ">",
-        }
-    }
-
-    fn eval(self, got: u64, want: u64) -> bool {
-        match self {
-            Self::Eq => got == want,
-            Self::Le => got <= want,
-            Self::Ge => got >= want,
-            Self::Lt => got < want,
-            Self::Gt => got > want,
-        }
-    }
-
-    fn is_non_vacuous(self, cost: Cost, want: u64) -> bool {
-        if cost == Cost::CliInvocations {
-            return false;
-        }
-        let max_bound = if cost == Cost::NetRequests {
-            MAX_NON_VACUOUS_NET_REQUESTS_BOUND
-        } else if matches!(
-            cost,
-            Cost::NetBytesSent
-                | Cost::NetBytesReceived
-                | Cost::ObjectBytesWritten
-                | Cost::ObjectBytesHashed
-                | Cost::ObjectBytesTranscoded
-                | Cost::BytesHashed
-                | Cost::CopyFallbackBytes
-        ) {
-            MAX_NON_VACUOUS_BYTE_BOUND
-        } else {
-            MAX_NON_VACUOUS_BOUND
+impl LedgerHandle {
+    /// Create a fresh `.cost-ledger` inode inside `home` (call AFTER fixture setup!).
+    pub fn create(home: &Path) -> Result<Self> {
+        let path = home.join(LEDGER_FILE);
+        let _ = fs::remove_file(&path);
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("create ledger {}", path.display()))?;
+        let init = Ledger::new_zeroed();
+        // SAFETY: `Ledger` is `#[repr(C)]` plain POD + atomics initialized via `new_zeroed()`.
+        let bytes = unsafe { std::slice::from_raw_parts((&init as *const Ledger).cast::<u8>(), size_of::<Ledger>()) };
+        use std::io::Write;
+        (&file).write_all(bytes)?;
+        file.set_len(size_of::<Ledger>() as u64)?;
+        #[cfg(unix)]
+        let ptr = {
+            use std::os::unix::io::AsRawFd;
+            let raw = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    size_of::<Ledger>(),
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if raw == libc::MAP_FAILED {
+                bail!("mmap ledger {} failed: {}", path.display(), std::io::Error::last_os_error());
+            }
+            raw.cast::<Ledger>()
         };
-        match self {
-            Self::Eq | Self::Gt => true,
-            Self::Le | Self::Lt => want < max_bound,
-            Self::Ge => want >= 1,
-        }
-    }
-}
-
-#[derive(Default)]
-struct CostAuditState {
-    active: bool,
-    measured: HashMap<u64, (String, CostSnapshot, BTreeSet<String>)>,
-    verified: BTreeSet<String>,
-    verified_net_ops: BTreeSet<String>,
-}
-
-thread_local! {
-    static COST_AUDIT: RefCell<CostAuditState> = RefCell::new(CostAuditState::default());
-}
-
-/// Begin recording real runtime-verified CLI cost contracts on this thread.
-pub fn begin_cost_audit() {
-    COST_AUDIT.with(|a| {
-        let mut s = a.borrow_mut();
-        s.active = true;
-        s.measured.clear();
-        s.verified.clear();
-        s.verified_net_ops.clear();
-    });
-}
-
-/// Finish the active cost audit and return the set of CLI leaf command paths that actually
-/// executed via `layr` and passed at least one non-vacuous `assert_cost!` or `assert_scaling!`.
-pub fn finish_cost_audit() -> BTreeSet<String> {
-    COST_AUDIT.with(|a| {
-        let mut s = a.borrow_mut();
-        s.active = false;
-        s.measured.clear();
-        s.verified_net_ops.clear();
-        std::mem::take(&mut s.verified)
-    })
-}
-
-fn finish_net_cost_audit() -> BTreeSet<String> {
-    COST_AUDIT.with(|a| {
-        let mut s = a.borrow_mut();
-        s.active = false;
-        s.measured.clear();
-        s.verified.clear();
-        std::mem::take(&mut s.verified_net_ops)
-    })
-}
-
-/// Derive the exact network operation tag (`"<group>/<op>"`) from `tests/it/costs_net/<group>/<op>.rs`.
-pub fn net_op_from_cost_file(file: &str) -> String {
-    let norm = file.replace('\\', "/");
-    let rel = norm
-        .split_once("/costs_net/")
-        .map(|(_, rest)| rest)
-        .unwrap_or_else(|| panic!("cost::net_contract must be called from tests/it/costs_net/**, got {file}"));
-    let stem = rel.strip_suffix(".rs").unwrap_or_else(|| panic!("net contract caller must be a .rs file, got {file}"));
-    assert!(stem.split('/').count() == 2, "costs_net file must be <group>/<op>.rs, got {stem}");
-    stem.to_string()
-}
-
-/// Execute one network operation's contract. Derives `"<group>/<op>"` from `Location::caller().file()`,
-/// runs `f` in a fresh `Sandbox`, and asserts that the real `layr` binary executed that exact `NetOp`
-/// over the network (`NetRequests >= 1`, `NetBytesSent + NetBytesReceived >= 1`) and passed
-/// non-vacuous `assert_cost!` bounds on `NetRequests` and `NetBytes*`/`NetObjects*`.
-#[track_caller]
-pub fn net_contract(f: impl FnOnce(&crate::Sandbox)) {
-    let loc = std::panic::Location::caller();
-    let expected = net_op_from_cost_file(loc.file());
-    let sb = crate::Sandbox::new(&format!("net-{}", expected.replace('/', "-"))).expect("create net contract sandbox");
-    begin_cost_audit();
-    f(&sb);
-    let verified = finish_net_cost_audit();
-    assert!(
-        verified.contains(&expected),
-        "net contract at {} did not execute and assert non-vacuous NetRequests + NetBytes*/NetObjects* bounds for exact NetOp `{expected}`; verified={verified:?}",
-        loc.file()
-    );
-}
-
-/// Derive the exact CLI leaf path from a `tests/it/costs/<cmd>[/<subcmd>].rs` caller path.
-/// `_self.rs` maps to its parent command (for executable non-leaf commands like `layr review <id>`).
-pub fn leaf_from_cost_file(file: &str) -> String {
-    let norm = file.replace('\\', "/");
-    let rel = norm
-        .split_once("/costs/")
-        .map(|(_, rest)| rest)
-        .unwrap_or_else(|| panic!("cost::contract must be called from tests/it/costs/**, got {file}"));
-    let stem = rel.strip_suffix(".rs").unwrap_or_else(|| panic!("cost contract caller must be a .rs file, got {file}"));
-    let mut parts: Vec<String> = stem.split('/').map(|seg| seg.replace('_', "-")).collect();
-    if parts.last().map(String::as_str) == Some("-self") {
-        parts.pop();
-    }
-    assert!(!parts.is_empty(), "empty leaf path derived from {file}");
-    parts.join(" ")
-}
-
-/// Execute one leaf command's cost contract. Uses `#[track_caller]` to derive the exact leaf path
-/// from the file's location in `tests/it/costs/`, runs `f` inside a fresh `Sandbox` with runtime
-/// cost auditing active, and asserts that the exact leaf executed through the real `layr` binary
-/// and passed at least one non-vacuous `assert_cost!` or `assert_scaling!` bound.
-#[track_caller]
-pub fn contract(f: impl FnOnce(&crate::Sandbox)) {
-    let loc = std::panic::Location::caller();
-    let expected = leaf_from_cost_file(loc.file());
-    let sb = crate::Sandbox::new(&format!("cost-{}", expected.replace(' ', "-"))).expect("create cost contract sandbox");
-    begin_cost_audit();
-    f(&sb);
-    let verified = finish_cost_audit();
-    assert!(
-        verified.contains(&expected),
-        "cost contract at {} did not execute and assert a non-vacuous cost bound for exact leaf `{expected}`; verified={verified:?}",
-        loc.file()
-    );
-}
-
-pub(crate) fn record_measured(
-    snap: CostSnapshot,
-    net_ops: BTreeSet<String>,
-    net_op_counts: BTreeMap<String, u64>,
-    top_cmd: &str,
-    eligible: bool,
-) -> MeasuredCost {
-    let audit_id = if eligible && snap.get(Cost::CliInvocations) >= 1 && !top_cmd.is_empty() {
-        COST_AUDIT.with(|a| {
-            let mut s = a.borrow_mut();
-            if !s.active {
-                return None;
-            }
-            let id = NEXT_AUDIT_ID.fetch_add(1, Ordering::Relaxed);
-            s.measured.insert(id, (top_cmd.to_string(), snap.clone(), net_ops.clone()));
-            Some(id)
+        Ok(Self {
+            path,
+            file,
+            #[cfg(unix)]
+            ptr,
         })
-    } else {
-        None
-    };
-    MeasuredCost { snap, net_ops, net_op_counts, audit_id }
-}
+    }
 
-/// Validate all cost bounds (panicking on violation) and, when at least one bound is
-/// non-vacuous and `arg` is a real `MeasuredCost` from the active audit, credit its command.
-#[doc(hidden)]
-pub fn check_and_record_cost<T: CostAssertionArg>(arg: &T, checks: &[(Cost, CostOp, u64)]) {
-    let s = arg.cost_snapshot();
-    let mut fails = vec![];
-    let (mut has_real_bound, mut has_net_req, mut has_net_volume) = (false, false, false);
-    for &(cost, op, want) in checks {
-        if op.is_non_vacuous(cost, want) {
-            has_real_bound = true;
-            if cost == Cost::NetRequests && matches!(op, CostOp::Eq | CostOp::Le | CostOp::Lt) {
-                has_net_req = true;
+    #[cfg(unix)]
+    fn ledger(&self) -> &Ledger {
+        // SAFETY: valid `MAP_SHARED` mapping alive until `Drop`.
+        unsafe { &*self.ptr }
+    }
+
+    fn wait_until(&self, timeout: Duration, require_flock: bool) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let flock_free = if !require_flock {
+                true
+            } else {
+                match self.file.try_lock() {
+                    Ok(()) => {
+                        let _ = self.file.unlock();
+                        true
+                    }
+                    Err(fs::TryLockError::WouldBlock) => false,
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            let in_flight = self.in_flight();
+            if flock_free && in_flight == 0 {
+                return Ok(());
             }
-            if matches!(cost, Cost::NetBytesSent | Cost::NetBytesReceived | Cost::NetObjectsSent | Cost::NetObjectsReceived) {
-                has_net_volume = true;
+            if Instant::now() >= deadline {
+                bail!(
+                    "ledger {} did not drain within {:?} (flock_free={flock_free}, in_flight={in_flight})",
+                    self.path.display(),
+                    timeout
+                );
             }
-        }
-        let got = s.get(cost);
-        if !op.eval(got, want) {
-            fails.push(format!("{cost:?}: got {got}, expected {} {want}", op.as_str()));
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
-    if !fails.is_empty() {
-        panic!("cost contract broken:\n  {}\nfull snapshot:\n{:#?}", fails.join("\n  "), s);
+
+    /// Wait until every attached Layr process releases `flock(LOCK_SH)` AND `in_flight == 0`.
+    pub fn drain(&self, timeout: Duration) -> Result<()> {
+        self.wait_until(timeout, true)
     }
-    if !has_real_bound || s.get(Cost::CliInvocations) == 0 {
-        return;
+
+    /// Wait ONLY for `in_flight == 0` (used while a long-lived daemon intentionally stays running).
+    pub fn wait_in_flight(&self, timeout: Duration) -> Result<()> {
+        self.wait_until(timeout, false)
     }
-    if let Some(id) = arg.cost_audit_id() {
-        COST_AUDIT.with(|a| {
-            let mut st = a.borrow_mut();
-            if st.active
-                && let Some((cmd, stored, ops)) = st.measured.get(&id)
-                && stored == s
-            {
-                let (cmd, ops) = (cmd.clone(), ops.clone());
-                st.verified.insert(cmd);
-                if has_net_req
-                    && has_net_volume
-                    && s.get(Cost::NetRequests) >= 1
-                    && s.get(Cost::NetBytesSent).saturating_add(s.get(Cost::NetBytesReceived)) >= 1
-                {
-                    st.verified_net_ops.extend(ops);
+
+    pub fn in_flight(&self) -> u64 {
+        #[cfg(unix)]
+        {
+            self.ledger().in_flight.load(Acquire)
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    }
+
+    /// Reset `leaf` to `0` right before a measured CLI command shares a live daemon's ledger.
+    pub fn reset_leaf(&self) {
+        #[cfg(unix)]
+        self.ledger().leaf.store(0, Release);
+    }
+
+    pub fn read_snapshot(&self) -> HomeSnapshot {
+        #[cfg(unix)]
+        {
+            let l = self.ledger();
+            let mut banks = [[0u64; Cost::COUNT]; Bank::COUNT];
+            let mut net_ops = [[0u64; NetOp::COUNT]; Bank::COUNT];
+            for b in 0..Bank::COUNT {
+                for c in 0..Cost::COUNT {
+                    banks[b][c] = l.cells[b][c].load(Acquire);
+                }
+                for o in 0..NetOp::COUNT {
+                    net_ops[b][o] = l.net_ops[b][o].load(Acquire);
                 }
             }
-        });
+            HomeSnapshot { leaf_hash: l.leaf.load(Acquire), banks, net_ops }
+        }
+        #[cfg(not(unix))]
+        {
+            HomeSnapshot::default()
+        }
     }
 }
 
-/// Validate all scaling rules (panicking on violation) and, when at least one rule is
-/// non-vacuous and `a`/`b` are two distinct `MeasuredCost`s of the same command, credit it.
-#[doc(hidden)]
-pub fn check_and_record_scaling<A: CostAssertionArg, B: CostAssertionArg>(a: &A, b: &B, checks: &[(Cost, Scaling)]) {
-    let (sa, sb) = (a.cost_snapshot(), b.cost_snapshot());
-    let mut fails = vec![];
-    let mut has_real_scaling = false;
-    for &(cost, rule) in checks {
-        if cost != Cost::CliInvocations && rule.is_non_vacuous() {
-            has_real_scaling = true;
+impl Drop for LedgerHandle {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        unsafe {
+            let _ = libc::munmap(self.ptr.cast(), size_of::<Ledger>());
         }
-        if let Err(msg) = rule.check(cost, sa.get(cost), sb.get(cost)) {
-            fails.push(msg);
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Complete snapshot of one `LAYR_HOME`'s mmap ledger (all 4 role banks + `NetOp` counts + root leaf).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HomeSnapshot {
+    pub leaf_hash: u64,
+    pub banks: [[u64; Cost::COUNT]; Bank::COUNT],
+    pub net_ops: [[u64; NetOp::COUNT]; Bank::COUNT],
+}
+
+impl Default for HomeSnapshot {
+    fn default() -> Self {
+        Self { leaf_hash: 0, banks: [[0u64; Cost::COUNT]; Bank::COUNT], net_ops: [[0u64; NetOp::COUNT]; Bank::COUNT] }
+    }
+}
+
+impl HomeSnapshot {
+    pub fn get(&self, bank: Bank, c: Cost) -> u64 {
+        self.banks[bank as usize][c as usize]
+    }
+    pub fn get_total(&self, c: Cost) -> u64 {
+        (0..Bank::COUNT).map(|b| self.banks[b][c as usize]).sum()
+    }
+    pub fn net_op_total(&self, op: NetOp) -> u64 {
+        (0..Bank::COUNT).map(|b| self.net_ops[b][op as usize]).sum()
+    }
+    pub fn total_cost_snapshot(&self) -> CostSnapshot {
+        CostSnapshot(
+            Cost::ALL
+                .iter()
+                .filter_map(|&c| {
+                    let v = self.get_total(c);
+                    (v > 0).then_some((c, v))
+                })
+                .collect(),
+        )
+    }
+
+    /// Checked monotonic delta `self - earlier` (fails loudly if any counter moved backwards).
+    pub fn checked_delta(&self, earlier: &Self) -> Result<Self> {
+        let mut out = Self { leaf_hash: self.leaf_hash, ..Default::default() };
+        for b in 0..Bank::COUNT {
+            for c in 0..Cost::COUNT {
+                out.banks[b][c] = self.banks[b][c]
+                    .checked_sub(earlier.banks[b][c])
+                    .with_context(|| format!("ledger counter reset on bank {b} cost {:?}", Cost::ALL[c]))?;
+            }
+            for o in 0..NetOp::COUNT {
+                out.net_ops[b][o] = self.net_ops[b][o]
+                    .checked_sub(earlier.net_ops[b][o])
+                    .with_context(|| format!("ledger NetOp reset on bank {b} op {:?}", NetOp::ALL[o]))?;
+            }
+        }
+        Ok(out)
+    }
+}
+
+// =============================================================================
+// Compile-Time Validated Closed Cost Vector Types (Zero Comparison DSL)
+// =============================================================================
+
+/// One budgeted meter entry in a contract row (zero is implied; Substrate meters are forbidden).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cell {
+    Flat { cost: Cost, val: u64 },
+    Grows { cost: Cost, n: u64, n2: u64 },
+    Debt { cost: Cost, n: u64, n2: u64, issue: &'static str },
+}
+
+impl Cell {
+    pub const fn flat(cost: Cost, val: u64) -> Self {
+        assert!(is_budgeted(cost), "Substrate meter cannot appear in a contract row");
+        assert!(val > 0, "zero is implied in a closed vector; omit zero meters");
+        Self::Flat { cost, val }
+    }
+    pub const fn grows(cost: Cost, n: u64, n2: u64) -> Self {
+        assert!(is_budgeted(cost), "Substrate meter cannot appear in a contract row");
+        assert!(n > 0 && n < n2, "grows(n, n2) requires 0 < n < n2; use flat for constant cost");
+        assert!(n2 <= n * 2, "n2 > 2*n is superlinear; use debt(n, n2, \"#issue\")");
+        Self::Grows { cost, n, n2 }
+    }
+    pub const fn debt(cost: Cost, n: u64, n2: u64, issue: &'static str) -> Self {
+        assert!(is_budgeted(cost), "Substrate meter cannot appear in a contract row");
+        assert!(n > 0 && n2 > n * 2, "debt is only for superlinear n2 > 2*n with n > 0");
+        assert!(!issue.is_empty(), "debt requires a non-empty tracking issue ID");
+        Self::Debt { cost, n, n2, issue }
+    }
+    pub const fn cost(self) -> Cost {
+        match self {
+            Self::Flat { cost, .. } | Self::Grows { cost, .. } | Self::Debt { cost, .. } => cost,
         }
     }
-    if !fails.is_empty() {
-        panic!("scaling contract broken:\n  {}\nsnapshot(N):\n{:#?}\nsnapshot(2N):\n{:#?}", fails.join("\n  "), sa, sb);
+    pub const fn expected(self, doubled: bool) -> u64 {
+        match self {
+            Self::Flat { val, .. } => val,
+            Self::Grows { n, n2, .. } | Self::Debt { n, n2, .. } => {
+                if doubled {
+                    n2
+                } else {
+                    n
+                }
+            }
+        }
     }
-    if !has_real_scaling || sa.get(Cost::CliInvocations) == 0 || sb.get(Cost::CliInvocations) == 0 {
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireMetric {
+    Sent,
+    Received,
+}
+
+macro_rules! simple_cell {
+    ($name:ident, $key:ident, $ty:ty, $validate:ident, $dup_msg:literal) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name {
+            Flat { $key: $ty, val: u64 },
+            Grows { $key: $ty, n: u64, n2: u64 },
+        }
+        impl $name {
+            pub const fn flat($key: $ty, val: u64) -> Self {
+                assert!(val > 0, "zero is implied; omit it");
+                Self::Flat { $key, val }
+            }
+            pub const fn grows($key: $ty, n: u64, n2: u64) -> Self {
+                assert!(n > 0 && n < n2 && n2 <= n * 2, "grows requires 0 < n < n2 <= 2*n");
+                Self::Grows { $key, n, n2 }
+            }
+            pub const fn $key(self) -> $ty {
+                match self {
+                    Self::Flat { $key, .. } | Self::Grows { $key, .. } => $key,
+                }
+            }
+            pub const fn expected(self, doubled: bool) -> u64 {
+                match self {
+                    Self::Flat { val, .. } => val,
+                    Self::Grows { n, n2, .. } => {
+                        if doubled {
+                            n2
+                        } else {
+                            n
+                        }
+                    }
+                }
+            }
+        }
+        pub const fn $validate(xs: &[$name]) {
+            let mut i = 0;
+            while i < xs.len() {
+                let mut j = i + 1;
+                while j < xs.len() {
+                    assert!(xs[i].$key() as u16 != xs[j].$key() as u16, $dup_msg);
+                    j += 1;
+                }
+                i += 1;
+            }
+        }
+    };
+}
+
+simple_cell!(NetOpCell, op, NetOp, validate_net_ops, "duplicate NetOp in contract row");
+simple_cell!(WireCell, metric, WireMetric, validate_wire, "duplicate WireMetric in contract row");
+
+pub const fn validate_cells(cells: &[Cell]) {
+    let mut i = 0;
+    while i < cells.len() {
+        let mut j = i + 1;
+        while j < cells.len() {
+            assert!(cells[i].cost() as u16 != cells[j].cost() as u16, "duplicate Cost meter in contract row");
+            j += 1;
+        }
+        i += 1;
+    }
+}
+
+/// Declarative, non-bypassable functional witness (compile-time const data, never a closure).
+#[derive(Clone, Copy, Debug)]
+pub enum Want {
+    Exact(&'static str),
+    Contains(&'static str),
+    Int(i64),
+    Bool(bool),
+    NonEmpty,
+    WorldN,
+    WorldNPlus(i64),
+    LenEqN,
+    LenAtLeastN,
+    LenEq(usize),
+    LenAtLeast(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Witness {
+    Exit(i32),
+    Json(&'static str, Want),
+    Stdout(Want),
+    Stderr(Want),
+    FileExists(&'static str),
+    FileAbsent(&'static str),
+    FileContains(&'static str, &'static str),
+}
+
+/// Host capability required by a contract row (zero exemptions — every row runs in its lane).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Requires {
+    Any,
+    TrustedCtime,
+    UntrustedCtime,
+    Fuse,
+    LinuxNodeRoot,
+}
+
+pub const fn validate_witnesses(ws: &[Witness]) {
+    assert!(!ws.is_empty(), "contract row must declare at least one non-Exit Witness");
+    let (mut has_functional, mut i) = (false, 0);
+    while i < ws.len() {
+        if !matches!(ws[i], Witness::Exit(_)) {
+            has_functional = true;
+        }
+        i += 1;
+    }
+    assert!(has_functional, "contract row cannot rely solely on Witness::Exit; assert a real outcome");
+}
+
+// =============================================================================
+// Runtime Closed-Vector & Witness Evaluation
+// =============================================================================
+
+/// Validate one `Tight` byte metric: `0 < measured <= budget <= measured * 9/8 + 64`.
+pub fn check_tight(label: &str, measured: u64, budget: u64, errors: &mut Vec<String>) {
+    if measured == 0 {
+        errors.push(format!("{label}: Tight budget={budget} requires measured > 0, got 0"));
         return;
     }
-    if let (Some(ia), Some(ib)) = (a.cost_audit_id(), b.cost_audit_id())
-        && ia != ib
-    {
-        COST_AUDIT.with(|audit| {
-            let mut st = audit.borrow_mut();
-            if st.active
-                && let (Some((ca, sta, _)), Some((cb, stb, _))) = (st.measured.get(&ia), st.measured.get(&ib))
-                && ca == cb
-                && sta == sa
-                && stb == sb
-            {
-                let cmd = ca.clone();
-                st.verified.insert(cmd);
-            }
-        });
+    let max_budget = measured.saturating_add(measured / 8).saturating_add(64);
+    if measured > budget {
+        errors.push(format!("{label}: regression measured={measured} > budget={budget}"));
+    } else if budget > max_budget {
+        errors.push(format!("{label}: loose budget={budget} > allowed max {max_budget} (measured={measured})"));
     }
 }
 
-/// Scaling rule comparing cost counters between input sizes `N` and `2N`.
-#[derive(Clone, Copy, Debug)]
-pub enum Scaling {
-    /// Must remain identical (`b == a`), proving O(1) independent of N.
-    Const,
-    /// Delta bounded by `max_delta` (`b <= a + max_delta`), e.g. O(log N) tree path.
-    Sublinear { max_delta: u64 },
-    /// At most proportional to 2x input (`b <= 2 * a + slack`), proving <= O(N).
-    Linear { slack: u64 },
-}
-
-impl Scaling {
-    #[doc(hidden)]
-    pub fn is_non_vacuous(self) -> bool {
-        match self {
-            Self::Const => true,
-            Self::Sublinear { max_delta } => max_delta < MAX_NON_VACUOUS_BOUND,
-            Self::Linear { slack } => slack < MAX_NON_VACUOUS_BOUND,
+/// Validate a closed cost vector for one role bank (`default_procs` is `1` for primary bank, `0` elsewhere).
+pub fn check_bank(
+    label: &str,
+    snap: &HomeSnapshot,
+    bank: Bank,
+    cells: &[Cell],
+    doubled: bool,
+    default_procs: u64,
+    errors: &mut Vec<String>,
+) {
+    for &c in Cost::ALL {
+        if !is_budgeted(c) {
+            continue;
         }
-    }
-
-    pub fn check(self, cost: Cost, a: u64, b: u64) -> std::result::Result<(), String> {
-        match self {
-            Self::Const if b == a => Ok(()),
-            Self::Const => Err(format!("{cost:?}: expected Const (b == a), got a={a}, b={b}")),
-            Self::Sublinear { max_delta } if b <= a.saturating_add(max_delta) => Ok(()),
-            Self::Sublinear { max_delta } => {
-                Err(format!("{cost:?}: expected Sublinear (b <= a + {max_delta}), got a={a}, b={b}"))
+        let measured = snap.get(bank, c);
+        match cells.iter().find(|cell| cell.cost() == c) {
+            None => {
+                let want = if c == Cost::LayrProcs { default_procs } else { 0 };
+                if measured != want {
+                    errors.push(format!("{label}.{c:?}: unlisted (expected {want}), got {measured}"));
+                }
             }
-            Self::Linear { slack } if b <= a.saturating_mul(2).saturating_add(slack) => Ok(()),
-            Self::Linear { slack } => Err(format!("{cost:?}: expected Linear (b <= 2*a + {slack}), got a={a}, b={b}")),
+            Some(cell) => {
+                let budget = cell.expected(doubled);
+                match cost_kind(c) {
+                    CostKind::Exact if measured != budget => {
+                        errors.push(format!("{label}.{c:?}: exact mismatch measured={measured} != expected={budget}"));
+                    }
+                    CostKind::Tight => check_tight(&format!("{label}.{c:?}"), measured, budget, errors),
+                    _ => {}
+                }
+            }
         }
     }
 }
 
-/// Compare `actual` against a golden `.cost.json` file stored next to the scenario.
-/// Zero-valued entries are stripped when normalizing both snapshots so hand-written
-/// `"X": 0` matches omitted zeros. When `UPDATE_EXPECT=1`, writes atomically via
-/// temp file + rename.
-pub fn assert_cost_golden(golden_path: &Path, actual: &CostSnapshot) -> Result<()> {
-    assert_cost_golden_with_update(golden_path, actual, crate::TestConfig::current().update_expect)
-}
-
-pub fn assert_cost_golden_with_update(golden_path: &Path, actual: &CostSnapshot, update: bool) -> Result<()> {
-    let norm_actual = normalize_snapshot(actual);
-    if update {
-        let json = format!("{}\n", serde_json::to_string_pretty(&norm_actual)?);
-        crate::atomic_write_text(golden_path, &json).with_context(|| format!("write golden cost {}", golden_path.display()))?;
-        return Ok(());
+/// Global CoW substrate invariant: on CoW filesystems (`ReflinkFiles > 0`), no bytes may fall back to copy.
+pub fn check_substrate_global(label: &str, snap: &HomeSnapshot, cow_fs: bool, errors: &mut Vec<String>) {
+    if cow_fs && snap.get_total(Cost::ReflinkFiles) > 0 && snap.get_total(Cost::CopyFallbackBytes) > 0 {
+        errors.push(format!(
+            "{label}: CoW filesystem had ReflinkFiles={} but CopyFallbackBytes={}",
+            snap.get_total(Cost::ReflinkFiles),
+            snap.get_total(Cost::CopyFallbackBytes)
+        ));
     }
-    let raw = fs::read_to_string(golden_path)
-        .with_context(|| format!("missing golden cost file {} (run with UPDATE_EXPECT=1 to create)", golden_path.display()))?;
-    let parsed: CostSnapshot =
-        serde_json::from_str(&raw).with_context(|| format!("parse golden cost {}", golden_path.display()))?;
-    let expected = normalize_snapshot(&parsed);
-    if expected != norm_actual {
-        bail!(
-            "cost golden mismatch at {}\nexpected: {:#?}\nactual:   {:#?}\n(run with UPDATE_EXPECT=1 if intentional)",
-            golden_path.display(),
-            expected,
-            norm_actual
-        );
+}
+
+pub fn check_net_ops(label: &str, snap: &HomeSnapshot, ops: &[NetOpCell], doubled: bool, errors: &mut Vec<String>) {
+    for &op in NetOp::ALL {
+        let measured = snap.net_op_total(op);
+        let expected = ops.iter().find(|c| c.op() == op).map_or(0, |c| c.expected(doubled));
+        if measured != expected {
+            errors.push(format!("{label}.ops.{op:?}: measured={measured} != expected={expected}"));
+        }
     }
-    Ok(())
 }
 
-fn normalize_snapshot(s: &CostSnapshot) -> CostSnapshot {
-    CostSnapshot(s.0.iter().filter(|&(_, &v)| v > 0).map(|(&k, &v)| (k, v)).collect())
+pub fn check_wire(label: &str, stats: WireStats, wire: &[WireCell], total_ops: u64, doubled: bool, errors: &mut Vec<String>) {
+    let cap = total_ops.saturating_mul(3).saturating_add(8).max(16);
+    if stats.connects > cap {
+        errors.push(format!("{label}.wire.Connects: {} > cap {cap} (total_ops={total_ops})", stats.connects));
+    }
+    for (metric, measured) in [(WireMetric::Sent, stats.sent), (WireMetric::Received, stats.received)] {
+        match wire.iter().find(|c| c.metric() == metric) {
+            None if measured != 0 => errors.push(format!("{label}.wire.{metric:?}: unlisted (expected 0), got {measured}")),
+            Some(cell) => check_tight(&format!("{label}.wire.{metric:?}"), measured, cell.expected(doubled), errors),
+            None => {}
+        }
+    }
 }
 
-/// Assert deterministic bounds on one or more `Cost` counters from a `CostSnapshot` or `MeasuredCost`.
-///
-/// Example:
-/// ```ignore
-/// assert_cost!(cost, {
-///     FilesHashed == 0,
-///     ObjectsWritten == 0,
-///     SqlStatements <= 30,
-/// });
-/// ```
-#[macro_export]
-macro_rules! assert_cost {
-    ($snap:expr, { $($c:ident $op:tt $v:expr),* $(,)? }) => {{
-        $crate::cost::check_and_record_cost(
-            &$snap,
-            &[$(($crate::Cost::$c, $crate::cost::CostOp::from_token(stringify!($op)), $v as u64)),*],
-        );
-    }};
+fn check_want_str(label: &str, actual: &str, want: Want, errors: &mut Vec<String>) {
+    match want {
+        Want::Exact(s) if actual.trim() != s => errors.push(format!("{label}: expected exact {s:?}, got {actual:?}")),
+        Want::Contains(s) if !actual.contains(s) => errors.push(format!("{label}: expected to contain {s:?}, got {actual:?}")),
+        Want::NonEmpty if actual.trim().is_empty() => errors.push(format!("{label}: expected non-empty output")),
+        Want::Exact(_) | Want::Contains(_) | Want::NonEmpty => {}
+        other => errors.push(format!("{label}: unsupported Want::{other:?} for string witness")),
+    }
 }
 
-/// Assert algorithmic scaling between snapshots measured at sizes `N` and `2N`.
-#[macro_export]
-macro_rules! assert_scaling {
-    ($a:expr, $b:expr, { $($c:ident : $rule:expr),* $(,)? }) => {{
-        $crate::cost::check_and_record_scaling(
-            &$a,
-            &$b,
-            &[$(($crate::Cost::$c, $rule)),*],
-        );
-    }};
+fn check_want_json(label: &str, val: &serde_json::Value, want: Want, world_n: usize, errors: &mut Vec<String>) {
+    let n = world_n as i64;
+    let len_of = |v: &serde_json::Value| v.as_array().map(Vec::len).or_else(|| v.as_object().map(serde_json::Map::len));
+    match want {
+        Want::Exact(s) if val.as_str() != Some(s) => errors.push(format!("{label}: expected {s:?}, got {val}")),
+        Want::Contains(s) if !val.as_str().is_some_and(|a| a.contains(s)) => {
+            errors.push(format!("{label}: missing {s:?} in {val}"))
+        }
+        Want::Int(x) if val.as_i64() != Some(x) => errors.push(format!("{label}: expected {x}, got {val}")),
+        Want::Bool(b) if val.as_bool() != Some(b) => errors.push(format!("{label}: expected {b}, got {val}")),
+        Want::NonEmpty if val.is_null() || val.as_str().is_some_and(|s| s.trim().is_empty()) || len_of(val) == Some(0) => {
+            errors.push(format!("{label}: expected non-empty JSON value, got {val}"));
+        }
+        Want::WorldN if val.as_i64() != Some(n) => errors.push(format!("{label}: expected WorldN={n}, got {val}")),
+        Want::WorldNPlus(off) if val.as_i64() != Some(n + off) => {
+            errors.push(format!("{label}: expected WorldN+{off}={}, got {val}", n + off))
+        }
+        Want::LenEqN if len_of(val) != Some(world_n) => errors.push(format!("{label}: expected len=={world_n}, got {val}")),
+        Want::LenAtLeastN if !len_of(val).is_some_and(|l| l >= world_n) => {
+            errors.push(format!("{label}: expected len>={world_n}, got {val}"))
+        }
+        Want::LenEq(k) if len_of(val) != Some(k) => errors.push(format!("{label}: expected len=={k}, got {val}")),
+        Want::LenAtLeast(k) if !len_of(val).is_some_and(|l| l >= k) => {
+            errors.push(format!("{label}: expected len>={k}, got {val}"))
+        }
+        _ => {}
+    }
+}
+
+fn resolve_witness_path(work_dir: &Path, rel: &str) -> PathBuf {
+    let mut out = work_dir.to_path_buf();
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Evaluate all declarative `Witness` entries against the command outcome and workspace root.
+pub fn check_witnesses(out: &Outcome, work_dir: &Path, ws: &[Witness], world_n: usize, errors: &mut Vec<String>) {
+    let want_exit = ws
+        .iter()
+        .find_map(|w| match *w {
+            Witness::Exit(c) => Some(c),
+            _ => None,
+        })
+        .unwrap_or(0);
+    if out.status_code != Some(want_exit) {
+        errors.push(format!(
+            "exit code: expected {want_exit}, got {:?}\nstdout: {}\nstderr: {}",
+            out.status_code, out.stdout, out.stderr
+        ));
+    }
+    let parsed_json = ws.iter().any(|w| matches!(w, Witness::Json(..))).then(|| out.json_value());
+    for w in ws {
+        match *w {
+            Witness::Exit(_) => {}
+            Witness::Stdout(want) => check_want_str("stdout", &out.stdout, want, errors),
+            Witness::Stderr(want) => check_want_str("stderr", &out.stderr, want, errors),
+            Witness::FileExists(rel) if !resolve_witness_path(work_dir, rel).exists() => {
+                errors.push(format!("expected file '{rel}' to exist"))
+            }
+            Witness::FileAbsent(rel) if resolve_witness_path(work_dir, rel).exists() => {
+                errors.push(format!("expected file '{rel}' to be absent"))
+            }
+            Witness::FileContains(rel, needle) => match fs::read_to_string(resolve_witness_path(work_dir, rel)) {
+                Ok(t) if t.contains(needle) => {}
+                Ok(t) => errors.push(format!("file '{rel}' missing {needle:?}, got {t:?}")),
+                Err(e) => errors.push(format!("read witness file '{rel}': {e}")),
+            },
+            Witness::Json(ptr, want) => match parsed_json.as_ref().unwrap() {
+                Ok(root) => match root.pointer(ptr) {
+                    Some(v) => check_want_json(&format!("json({ptr})"), v, want, world_n, errors),
+                    None => errors.push(format!("json pointer {ptr:?} missing in {root}")),
+                },
+                Err(e) => errors.push(format!("witness JSON parse failed: {e:#}")),
+            },
+            Witness::FileExists(_) | Witness::FileAbsent(_) => {}
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     #[test]
-    fn assert_cost_and_scaling_work_deterministically() {
-        let mut a = BTreeMap::new();
-        a.insert(Cost::FilesHashed, 1);
-        a.insert(Cost::SqlStatements, 10);
-        a.insert(Cost::ObjectsWritten, 3);
-        let sa = CostSnapshot(a);
-
-        let mut b = BTreeMap::new();
-        b.insert(Cost::FilesHashed, 1);
-        b.insert(Cost::SqlStatements, 10);
-        b.insert(Cost::ObjectsWritten, 4);
-        let sb = CostSnapshot(b);
-
-        assert_cost!(sa, { FilesHashed == 1, SqlStatements <= 10, CopyFallbackFiles == 0 });
-        assert_scaling!(sa, sb, {
-            FilesHashed: Scaling::Const,
-            SqlStatements: Scaling::Const,
-            ObjectsWritten: Scaling::Sublinear { max_delta: 2 },
-        });
+    fn tight_band_rejects_zero_under_budget_and_loose_ceilings() {
+        let mut errs = Vec::new();
+        check_tight("ok", 1000, 1100, &mut errs);
+        assert!(errs.is_empty(), "{errs:?}");
+        for (label, m, b) in [("zero", 0, 50), ("regress", 1000, 999), ("loose", 1000, 2000)] {
+            errs.clear();
+            check_tight(label, m, b, &mut errs);
+            assert_eq!(errs.len(), 1, "{label} must fail");
+        }
     }
 
     #[test]
-    #[should_panic(expected = "cost contract broken")]
-    fn assert_cost_panics_on_violation() {
-        let mut a = BTreeMap::new();
-        a.insert(Cost::FilesHashed, 2);
-        let sa = CostSnapshot(a);
-        assert_cost!(sa, { FilesHashed == 0 });
-    }
-
-    #[test]
-    #[should_panic(expected = "scaling contract broken")]
-    fn assert_scaling_panics_on_violation() {
-        let mut a = BTreeMap::new();
-        a.insert(Cost::SqlStatements, 10);
-        let mut b = BTreeMap::new();
-        b.insert(Cost::SqlStatements, 25);
-        assert_scaling!(CostSnapshot(a), CostSnapshot(b), { SqlStatements: Scaling::Const });
-    }
-
-    #[test]
-    fn golden_handles_zero_normalization_mismatch_and_atomic_update() {
-        let sb = crate::Sandbox::new("cost-golden").unwrap();
-        let golden = sb.dir().join("sample.cost.json");
-        let mut map = BTreeMap::new();
-        map.insert(Cost::FilesHashed, 1);
-        let snap = CostSnapshot(map);
-
-        // Missing golden fails loudly.
-        assert!(assert_cost_golden_with_update(&golden, &snap, false).is_err());
-
-        // Atomic update writes golden, then check passes.
-        assert_cost_golden_with_update(&golden, &snap, true).unwrap();
-        assert_cost_golden_with_update(&golden, &snap, false).unwrap();
-
-        // Explicit zero in hand-written golden normalizes identically to omitted zero.
-        fs::write(&golden, "{\"FilesHashed\": 1, \"ObjectsWritten\": 0}\n").unwrap();
-        assert_cost_golden_with_update(&golden, &snap, false).unwrap();
-
-        // Mismatch fails loudly.
-        let mut diff = BTreeMap::new();
-        diff.insert(Cost::FilesHashed, 2);
-        assert!(assert_cost_golden_with_update(&golden, &CostSnapshot(diff), false).is_err());
-    }
-
-    #[test]
-    fn runtime_cost_audit_rejects_vacuous_forged_and_colliding_bypasses() {
-        let mut raw_map = BTreeMap::new();
-        raw_map.insert(Cost::CliInvocations, 1);
-        raw_map.insert(Cost::DbOpens, 4);
-        let fabricated_identical = CostSnapshot(raw_map.clone());
-        let zero_const: u64 = 0;
-
-        begin_cost_audit();
-        let m_trust = record_measured(CostSnapshot(raw_map.clone()), BTreeSet::new(), BTreeMap::new(), "trust", true);
-        let m_sys = record_measured(CostSnapshot(raw_map.clone()), BTreeSet::new(), BTreeMap::new(), "sys", true);
-        let m_trust2 = record_measured(CostSnapshot(raw_map.clone()), BTreeSet::new(), BTreeMap::new(), "trust", true);
-
-        // 1. Default and fabricated-identical CostSnapshots have no audit ID -> NOT credited
-        let fake = CostSnapshot::default();
-        assert_cost!(fake, { DbOpens == 0 });
-        assert_cost!(fabricated_identical, { DbOpens <= 10 });
-        assert_scaling!(fabricated_identical, m_trust, { DbOpens: Scaling::Const });
-        // 2. Vacuous >= 0 (including computed 0 + 0), absurd <= 10_000 / u64::MAX, sentinel CliInvocations -> NOT credited
-        assert_cost!(m_trust, { DbOpens >= zero_const });
-        assert_cost!(m_trust, { DbOpens <= 10_000 });
-        assert_cost!(m_trust, { DbOpens <= u64::MAX });
-        assert_cost!(m_trust, { CliInvocations == 1 });
-        // 3. Self-scaling (same audit ID), cross-command scaling, absurd slack, sentinel scaling -> NOT credited
-        assert_scaling!(m_trust, m_trust, { DbOpens: Scaling::Const });
-        assert_scaling!(m_trust, m_sys, { DbOpens: Scaling::Const });
-        assert_scaling!(m_trust, m_trust2, { DbOpens: Scaling::Linear { slack: 10_000 } });
-        assert_scaling!(m_trust, m_trust2, { CliInvocations: Scaling::Const });
-        assert!(finish_cost_audit().is_empty(), "vacuous/forged/mismatched assertions must never credit a command");
-
-        // 4. Unique measurement identity: identical counters for `trust` and `sys` credit ONLY `trust` when asserting `m_trust`!
-        begin_cost_audit();
-        let m_trust = record_measured(CostSnapshot(raw_map.clone()), BTreeSet::new(), BTreeMap::new(), "trust", true);
-        let _m_sys_identical = record_measured(CostSnapshot(raw_map.clone()), BTreeSet::new(), BTreeMap::new(), "sys", true);
-        assert_cost!(m_trust, { DbOpens <= 10 });
-        let verified = finish_cost_audit();
-        assert!(verified.contains("trust"));
-        assert!(!verified.contains("sys"), "asserting on `trust` must NEVER credit `sys` with identical counters");
-
-        // 5. Cross-thread MeasuredCost uses process-wide unique IDs and never collides with another thread's audit!
-        let foreign_map = raw_map.clone();
-        let foreign = std::thread::spawn(move || {
-            begin_cost_audit();
-            let m = record_measured(CostSnapshot(foreign_map), BTreeSet::new(), BTreeMap::new(), "why", true);
-            let _ = finish_cost_audit();
-            m
-        })
-        .join()
-        .unwrap();
-        begin_cost_audit();
-        let _local = record_measured(CostSnapshot(raw_map), BTreeSet::new(), BTreeMap::new(), "trust", true);
-        assert_cost!(foreign, { DbOpens <= 10 });
-        assert!(finish_cost_audit().is_empty(), "cross-thread MeasuredCost must never collide with local audit IDs");
-
-        // 6. Net contract requires an upper bound (==, <=, <) on NetRequests; >= 1 alone must not credit.
-        let mut net_map = BTreeMap::new();
-        net_map.insert(Cost::CliInvocations, 1);
-        net_map.insert(Cost::NetRequests, 2);
-        net_map.insert(Cost::NetBytesSent, 64);
-        let ops: BTreeSet<String> = ["git/fetch".to_string()].into_iter().collect();
-        begin_cost_audit();
-        let m_net = record_measured(CostSnapshot(net_map), ops, BTreeMap::new(), "pull", true);
-        assert_cost!(m_net, { NetRequests >= 1, NetBytesSent >= 1 });
-        assert!(finish_net_cost_audit().is_empty(), "unbounded NetRequests >= 1 must not satisfy net_contract");
+    fn ledger_roundtrip_flock_and_delta_checks() {
+        let sb = crate::Sandbox::new("ledger-unit").unwrap();
+        let h = LedgerHandle::create(sb.home()).unwrap();
+        h.drain(Duration::from_secs(1)).unwrap();
+        let s0 = h.read_snapshot();
+        assert_eq!((s0.leaf_hash, s0.get(Bank::Cli, Cost::DbOpens)), (0, 0));
     }
 }
