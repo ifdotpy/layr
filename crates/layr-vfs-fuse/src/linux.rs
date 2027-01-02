@@ -296,7 +296,6 @@ struct StaleMount {
     dev: u64,
     src: String,
     mode: DetachMode,
-    sess: Option<BackgroundSession>,
 }
 
 struct StaleEntry {
@@ -306,7 +305,7 @@ struct StaleEntry {
 
 impl StaleMount {
     fn new(mp: PathBuf, dev: u64, src: String) -> Self {
-        Self { mp, dev, src, mode: Closing, sess: None }
+        Self { mp, dev, src, mode: Closing }
     }
 
     fn try_resolve_abort(&mut self) -> bool {
@@ -319,38 +318,25 @@ impl StaleMount {
         false
     }
 
-    fn detach_now(&self, no_threads: bool) -> bool {
+    fn resolve_and_detach(&mut self, no_threads: bool) -> bool {
+        if (self.dev == 0 || matches!(self.mode, Closing)) && self.try_resolve_abort() {
+            return true;
+        }
         let mode = if no_threads && matches!(self.mode, Closing) { Unprobed } else { self.mode };
         self.dev != 0 && detach_layr_mounts_inner(&self.mp, self.dev, &self.src, true, mode).is_ok()
     }
-
-    fn resolve_and_detach(&mut self, no_threads: bool) -> bool {
-        ((self.dev == 0 || matches!(self.mode, Closing)) && self.try_resolve_abort()) || self.detach_now(no_threads)
-    }
 }
 
-fn finish_stale(
-    stale: &Mutex<Vec<StaleEntry>>,
-    e: &Arc<Mutex<Option<StaleMount>>>,
-    cleared: bool,
-    sess: Option<BackgroundSession>,
-    mut g: MutexGuard<'_, Option<StaleMount>>,
-) -> Option<BackgroundSession> {
-    let ret = if cleared {
-        g.take().and_then(|mut m| m.sess.take())
-    } else {
-        if let Some(s) = sess
-            && let Some(m) = g.as_mut()
-        {
-            m.sess = Some(s);
-        }
-        None
-    };
+fn drain_entry(stale: &Mutex<Vec<StaleEntry>>, e: &Arc<Mutex<Option<StaleMount>>>, no_threads: bool) {
+    let mut g = unpoison(e.lock());
+    let cleared = g.as_mut().is_none_or(|m| m.resolve_and_detach(no_threads));
+    if cleared {
+        *g = None;
+    }
     drop(g);
     if cleared {
         unpoison(stale.lock()).retain(|x| !Arc::ptr_eq(&x.inner, e));
     }
-    ret
 }
 
 fn try_abort(fd: Option<fs::File>) -> bool {
@@ -378,62 +364,42 @@ fn open_verified_abort_fd(f: Option<&mut fs::File>, id: u64, dev: u64, src: &str
 fn abort_and_reap(
     abort_fd: Option<fs::File>,
     mut sess: BackgroundSession,
-    item: Option<StaleMount>,
+    mut item: Option<StaleMount>,
     stale: Arc<Mutex<Vec<StaleEntry>>>,
 ) -> Option<(JoinHandle<()>, Receiver<Option<io::Error>>)> {
     let aborted = try_abort(abort_fd);
     sess.disarm_mount();
-    // Publish pending cleanup ownership BEFORE spawning or signaling callers so an immediate
-    // `unmount_all`/`Drop` or concurrent `mount_line` can never miss or bypass it.
-    let entry = item.map(|mut m| {
+    if let Some(m) = item.as_mut() {
         if aborted {
             m.mode = Dead;
         }
+        // Resolve `dev == 0` and retry verified fusectl abort before publishing or spawning
+        // so the kernel connection dies immediately even if a detach helper is slow.
+        if (m.dev == 0 || matches!(m.mode, Closing)) && m.try_resolve_abort() {
+            item = None;
+        }
+    }
+    // Publish cleanup ownership synchronously BEFORE spawning or returning so an immediate
+    // `unmount_all`/`Drop` or concurrent `mount_line` can never miss or bypass it.
+    if let Some(m) = item {
         let mp = m.mp.clone();
-        let inner = Arc::new(Mutex::new(Some(m)));
-        unpoison(stale.lock()).push(StaleEntry { mp, inner: inner.clone() });
-        inner
-    });
-    let sess_slot = Arc::new(Mutex::new(Some(sess)));
+        let entry = Arc::new(Mutex::new(Some(m)));
+        unpoison(stale.lock()).push(StaleEntry { mp, inner: entry.clone() });
+        let (e_bg, stale_bg) = (entry.clone(), stale.clone());
+        if Builder::new().name("fuse-detach".into()).spawn(move || drain_entry(&stale_bg, &e_bg, false)).is_err() {
+            drain_entry(&stale, &entry, true);
+        }
+    }
+    // Reap `sess` on its own lock-free thread: never holds any stale-entry mutex across
+    // `sess.join()` and never waits behind detach helpers or concurrent `drain_stale()`.
     let (tx, rx) = sync_channel(1);
-    let (slot_bg, entry_bg, stale_bg) = (sess_slot.clone(), entry.clone(), stale.clone());
-    let Ok(h) = Builder::new().name("fuse-reap".into()).spawn(move || {
-        let mut sess = unpoison(slot_bg.lock()).take();
-        let join = |s: &mut Option<BackgroundSession>, w| {
-            s.as_ref().is_some_and(|x| x.connection_ended(w)).then(|| s.take().unwrap().join().err()).flatten()
-        };
-        let Some(e) = entry_bg else {
-            let _ = tx.send(join(&mut sess, ms(200)));
-            return;
-        };
-        let mut g = unpoison(e.lock());
-        // Resolve `dev == 0` and retry verified fusectl abort BEFORE computing `fast` so a slow
-        // detach helper can never precede error delivery after a successful abort.
-        if let Some(m) = g.as_mut()
-            && (m.dev == 0 || matches!(m.mode, Closing))
-            && m.try_resolve_abort()
-        {
-            *g = None;
-        }
-        let fast = g.as_ref().is_none_or(|m| matches!(m.mode, Dead)) || sess.as_ref().is_some_and(|s| s.connection_ended(ms(0)));
-        if fast {
-            let _ = tx.send(join(&mut sess, ms(200)));
-        }
-        let cleared = g.as_ref().is_none_or(|m| m.detach_now(false));
-        if !fast {
-            let _ = tx.send(join(&mut sess, if cleared { ms(200) } else { ms(0) }));
-        }
-        finish_stale(&stale_bg, &e, cleared, sess, g);
-    }) else {
-        // Thread spawn failed (e.g. RLIMIT_NPROC): try inline verified abort/detach without
-        // spawning threads, keeping the entry visible in `stale` until verified cleared.
-        if let Some(e) = entry {
-            let mut g = unpoison(e.lock());
-            let cleared = g.as_mut().is_none_or(|m| m.resolve_and_detach(true));
-            finish_stale(&stale, &e, cleared, unpoison(sess_slot.lock()).take(), g);
-        }
-        return None;
-    };
+    let h = Builder::new()
+        .name("fuse-reap".into())
+        .spawn(move || {
+            let err = sess.connection_ended(ms(200)).then(|| sess.join().err()).flatten();
+            let _ = tx.send(err);
+        })
+        .ok()?;
     Some((h, rx))
 }
 
@@ -1002,11 +968,7 @@ impl FuseHub {
     pub fn drain_stale(&self) {
         let entries: Vec<_> = unpoison(self.stale.lock()).iter().map(|e| e.inner.clone()).collect();
         for e in entries {
-            let mut g = unpoison(e.lock());
-            let cleared = g.as_mut().is_none_or(|m| m.resolve_and_detach(false));
-            if let Some(sess) = finish_stale(&self.stale, &e, cleared, None, g) {
-                let _ = abort_and_reap(None, sess, None, self.stale.clone());
-            }
+            drain_entry(&self.stale, &e, false);
         }
     }
 
