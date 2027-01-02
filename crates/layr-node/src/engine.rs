@@ -16,16 +16,27 @@ use anyhow::{Context, Result, anyhow, bail};
 use layr_net::PeerClient;
 use layr_objects::{
     EntryKind, ObjectId, ObjectPool, Tree, decode_and_verify_blob_frame,
-    fsutil::{LocalTool, local_tool_cmd, lossy},
+    fsutil::{LocalTool, local_tool_cmd, lossy, path_lossy, unpoison},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, create_dir_all, read_dir},
+    hash::Hash,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, Weak},
 };
+
+pub(crate) fn keyed_lock<K: Eq + Hash, L: Default>(map: &Mutex<HashMap<K, Weak<L>>>, key: K) -> Arc<L> {
+    let mut g = unpoison(map.lock());
+    g.retain(|_, w| w.strong_count() > 0);
+    g.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
+        let lock = Arc::new(L::default());
+        g.insert(key, Arc::downgrade(&lock));
+        lock
+    })
+}
 
 pub const MAX_IDLE_RO_MOUNTS: usize = 8;
 
@@ -104,7 +115,7 @@ pub struct NodeImageEngine {
     pub(crate) nvme_pool_bytes: Arc<AtomicU64>,
     pub(crate) max_idle_ro_mounts: usize,
     pub(crate) max_nvme_bytes: u64,
-    ro_mount_lock: Mutex<()>,
+    ro_tree_locks: Mutex<HashMap<ObjectId, Weak<Mutex<()>>>>,
     ro_use_seq: AtomicU64,
     pub(crate) ro_mounts: Mutex<HashMap<String, Arc<SharedRoMount>>>,
     /// Maps `tree_hex` -> active lease holder IDs (CI pod IDs and containerd snapshot keys).
@@ -113,11 +124,11 @@ pub struct NodeImageEngine {
 }
 
 impl NodeImageEngine {
-    fn mounts_l(&self) -> MutexGuard<'_, HashMap<String, Arc<SharedRoMount>>> {
-        self.ro_mounts.lock().unwrap()
+    pub(crate) fn mounts_l(&self) -> MutexGuard<'_, HashMap<String, Arc<SharedRoMount>>> {
+        unpoison(self.ro_mounts.lock())
     }
     fn leases_l(&self) -> MutexGuard<'_, HashMap<String, HashSet<String>>> {
-        self.ro_leases.lock().unwrap()
+        unpoison(self.ro_leases.lock())
     }
     pub fn new(
         data_root: PathBuf,
@@ -147,7 +158,7 @@ impl NodeImageEngine {
             nvme_pool_bytes: Arc::new(AtomicU64::new(0)),
             max_idle_ro_mounts: MAX_IDLE_RO_MOUNTS,
             max_nvme_bytes: 0,
-            ro_mount_lock: Mutex::new(()),
+            ro_tree_locks: Mutex::new(HashMap::new()),
             ro_use_seq: AtomicU64::new(1),
             ro_mounts: Mutex::new(HashMap::new()),
             ro_leases: Mutex::new(HashMap::new()),
@@ -206,7 +217,7 @@ impl NodeImageEngine {
                 if !m.is_file() {
                     continue;
                 }
-                let fname = f.file_name().to_string_lossy().into_owned();
+                let fname = path_lossy(f.file_name());
                 let Ok(id) = ObjectId::from_hex(&fname) else { continue };
                 files.push((m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len(), id, p));
             }
@@ -374,22 +385,15 @@ impl NodeImageEngine {
         Ok(AttachedBlockDevice::Nbd(NbdServer::start(backend)?))
     }
 
-    fn touch_ro_mount(&self, key: &str) -> Option<Arc<SharedRoMount>> {
+    fn try_hit_ro_mount(&self, key: &str, holder_id: Option<&str>) -> Option<(Arc<SharedRoMount>, bool, usize)> {
+        // Hold `ro_mounts` while recording the lease (consistent `ro_mounts` -> `ro_leases` order)
+        // so `evict_idle_ro_mounts` can never evict a mount between hit lookup and lease insert.
         let mounts = self.mounts_l();
         let existing = mounts.get(key)?.clone();
         existing.last_used_seq.store(self.ro_use_seq.fetch_add(1, Relaxed), Relaxed);
-        Some(existing)
-    }
-
-    fn record_ro_lease(&self, key: &str, holder_id: Option<&str>) {
         if let Some(h) = holder_id {
             self.leases_l().entry(key.to_owned()).or_default().insert(h.to_owned());
         }
-    }
-
-    fn try_hit_ro_mount(&self, key: &str, holder_id: Option<&str>) -> Option<(Arc<SharedRoMount>, bool, usize)> {
-        let existing = self.touch_ro_mount(key)?;
-        self.record_ro_lease(key, holder_id);
         Some((existing, true, 0))
     }
 
@@ -407,7 +411,9 @@ impl NodeImageEngine {
             return Ok(hit);
         }
 
-        let _guard = self.ro_mount_lock.lock().unwrap();
+        // Per-tree lock so a slow remote fetch for tree A never blocks mounting local tree B.
+        let tree_lock = keyed_lock(&self.ro_tree_locks, tree_id);
+        let _guard = unpoison(tree_lock.lock());
         if let Some(hit) = self.try_hit_ro_mount(&key, holder_id) {
             return Ok(hit);
         }
@@ -432,8 +438,14 @@ impl NodeImageEngine {
             last_used_seq: AtomicU64::new(self.ro_use_seq.fetch_add(1, Relaxed)),
             _block_dev: block_dev,
         });
-        let entry = self.mounts_l().entry(key.clone()).or_insert_with(|| shared.clone()).clone();
-        self.record_ro_lease(&key, holder_id);
+        let entry = {
+            let mut mounts = self.mounts_l();
+            let entry = mounts.entry(key.clone()).or_insert_with(|| shared.clone()).clone();
+            if let Some(h) = holder_id {
+                self.leases_l().entry(key).or_default().insert(h.to_owned());
+            }
+            entry
+        };
         self.pin_tree_on_peer(peer_url, tree_id);
         Ok((entry, false, prefetched))
     }
@@ -455,7 +467,7 @@ impl NodeImageEngine {
         Ok(RoLeaseResponse {
             ok: true,
             tree_id: tree_id.to_hex(),
-            mount_point: ro.mount_point.to_string_lossy().to_string(),
+            mount_point: path_lossy(&ro.mount_point),
             baseline_mtime: ro.manifest.baseline_mtime,
             total_bytes: ro.manifest.total_bytes,
             shared_ro_hit: hit,
@@ -490,12 +502,13 @@ impl NodeImageEngine {
 
     /// Evict least-recently-used RO EROFS mounts not referenced by any active lease holder.
     pub fn evict_idle_ro_mounts(&self, keep_idle: usize) {
-        let active_keys: HashSet<_> = self.leases_l().keys().cloned().collect();
         let evicted: Vec<Arc<SharedRoMount>> = {
+            // Consistent `ro_mounts` -> `ro_leases` lock order prevents evicting a mount being acquired.
             let mut ro_map = self.mounts_l();
+            let leases = self.leases_l();
             let mut idle: Vec<_> = ro_map
                 .iter()
-                .filter(|(k, _)| !active_keys.contains(*k))
+                .filter(|(k, _)| !leases.contains_key(*k))
                 .map(|(k, v)| (v.last_used_seq.load(Relaxed), k.clone()))
                 .collect();
             if idle.len() <= keep_idle {
@@ -516,8 +529,11 @@ impl NodeImageEngine {
 
     /// Tear down all RO mounts on daemon shutdown.
     pub fn shutdown_ro_mounts(&self) {
-        self.leases_l().clear();
-        let ro_list: Vec<Arc<SharedRoMount>> = self.mounts_l().drain().map(|(_, v)| v).collect();
+        let ro_list: Vec<Arc<SharedRoMount>> = {
+            let mut ro_map = self.mounts_l();
+            self.leases_l().clear();
+            ro_map.drain().map(|(_, v)| v).collect()
+        };
         for ro in ro_list {
             let _ = ro.device.flush_hotset();
             let _ = umount_lazy(&ro.mount_point);

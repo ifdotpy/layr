@@ -42,7 +42,7 @@ use clang::{Search, TRACE_FLAGS, TraceErr, TraceState, normalize_lexical, suppor
 use layr_core::{ProjectDb, now_unix};
 use layr_objects::{
     ObjectId, ObjectPool,
-    fsutil::{FileStatKey, lossy, user_exec_cmd},
+    fsutil::{FileStatKey, ensure_parent_dir, lossy, path_lossy, unpoison, user_exec_cmd},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, to_vec};
@@ -1000,9 +1000,7 @@ impl PreparedCompileMiss {
         use PrepOutcome::*;
         use TraceErr as TE;
         let CompilePrep { version, direct_key, direct: eligible, clang_pp, source_hash, source_stat, source_flags } = prep;
-        if let Some(p) = resolve_under(&ctx.cwd, parsed.dep_file.as_ref().unwrap_or(&parsed.output_file)).parent() {
-            let _ = create_dir_all(p);
-        }
+        let _ = ensure_parent_dir(&resolve_under(&ctx.cwd, parsed.dep_file.as_ref().unwrap_or(&parsed.output_file)));
         let prep_started = SystemTime::now();
         let Some(pp) = run_preprocessor(compiler, parsed, ctx, parsed.trace_eligible(), clang_pp) else {
             return Passthrough("preprocessor failed");
@@ -2087,7 +2085,7 @@ fn compute_action_key(
             all_no_probes &= flags.no_probes;
             all_gcc_safe &= flags.gcc_raw_safe;
             hasher.update(hex.as_bytes());
-            let key = path.to_string_lossy().into_owned();
+            let key = path_lossy(&path);
             if let Some((prev, _)) = headers.insert(key, (hex.clone(), stat))
                 && prev != hex
             {
@@ -2191,7 +2189,7 @@ fn store_cc_object(
 }
 
 fn direct_uncacheable_lock() -> MutexGuard<'static, HashSet<(String, String)>> {
-    DIRECT_UNCACHEABLE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+    unpoison(DIRECT_UNCACHEABLE.get_or_init(Default::default).lock())
 }
 
 fn is_direct_uncacheable(direct_key: &str, action_key: &str) -> bool {
@@ -2404,7 +2402,7 @@ pub(super) fn profile_inputs_unchanged(db: &ProjectDb, p: &PreparedCompileMiss) 
 fn profile_input_stat_and_digest(db: &ProjectDb, path: &Path) -> Option<(String, FileStatKey)> {
     let canon = canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let cache_path = db.path().with_file_name(PROFILE_DIGESTS_FILE_NAME);
-    let path_key = canon.to_string_lossy().into_owned();
+    let path_key = path_lossy(&canon);
     hash_file_blake3_with_memo(
         &canon,
         |sk| {

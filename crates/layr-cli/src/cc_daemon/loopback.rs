@@ -3,7 +3,7 @@
 use super::{CLIENT_IO_TIMEOUT, CcDaemonState, IDLE_READ_TIMEOUT, read_line_max, run_accept, run_cc_client, serve_cc_io};
 use anyhow::{Context, Result};
 use layr_net::{LocalLoopbackClient, pairing::constant_time_eq};
-use layr_objects::fsutil::{open_nofollow, sha256_hex};
+use layr_objects::fsutil::{ensure_parent_dir, open_nofollow, sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_str, to_vec};
 use std::fs::{self, File};
@@ -53,9 +53,7 @@ fn proof(domain: &[u8], token: &str, nonce: &str) -> String {
 }
 
 fn lock_addr(path: &Path) -> io::Result<File> {
-    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(p)?;
-    }
+    ensure_parent_dir(path)?;
     let f = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path.with_extension("addr.lock"))?;
     let deadline = Instant::now() + LOCK_TIMEOUT;
     loop {

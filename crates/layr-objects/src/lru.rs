@@ -94,26 +94,26 @@ impl<K: Eq + Hash + Clone, V> StampedLru<K, V> {
         None
     }
 
-    /// Evict LRU entries until `self.len() <= max_len`, returning all evicted values.
-    pub fn evict_to_len(&mut self, max_len: usize) -> Vec<V> {
-        let mut evicted = vec![];
-        while self.map.len() > max_len {
+    fn evict_excess(&mut self, excess: usize, mut weight: impl FnMut(&V) -> usize) -> (usize, Vec<V>) {
+        let (mut removed, mut evicted) = (0usize, vec![]);
+        while removed < excess {
             let Some((_, v)) = self.pop_lru() else { break };
+            removed = removed.saturating_add(weight(&v));
             evicted.push(v);
         }
         self.compact_if_needed();
-        evicted
+        (removed, evicted)
+    }
+
+    /// Evict LRU entries until `self.len() <= max_len`, returning all evicted values.
+    pub fn evict_to_len(&mut self, max_len: usize) -> Vec<V> {
+        self.evict_excess(self.map.len().saturating_sub(max_len), |_| 1).1
     }
 
     /// Evict LRU entries until `*used <= cap`, returning all evicted values.
     pub fn evict_bytes(&mut self, used: &mut usize, cap: usize, item_len: impl Fn(&V) -> usize) -> Vec<V> {
-        let mut evicted = vec![];
-        while *used > cap {
-            let Some((_, v)) = self.pop_lru() else { break };
-            *used = used.saturating_sub(item_len(&v));
-            evicted.push(v);
-        }
-        self.compact_if_needed();
+        let (removed, evicted) = self.evict_excess(used.saturating_sub(cap), item_len);
+        *used = used.saturating_sub(removed);
         evicted
     }
 

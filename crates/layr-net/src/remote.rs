@@ -24,8 +24,7 @@ use layr_core::{
 use layr_objects::{
     GitHashAlgo, GitObjKind, GitOid, ObjectId, Tree, WrappedLayerKey,
     cost::{self, Cost, NetOp},
-    fsutil::lossy,
-    fsutil::{opt_io, write_file_atomic},
+    fsutil::{ensure_parent_dir, lossy, opt_io, path_lossy, write_file_atomic},
     unwrap_layer_key,
 };
 use rusqlite::params;
@@ -88,7 +87,7 @@ impl RemoteTransport {
         }
         if let Some(rest) = url.strip_prefix("s3+file://") {
             let p = PathBuf::from(rest);
-            let bucket = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "local".to_string());
+            let bucket = p.file_name().map(path_lossy).unwrap_or_else(|| "local".to_string());
             return Ok(Self::S3 { bucket, prefix: String::new(), endpoint: None, local_dir: Some(p) });
         }
         if let Some(rest) = url.strip_prefix("s3://") {
@@ -357,9 +356,7 @@ impl S3Store {
     pub async fn put_bytes_if_match_async(&self, rel: &str, bytes: Vec<u8>, cond: Option<&str>) -> Result<bool> {
         if let Some(p) = self.local_path(rel) {
             let _lock = if let Some(expected) = cond {
-                if let Some(parent) = p.parent() {
-                    fs::create_dir_all(parent)?;
-                }
+                ensure_parent_dir(&p)?;
                 let lock_file =
                     fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(p.with_extension("lock"))?;
                 lock_file.lock()?;
@@ -401,7 +398,7 @@ impl S3Store {
             with_aws_tmp_file(|tmp| {
                 fs::write(tmp, &bytes)?;
                 let mut args = vec!["s3api", "put-object", "--bucket", &bucket, "--key", &key, "--body"];
-                let tmp_s = tmp.to_string_lossy().into_owned();
+                let tmp_s = path_lossy(tmp);
                 args.push(&tmp_s);
                 if let Some(ref c) = cond_owned {
                     if c == "*" {
@@ -641,17 +638,12 @@ pub fn sync_pull_git_layers(
                     repo.check_tree_transition_safe(&line, &old_heads, &line.layer_heads)?;
                 }
                 let updated_heads_map = repo.db.write(|tx| {
-                    let cur_json: String = tx.query_row(
-                        "SELECT layer_heads_json FROM lines WHERE name = ?1",
-                        params![line.name],
-                        |r| r.get(0),
-                    )?;
+                    let cur_json = layr_core::db::line_heads_json_conn(tx, &line.name)?.unwrap_or_default();
                     let mut cur: BTreeMap<_, _> = from_str(&cur_json).unwrap_or_default();
-                    for (lname, oid) in &applied { cur.insert(lname.clone(), oid.clone()); }
-                    tx.execute(
-                        "UPDATE lines SET layer_heads_json = ?1, pending_from_heads_json = COALESCE(pending_from_heads_json, ?2), write_activity_gen = write_activity_gen + 1 WHERE name = ?3",
-                        params![to_string(&cur)?, cur_json, line.name],
-                    )?;
+                    for (lname, oid) in &applied {
+                        cur.insert(lname.clone(), oid.clone());
+                    }
+                    layr_core::db::advance_line_heads_tx(tx, &line.name, &to_string(&cur)?, &cur_json)?;
                     Ok(cur)
                 })?;
                 line.layer_heads = updated_heads_map;

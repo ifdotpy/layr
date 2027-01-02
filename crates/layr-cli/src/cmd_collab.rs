@@ -12,7 +12,7 @@ use layr_core::{
     git::{LocalGitSubcmd, local_git_cmd},
     normalize_repo_path, short_oid,
 };
-use layr_objects::fsutil::lossy;
+use layr_objects::fsutil::{FileStatKey, lossy, path_lossy};
 use layr_run::*;
 use serde_json::{from_str, json, to_value};
 use std::{
@@ -35,7 +35,7 @@ impl RunHost for FuseHost {
                 project: repo.project.clone(),
                 line_name: line.name.clone(),
                 mount_point: line.path.clone(),
-                state_dir: repo.project_dir.join("vfs-state").join(&line.name).to_string_lossy().into_owned(),
+                state_dir: path_lossy(repo.project_dir.join("vfs-state").join(&line.name)),
                 baseline_mtime: warm.baseline_mtime,
                 managed_links: std::mem::take(&mut warm.managed_links),
                 layer_heads: line.layer_heads.clone(),
@@ -614,7 +614,7 @@ pub fn cmd_cache_save(
                     &format!("{cname}-erofs"),
                     &dir,
                     platform,
-                    external.then(|| root.to_string_lossy().into_owned()),
+                    external.then(|| path_lossy(&root)),
                     None,
                     ctx.json,
                 )
@@ -801,7 +801,7 @@ pub(crate) fn warm_line_mode(
     explicit: bool,
     fresh_checkout: bool,
     from_hint: Option<&str>,
-    lowered_out: Option<&mut HashMap<String, (layr_objects::fsutil::FileStatKey, layr_objects::fsutil::FileStatKey, u32)>>,
+    lowered_out: Option<&mut HashMap<String, (FileStatKey, FileStatKey, u32)>>,
 ) -> Result<CacheOutcomes> {
     let cache_existed = !explicit && repo.project_dir.join("caches").join(&line.name).symlink_metadata().is_ok();
     let root = line.root();

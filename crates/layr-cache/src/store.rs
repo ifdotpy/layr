@@ -18,7 +18,7 @@ use SkipReason::*;
 use anyhow::{Context, Result, anyhow, bail};
 use layr_core::{
     CacheDecl, LineRecord, ProjectDb, Repo, RepoConfig, WORK_SLOTS_DIR,
-    db::{CACHE_FORMAT_TREE, WarmCacheAttach, default_cache_format},
+    db::{CACHE_FORMAT_TREE, WarmCacheAttach, default_cache_format, delete_cache_entry_tx},
     git::{LocalGitSubcmd, local_git_cmd},
     normalize_repo_path, now_unix,
 };
@@ -28,8 +28,8 @@ use layr_objects::{
     GitHashAlgo, GitObjKind, GitOid, ObjectId, Tree, TreeEntry,
     cost::{Cost, inc},
     fsutil::{
-        FileStatKey, LstatExt, advance_clock_marker, create_symlink, dir_tracks_mapped_writes, open_nofollow, path_ancestors,
-        set_link_mtime, set_mtime,
+        FileStatKey, LstatExt, advance_clock_marker, create_symlink, dir_tracks_mapped_writes, ensure_parent_dir, lstat_opt,
+        now_unix_nanos, open_nofollow, opt_io, path_ancestors, path_lossy, set_link_mtime, set_mtime,
     },
     git_hash_with,
     reflink::{make_tree_removable, reflink_file_exact, reflink_workspace},
@@ -105,10 +105,7 @@ pub(crate) fn action_cache_totals(conn: &Connection) -> SqlResult<(usize, u64)> 
 }
 
 pub(crate) fn delete_cache_key_tx(tx: &Transaction<'_>, c: &CacheEntryRecord, toolchain: &str) -> rusqlite::Result<usize> {
-    tx.execute(
-        "DELETE FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain=?5",
-        params![c.commit_oid, c.cache_name, c.os, c.arch, toolchain],
-    )
+    delete_cache_entry_tx(tx, &c.commit_oid, &c.cache_name, &c.os, &c.arch, toolchain)
 }
 
 pub(crate) fn delete_cache_key_if_stale_tx(
@@ -224,7 +221,7 @@ pub(crate) fn relocate_dir(
     let eff_baseline = rep.baseline_mtime.unwrap_or_else(|| clamp_baseline_mtime(entry_baseline_mtime));
     let mut meta = origin.unwrap_or_default();
     (meta.origin_root, meta.adapter, meta.baseline_mtime) =
-        (Some(workspace_root.to_string_lossy().to_string()), adapter_name.to_string(), eff_baseline);
+        (Some(path_lossy(workspace_root)), adapter_name.to_string(), eff_baseline);
     if let Some(owed) = &mut meta.obligations {
         owed.retain(|_, s| *s == (0, 0) || s.0 >= eff_baseline);
     }
@@ -445,7 +442,7 @@ pub fn prepare_fuse_caches(
         if !selected && from.is_none() {
             continue;
         }
-        out.managed_links.insert(decl.path.clone(), dir.to_string_lossy().to_string());
+        out.managed_links.insert(decl.path.clone(), path_lossy(&dir));
         out.cache_dirs.push((cname.clone(), decl.clone(), dir.clone()));
         if adapter.needs_workspace() || adapter.uses_mtime() {
             create_dir_all(&dir)?;
@@ -899,7 +896,7 @@ impl CacheManager {
 /// a directory that already exists. The probe is a new file with a unique name, removed only
 /// because this call created it. A missing directory and other failures are errors.
 fn writable(dir: &Path) -> IoResult<bool> {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let nanos = now_unix_nanos();
     let probe = dir.join(format!(".layr-write-probe.{}.{nanos}", process::id()));
     match File::options().write(true).create_new(true).open(&probe) {
         Ok(_) => remove_file(probe).map(|()| true),
@@ -1157,7 +1154,7 @@ impl CacheManager {
             bail!("cache source path is not a directory: {}", src_dir.display());
         }
         let origin_root = match explicit_origin_root {
-            Some(root) => Some(canonicalize(root).unwrap_or_else(|_| root.to_path_buf()).to_string_lossy().to_string()),
+            Some(root) => Some(path_lossy(canonicalize(root).unwrap_or_else(|_| root.to_path_buf()))),
             None => infer_origin_root(repo, src_dir, &real_src)?,
         };
         let effective_rel = rel.map(Path::to_path_buf).or_else(|| {
@@ -1519,9 +1516,7 @@ impl CacheManager {
             let link = run_root.join(&decl.path);
             // A FUSE mount already serves this managed link.
             if read_link(&link).ok().as_ref() != Some(&backing) {
-                if let Some(p) = link.parent() {
-                    create_dir_all(p)?;
-                }
+                ensure_parent_dir(&link)?;
                 create_symlink(&backing, &link)?;
             }
             Ok(MaterializeReport {
@@ -1604,7 +1599,7 @@ impl CacheManager {
         let res = (|| -> Result<bool> {
             let baseline_mtime = copy_slot_dir_contained(run_cache, &tmp, &[CACHE_META_FILE])?.unwrap_or_else(now_unix);
             CacheOriginMeta {
-                origin_root: Some(run_root.to_string_lossy().into_owned()),
+                origin_root: Some(path_lossy(run_root)),
                 baseline_mtime,
                 obligations: Some(owed),
                 ..CacheOriginMeta::verified(commit_oid, &decl.adapter, &platform, rel)
@@ -1680,7 +1675,7 @@ impl CacheManager {
                 meta.source_commit.get_or_insert(commit);
                 meta.obligations.get_or_insert_default().extend(captured);
             }
-            meta.origin_root = Some(from.to_string_lossy().into_owned());
+            meta.origin_root = Some(path_lossy(from));
             meta.baseline_mtime = floor.as_ref().map(|f| f.min_output.0.min(clamp_baseline_mtime(0))).unwrap_or_else(now_unix);
             let (commit, baseline) = (meta.source_commit.clone(), meta.baseline_mtime);
             if uses_mtime {
@@ -2059,7 +2054,7 @@ impl CacheManager {
             if !e.path().is_dir() {
                 continue;
             }
-            let name = e.file_name().to_string_lossy().to_string();
+            let name = path_lossy(e.file_name());
             if name == "_unpacked" {
                 st.unpacked_dir_count = read_dir(e.path())
                     .into_iter()
@@ -2175,7 +2170,7 @@ pub(crate) fn tmp_sibling(dir: &Path, tag: &str) -> Result<PathBuf> {
     let parent = dir.parent().ok_or_else(|| anyhow!("cache dir has no parent: {}", dir.display()))?;
     create_dir_all(parent)?;
     let leaf = dir.file_name().map(|s| s.to_string_lossy()).unwrap_or_default();
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let nanos = now_unix_nanos();
     Ok(parent.join(format!(".tmp-{tag}-{leaf}-{}-{nanos}", process::id())))
 }
 
@@ -2437,11 +2432,7 @@ pub fn install_git_cache(
 /// Passes the displaced old directory's temporary path (when `dst` existed) to `validate`.
 pub(crate) fn replace_dir<T>(staged: &Path, dst: &Path, validate: impl FnOnce(Option<&Path>) -> Result<T>) -> Result<T> {
     let old = tmp_sibling(staged, "old")?;
-    let had_old = match rename(dst, &old) {
-        Ok(()) => true,
-        Err(e) if e.kind() == NotFound => false,
-        Err(e) => return Err(e).with_context(|| format!("move aside {}", dst.display())),
-    };
+    let had_old = opt_io(rename(dst, &old)).with_context(|| format!("move aside {}", dst.display()))?.is_some();
     if let Err(err) = rename(staged, dst) {
         if had_old {
             let _ = rename(&old, dst);
@@ -2808,7 +2799,7 @@ fn infer_origin_root(repo: &Repo, src_dir: &Path, real_src: &Path) -> Result<Opt
         return Ok(None);
     }
     // 3. Fallback to parent directory of `src_dir`
-    Ok(abs_src.parent().map(|p| p.to_string_lossy().to_string()))
+    Ok(abs_src.parent().map(path_lossy))
 }
 
 /// Directory times under `dir`, children first, as the restore copied them from the tree.
@@ -2835,10 +2826,8 @@ fn settle_restored_outputs(
 ) -> IoResult<(Option<i64>, Vec<String>)> {
     for (d, time) in times {
         // Relocation removes the directories of units it invalidates.
-        match File::open(&d) {
-            Ok(dir) => set_mtime(&dir, time)?,
-            Err(e) if e.kind() == NotFound => {}
-            Err(e) => return Err(e),
+        if let Some(dir) = opt_io(File::open(&d))? {
+            set_mtime(&dir, time)?;
         }
     }
     let root = dir.canonicalize()?;
@@ -2856,13 +2845,12 @@ fn settle_restored_outputs(
                 stack.push(path.clone());
             }
             let meta = if lmeta.is_symlink() {
-                match path.metadata() {
-                    // The walk reaches a directory inside the cache on its own.
-                    Ok(m) if m.is_dir() && path.canonicalize()?.starts_with(&root) => continue,
-                    Ok(m) => m,
-                    Err(e) if e.kind() == NotFound => continue,
-                    Err(e) => return Err(e),
+                let Some(m) = opt_io(path.metadata())? else { continue };
+                // The walk reaches a directory inside the cache on its own.
+                if m.is_dir() && path.canonicalize()?.starts_with(&root) {
+                    continue;
                 }
+                m
             } else {
                 lmeta
             };
@@ -2988,17 +2976,16 @@ fn remove_non_dir(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
 }
 
 pub(crate) fn remove_path_any(path: &Path) -> Result<()> {
-    match path.symlink_metadata() {
-        Ok(m) if m.is_dir() => match remove_dir_all(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == PermissionDenied => {
-                make_tree_removable(path);
-                Ok(remove_dir_all(path)?)
-            }
-            Err(e) => Err(e.into()),
-        },
-        Ok(m) => Ok(remove_non_dir(path, &m)?),
-        Err(e) if e.kind() == NotFound => Ok(()),
+    let Some(m) = lstat_opt(path)? else { return Ok(()) };
+    if !m.is_dir() {
+        return Ok(remove_non_dir(path, &m)?);
+    }
+    match remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == PermissionDenied => {
+            make_tree_removable(path);
+            Ok(remove_dir_all(path)?)
+        }
         Err(e) => Err(e.into()),
     }
 }
@@ -3050,12 +3037,8 @@ fn unlink_managed_symlinks_in(dir: &Path, line_caches_dir: &Path, depth: usize, 
         let path = entry.path();
         let Ok(meta) = path.symlink_metadata() else { continue };
         if meta.is_symlink() {
-            if Repo::is_symlink_into_dir(&path, line_caches_dir) {
-                match remove_non_dir(&path, &meta) {
-                    Ok(()) => *removed += 1,
-                    Err(e) if e.kind() == NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
+            if Repo::is_symlink_into_dir(&path, line_caches_dir) && opt_io(remove_non_dir(&path, &meta))?.is_some() {
+                *removed += 1;
             }
         } else if meta.is_dir() {
             unlink_managed_symlinks_in(&path, line_caches_dir, depth + 1, removed)?;

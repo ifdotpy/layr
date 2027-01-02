@@ -3,13 +3,12 @@
 //! negative-lookup (`ENOENT`) & directory-listing soundness, and Ed25519 cryptographic attestation
 //! (`attestation: PASS`) persisted locally and on `layr-peer` (`layr-cache-0`).
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use layr_core::{GlobalConfig, now_unix, verify_peer_signature};
 use layr_net::PeerClient;
 use layr_objects::{
     ObjectId,
-    cost::{Cost, inc},
-    fsutil::{lossy, user_exec_cmd},
+    fsutil::{lossy, path_lossy, user_exec_cmd},
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -152,7 +151,7 @@ pub fn run_memoized_with_vfs_trace(
         fs::canonicalize(&spec.workspace).with_context(|| format!("canonicalize workspace {}", spec.workspace.display()))?;
     let cfg = GlobalConfig::load_or_init(layr_home)?;
 
-    let mut env_with_home = vec![("LAYR_HOME".to_string(), layr_home.to_string_lossy().into_owned())];
+    let mut env_with_home = vec![("LAYR_HOME".to_string(), path_lossy(layr_home))];
     env_with_home.extend(spec.extra_env.iter().cloned());
     let override_map: BTreeMap<_, _> = env_with_home.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let mut env_map = BTreeMap::new();
@@ -376,8 +375,7 @@ fn hash_path_content(path: &Path) -> Result<String> {
 }
 
 fn hash_dir_listing(dir: &Path) -> Result<String> {
-    let mut names: Vec<_> =
-        fs::read_dir(dir)?.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect::<Result<_>>()?;
+    let mut names: Vec<_> = fs::read_dir(dir)?.map(|e| Ok(path_lossy(e?.file_name()))).collect::<Result<_>>()?;
     names.sort();
     let mut h = blake3::Hasher::new();
     h.update(b"dir-v1\0");
@@ -463,7 +461,7 @@ fn store_attestation(
 
 fn normalize_rel_path(raw: &str) -> Option<String> {
     let path = Path::new(raw);
-    (!path.has_root()).then(|| lexical_normalize(path).to_string_lossy().into_owned())
+    (!path.has_root()).then(|| path_lossy(lexical_normalize(path)))
 }
 
 fn is_excluded_rel(rel_str: &str, excludes: &[String]) -> bool {
@@ -476,7 +474,7 @@ fn is_excluded_rel(rel_str: &str, excludes: &[String]) -> bool {
 
 fn workspace_rel(workspace: &Path, abs_path: &Path, excludes: &[String]) -> Option<String> {
     // Normalize lexically (preserving non-existent paths for ENOENT tracking and literal Unix `\`).
-    let raw = lexical_normalize(abs_path).strip_prefix(workspace).ok()?.to_string_lossy().into_owned();
+    let raw = path_lossy(lexical_normalize(abs_path).strip_prefix(workspace).ok()?);
     let rel_str = if cfg!(windows) { raw.replace('\\', "/") } else { raw };
     (!is_excluded_rel(&rel_str, excludes)).then_some(rel_str)
 }
@@ -628,6 +626,8 @@ fn walk_workspace(root: &Path, dir: &Path, excludes: &[String], files: &mut BTre
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod linux_tracer {
     use super::*;
+    use anyhow::anyhow;
+    use layr_objects::cost::{Cost, inc};
     use libc::*;
     use std::collections::HashSet;
     use std::ffi::CString;

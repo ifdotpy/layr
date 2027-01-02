@@ -10,8 +10,8 @@ use crate::{
 use Component::*;
 use History::*;
 use anyhow::{Context, Result, bail};
-use layr_core::{CacheDecl, LineRecord, MAIN_LAYER, Repo, now_unix};
-use rusqlite::OptionalExtension;
+use layr_core::{CacheDecl, LineRecord, MAIN_LAYER, Repo, db::commit_parents_json_conn, now_unix};
+use layr_objects::fsutil::path_lossy;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -349,7 +349,7 @@ fn transfer_live_cache(
                 meta.source_commit = Some(commit.clone());
             }
         }
-        meta.origin_root = Some(donor_root.to_string_lossy().into_owned());
+        meta.origin_root = Some(path_lossy(donor_root));
         let commit_ref = meta.source_commit.clone().or_else(|| donor_head.clone());
         let baseline = meta.baseline_mtime;
 
@@ -439,7 +439,6 @@ fn transfer_live_cache(
 /// stopping as soon as every OID in `targets` has been reached.
 fn ancestor_distances(repo: &Repo, start: &str, targets: &HashSet<&str>, limit: usize) -> Result<HashMap<String, usize>> {
     repo.db.read(|conn| {
-        let mut parents = conn.prepare_cached("SELECT parents_json FROM commits WHERE oid = ?1")?;
         let mut dists = HashMap::new();
         let mut remaining = targets.len();
         let mut queue = VecDeque::from([(start.to_owned(), 0usize)]);
@@ -455,7 +454,7 @@ fn ancestor_distances(repo: &Repo, start: &str, targets: &HashSet<&str>, limit: 
                     break;
                 }
             }
-            if let Some(raw) = parents.query_row([&oid], |r| r.get::<_, String>(0)).optional()?
+            if let Some(raw) = commit_parents_json_conn(conn, &oid)?
                 && let Ok(ps) = serde_json::from_str::<Vec<String>>(&raw)
             {
                 for p in ps {

@@ -282,10 +282,7 @@ pub fn rotate_private_layer_key(repo: &Repo, layer_name: &str) -> Result<LayerKe
     let (history_path, archived_key_count) = repo.archive_layer_key(layer_name, old_key)?;
     let wrapped_json = to_string(&new_wrapped_keys)?;
     repo.db.write(|tx| {
-        tx.execute(
-            "UPDATE layers SET key_id = ?1, wrapped_keys_json = ?2 WHERE name = ?3",
-            params![new_key_id, wrapped_json, layer_name],
-        )?;
+        layr_core::db::set_layer_keys_tx(tx, layer_name, &new_key_id, &wrapped_json)?;
         Ok(())
     })?;
     Ok(LayerKeyRotationReport {

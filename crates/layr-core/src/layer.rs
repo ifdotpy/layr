@@ -142,10 +142,7 @@ impl Repo {
         layer.wrapped_keys.retain(|w| w.peer_id != peer_id);
         layer.wrapped_keys.push(wrapped);
         self.db.write(|tx| {
-            tx.execute(
-                "UPDATE layers SET key_id = ?1, wrapped_keys_json = ?2 WHERE name = ?3",
-                params![kid, to_string(&layer.wrapped_keys)?, layer_name],
-            )?;
+            crate::db::set_layer_keys_tx(tx, layer_name, &kid, &to_string(&layer.wrapped_keys)?)?;
             Ok(())
         })
     }
@@ -353,14 +350,18 @@ impl Repo {
         self.get_commit(oid).ok().flatten().is_some_and(|c| self.read_commit_files(&c).is_ok())
     }
 
+    fn resolve_decl_for(name: &str, decl: &crate::LayerDecl, existing: &[LayerRecord]) -> Option<LayerVisibility> {
+        if name == MAIN_LAYER || decl.paths.is_empty() {
+            return None;
+        }
+        let ex_vis = existing.iter().find(|l| l.name == name).map(|l| &l.visibility);
+        resolve_decl_vis(&decl.visibility, ex_vis)
+    }
+
     pub(crate) fn overlay_config_layers(&self, db_layers: &[LayerRecord], cfg: &RepoConfig) -> Vec<LayerRecord> {
         let mut layers = db_layers.to_vec();
         for (name, decl) in &cfg.layers {
-            if name == MAIN_LAYER || decl.paths.is_empty() {
-                continue;
-            }
-            let ex_vis = layers.iter().find(|l| l.name == *name).map(|l| l.visibility.clone());
-            let Some(vis) = resolve_decl_vis(&decl.visibility, ex_vis.as_ref()) else {
+            let Some(vis) = Self::resolve_decl_for(name, decl, &layers) else {
                 continue;
             };
             // Only skip a non-encrypted declaration that would shadow an existing DB encrypted layer;
@@ -546,11 +547,9 @@ impl Repo {
         };
         let mut cfg = match oid {
             Some(ref o) => {
-                let is_lazy = conn
-                    .query_row("SELECT mount_kind = 'lazy' FROM lines WHERE name = 'main'", [], |r| r.get(0))
-                    .optional()?
-                    .unwrap_or(false);
-                if is_lazy && GitOid::from_hex(o).ok().is_some_and(|go| !self.pool.has_git(&go)) {
+                if crate::ProjectDb::is_lazy_main_conn(conn)?
+                    && GitOid::from_hex(o).ok().is_some_and(|go| !self.pool.has_git(&go))
+                {
                     return Ok(db_layers);
                 }
                 self.load_committed_tracked_config_opt(conn, o, tolerate_parse_err)?.unwrap_or_default()
@@ -593,11 +592,7 @@ impl Repo {
         fallback_vis: &[LayerRecord],
     ) -> Result<()> {
         for (tname, tdecl) in &old_cfg.layers {
-            if tname == MAIN_LAYER || tdecl.paths.is_empty() {
-                continue;
-            }
-            let ex_vis = fallback_vis.iter().find(|l| l.name == *tname).map(|l| l.visibility.clone());
-            let Some(tvis) = resolve_decl_vis(&tdecl.visibility, ex_vis.as_ref()) else {
+            let Some(tvis) = Self::resolve_decl_for(tname, tdecl, fallback_vis) else {
                 continue;
             };
             if !tvis.is_encrypted() {

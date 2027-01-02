@@ -900,10 +900,7 @@ impl Repo {
                     {
                         continue;
                     }
-                    bail!(
-                        "local uncommitted changes to '{rel}' in line '{}' would be overwritten; commit or stash them first",
-                        line.name
-                    );
+                    return Err(Self::uncommitted_overwrite_err(rel, &line.name));
                 }
                 (None, None) => {}
             }

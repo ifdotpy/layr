@@ -542,13 +542,7 @@ pub(crate) fn run_passthrough(compiler: &str, args: &[String]) -> Result<i32> {
 
 pub(crate) fn touch_action_keys(db: &ProjectDb, keys: &[&str]) {
     let now = now_unix();
-    let _ = db.write(|tx| {
-        let mut stmt = tx.prepare_cached("UPDATE action_cache SET last_used_at = ?1 WHERE key = ?2")?;
-        for k in keys {
-            stmt.execute(params![now, k])?;
-        }
-        Ok(())
-    });
+    let _ = db.write(|tx| Ok(layr_core::db::touch_action_cache_tx(tx, keys, now)?));
 }
 
 pub(crate) fn is_native_executable_binary(path: &Path) -> bool {

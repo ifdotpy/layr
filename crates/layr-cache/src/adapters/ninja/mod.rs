@@ -1,7 +1,7 @@
 //! Ninja / GN / Siso build-graph relocation adapter.
 
 use anyhow::{Context, Result, bail};
-use layr_objects::fsutil::{LocalTool, local_tool_cmd, lossy};
+use layr_objects::fsutil::{LocalTool, local_tool_cmd, lossy, path_lossy};
 use rayon::prelude::*;
 use std::{
     collections::{HashMap, HashSet},
@@ -183,7 +183,7 @@ fn verify_graph(
         if dir == ctx.cache_dir && entry.file_name() == CACHE_META_FILE {
             continue;
         }
-        let (path, kind, name) = (entry.path(), entry.file_type()?, entry.file_name().to_string_lossy().into_owned());
+        let (path, kind, name) = (entry.path(), entry.file_type()?, path_lossy(entry.file_name()));
         if unbumpable.is_empty() && path.exists() {
             report.baseline_mtime = report.baseline_mtime.min(Some(super::output_secs(&path)?));
         }

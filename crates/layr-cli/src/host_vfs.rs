@@ -24,7 +24,7 @@ use layr_objects::fsutil::{http1_exchange, short_uds_path, unix_peer_uid_matches
 use layr_objects::{
     GitOid, ObjectId, ObjectPool,
     cost::{Cost, enter_in_flight, handoff_in_flight, inc},
-    fsutil::{layr_self_cmd, lossy, parse_query, percent_encode, write_file_atomic as write_atomic},
+    fsutil::{layr_self_cmd, lossy, parse_query, path_lossy, percent_encode, write_file_atomic as write_atomic},
 };
 use layr_vfs_core::{
     LayerSpec, LineConfig, LineVfs, OverlapRegistry, TreeCache, WritePolicy,
@@ -458,7 +458,7 @@ pub async fn bind_host_control_server(state: Arc<VfsHostState>) -> Result<(Strin
         let sock = host_control_socket_path(&state.home, id());
         let listener = crate::cc_daemon::uds::bind_uds_0600(&sock, "layr host control UDS", 128)?;
         let uid = unsafe { libc::geteuid() };
-        let addr_str = sock.to_string_lossy().into_owned();
+        let addr_str = path_lossy(&sock);
         struct UnlinkSockOnDrop(PathBuf);
         impl Drop for UnlinkSockOnDrop {
             fn drop(&mut self) {

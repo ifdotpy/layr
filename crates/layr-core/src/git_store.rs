@@ -1,13 +1,19 @@
 //! Each project uses one shared bare Git repository (`common.git`) with linked worktrees.
 //! The workspace is never authoritative for the location of writable Git metadata.
 use crate::{
-    LineRecord, MAIN_LAYER, RefRecord, Repo, git::*, git_index, git_remotes::scan_simple_git_config, repo::MAIN_REF,
-    repo_merge::GitTreeLeaf, stat_cache::StatEntry,
+    LineRecord, MAIN_LAYER, RefRecord, Repo,
+    db::{layer_visibility_conn, ref_is_protected_conn},
+    git::*,
+    git_index,
+    git_remotes::scan_simple_git_config,
+    repo::MAIN_REF,
+    repo_merge::GitTreeLeaf,
+    stat_cache::StatEntry,
 };
 use anyhow::{Context, Result, bail};
 use layr_objects::fsutil::LstatExt;
 use layr_objects::{GitHashAlgo, GitOid, fsutil};
-use rusqlite::{Connection, OptionalExtension, Result as SqlResult, params};
+use rusqlite::{Connection, Result as SqlResult, params};
 use serde::Deserialize;
 use serde_json::from_str;
 use std::{
@@ -209,9 +215,7 @@ impl Repo {
         if layer == MAIN_LAYER {
             return Ok(true);
         }
-        let vis: Option<String> =
-            tx.query_row("SELECT visibility FROM layers WHERE name = ?1", params![layer], |r| r.get(0)).optional()?;
-        Ok(matches!(vis.as_deref(), Some("public" | "git")))
+        Ok(matches!(layer_visibility_conn(tx, layer)?.as_deref(), Some("public" | "git")))
     }
 
     /// Enforce that this project's on-disk Git hash algorithm matches `algo` while holding the
@@ -531,12 +535,17 @@ impl Repo {
         }
     }
 
-    /// Publish only once preparation, copy verification and SQLite constraints
-    /// have succeeded. A failed fork must never claim a branch on a retry.
-    pub(crate) fn publish_new_branch(&self, line: &LineRecord) -> Result<bool> {
+    fn owned_attached_ref(&self, line: &LineRecord) -> Result<(PathBuf, String)> {
         let dir = self.registration_path(line)?;
         let name = Self::line_attached_ref(line);
         self.check_branch_owner(&name, Some(&dir))?;
+        Ok((dir, name))
+    }
+
+    /// Publish only once preparation, copy verification and SQLite constraints
+    /// have succeeded. A failed fork must never claim a branch on a retry.
+    pub(crate) fn publish_new_branch(&self, line: &LineRecord) -> Result<bool> {
+        let (dir, name) = self.owned_attached_ref(line)?;
         let head = read_to_string(dir.join("HEAD"))?;
         if is_expected_detached_branch(&dir, &name) {
             if Some(head.trim()) != line.layer_heads.get("main").map(String::as_str) {
@@ -560,9 +569,7 @@ impl Repo {
         if force && line.storage_id.is_none() {
             return Ok(());
         }
-        let dir = self.registration_path(line)?;
-        let name = Self::line_attached_ref(line);
-        self.check_branch_owner(&name, Some(&dir))?;
+        let (dir, name) = self.owned_attached_ref(line)?;
         let missing = force && !dir.try_exists()?;
         let attached = if missing {
             false
@@ -1089,9 +1096,7 @@ impl Repo {
         if Self::line_on_ref_tx(tx, layer, name)?.is_some() {
             return Ok(true);
         }
-        Ok(layer == MAIN_LAYER
-            && tx
-                .query_row("SELECT EXISTS(SELECT 1 FROM protections WHERE ref_name = ?1)", [name], |row| row.get::<_, bool>(0))?)
+        Ok(layer == MAIN_LAYER && ref_is_protected_conn(tx, name)?)
     }
 
     /// Reconcile untouched, unowned mirror refs previously pulled from one remote inside an active

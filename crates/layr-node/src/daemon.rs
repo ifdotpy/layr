@@ -10,7 +10,7 @@ use crate::{
     },
     client::{DEFAULT_CACHE_NAME, DEFAULT_NODE_SOCKET},
     debug::DebugSnapshotManifest,
-    engine::{AttachedBlockDevice, MAX_IDLE_RO_MOUNTS, NodeImageEngine, RoLeaseRequest, RoReleaseRequest, mount_fs},
+    engine::{AttachedBlockDevice, MAX_IDLE_RO_MOUNTS, NodeImageEngine, RoLeaseRequest, RoReleaseRequest, keyed_lock, mount_fs},
     erofs::{
         BlockImageKind, DEFAULT_IMAGE_CHUNK_SIZE, IMAGE_ENTRY_EROFS, IMAGE_ENTRY_MANIFEST, build_erofs_tree_to_pool_filtered,
         extract_erofs_bytes,
@@ -32,7 +32,7 @@ use layr_net::{CacheEntryRecord, ProjectMetaSnapshot, RemoteTransport, S3Store};
 use layr_objects::{
     ObjectId, ObjectPool, Tree,
     cost::{Cost, inc},
-    fsutil::unpoison,
+    fsutil::{now_unix_nanos, path_lossy, unpoison},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 #[cfg(unix)]
@@ -54,7 +54,7 @@ use tokio::{
     net::TcpListener,
     runtime::Handle,
     spawn,
-    sync::Mutex as AsyncMutex,
+    sync::{Mutex as AsyncMutex, Semaphore},
     task::{JoinHandle, spawn_blocking},
 };
 #[cfg(unix)]
@@ -67,7 +67,7 @@ use tokio::{
 
 pub use layr_net::PROMETHEUS_CONTENT_TYPE;
 #[cfg(unix)]
-use layr_objects::fsutil::{LocalTool, local_tool_cmd, lossy};
+use layr_objects::fsutil::{LocalTool, ensure_parent_dir, local_tool_cmd, lossy};
 use serde_json::{from_slice, json, to_vec};
 
 #[derive(Clone, Debug)]
@@ -323,13 +323,17 @@ struct PodMount {
 
 const META_CACHE_TTL: Duration = Duration::from_secs(5);
 const MAX_CACHED_STATE_DIRS: usize = 16;
+/// Bound concurrent blocking mount/unmount/freeze operations well below Tokio's default 512
+/// blocking-pool threads so concurrent requests never starve NVMe reads or DNS resolution.
+const MAX_BLOCKING_OPS: usize = 64;
 
 pub struct DaemonState {
     cfg: NodeDaemonConfig,
     engine: Arc<NodeImageEngine>,
     draining: AtomicBool,
-    state_materialize_lock: Mutex<()>,
+    state_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     pod_locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    blocking_ops: Arc<Semaphore>,
     pod_mounts: Mutex<HashMap<String, PodMount>>,
     meta_cache: Mutex<HashMap<String, (Instant, ProjectMetaSnapshot)>>,
 }
@@ -342,13 +346,7 @@ impl DaemonState {
         unpoison(self.meta_cache.lock())
     }
     fn pod_lock(&self, pod_id: &str) -> Arc<AsyncMutex<()>> {
-        let mut map = unpoison(self.pod_locks.lock());
-        map.retain(|_, w| w.strong_count() > 0);
-        map.get(pod_id).and_then(Weak::upgrade).unwrap_or_else(|| {
-            let lock = Arc::new(AsyncMutex::new(()));
-            map.insert(pod_id.to_owned(), Arc::downgrade(&lock));
-            lock
-        })
+        keyed_lock(&self.pod_locks, pod_id.to_owned())
     }
     pub fn new(cfg: NodeDaemonConfig, rt: Handle) -> Result<Self> {
         let engine = Arc::new(
@@ -368,8 +366,9 @@ impl DaemonState {
             cfg,
             engine,
             draining: AtomicBool::new(false),
-            state_materialize_lock: Mutex::new(()),
+            state_locks: Mutex::new(HashMap::new()),
             pod_locks: Mutex::new(HashMap::new()),
+            blocking_ops: Arc::new(Semaphore::new(MAX_BLOCKING_OPS)),
             pod_mounts: Mutex::new(HashMap::new()),
             meta_cache: Mutex::new(HashMap::new()),
         })
@@ -559,13 +558,14 @@ impl DaemonState {
         if state_dir.is_dir() {
             return Ok(state_dir);
         }
-        let _guard = self.state_materialize_lock.lock().unwrap();
+        let state_lock = keyed_lock(&self.state_locks, clean_id.to_owned());
+        let _guard = unpoison(state_lock.lock());
         if state_dir.is_dir() {
             return Ok(state_dir);
         }
         fs::create_dir_all(&states_root)?;
         let (clean_id, target_tree_id, fetcher) = self.resolve_from_state_target(clean_id, peer_url, s3_url)?;
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let nonce = now_unix_nanos();
         let staging_dir = states_root.join(format!(".tmp-{clean_id}-{}-{nonce}", process::id()));
         fs::create_dir_all(&staging_dir)?;
         if let Err(err) = self.materialize_tree_to_dir(target_tree_id, &fetcher, &staging_dir) {
@@ -687,7 +687,7 @@ impl DaemonState {
                         let lower_dirs: Vec<_> =
                             build_overlay_lowerdirs(&base_ro.mount_point, from_state_dir.as_deref(), &extra_lower_paths)
                                 .into_iter()
-                                .map(|p| p.to_string_lossy().to_string())
+                                .map(path_lossy)
                                 .collect();
                         let (upper_dir, work_dir) = (pod_dir.join("upper"), pod_dir.join("work"));
                         // Verify any stale mount left by a crashed daemon detaches cleanly before touching dirs.
@@ -744,8 +744,8 @@ impl DaemonState {
 
         let tree_hex = tree_id.to_hex();
         let baseline = if manifest.baseline_mtime > 0 { manifest.baseline_mtime } else { fallback_baseline };
-        let merged_str = merged_path.to_string_lossy().to_string();
-        let upper_str = upper_path.as_ref().map(|p| p.to_string_lossy().to_string());
+        let merged_str = path_lossy(&merged_path);
+        let upper_str = upper_path.as_ref().map(path_lossy);
         let info = MountLeaseInfo {
             pod_id: req.pod_id.clone(),
             project: req.project,
@@ -821,7 +821,7 @@ impl DaemonState {
             (upper, pm.devices.clone(), pm.ro_keys.clone())
         };
         let base_mtime_cutoff = {
-            let guard = self.engine.ro_mounts.lock().unwrap();
+            let guard = self.engine.mounts_l();
             ro_keys.iter().filter_map(|k| guard.get(k).map(|ro| ro.manifest.baseline_mtime)).filter(|&m| m > 0).max()
         };
         for dev in &devices {
@@ -971,13 +971,16 @@ pub async fn run_node_daemon(_cfg: NodeDaemonConfig) -> Result<()> {
 }
 
 #[cfg(unix)]
+pub(crate) fn bind_unix_listener(path: &Path, label: &str) -> Result<UnixListener> {
+    ensure_parent_dir(path)?;
+    let _ = fs::remove_file(path);
+    UnixListener::bind(path).with_context(|| format!("bind {label} {}", path.display()))
+}
+
+#[cfg(unix)]
 pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
     fs::create_dir_all(&cfg.data_root)?;
     fs::create_dir_all(&cfg.mount_root)?;
-    if let Some(parent) = cfg.socket_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let _ = fs::remove_file(&cfg.socket_path);
 
     #[cfg(target_os = "linux")]
     {
@@ -1025,8 +1028,7 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
         }
     }));
 
-    let listener =
-        UnixListener::bind(&cfg.socket_path).with_context(|| format!("bind Unix socket {}", cfg.socket_path.display()))?;
+    let listener = bind_unix_listener(&cfg.socket_path, "Unix socket")?;
     let _ = fs::set_permissions(&cfg.socket_path, fs::Permissions::from_mode(0o660));
 
     eprintln!(
@@ -1131,14 +1133,15 @@ async fn post_blocking<Req: DeserializeOwned + Send + 'static, Resp: Serialize +
     }
     let path = req.uri().path().to_string();
     let body: Req = read_json_body(req).await?;
-    // Acquire the per-pod async mutex BEFORE dispatching to Tokio's blocking pool so slow peer
-    // mounts on one pod never block unrelated pods or occupy blocking threads while queued.
+    // Acquire the per-pod async mutex and blocking-op permit BEFORE dispatching to Tokio's
+    // blocking pool so slow mounts never block unrelated pods or starve NVMe reads / DNS.
     let pod_guard = match pod_id {
         Some(id_of) => Some(state.pod_lock(id_of(&body)).lock_owned().await),
         None => None,
     };
+    let op_permit = state.blocking_ops.clone().acquire_owned().await.map_err(|_| anyhow!("node daemon shutting down"))?;
     let resp = spawn_blocking(move || {
-        let _guard = pod_guard;
+        let (_guard, _permit) = (pod_guard, op_permit);
         f(state, body)
     })
     .await

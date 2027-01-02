@@ -35,7 +35,7 @@ use layr_core::{
 use layr_net::{decode_box_public, find_peer_in_home, get_peer, grant_caps, open_home_peers_db};
 use layr_objects::{
     GitObjKind,
-    fsutil::{LstatExt, lossy, write_file_atomic},
+    fsutil::{LstatExt, ensure_parent_dir, lossy, path_lossy, write_file_atomic},
     reflink_file,
 };
 use layr_run::{GateCaches, Job, RunSpec};
@@ -82,7 +82,7 @@ pub fn cmd_init(ctx: &CliCtx, name: Option<String>, from_git: Option<PathBuf>) -
             .as_deref()
             .and_then(Path::file_name)
             .or_else(|| ctx.cwd.file_name())
-            .map(|s| s.to_string_lossy().into_owned())
+            .map(path_lossy)
             .unwrap_or_else(|| "project".into())
     });
     // An import reserves the project: until it succeeds no command opens it, and a failure removes it.
@@ -1741,9 +1741,7 @@ pub fn cmd_op_log(ctx: &CliCtx, limit: usize) -> Result<()> {
 pub(crate) struct OwnedDirsGuard(Vec<PathBuf>);
 impl OwnedDirsGuard {
     pub(crate) fn create_fresh(&mut self, p: &Path) -> Result<()> {
-        if let Some(par) = p.parent() {
-            create_dir_all(par)?;
-        }
+        ensure_parent_dir(p)?;
         create_dir(p).map_err(|e| {
             if e.kind() == AlreadyExists {
                 anyhow!("refusing to overwrite occupied destination '{}'", p.display())
@@ -2210,7 +2208,7 @@ fn create_live_line(
     owned.create_fresh(&state)?;
     let line = LineRecord {
         name: name.clone(),
-        path: mount.to_string_lossy().into_owned(),
+        path: path_lossy(&mount),
         mount_kind: "fuse".into(),
         layer_heads,
         attached_ref: Some(format!("refs/heads/{name}")),
@@ -2230,12 +2228,12 @@ fn create_live_line(
     let mut managed_links = mem::take(&mut warm.managed_links);
     let cache_links: Vec<_> = managed_links.keys().map(String::as_str).collect();
     sync_git_info_exclude(&git, &cache_links)?;
-    managed_links.insert(".git".into(), git.to_string_lossy().into_owned());
+    managed_links.insert(".git".into(), path_lossy(&git));
     let mut req = MountLineRequest {
         project: repo.project.clone(),
         line_name: line.name.clone(),
         mount_point: line.path.clone(),
-        state_dir: state.to_string_lossy().into_owned(),
+        state_dir: path_lossy(&state),
         baseline_mtime: warm.baseline_mtime,
         managed_links,
         layer_heads: line.layer_heads.clone(),
@@ -2411,15 +2409,13 @@ fn checkpoint_epoch(name: &str, kind: char) -> Option<u64> {
 
 fn set_line_active_epoch(repo: &Repo, line_name: &str, epoch: u64) -> Result<()> {
     repo.db.write(|tx| {
-        tx.execute("UPDATE lines SET active_epoch = ?1 WHERE name = ?2", rusqlite::params![epoch as i64, line_name])?;
+        layr_core::db::update_line_active_epoch_tx(tx, line_name, epoch as i64)?;
         Ok(())
     })
 }
 
 fn copy_entry_file(src: &Path, dst: &Path, meta: &Metadata) -> Result<()> {
-    if let Some(p) = dst.parent() {
-        create_dir_all(p)?;
-    }
+    ensure_parent_dir(dst)?;
     if meta.file_type().is_symlink() {
         #[cfg(unix)]
         {
@@ -2674,7 +2670,7 @@ pub(crate) fn execute_checkpoint_rollback(ctx: &CliCtx, repo: &Repo, epoch: Opti
     }
     copy_overlay_dir(&src_dir, root, is_new_fmt)?;
     repo.db.write(|tx| {
-        tx.execute("UPDATE lines SET active_epoch = ?1 WHERE name = ?2", rusqlite::params![i64::from(target), line_name])?;
+        layr_core::db::update_line_active_epoch_tx(tx, &line_name, i64::from(target))?;
         Repo::note_workspace_write_tx(tx, &line_name)
     })?;
     Ok(json!({ "line": line_name, "epoch": target }))

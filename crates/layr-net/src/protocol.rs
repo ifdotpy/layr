@@ -40,7 +40,10 @@ use layr_core::{
     LayerVisibility::*,
     LocalPeerConfig, MAIN_LAYER, MirrorReconcile, PeerRecord, ProjectDb, RefRecord, Repo,
     SyncRefOutcome::*,
-    db::{ATTACHMENT_SELECT_COLS, insert_attachment_ignore_tx, upsert_action_cache_tx},
+    db::{
+        ATTACHMENT_SELECT_COLS, insert_attachment_ignore_tx, main_ref_oid_conn, next_queue_seq_tx, touch_action_cache_tx,
+        upsert_action_cache_tx,
+    },
     git::validate_git_ref_name,
     layer::{strictly_widens_paths, validate_non_main_layer_name},
     now_unix, short_oid, verify_peer_signature,
@@ -272,19 +275,20 @@ pub struct ProjectPushRequest {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
 pub struct ProjectPushResponse {
     pub accepted_layers: usize,
     pub accepted_commits: usize,
     pub accepted_refs: usize,
     pub accepted_caches: usize,
+    #[serde(default)]
     pub accepted_action_caches: usize,
     pub accepted_changes: usize,
     pub accepted_attachments: usize,
     /// Received branch refs not written because they would move back (the sender is behind).
+    #[serde(default)]
     pub skipped_refs: usize,
     /// Received branch refs refused because a local line stands on a divergent commit (#497).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_refs: Vec<String>,
 }
 
@@ -676,7 +680,7 @@ fn upsert_action_cache(tx: &Transaction<'_>, ac: &ActionCacheRecord) -> Result<(
 }
 
 fn next_queue_seq(tx: &Transaction<'_>) -> Result<i64> {
-    Ok(tx.query_row("SELECT COALESCE(MAX(queue_seq), 0) FROM changes", [], |r| r.get::<_, i64>(0))?.saturating_add(1))
+    next_queue_seq_tx(tx)
 }
 
 /// Apply a `ProjectPushRequest` to `repo.db`, enforcing capability checks (when `peer_opt` is
@@ -1036,13 +1040,7 @@ pub(crate) fn apply_project_meta_reconcile(
     let res = repo.db.write(|tx| {
         // Atomic CAS precondition for `layr push --expect` checked inside the write transaction.
         if let Some(ref exp_main) = req.expected_main_oid {
-            let cur_main: Option<String> = tx
-                .query_row(
-                    "SELECT target_oid FROM refs WHERE layer = 'main' AND name = 'refs/heads/main'",
-                    [],
-                    |row| row.get(0),
-                )
-                .ok();
+            let cur_main = main_ref_oid_conn(tx).ok().flatten();
             if cur_main.as_deref() != Some(exp_main.as_str()) {
                 bail!(
                     "push lease mismatch on refs/heads/main: expected {exp_main}, actual {}; remote untouched",
@@ -1164,7 +1162,7 @@ pub(crate) fn apply_project_meta_reconcile(
                 if r.layer != MAIN_LAYER { return Ok(()); }
                 if r.name == "refs/heads/main" && existing != Some(r.target_oid.as_str()) {
                     let has_obj = parse_oid(&r.target_oid).is_ok_and(|g| repo.pool.has_git(&g));
-                    let is_lazy: bool = tx.query_row("SELECT mount_kind = 'lazy' FROM lines WHERE name = 'main'", [], |row| row.get(0)).optional()?.unwrap_or(false);
+                    let is_lazy = ProjectDb::is_lazy_main_conn(tx)?;
                     if has_obj || (!allow_unhydrated && !is_lazy && repo.has_encrypted_layers_conn(tx, existing)) {
                         repo.verify_main_commit_routing_and_sync_tx(tx, existing, &r.target_oid, true, false)?;
                     }
@@ -1856,10 +1854,7 @@ async fn dispatch_request(state: Arc<ServerState>, req: Request<Incoming>) -> Ht
                     state.metrics.action_hits_total.fetch_add(1, Relaxed);
                     let now = now_unix();
                     if now.saturating_sub(prev_used) >= ACTION_LAST_USED_MIN_UPDATE_SECS {
-                        let _ = repo.db.write(|tx| {
-                            tx.execute("UPDATE action_cache SET last_used_at = ?1 WHERE key = ?2", params![now, key])?;
-                            Ok(())
-                        });
+                        let _ = repo.db.write(|tx| Ok(touch_action_cache_tx(tx, &[key], now)?));
                     }
                     let mut resp = ok_reply(ct, body);
                     resp.headers_mut().insert(HEADER_OBJECT_ID, HeaderValue::from_str(&oid.to_hex()).expect("hex"));

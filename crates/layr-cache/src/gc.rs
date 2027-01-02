@@ -10,8 +10,13 @@ use crate::{
     },
 };
 use anyhow::Result;
-use layr_core::{MAIN_LAYER, Repo, WORK_SLOTS_DIR, now_unix};
-use rusqlite::{Connection, OptionalExtension, Result as SqlResult};
+use layr_core::{
+    MAIN_LAYER, Repo, WORK_SLOTS_DIR,
+    db::{commit_parents_json_conn, main_ref_oid_conn},
+    now_unix,
+};
+use layr_objects::fsutil::path_lossy;
+use rusqlite::{Connection, Result as SqlResult};
 use serde::{Deserialize, Serialize};
 use serde_json::from_str;
 use std::{
@@ -97,18 +102,14 @@ fn collect_root_commits(conn: &Connection) -> Result<(usize, BTreeSet<String>, H
         }
     }
 
-    if let Some(main_ref_oid) = conn
-        .query_row("SELECT target_oid FROM refs WHERE layer = 'main' AND name = 'refs/heads/main'", [], |r| r.get::<_, String>(0))
-        .optional()?
-    {
+    if let Some(main_ref_oid) = main_ref_oid_conn(conn)? {
         rollback_heads.insert(main_ref_oid.clone());
         root_commits.insert(main_ref_oid);
     }
 
     // Protect immediate parent commit(s) of `main` for 1-step rollback.
     for head in rollback_heads {
-        if let Some(parents_json) =
-            conn.query_row("SELECT parents_json FROM commits WHERE oid = ?1", [&head], |r| r.get::<_, String>(0)).optional()?
+        if let Some(parents_json) = commit_parents_json_conn(conn, &head)?
             && let Ok(parents) = from_str::<Vec<String>>(&parents_json)
         {
             root_commits.extend(parents);
@@ -187,7 +188,7 @@ pub(crate) fn unpacked_trees(repo: &Repo) -> impl Iterator<Item = (String, PathB
         .flatten()
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
-        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .map(|e| (path_lossy(e.file_name()), e.path()))
         .filter(|(tree, _)| !tree.starts_with(".tmp-"))
 }
 
@@ -213,7 +214,7 @@ fn sweep_orphan_work_slots(
     };
     let (mut removed, mut freed) = (0, 0);
     for store in read_dir(&slots_root).into_iter().flatten().flatten() {
-        let key = store.file_name().to_string_lossy().into_owned();
+        let key = path_lossy(store.file_name());
         if active_storage_keys.contains(&key) || !store.file_type().is_ok_and(|ft| ft.is_dir()) {
             continue;
         }
@@ -348,7 +349,7 @@ pub(crate) fn sweep_orphan_line_cache_dirs(
         if !meta.is_dir() {
             continue;
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = path_lossy(entry.file_name());
         if name == "_unpacked" || name.starts_with('.') || name.starts_with("run-") {
             continue;
         }

@@ -218,8 +218,8 @@ pub(super) fn recover_line(host: &VfsHostState, repo: &Repo, name: &str, strict_
     let request = MountLineRequest {
         project: repo.project.clone(),
         line_name: name.to_owned(),
-        mount_point: point.to_string_lossy().into_owned(),
-        state_dir: state.to_string_lossy().into_owned(),
+        mount_point: path_lossy(&point),
+        state_dir: path_lossy(&state),
         baseline_mtime: meta.baseline_mtime,
         use_uring: meta.use_uring,
         layer_heads: line.layer_heads,

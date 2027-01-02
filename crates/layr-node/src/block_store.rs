@@ -15,7 +15,7 @@ use layr_core::GlobalConfig;
 use layr_net::{PeerClient, RemoteTransport, S3Store, fetch_peer_blob_frames};
 use layr_objects::{
     DecodedBlobFrame, ObjectId, ObjectPool, StampedLru, decode_and_verify_blob_frame,
-    fsutil::{fsync_data, write_file_atomic},
+    fsutil::{ensure_parent_dir, fsync_data, write_file_atomic},
 };
 use rayon::prelude::*;
 #[cfg(unix)]
@@ -1179,7 +1179,7 @@ pub struct CowBlockDevice {
 }
 
 struct CowState {
-    file: File,
+    file: Arc<File>,
     /// Maps base block index -> slot index inside `file`.
     map: HashMap<u64, u64>,
     next_slot: u64,
@@ -1190,16 +1190,16 @@ impl CowBlockDevice {
         self.state.lock().unwrap()
     }
     pub fn create(base: Arc<ChunkedBlockDevice>, cow_path: PathBuf) -> Result<Self> {
-        if let Some(parent) = cow_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(true)
-            .open(&cow_path)
-            .with_context(|| format!("create CoW block store {}", cow_path.display()))?;
+        ensure_parent_dir(&cow_path)?;
+        let file = Arc::new(
+            OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(true)
+                .open(&cow_path)
+                .with_context(|| format!("create CoW block store {}", cow_path.display()))?,
+        );
         let block_size = base.manifest.chunk_size;
         Ok(Self { base, block_size, state: Mutex::new(CowState { file, map: HashMap::new(), next_slot: 0 }) })
     }
@@ -1213,15 +1213,12 @@ impl CowBlockDevice {
         while off < buf.len() {
             let (blk_idx, in_blk) = (pos / bs, (pos % bs) as usize);
             let take = (buf.len() - off).min(self.block_size - in_blk);
-            let local = {
+            let slot_file = {
                 let st = self.state_l();
-                st.map
-                    .get(&blk_idx)
-                    .copied()
-                    .map(|slot| file_read_exact_at(&st.file, &mut buf[off..off + take], slot * bs + in_blk as u64))
+                st.map.get(&blk_idx).copied().map(|slot| (slot, st.file.clone()))
             };
-            match local {
-                Some(res) => res?,
+            match slot_file {
+                Some((slot, file)) => file_read_exact_at(&file, &mut buf[off..off + take], slot * bs + in_blk as u64)?,
                 None => self.base.read_at_async(pos, &mut buf[off..off + take]).await?,
             }
             pos += take as u64;
@@ -1277,7 +1274,8 @@ impl BlockBackend for CowBlockDevice {
     }
 
     fn flush(&self) -> Result<()> {
-        fsync_data(&self.state_l().file)?;
+        let file = self.state_l().file.clone();
+        fsync_data(&file)?;
         Ok(())
     }
 

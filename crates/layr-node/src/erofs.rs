@@ -11,7 +11,10 @@
 use NodePayload::*;
 use anyhow::{Context, Result, anyhow, bail};
 use layr_cache::adapters::{CacheAdapter, adapter_for_cache_dir, cache_hotness_tier};
-use layr_objects::{ObjectId, ObjectPool, Tree, TreeEntry, fsutil::lossy};
+use layr_objects::{
+    ObjectId, ObjectPool, Tree, TreeEntry,
+    fsutil::{lossy, path_lossy},
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::to_vec_pretty;
@@ -515,7 +518,7 @@ fn walk_dir_recursive(
         .with_context(|| format!("read_dir {}", dir.display()))?
         .map(|e| {
             let e = e?;
-            Ok((e.file_name().to_string_lossy().into_owned(), e.path()))
+            Ok((path_lossy(e.file_name()), e.path()))
         })
         .collect::<Result<_>>()?;
     raw_entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));

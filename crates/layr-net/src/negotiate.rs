@@ -8,7 +8,7 @@ use layr_objects::{
     GitObjKind, GitOid, ObjectId,
     fsutil::{opt_io, write_file_atomic},
 };
-use rusqlite::{OptionalExtension, Result as SqlResult};
+use rusqlite::Result as SqlResult;
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, from_str, to_vec};
 use std::{
@@ -125,11 +125,7 @@ pub fn reset_cursor_hydration(repo: &Repo, remote: &str, url: &str, mut cur: Syn
 }
 
 pub fn is_lazy_repo(repo: &Repo) -> bool {
-    repo.db
-        .read(|c| Ok(c.query_row("SELECT mount_kind = 'lazy' FROM lines WHERE name = 'main'", [], |r| r.get(0)).optional()?))
-        .ok()
-        .flatten()
-        .unwrap_or(false)
+    repo.db.read(layr_core::ProjectDb::is_lazy_main_conn).unwrap_or(false)
 }
 
 /// Cryptographic digest of all local sync-scope state (`None` for lazy repos so they never skip full sync).

@@ -12,7 +12,7 @@ use env_dep::{DepRelocate, relocate_dep_info_file, relocation_pairs, replace_pai
 use watch::{DirHits, WatchCtx, collect_cargo_unit_roots, fingerprint_json_hits};
 
 use anyhow::{Context, Result, bail};
-use layr_objects::fsutil::unpoison;
+use layr_objects::fsutil::{path_lossy, unpoison};
 use rayon::prelude::*;
 use serde_json::{Value, from_slice, from_str, to_vec};
 use std::{
@@ -586,7 +586,7 @@ pub(super) fn collect_cargo_metadata_files(
             }
             continue;
         }
-        let fname = entry.file_name().to_string_lossy().to_string();
+        let fname = path_lossy(entry.file_name());
         // Only the root's sidecar is metadata; a nested file of that name is an output.
         if fname == CACHE_META_FILE && state == CargoDirState::Root {
             continue;

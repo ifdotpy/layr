@@ -13,13 +13,17 @@ use layr_core::{
     git::{LocalGitSubcmd, local_git_cmd},
     normalize_repo_path,
 };
-use layr_objects::{ObjectPool, fsutil::lossy, materialize_cache_tree};
+use layr_objects::{
+    ObjectPool,
+    fsutil::{lossy, now_unix_nanos},
+    materialize_cache_tree,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::Instant,
 };
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -117,12 +121,7 @@ pub fn stream_fetch_and_warm_cache(
     let (root_id, exact, inherited) = (entry.tree_id, entry.commit_oid == head_oid, Some(entry.commit_oid.clone()));
     let parent = target_dir.parent().context("cache path has no parent")?;
     fs::create_dir_all(parent)?;
-    let tmp_dir = parent.join(format!(
-        ".tmp-layr-stream-{}-{}-{}",
-        root_id.short(),
-        std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
-    ));
+    let tmp_dir = parent.join(format!(".tmp-layr-stream-{}-{}-{}", root_id.short(), std::process::id(), now_unix_nanos()));
     fs::create_dir_all(&tmp_dir)?;
     let local_pool = home.join("objects").is_dir().then(|| ObjectPool::open_readonly(home.join("objects")));
 

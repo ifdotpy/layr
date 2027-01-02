@@ -7,11 +7,11 @@
 //! watchers. `OverlapRegistry` tells one listener about each dirty path as it happens.
 
 use Ordering::*;
+use layr_objects::fsutil::now_unix_nanos;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     sync::{Arc, Mutex, RwLock},
-    time,
 };
 
 /// Callback invoked on real-time dirty-path events with `(line_name, rel_path, seq)`.
@@ -83,7 +83,7 @@ pub struct FsMonitorLog {
 
 fn next_fsmonitor_generation() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    let nanos = time::SystemTime::now().duration_since(time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    let nanos = now_unix_nanos() as u64;
     let seq = NEXT.fetch_add(1, Relaxed);
     (nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (seq << 1)) | 1
 }

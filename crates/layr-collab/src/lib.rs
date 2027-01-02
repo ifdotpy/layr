@@ -9,11 +9,11 @@ use ChangeStatus::*;
 use anyhow::{Context, Result, anyhow, bail};
 use layr_core::{
     CommitRecord, LineRecord, MAIN_LAYER, Repo, UnionMerge,
-    db::{ATTACHMENT_SELECT_COLS, insert_attachment_ignore_tx},
+    db::{ATTACHMENT_SELECT_COLS, advance_line_heads_tx, insert_attachment_ignore_tx, next_queue_seq_tx},
     git::validate_git_ref_name,
     now_unix, short_oid,
 };
-use layr_objects::ObjectId;
+use layr_objects::{ObjectId, fsutil::path_lossy};
 use rusqlite::{OptionalExtension, Row, Transaction, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_str, json, to_string};
@@ -434,8 +434,7 @@ pub fn queue_change_with_expect(repo: &Repo, id: &str, expected_target_oid: Opti
         let next_upd = now_s.max(cur_upd);
         let next_ms = if already_q { cur_eff } else { now_ms.max(cur_eff.saturating_add(1)) };
         let next_ems = if exp_oid.is_some() { now_ms.max(cur_ems.saturating_add(1)) } else { cur_ems };
-        let next_seq = if already_q && let Some(s) = cur_seq { s }
-            else { tx.query_row("SELECT COALESCE(MAX(queue_seq), 0) FROM changes", [], |r| r.get::<_, i64>(0))?.saturating_add(1) };
+        let next_seq = if already_q && let Some(s) = cur_seq { s } else { next_queue_seq_tx(tx)? };
         let next_qat = if already_q && let Some(q) = cur_qat { q } else {
             let max_q: i64 = tx.query_row("SELECT COALESCE(MAX(CASE WHEN queued_at < 1000000000000 THEN queued_at * 1000 ELSE queued_at END), 0) FROM changes WHERE status = 'queued'", [], |r| r.get(0))?;
             now_ms.max(max_q.saturating_add(1))
@@ -519,7 +518,7 @@ pub fn attach_release_files(repo: &Repo, tag_ref: &str, files: &[&Path]) -> Resu
     for p in files {
         let bytes = fs::read(p).with_context(|| format!("read release file {}", p.display()))?;
         let sha256 = hex::encode(blake3::hash(&bytes).as_bytes());
-        let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let name = path_lossy(p.file_name().unwrap_or_default());
         let oid = repo.pool.put_blob(&bytes)?;
         blobs.push(oid);
         file_meta.push(json!({
@@ -768,10 +767,7 @@ pub fn atomic_merge_with_warm_cache_cas(
             let mut merged_heads = cur_heads.clone();
             merged_heads.insert("main".into(), merged_commit.oid.clone());
             let heads_json = to_string(&merged_heads)?;
-            tx.execute(
-                "UPDATE lines SET layer_heads_json = ?1, pending_from_heads_json = COALESCE(pending_from_heads_json, ?2), write_activity_gen = write_activity_gen + 1 WHERE name = ?3",
-                params![heads_json, cur_heads_json, new_line.name],
-            )?;
+            advance_line_heads_tx(tx, &new_line.name, &heads_json, &cur_heads_json)?;
             let mut updated_line = new_line.clone();
             updated_line.layer_heads = merged_heads;
             synced_updates.push((updated_line, sync_from_heads));

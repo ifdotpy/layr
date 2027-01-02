@@ -1,7 +1,7 @@
 //! Local line lifecycle (`line new/list/delete/attach/fork`) (ADR-0004).
 
 use crate::{
-    db::{CURRENT_SCHEMA_VERSION, ProjectDb, require_utf8_path},
+    db::{CURRENT_SCHEMA_VERSION, ProjectDb, ref_is_protected_conn, require_utf8_path},
     git::*,
     git_index,
     history::split_parent_suffix,
@@ -17,14 +17,13 @@ use crate::{
 };
 use ErrorKind::*;
 use anyhow::{Context, Result, anyhow, bail};
-use layr_objects::fsutil::LstatExt;
 #[cfg(unix)]
 use layr_objects::fsutil::open_nofollow;
 #[cfg(test)]
 use layr_objects::sha1_digest;
 use layr_objects::{
     GitObjKind, GitOid, ObjectPool,
-    fsutil::{FileStatKey, has_ctrl_byte, lossy},
+    fsutil::{FileStatKey, LstatExt, ensure_parent_dir, has_ctrl_byte, lossy, opt_io, path_lossy},
     git_hash_with, mountinfo,
     reflink::populate_workspace,
 };
@@ -289,7 +288,7 @@ impl Repo {
         is_attached: bool,
     ) -> (String, bool) {
         if Self::is_managed_for(home, name, raw_path, storage_id, is_attached) {
-            (project_dir.join("lines").join(name).to_string_lossy().to_string(), false)
+            (path_lossy(project_dir.join("lines").join(name)), false)
         } else {
             (raw_path.to_string(), true)
         }
@@ -376,7 +375,7 @@ impl Repo {
                 let entry = entry.with_context(|| {
                     format!("read entry in '{}' to verify non-overlapping workspace path", projects_root.display())
                 })?;
-                let proj = entry.file_name().to_string_lossy().to_string();
+                let proj = path_lossy(entry.file_name());
                 if proj == self.project {
                     continue;
                 }
@@ -699,9 +698,7 @@ impl Repo {
             let path = self.resolve_and_check_attach_path(p)?;
             let existing = path.try_exists()?;
             if !existing {
-                if let Some(p) = path.parent() {
-                    create_dir_all(p)?;
-                }
+                ensure_parent_dir(&path)?;
                 create_dir(&path)?;
             }
             (path, existing)
@@ -710,7 +707,7 @@ impl Repo {
         };
         let mut rec = LineRecord {
             name: name.into(),
-            path: path.to_string_lossy().into_owned(),
+            path: path_lossy(&path),
             mount_kind: "native".into(),
             layer_heads: heads,
             active_epoch: source.map_or(0, |s| s.active_epoch),
@@ -970,9 +967,7 @@ impl Repo {
         }
         // Index entries are authoritative even without .gitmodules. A nested
         // repository can be staged directly with git add or git update-index.
-        if !dg.join("HEAD").is_file() {
-            bail!("missing .git/HEAD in {} while .git/index exists; restore .git/HEAD or inspect .git", dg.display());
-        }
+        Self::require_git_head_for_index(&dg)?;
         // Fast path: decode binary Git index directly (handles v2-v4 and split-index) without
         // spawning `git ls-files`, falling back to Git only for unsupported formats (e.g. sparse).
         let links = match git_index::read_gitlinks(&dg)? {
@@ -1113,11 +1108,8 @@ impl Repo {
 
     fn check_line_git_head_synced_in(&self, line: &LineRecord, dg: &Path) -> Result<()> {
         let layr_head = line.layer_heads.get(MAIN_LAYER).map(String::as_str);
-        match fs::metadata(dg) {
-            Ok(m) if m.is_dir() => {}
-            Ok(_) => return Ok(()),
-            Err(e) if e.kind() == NotFound => return Ok(()),
-            Err(e) => return Err(e).with_context(|| format!("cannot inspect {}", dg.display())),
+        if !opt_io(fs::metadata(dg)).with_context(|| format!("cannot inspect {}", dg.display()))?.is_some_and(|m| m.is_dir()) {
+            return Ok(());
         }
         self.sync_git_alternates_if_stale();
         let synced_head = read_synced_index_head_checked(dg)?;
@@ -1332,9 +1324,7 @@ impl Repo {
                 "cannot import active line branch '{rname}' from line '{line_name}'; run `layr snap -m ...` or move the native commit to another branch first"
             );
         }
-        let is_protected =
-            conn.query_row("SELECT EXISTS(SELECT 1 FROM protections WHERE ref_name = ?1)", [rname], |r| r.get(0))?;
-        if is_protected {
+        if ref_is_protected_conn(conn, rname)? {
             bail!("cannot import protected ref '{rname}' from line '{line_name}'");
         }
         let cur = Self::ref_state_conn(conn, MAIN_LAYER, rname)?;

@@ -12,8 +12,6 @@ use crate::{
     engine::{NodeImageEngine, RoLeaseRequest, RoReleaseRequest},
     image::{ANNO_LAYR_PEER, ANNO_LAYR_PROJECT, ANNO_LAYR_S3, ANNO_LAYR_TREE_ID},
 };
-#[cfg(unix)]
-use anyhow::Context;
 use anyhow::{Result, anyhow};
 use bytes::{BufMut, Bytes, BytesMut};
 use http::{HeaderValue, Request, Response, StatusCode};
@@ -23,18 +21,18 @@ use hyper::body::Incoming;
 use hyper::{server::conn::http2, service::service_fn};
 #[cfg(unix)]
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use layr_objects::fsutil::{lossy, write_file_atomic};
+use layr_objects::fsutil::{lossy, path_lossy, unpoison, write_file_atomic};
 use serde::{Deserialize, Serialize};
-use serde_json::{from_slice, to_vec};
+#[cfg(unix)]
+use serde_json::from_slice;
+use serde_json::to_vec;
 use std::{
     collections::BTreeMap,
     fs,
     path::PathBuf,
     slice,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
-#[cfg(unix)]
-use tokio::net::UnixListener;
 
 #[derive(Clone, Debug)]
 pub struct SnapshotterConfig {
@@ -80,6 +78,10 @@ impl SnapshotterState {
         self.cfg.root_dir.join("snapshots").join(id.to_string())
     }
 
+    fn store_l(&self) -> MutexGuard<'_, SnapshotMetaStore> {
+        unpoison(self.store.lock())
+    }
+
     fn build_mounts(&self, store: &SnapshotMetaStore, rec: &SnapshotRecord) -> Vec<PbMount> {
         let mut lowers = vec![];
         lowers.extend(rec.layr_ro_dir.clone());
@@ -87,13 +89,12 @@ impl SnapshotterState {
         while !cur_parent.is_empty()
             && let Some(p) = store.records.get(cur_parent)
         {
-            lowers.push(p.layr_ro_dir.clone().unwrap_or_else(|| self.snap_dir(p.id).join("fs").to_string_lossy().to_string()));
+            lowers.push(p.layr_ro_dir.clone().unwrap_or_else(|| path_lossy(self.snap_dir(p.id).join("fs"))));
             cur_parent = &p.parent;
         }
 
         let my_dir = self.snap_dir(rec.id);
-        let fs_dir = my_dir.join("fs").to_string_lossy().to_string();
-        let work_dir = my_dir.join("work").to_string_lossy().to_string();
+        let (fs_dir, work_dir) = (path_lossy(my_dir.join("fs")), path_lossy(my_dir.join("work")));
 
         let is_view = rec.kind == 1; // VIEW (read-only)
         let lowerdir = format!("lowerdir={}", lowers.join(":"));
@@ -138,7 +139,7 @@ impl SnapshotterState {
             labels.insert("containerd.io/snapshot/remote".to_string(), "layr".to_string());
         }
 
-        let mut store = self.store.lock().unwrap();
+        let mut store = self.store_l();
         let id = store.next_id;
         store.next_id += 1;
         let dir = self.snap_dir(id);
@@ -162,7 +163,7 @@ impl SnapshotterState {
     }
 
     fn commit(&self, name: String, key: String, labels: BTreeMap<String, String>) -> Result<()> {
-        let mut store = self.store.lock().unwrap();
+        let mut store = self.store_l();
         let mut rec = store.records.remove(&key).ok_or_else(|| anyhow!("active snapshot '{key}' not found"))?;
         rec.name = name.clone();
         rec.kind = 3; // COMMITTED
@@ -173,7 +174,7 @@ impl SnapshotterState {
 
     fn remove(&self, key: &str) -> Result<()> {
         let removed_tree = {
-            let mut store = self.store.lock().unwrap();
+            let mut store = self.store_l();
             if let Some(rec) = store.records.remove(key) {
                 let _ = fs::remove_dir_all(self.snap_dir(rec.id));
                 self.persist(&store)?;
@@ -197,7 +198,7 @@ impl SnapshotterState {
     }
 
     fn stat(&self, key: &str) -> Option<SnapshotRecord> {
-        self.store.lock().unwrap().records.get(key).cloned()
+        self.store_l().records.get(key).cloned()
     }
 }
 
@@ -209,10 +210,6 @@ pub async fn run_snapshotter_server(cfg: SnapshotterConfig) -> Result<()> {
 /// Start the `containerd` snapshotter sharing an in-process `NodeImageEngine` when provided.
 #[cfg(unix)]
 pub async fn run_snapshotter_server_with_engine(cfg: SnapshotterConfig, engine: Option<Arc<NodeImageEngine>>) -> Result<()> {
-    if let Some(parent) = cfg.socket_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let _ = fs::remove_file(&cfg.socket_path);
     fs::create_dir_all(cfg.root_dir.join("snapshots"))?;
     let meta_path = cfg.root_dir.join("meta.json");
     let store = if meta_path.is_file() {
@@ -221,8 +218,7 @@ pub async fn run_snapshotter_server_with_engine(cfg: SnapshotterConfig, engine: 
         SnapshotMetaStore { next_id: 1, records: BTreeMap::new() }
     };
     let state = Arc::new(SnapshotterState { cfg: cfg.clone(), engine, store: Mutex::new(store) });
-    let listener =
-        UnixListener::bind(&cfg.socket_path).with_context(|| format!("bind snapshotter socket {}", cfg.socket_path.display()))?;
+    let listener = crate::daemon::bind_unix_listener(&cfg.socket_path, "snapshotter socket")?;
     eprintln!(
         "Layr v2 containerd Snapshotter listening on unix://{} (root={})",
         cfg.socket_path.display(),
@@ -271,7 +267,7 @@ async fn handle_grpc(
         }
         "Mounts" => {
             let key = decode_single_key_req(msg);
-            let store = state.store.lock().unwrap();
+            let store = state.store_l();
             let res = store
                 .records
                 .get(&key)
@@ -292,7 +288,7 @@ async fn handle_grpc(
             })
         }
         "List" => {
-            let recs: Vec<_> = state.store.lock().unwrap().records.values().cloned().collect();
+            let recs: Vec<_> = state.store_l().records.values().cloned().collect();
             (0, String::new(), encode_repeated(&recs, encode_info))
         }
         "Cleanup" => (0, String::new(), vec![]),

@@ -3,12 +3,12 @@
 
 use crate::{
     cost::{Cost, add, inc},
-    fsutil::{self, create_symlink},
+    fsutil::{self, create_symlink, ensure_parent_dir},
 };
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use std::{
-    fs::{self, File, create_dir, create_dir_all, metadata, read_dir, remove_dir_all, remove_file, set_permissions},
+    fs::{self, File, create_dir, metadata, read_dir, remove_dir_all, remove_file, set_permissions},
     io::{self, ErrorKind},
     path::{Component, Path, PathBuf, absolute},
     time::SystemTime,
@@ -94,9 +94,7 @@ pub fn try_ficlone_fd(src: &File, dst: &File) -> io::Result<bool> {
 }
 
 fn reflink_file_mode(src: &Path, dst: &Path, exact: bool) -> Result<()> {
-    if let Some(parent) = dst.parent() {
-        create_dir_all(parent)?;
-    }
+    ensure_parent_dir(dst)?;
     if dst.exists() || dst.symlink_metadata().is_ok() {
         let _ = remove_file(dst);
     }
@@ -142,9 +140,7 @@ pub fn reflink_dir_no_replace(src: &Path, dst: &Path) -> Result<()> {
 }
 
 fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool, keep_times: bool) -> Result<()> {
-    if let Some(parent) = dst.parent() {
-        create_dir_all(parent)?;
-    }
+    ensure_parent_dir(dst)?;
     if dst.symlink_metadata().is_ok() {
         if !replace_existing {
             bail!("destination '{}' already exists", dst.display());
@@ -452,9 +448,9 @@ mod macos_reflink_tests {
     fn restore_cloned_dir_times_uses_nofollow_and_rejects_symlink_dst() {
         let base = std::env::temp_dir().join(format!("layr-reflink-nofollow-{}", rand::random::<u64>()));
         let (src, dst, outside) = (base.join("src"), base.join("dst"), base.join("outside"));
-        create_dir_all(src.join("sub")).unwrap();
-        create_dir_all(&dst).unwrap();
-        create_dir_all(&outside).unwrap();
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::create_dir_all(&outside).unwrap();
         let src_time = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
         let ext_time = UNIX_EPOCH + Duration::from_secs(1_650_000_000);
         fs::File::open(src.join("sub")).unwrap().set_modified(src_time).unwrap();

@@ -13,10 +13,9 @@ use crate::{
 use GitObjKind::*;
 use WriteActivity::*;
 use anyhow::{Result, bail};
-use layr_objects::fsutil::LstatExt;
 use layr_objects::{
     Tree,
-    fsutil::{lossy, lstat_opt, opt_io},
+    fsutil::{LstatExt, lossy, lstat_opt, opt_io, path_lossy},
     git_codec::git_tree_entries_with,
     *,
 };
@@ -394,7 +393,7 @@ impl Repo {
             let Some(root) = self.validated_project_subdir(sub) else { continue };
             let Ok(rd) = read_dir(&root) else { continue };
             for entry in rd.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
+                let name = path_lossy(entry.file_name());
                 let Some(run) = name.strip_suffix(suffix).filter(|r| r.strip_prefix("run-").is_some_and(|id| !id.is_empty()))
                 else {
                     continue;

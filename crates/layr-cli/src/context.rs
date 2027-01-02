@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use layr_core::{GlobalConfig, LineRecord, MAIN_LAYER, ProjectDb, Repo, layr_home, layr_home_env};
-use layr_objects::fsutil::LstatExt;
+use layr_objects::fsutil::{LstatExt, path_lossy};
 use serde::Serialize;
 #[cfg(unix)]
 use std::fs::metadata;
@@ -311,7 +311,7 @@ fn project_folder_holding(home: &Path, canon_cwd: &Path) -> Option<String> {
         return None;
     };
     let no_symlinks = read_dir(&projects_dir).ok()?.all(|e| e.and_then(|e| e.file_type()).is_ok_and(|t| !t.is_symlink()));
-    no_symlinks.then(|| first.to_string_lossy().into_owned())
+    no_symlinks.then(|| path_lossy(first))
 }
 
 /// Project names whose lines can hold `canon_cwd`, not yet checked to be Layr projects:
@@ -321,7 +321,7 @@ fn candidate_names(home: &Path, canon_cwd: &Path) -> Vec<String> {
         return vec![name];
     }
     let mut names: Vec<_> = read_dir(home.join("projects"))
-        .map(|entries| entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .map(|entries| entries.flatten().map(|e| path_lossy(e.file_name())).collect())
         .unwrap_or_default();
     names.sort();
     names
@@ -352,7 +352,7 @@ fn git_link_project(home: &Path, canon_cwd: &Path) -> Option<String> {
     let canon_projects = canon_or(&projects_dir);
     let rel = target.strip_prefix(&projects_dir).or_else(|_| target.strip_prefix(&canon_projects)).ok()?;
     match rel.components().next()? {
-        Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+        Component::Normal(name) => Some(path_lossy(name)),
         _ => None,
     }
 }
@@ -413,7 +413,7 @@ pub(crate) fn detect_from_cwd(home: &Path, cwd: &Path) -> Option<(String, Option
             if has_nested_project_db(&canon_proj, &canon_cwd) {
                 return None;
             }
-            let comps: Vec<_> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+            let comps: Vec<_> = rel.components().map(|c| path_lossy(c.as_os_str())).collect();
             return match comps.first().map(String::as_str) {
                 None | Some("runs" | "caches") => Some((proj, None)),
                 Some("lines") => match comps.get(1) {

@@ -10,7 +10,7 @@
 
 use crate::types::{VfsError, VfsResult as Result};
 use FrameStop::*;
-use layr_objects::fsutil::opt_io;
+use layr_objects::fsutil::{ensure_parent_dir, opt_io};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
@@ -165,9 +165,7 @@ impl MetadataJournal {
     /// without modifying `path` and returns an error.
     pub fn open_and_replay(path: impl AsRef<Path>) -> Result<(Self, Vec<JournalOp>)> {
         let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        ensure_parent_dir(&path)?;
 
         let raw = opt_io(fs::read(&path))?.unwrap_or_default();
         let (ops, mut offset) = if raw.is_empty() {

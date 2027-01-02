@@ -21,7 +21,10 @@ use layr_node::{
     DEFAULT_NODE_SOCKET, LeaseQueryRequest, MountRequest, NodeHealthResponse, node_health, node_lease_info, node_leases,
     node_mount, node_unmount,
 };
-use layr_objects::{ObjectId, fsutil::lossy};
+use layr_objects::{
+    ObjectId,
+    fsutil::{ensure_parent_dir, lossy, path_lossy},
+};
 use serde_json::json;
 use std::{
     fs::{self, canonicalize},
@@ -221,9 +224,7 @@ pub(crate) fn attach_volume(
             )?;
         }
         if let Some(dst) = into {
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
-            }
+            ensure_parent_dir(dst)?;
             if let Ok(meta) = fs::symlink_metadata(dst) {
                 if meta.is_dir() { fs::remove_dir_all(dst)? } else { fs::remove_file(dst)? }
             }
@@ -299,7 +300,7 @@ pub fn cmd_cache_mount(ctx: &CliCtx, args: CacheMountArgs) -> Result<()> {
     };
     let rel_target = canon_ws
         .as_deref()
-        .and_then(|ws| args.into.as_deref().map(|p| p.strip_prefix(ws).unwrap_or(p).to_string_lossy().into_owned()))
+        .and_then(|ws| args.into.as_deref().map(|p| path_lossy(p.strip_prefix(ws).unwrap_or(p))))
         .unwrap_or_else(|| args.name.clone());
     attach_volume(
         &args.socket,
@@ -413,7 +414,7 @@ pub fn cmd_cache_publish(ctx: &CliCtx, args: CachePublishArgs) -> Result<()> {
     }
 
     let repo = Repo::open(&ctx.home, &project).or_else(|_| Repo::init(&ctx.home, &project))?;
-    let origin_root = canon_ws.as_ref().map(|w| w.to_string_lossy().into_owned());
+    let origin_root = canon_ws.as_ref().map(path_lossy);
     let (rep, _) = build_and_record_image(&repo, &commit_oid, &args.name, &src_path, plat, &fmt, origin_root, None)?;
     let (tree_id, total_bytes, chunk_count) = (rep.tree_id, rep.manifest.total_bytes, rep.chunk_count);
 

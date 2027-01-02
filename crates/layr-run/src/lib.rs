@@ -24,7 +24,7 @@ use layr_net::{
     AttachmentRecord as NetAttachmentRecord, PeerClient, PushOptions, RemoteRunHandler, RemoteRunRequest, RemoteRunResponse,
     RemoteTransport, compute_allowed_layers, resolve_remote_policy, sync_push_with_options,
 };
-use layr_objects::fsutil::{fs_clock_marker, lossy, strip_win_verbatim, user_exec_cmd};
+use layr_objects::fsutil::{fs_clock_marker, lossy, path_lossy, strip_win_verbatim, user_exec_cmd};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, to_vec};
@@ -650,7 +650,7 @@ fn run_local(
 
     let ephemeral_line = LineRecord {
         name: run_id.clone(),
-        path: run_root.to_string_lossy().to_string(),
+        path: path_lossy(&run_root),
         mount_kind: "ephemeral".to_string(),
         layer_heads: layer_heads.clone(),
         change_id: new_change_id(),
@@ -689,7 +689,7 @@ fn run_local(
         }
         repo.sync_workspace_git(&git, &git, "main", Some(commit_oid))?;
         let mut warm = prepare_fuse_caches(repo, &run_id, &run_root, Some(commit_oid), now_unix(), &[], None)?;
-        warm.managed_links.insert(".git".into(), git.to_string_lossy().into_owned());
+        warm.managed_links.insert(".git".into(), path_lossy(&git));
         effective_sandbox.extra_rw_paths.push(git);
         effective_sandbox.extra_ro_paths.extend([repo.git_objects_dir(), repo.git_packs_dir()]);
         guard.0 = Some(host);
@@ -1014,7 +1014,7 @@ fn run_local(
     let workspace_path = if spec.keep_workspace {
         fs::write(runs_dir.join(format!(".{run_id}.keep")), b"1")?;
         guard.1 = true;
-        Some(run_root.to_string_lossy().into_owned())
+        Some(path_lossy(&run_root))
     } else {
         None
     };

@@ -170,11 +170,7 @@ impl StorePolicy {
             let Ok(conn) = ProjectDb::open_layr_probe(&db_path) else {
                 continue;
             };
-            let cache_bytes: i64 =
-                conn.query_row("SELECT COALESCE(SUM(bytes), 0) FROM cache_entries", [], |r| r.get(0)).unwrap_or(0);
-            let action_bytes: i64 =
-                conn.query_row("SELECT COALESCE(SUM(bytes), 0) FROM action_cache", [], |r| r.get(0)).unwrap_or(0);
-            let total_cache_bytes = cache_bytes.max(0) as u64 + action_bytes.max(0) as u64;
+            let total_cache_bytes = ProjectDb::total_cache_bytes_conn(&conn).unwrap_or(0);
             let caches = ProjectDb::cache_entries_summary_conn(&conn)
                 .unwrap_or_default()
                 .into_iter()

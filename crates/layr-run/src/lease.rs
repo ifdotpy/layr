@@ -148,7 +148,7 @@ mod imp {
 
         for entry in fs::read_dir(lease_dir)? {
             let entry = entry?;
-            let fname = entry.file_name().to_string_lossy().into_owned();
+            let fname = layr_objects::fsutil::path_lossy(entry.file_name());
             if !fname.starts_with("active-") && !fname.starts_with("wait-") {
                 continue;
             }

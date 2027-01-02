@@ -12,7 +12,7 @@ use crate::{
     ConflictStop,
     config::{GlobalConfig, LayerDecl, RepoConfig, verify_peer_signature},
     conflict::{Diff, contains_conflict_markers, extract_conflict_hunks},
-    db::{ProjectDb, WarmCacheAttach, require_utf8_path},
+    db::{ProjectDb, WarmCacheAttach, commit_parents_json_conn, layer_visibility_conn, line_heads_json_conn, require_utf8_path},
     git::*,
     git_index::*,
     git_remotes::*,
@@ -29,10 +29,12 @@ use GitHashAlgo::*;
 use GitObjKind::*;
 use LayerVisibility::*;
 use anyhow::{Context, Result, anyhow, bail};
+#[cfg(unix)]
+use layr_objects::fsutil::DirCursor;
 use layr_objects::{
     Tree,
     cost::{self, Cost},
-    fsutil::{DirCursor, LstatExt, has_ctrl_byte, lossy, lstat_opt, open_nofollow, opt_io, unpoison},
+    fsutil::{LstatExt, ensure_parent_dir, has_ctrl_byte, lossy, lstat_opt, open_nofollow, opt_io, path_lossy, unpoison},
     *,
 };
 use rayon::prelude::*;
@@ -492,7 +494,7 @@ impl Repo {
                 tx.execute(
                     "INSERT OR IGNORE INTO lines(name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, storage_id, is_attached, created_at, write_activity_at)
                      VALUES('main', ?1, 'native', '{}', 0, 'refs/heads/main', ?2, '[]', ?3, 0, ?4, 0)",
-                    params![line_dir.to_string_lossy().to_string(), cid, sid, now],
+                    params![path_lossy(&line_dir), cid, sid, now],
                 )?;
                 Ok(())
             })?;
@@ -812,16 +814,7 @@ impl Repo {
     /// True if `layer_name` stores canonical Git SHA-1 commits/trees/blobs (`main` or any
     /// `visibility = "git"` stacked access layer per ADR-0009).
     pub fn layer_uses_git_objects(&self, layer_name: &str) -> bool {
-        if layer_name == "main" {
-            return true;
-        }
-        self.db
-            .read(|conn| {
-                let vis: Option<String> =
-                    conn.query_row("SELECT visibility FROM layers WHERE name = ?1", params![layer_name], |r| r.get(0)).ok();
-                Ok(vis.as_deref().map(|s| LayerVisibility::from_str(s).is_git_backed()).unwrap_or(false))
-            })
-            .unwrap_or(false)
+        self.db.read(|conn| Self::is_git_layer_tx(conn, layer_name)).unwrap_or(false)
     }
 
     fn create_layer_inner(
@@ -924,8 +917,7 @@ impl Repo {
             None
         };
         let db_res = self.db.write(|tx| {
-            let existing: Option<String> =
-                tx.query_row("SELECT visibility FROM layers WHERE name = ?1", params![&rec.name], |r| r.get(0)).optional()?;
+            let existing = layer_visibility_conn(tx, &rec.name)?;
             if let Some(ref cur) = existing {
                 check_vis(&LayerVisibility::from_str(cur), cur)?;
                 if !visibility.is_git_backed() {
@@ -1810,7 +1802,7 @@ impl Repo {
                 for e in read_dir(&lines_root).with_context(|| format!("read lines root {}", lines_root.display()))? {
                     let e = e.with_context(|| format!("read entry in lines root {}", lines_root.display()))?;
                     if push_ws(e.path(), "line dir")? {
-                        referenced.insert(e.file_name().to_string_lossy().to_string());
+                        referenced.insert(path_lossy(e.file_name()));
                     }
                 }
             }
@@ -2091,10 +2083,7 @@ impl Repo {
             {
                 continue;
             }
-            bail!(
-                "local uncommitted changes to '{rel}' in line '{}' would be overwritten; commit or stash them first",
-                line.name
-            );
+            return Err(Self::uncommitted_overwrite_err(rel, &line.name));
         }
         Ok(())
     }
@@ -2225,8 +2214,7 @@ impl Repo {
             bail!("line '{}' is archived; restore it with `layr sys restore {}`", l.name, l.name);
         }
         let managed = self.is_managed_line_parts(&l.name, &l.path, l.storage_id.as_deref(), l.is_attached);
-        let stored_path =
-            if managed { self.project_dir.join("lines").join(&l.name).to_string_lossy().to_string() } else { l.path.clone() };
+        let stored_path = if managed { path_lossy(self.project_dir.join("lines").join(&l.name)) } else { l.path.clone() };
         tx.execute(
             "INSERT INTO lines(name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, pending_from_heads_json, storage_id, is_attached, created_at, write_activity_at, write_activity_gen)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
@@ -2449,15 +2437,18 @@ impl Repo {
         Ok(self.scan_layers(line, &layers)?.changes)
     }
 
+    pub(crate) fn scan_workspace_readonly(&self, line: &LineRecord) -> Result<crate::repo_merge::WorkspaceScan> {
+        let layers = self.effective_layers_for_line(line.root())?;
+        self.scan_workspace(line, &layers, None, None, false, false)
+    }
+
     pub fn workspace_changes_readonly(
         &self,
         line: &LineRecord,
     ) -> Result<(BTreeMap<String, Vec<FileStatus>>, Option<WriteActivity>)> {
-        let root = line.root();
-        let layers = self.effective_layers_for_line(root)?;
-        let scan = self.scan_workspace(line, &layers, None, None, false, false)?;
+        let scan = self.scan_workspace_readonly(line)?;
         let act = (line.mount_kind == "native" && !line.pending_workspace_op)
-            .then(|| Self::dirty_write_activity(root, &scan.dirty))
+            .then(|| Self::dirty_write_activity(line.root(), &scan.dirty))
             .filter(|at| *at != line.write_activity);
         Ok((scan.changes, act))
     }
@@ -2513,9 +2504,7 @@ impl Repo {
     /// using Rust std `File::lock()` (prevents concurrent `status` repair from racing an active
     /// `land`/`rebase` on `.git/index.lock`).
     pub(crate) fn open_lock_file(lock_path: &Path) -> Result<File> {
-        if let Some(par) = lock_path.parent() {
-            create_dir_all(par)?;
-        }
+        ensure_parent_dir(lock_path)?;
         File::options()
             .create(true)
             .read(true)
@@ -3503,9 +3492,7 @@ impl Repo {
                 "cannot verify staged .git/index while .git/HEAD and {INDEX_SYNCED_MARKER} are missing; restore .git/HEAD or remove .git/index before snapping"
             );
         }
-        if !dg.join("HEAD").is_file() {
-            bail!("missing .git/HEAD in {} while .git/index exists; restore .git/HEAD or inspect .git", dg.display());
-        }
+        Self::require_git_head_for_index(&dg)?;
         // Fast pure-Rust check: if the binary index has no unmerged/intent-to-add entries and
         // matches `eff_head`'s tree entry-for-entry, there is zero index-only content (0 git spawns).
         if let Some(decoded) = read_git_index(&dg) {
@@ -3661,6 +3648,17 @@ impl Repo {
         );
     }
 
+    pub(crate) fn require_git_head_for_index(dg: &Path) -> Result<()> {
+        if !dg.join("HEAD").is_file() {
+            bail!("missing .git/HEAD in {} while .git/index exists; restore .git/HEAD or inspect .git", dg.display());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn uncommitted_overwrite_err(rel: &str, line_name: &str) -> anyhow::Error {
+        anyhow!("local uncommitted changes to '{rel}' in line '{line_name}' would be overwritten; commit or stash them first")
+    }
+
     /// Search in breadth-first order, visiting each commit at most once.
     pub fn find_ancestor<T>(
         conn: &Connection,
@@ -3668,7 +3666,6 @@ impl Repo {
         limit: usize,
         mut visit: impl FnMut(&str) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
-        let mut parents = conn.prepare_cached("SELECT parents_json FROM commits WHERE oid = ?1")?;
         let mut queue = VecDeque::from([start.to_owned()]);
         let mut seen = HashSet::new();
         while let Some(oid) = queue.pop_front() {
@@ -3681,8 +3678,7 @@ impl Repo {
             if let Some(value) = visit(&oid)? {
                 return Ok(Some(value));
             }
-            let raw: Option<String> = parents.query_row([&oid], |r| r.get(0)).optional()?;
-            if let Some(raw) = raw {
+            if let Some(raw) = commit_parents_json_conn(conn, &oid)? {
                 queue.extend(from_str::<Vec<String>>(&raw)?);
             }
         }
@@ -4409,9 +4405,9 @@ impl Repo {
         let old_heads_json = to_string(old_heads)?;
         let expected_main = old_heads.get("main").map(String::as_str);
         let cur_heads = self.write_op(op_kind, op_summary, |tx| {
-            let mut cur_heads: LayerHeads = tx
-                .query_row("SELECT layer_heads_json FROM lines WHERE name = ?1", params![line.name], |r| r.get::<_, String>(0))
+            let mut cur_heads: LayerHeads = line_heads_json_conn(tx, &line.name)
                 .ok()
+                .flatten()
                 .and_then(|s| from_str(&s).ok())
                 .unwrap_or_else(|| line.layer_heads.clone());
             if cur_heads.get("main").map(String::as_str) != expected_main {
@@ -4448,9 +4444,8 @@ impl Repo {
         let (now, ref_name) = (now_unix(), Self::line_attached_ref(line));
         self.db.write(|tx| {
             let before = op_summary.map(|_| Self::snapshot_state_json_tx(tx)).transpose()?;
-            let cur_heads_json: String = tx
-                .query_row("SELECT layer_heads_json FROM lines WHERE name = ?1", params![line.name], |r| r.get(0))
-                .map_err(|_| anyhow!("line '{}' disappeared during merge", line.name))?;
+            let cur_heads_json =
+                line_heads_json_conn(tx, &line.name)?.ok_or_else(|| anyhow!("line '{}' disappeared during merge", line.name))?;
             let mut cur_heads: LayerHeads = from_str(&cur_heads_json).unwrap_or_default();
             if cur_heads.get("main").map(String::as_str) != Some(expected_line_oid) {
                 bail!(MergeTargetChanged(format!(
@@ -5130,7 +5125,6 @@ impl Repo {
             }
         }
         let holder = self.db.read(|conn| {
-            let mut stmt = conn.prepare("SELECT parents_json FROM commits WHERE oid = ?1")?;
             let mut seen = HashSet::new();
             let mut queue: VecDeque<(String, usize)> = tips.iter().enumerate().map(|(i, (_, oid))| (oid.clone(), i)).collect();
             while let Some((oid, i)) = queue.pop_front() {
@@ -5140,7 +5134,7 @@ impl Repo {
                 if !seen.insert(oid.clone()) {
                     continue;
                 }
-                let parents: Option<String> = stmt.query_row([&oid], |r| r.get(0)).optional()?;
+                let parents = commit_parents_json_conn(conn, &oid)?;
                 for p in parents.and_then(|pj| from_str::<Vec<String>>(&pj).ok()).unwrap_or_default() {
                     queue.push_back((p, i));
                 }
@@ -6442,7 +6436,7 @@ fn record_symlink_cache_scope(link_path: &Path, raw_caches: &Path, canon_caches:
     let (lexical, canon) =
         (resolve_path_with_symlinks(&resolved).unwrap_or_else(|_| resolved.clone()), canonicalize(&resolved).ok());
     let extract = |p: &Path, base: &Path| match p.strip_prefix(base).ok()?.components().next() {
-        Some(Normal(seg)) => Some(seg.to_string_lossy().to_string()),
+        Some(Normal(seg)) => Some(path_lossy(seg)),
         _ => None,
     };
     if let Some(s) = extract(&lexical, raw_caches)

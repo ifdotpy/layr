@@ -7,11 +7,12 @@
 
 use crate::block_store::BlockBackend;
 #[cfg(unix)]
-use anyhow::Context;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, anyhow};
+use anyhow::{Result, bail};
 #[cfg(unix)]
 use std::{
     io::{ErrorKind::UnexpectedEof, Read, Write},
+    mem::DropGuard,
     os::unix::net::UnixStream,
     sync::mpsc,
     thread,
@@ -41,10 +42,11 @@ pub const NBD_FLAG_SEND_FLUSH: u64 = 1 << 2;
 #[cfg(unix)]
 pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> Result<()> {
     let mut reader = stream.try_clone()?;
-    let (reply_tx, reply_rx) = mpsc::channel::<(u64, u32, Vec<u8>)>();
+    let (reply_tx, reply_rx) = mpsc::channel::<Option<(u64, u32, Vec<u8>)>>();
     let writer_thread = thread::Builder::new().name("layr-nbd-tx".into()).spawn(move || {
         let mut w = stream;
-        for (handle, err_code, data) in reply_rx {
+        for msg in reply_rx {
+            let Some((handle, err_code, data)) = msg else { break };
             if w.write_all(&reply_header(handle, err_code)).is_err()
                 || (err_code == 0 && !data.is_empty() && w.write_all(&data).is_err())
             {
@@ -78,30 +80,39 @@ pub fn serve_nbd_stream(stream: UnixStream, backend: Arc<dyn BlockBackend>) -> R
         let err_code = match cmd_type {
             NBD_CMD_DISC => break,
             NBD_CMD_READ => {
-                let tx = reply_tx.clone();
+                // DropGuard guarantees an EIO reply if an async read task panics or cancels.
+                let mut guard = DropGuard::new((reply_tx.clone(), libc::EIO as u32, vec![]), move |(tx, err, data)| {
+                    let _ = tx.send(Some((handle, err, data)));
+                });
                 backend.clone().dispatch_read(
                     offset,
                     vec![0u8; length],
                     length,
                     Box::new(move |res, data| {
-                        let _ = tx.send((handle, nbd_errno(res), data));
+                        guard.1 = nbd_errno(res);
+                        guard.2 = data;
                     }),
                 );
                 continue;
             }
             NBD_CMD_WRITE => {
                 let mut payload = vec![0u8; length];
-                reader.read_exact(&mut payload).context("read NBD write payload")?;
+                if let Err(e) = reader.read_exact(&mut payload) {
+                    loop_res = Err(e).context("read NBD write payload");
+                    break;
+                }
                 if backend.read_only() { libc::EROFS as u32 } else { nbd_errno(backend.write_at(offset, &payload)) }
             }
             NBD_CMD_FLUSH => nbd_errno(backend.flush()),
             NBD_CMD_TRIM => 0,
             _ => libc::EINVAL as u32,
         };
-        if reply_tx.send((handle, err_code, vec![])).is_err() {
+        if reply_tx.send(Some((handle, err_code, vec![]))).is_err() {
             break;
         }
     }
+    // Signal stop so pending parked remote reads never stall teardown after DISC or EOF.
+    let _ = reply_tx.send(None);
     drop(reply_tx);
     let _ = writer_thread.join();
     loop_res

@@ -21,8 +21,7 @@ use crate::{
     repo::{Repo, same_fs_dev},
 };
 use anyhow::{Context, Result, anyhow, bail};
-use layr_objects::fsutil::LstatExt;
-use layr_objects::fsutil::{lstat_opt, opt_io};
+use layr_objects::fsutil::{LstatExt, lstat_opt, opt_io, path_lossy};
 use rusqlite::{
     Connection, OptionalExtension, Result as SqlResult, params,
     types::{Value, ValueRef},
@@ -213,7 +212,7 @@ impl Repo {
             };
             let record = LineRecord {
                 name: name.clone(),
-                path: archive_dir.to_string_lossy().into_owned(),
+                path: path_lossy(&archive_dir),
                 layer_heads,
                 mount_kind: req_str(&row, "mount_kind")?,
                 change_id: req_str(&row, "change_id")?,
@@ -305,11 +304,9 @@ impl Repo {
         for oid in line.layer_heads.values() {
             at = at.max(self.get_commit(oid)?.with_context(|| format!("head commit {oid} is missing"))?.timestamp);
         }
-        let root = line.root();
-        let layers = self.effective_layers_for_line(root)?;
-        let scan = self.scan_workspace(line, &layers, None, None, false, false)?;
+        let scan = self.scan_workspace_readonly(line)?;
         let dirty = scan.dirty.len();
-        Ok(match Self::dirty_write_activity(root, &scan.dirty) {
+        Ok(match Self::dirty_write_activity(line.root(), &scan.dirty) {
             WriteActivity::Recorded(t) => LineActivity { at: at.max(t), dirty, uncertain: false },
             WriteActivity::Untrusted | WriteActivity::Unrecorded => LineActivity { at, dirty, uncertain: true },
         })
@@ -595,7 +592,7 @@ impl Repo {
         };
         let in_archive = src.as_deref().map(plain_dir).transpose()?.unwrap_or(false);
         let in_lines = plain_dir(&managed)?;
-        let stored_path = self.project_dir.join("lines").join(name).to_string_lossy().into_owned();
+        let stored_path = path_lossy(self.project_dir.join("lines").join(name));
         let moves = self.lock_archive_moves()?;
         let barrier = self.pool.lock_gc_shared()?;
         let moved = match (src, in_archive, in_lines) {

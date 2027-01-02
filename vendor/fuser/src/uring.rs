@@ -582,7 +582,7 @@ impl Drop for FatalGuard {
     fn drop(&mut self) {
         if self.armed && !self.fired.swap(true, Ordering::AcqRel) {
             if let Some(cb) = self.on_fatal.take() {
-                cb();
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb()));
             }
         }
     }

@@ -750,6 +750,24 @@ pub fn lossy(b: &[u8]) -> Cow<'_, str> {
     String::from_utf8_lossy(b)
 }
 
+/// Convert a path or `OsStr` into an owned UTF-8 `String`, replacing invalid bytes with U+FFFD.
+pub fn path_lossy(p: impl AsRef<OsStr>) -> String {
+    p.as_ref().to_string_lossy().into_owned()
+}
+
+/// Create the parent directory of `path` (if non-empty) recursively.
+pub fn ensure_parent_dir(path: &Path) -> IoResult<()> {
+    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(p)?;
+    }
+    Ok(())
+}
+
+/// Current Unix timestamp in nanoseconds (0 if clock is before epoch).
+pub fn now_unix_nanos() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+}
+
 /// Atomically write `bytes` to `path` via a short, destination-length-independent sibling temp
 /// file (`create_new` + random nonce + `rename`), retrying on rare `AlreadyExists` collisions.
 pub fn write_file_atomic(path: &Path, bytes: &[u8], tag: &str, mode: Option<u32>, sync: bool) -> Result<()> {

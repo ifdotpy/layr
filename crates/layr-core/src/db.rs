@@ -5,10 +5,11 @@
 use anyhow::{Context, Error, Result, anyhow, bail};
 use layr_objects::{
     cost::{self, Cost, inc},
-    fsutil::unpoison,
+    fsutil::{ensure_parent_dir, unpoison},
 };
 use rusqlite::{
-    Connection, ErrorCode, MAIN_DB, OpenFlags, Params, Result as SqlResult, Row, Transaction, TransactionBehavior,
+    Connection, ErrorCode, MAIN_DB, OpenFlags, OptionalExtension, Params, Result as SqlResult, Row, Transaction,
+    TransactionBehavior,
     backup::Backup,
     config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
     ffi, params,
@@ -21,7 +22,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::{
     env::temp_dir,
     fmt,
-    fs::{DirBuilder, File, OpenOptions, canonicalize, create_dir_all, metadata, remove_dir_all, symlink_metadata},
+    fs::{DirBuilder, File, OpenOptions, canonicalize, metadata, remove_dir_all, symlink_metadata},
     io::{ErrorKind::*, Read, Seek, SeekFrom::Start, Write, copy},
     path::{Path, PathBuf},
     process::id,
@@ -145,6 +146,82 @@ pub struct WarmCacheAttach {
     pub bytes: u64,
 }
 
+/// Update `last_used_at` for one or more `action_cache` keys inside an active write transaction.
+pub fn touch_action_cache_tx(tx: &Transaction<'_>, keys: &[&str], now: i64) -> SqlResult<()> {
+    let mut stmt = tx.prepare_cached("UPDATE action_cache SET last_used_at = ?1 WHERE key = ?2")?;
+    for k in keys {
+        stmt.execute(params![now, k])?;
+    }
+    Ok(())
+}
+
+pub fn commit_parents_json_conn(conn: &Connection, oid: &str) -> SqlResult<Option<String>> {
+    conn.prepare_cached("SELECT parents_json FROM commits WHERE oid = ?1")?.query_row([oid], |r| r.get(0)).optional()
+}
+
+pub fn layer_visibility_conn(conn: &Connection, name: &str) -> SqlResult<Option<String>> {
+    conn.prepare_cached("SELECT visibility FROM layers WHERE name = ?1")?.query_row([name], |r| r.get(0)).optional()
+}
+
+pub fn line_heads_json_conn(conn: &Connection, name: &str) -> SqlResult<Option<String>> {
+    conn.prepare_cached("SELECT layer_heads_json FROM lines WHERE name = ?1")?.query_row([name], |r| r.get(0)).optional()
+}
+
+pub fn ref_is_protected_conn(conn: &Connection, ref_name: &str) -> SqlResult<bool> {
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM protections WHERE ref_name = ?1)")?.query_row([ref_name], |r| r.get(0))
+}
+
+pub fn main_ref_oid_conn(conn: &Connection) -> SqlResult<Option<String>> {
+    conn.prepare_cached("SELECT target_oid FROM refs WHERE layer = 'main' AND name = 'refs/heads/main'")?
+        .query_row([], |r| r.get(0))
+        .optional()
+}
+
+pub fn update_line_active_epoch_tx(tx: &Transaction<'_>, name: &str, epoch: i64) -> SqlResult<usize> {
+    tx.execute("UPDATE lines SET active_epoch = ?1 WHERE name = ?2", params![epoch, name])
+}
+
+/// Delete one `(commit_oid, cache_name, os, arch, toolchain)` row from `cache_entries`.
+pub fn delete_cache_entry_tx(
+    tx: &Transaction<'_>,
+    commit_oid: &str,
+    cache_name: &str,
+    os: &str,
+    arch: &str,
+    toolchain: &str,
+) -> SqlResult<usize> {
+    tx.execute(
+        "DELETE FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain=?5",
+        params![commit_oid, cache_name, os, arch, toolchain],
+    )
+}
+
+/// Allocate the next monotonic merge-queue sequence number inside an active write transaction.
+pub fn next_queue_seq_tx(tx: &Transaction<'_>) -> Result<i64> {
+    Ok(tx.query_row("SELECT COALESCE(MAX(queue_seq), 0) FROM changes", [], |r| r.get::<_, i64>(0))?.saturating_add(1))
+}
+
+/// Update `key_id` and `wrapped_keys_json` for a layer inside an active write transaction.
+pub fn set_layer_keys_tx(tx: &Transaction<'_>, layer_name: &str, key_id: &str, wrapped_keys_json: &str) -> SqlResult<usize> {
+    tx.execute(
+        "UPDATE layers SET key_id = ?1, wrapped_keys_json = ?2 WHERE name = ?3",
+        params![key_id, wrapped_keys_json, layer_name],
+    )
+}
+
+/// Advance a line's `layer_heads_json` while recording `pending_from_heads_json` on first move.
+pub fn advance_line_heads_tx(
+    tx: &Transaction<'_>,
+    line_name: &str,
+    new_heads_json: &str,
+    old_heads_json: &str,
+) -> SqlResult<usize> {
+    tx.execute(
+        "UPDATE lines SET layer_heads_json = ?1, pending_from_heads_json = COALESCE(pending_from_heads_json, ?2), write_activity_gen = write_activity_gen + 1 WHERE name = ?3",
+        params![new_heads_json, old_heads_json, line_name],
+    )
+}
+
 impl WarmCacheAttach {
     pub fn effective_format(&self) -> &str {
         if self.format.is_empty() { CACHE_FORMAT_TREE } else { &self.format }
@@ -190,12 +267,7 @@ impl WarmCacheAttach {
                 winner = Some(row);
             }
         }
-        let delete = |toolchain: &str| {
-            tx.execute(
-                "DELETE FROM cache_entries WHERE commit_oid=?1 AND cache_name=?2 AND os=?3 AND arch=?4 AND toolchain=?5",
-                params![commit, self.cache_name, self.os, self.arch, toolchain],
-            )
-        };
+        let delete = |toolchain: &str| delete_cache_entry_tx(tx, commit, &self.cache_name, &self.os, &self.arch, toolchain);
         if let Some((win_tc, _, win_used)) = winner {
             delete(if win_tc == &self.toolchain { &sibling } else { &self.toolchain })?;
             if max_used > *win_used {
@@ -703,9 +775,7 @@ impl ProjectDb {
         if path.is_file() {
             return Self::open_existing(&path);
         }
-        if let Some(parent) = path.parent() {
-            create_dir_all(parent)?;
-        }
+        ensure_parent_dir(&path)?;
         let db = Self::with_path(path);
         db.init_schema()?;
         Ok(db)
@@ -1060,24 +1130,26 @@ impl ProjectDb {
         self.prune_action_cache_to_bytes_keeping(max_bytes, max_bytes, &[])
     }
 
+    fn action_cache_total_conn(conn: &Connection) -> StdResult<u64, rusqlite::Error> {
+        conn.query_row("SELECT total_bytes FROM action_cache_meta WHERE id = 1", [], |r| r.get::<_, i64>(0))
+            .map(|v| v.max(0) as u64)
+    }
+
     fn ensure_action_cache_accounting_tx(tx: &Transaction<'_>) -> Result<u64> {
-        if let Ok(total) = tx.query_row("SELECT total_bytes FROM action_cache_meta WHERE id = 1", [], |r| r.get::<_, i64>(0)) {
-            return Ok(total.max(0) as u64);
+        if let Ok(total) = Self::action_cache_total_conn(tx) {
+            return Ok(total);
         }
         tx.execute_batch(ACTION_CACHE_ACCOUNTING_DDL)?;
         let sum: i64 = tx.query_row("SELECT COALESCE(SUM(MAX(bytes, 0)), 0) FROM action_cache", [], |r| r.get(0))?;
         tx.execute("INSERT OR IGNORE INTO action_cache_meta(id, total_bytes) VALUES (1, ?1)", [sum])?;
-        Ok(tx.query_row("SELECT total_bytes FROM action_cache_meta WHERE id = 1", [], |r| r.get::<_, i64>(0))?.max(0) as u64)
+        Ok(Self::action_cache_total_conn(tx)?)
     }
 
     pub fn prune_action_cache_to_bytes_keeping(&self, trigger_bytes: u64, target_bytes: u64, keep: &[&str]) -> Result<usize> {
         // O(1) read fast path: skip full-table scans on every store, and never touch newer schemas.
         let (ver, total_opt) = self.read(|c| {
             let ver = schema_version(c)?;
-            let total = (ver <= CURRENT_SCHEMA_VERSION)
-                .then(|| c.query_row("SELECT total_bytes FROM action_cache_meta WHERE id = 1", [], |r| r.get::<_, i64>(0)).ok())
-                .flatten()
-                .map(|v| v.max(0) as u64);
+            let total = (ver <= CURRENT_SCHEMA_VERSION).then(|| Self::action_cache_total_conn(c).ok()).flatten();
             Ok((ver, total))
         })?;
         if ver > CURRENT_SCHEMA_VERSION || total_opt.is_some_and(|total| total <= trigger_bytes) {
@@ -1166,13 +1238,24 @@ impl ProjectDb {
         self.read(Self::cache_entries_summary_conn)
     }
 
+    /// Total recorded cache bytes (`cache_entries` + `action_cache`) on an open project connection.
+    pub fn total_cache_bytes_conn(conn: &Connection) -> Result<u64> {
+        let c: i64 = conn.query_row("SELECT COALESCE(SUM(bytes), 0) FROM cache_entries", [], |r| r.get(0))?;
+        let a: i64 = conn.query_row("SELECT COALESCE(SUM(bytes), 0) FROM action_cache", [], |r| r.get(0))?;
+        Ok(c.max(0) as u64 + a.max(0) as u64)
+    }
+
+    /// True when the project's `main` line has `mount_kind = 'lazy'`.
+    pub fn is_lazy_main_conn(conn: &Connection) -> Result<bool> {
+        Ok(conn
+            .query_row("SELECT mount_kind = 'lazy' FROM lines WHERE name = 'main'", [], |r| r.get(0))
+            .optional()?
+            .unwrap_or(false))
+    }
+
     /// Total recorded cache bytes (`cache_entries` + `action_cache`) for this project.
     pub fn total_cache_bytes(&self) -> Result<u64> {
-        self.read(|conn| {
-            let c: i64 = conn.query_row("SELECT COALESCE(SUM(bytes), 0) FROM cache_entries", [], |r| r.get(0))?;
-            let a: i64 = conn.query_row("SELECT COALESCE(SUM(bytes), 0) FROM action_cache", [], |r| r.get(0))?;
-            Ok(c.max(0) as u64 + a.max(0) as u64)
-        })
+        self.read(Self::total_cache_bytes_conn)
     }
 
     pub fn connect(&self) -> Result<Connection> {

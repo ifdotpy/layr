@@ -4,7 +4,7 @@ use super::{
     CLIENT_IO_TIMEOUT, CcDaemonState, DEFAULT_MAX_PENDING, IDLE_READ_TIMEOUT, run_accept, run_cc_client, serve_cc_io, skip_daemon,
 };
 use anyhow::{Context, Result};
-use layr_objects::fsutil::{short_uds_path, unix_peer_uid_matches};
+use layr_objects::fsutil::{ensure_parent_dir, short_uds_path, unix_peer_uid_matches};
 use libc::*;
 use std::ffi::CString;
 use std::fs;
@@ -31,9 +31,7 @@ pub fn spawn_cc_uds_server(home: PathBuf) -> Result<(PathBuf, oneshot::Sender<()
 
 /// Bind a `0600` owner-only Unix domain listener atomically (removing any stale socket first).
 pub(crate) fn bind_uds_0600(sock: &Path, label: &str, backlog: u32) -> Result<UnixListener> {
-    if let Some(p) = sock.parent() {
-        fs::create_dir_all(p)?;
-    }
+    ensure_parent_dir(sock)?;
     let _ = fs::remove_file(sock);
     let bind_err = || format!("bind {label} {}", sock.display());
     #[cfg(target_os = "linux")]
