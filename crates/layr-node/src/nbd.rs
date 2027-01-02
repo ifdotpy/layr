@@ -168,8 +168,10 @@ impl AttachedNbd {
 mod linux_nbd {
     use super::*;
     use layr_objects::fsutil::{LocalTool, local_tool_cmd};
-    use std::fs::{self, OpenOptions};
-    use std::os::unix::io::AsRawFd;
+    use std::{
+        fs::{self, OpenOptions},
+        os::unix::io::AsRawFd,
+    };
 
     use libc::c_ulong;
     const NBD_SET_SOCK: c_ulong = 0xab00;

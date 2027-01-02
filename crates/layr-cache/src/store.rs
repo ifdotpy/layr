@@ -3,8 +3,10 @@
 
 use crate::{
     action_cache::truncate_diagnostic,
-    adapters::node::{InstallChecks, StagedInstall, installed, installed_at, installed_at_with, legacy_lockfile_sidecar},
-    adapters::*,
+    adapters::{
+        node::{InstallChecks, StagedInstall, installed, installed_at, installed_at_with, legacy_lockfile_sidecar},
+        *,
+    },
     gc::unpacked_trees,
     inputs::{InputFloor, capture_obligations, lower_to, stamp_of},
 };

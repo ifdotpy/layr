@@ -601,9 +601,7 @@ mod tests {
         launch_agent_home, launch_agent_program, launchd_job_is_running, launchd_job_pid, launchd_needs_lwcr_reload,
         process_exists, restart_args, shell_quote,
     };
-    use std::ffi::OsString;
-    use std::path::PathBuf;
-    use std::process;
+    use std::{ffi::OsString, path::PathBuf, process};
 
     #[test]
     fn restart_args_strips_replace_pid_forms() {

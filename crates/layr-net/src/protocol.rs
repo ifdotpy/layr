@@ -3,11 +3,6 @@
 //! Serves both LAN peers (`peer://`) and hosted `layr-cloud` (`layr://`).
 //! See `docs/protocol.md` for the full wire specification.
 
-pub use crate::negotiate::meta_etag;
-pub use crate::wire::{
-    BATCH_KIND_BLOB, BATCH_KIND_GIT, BATCH_KIND_GIT_RAW, BATCH_MAGIC, BATCH_MEDIA_TYPE, BatchFrame, HEADER_PROTO, IDS_MAGIC,
-    IDS_MEDIA_TYPE, MAX_NETWORK_FRAME_RAW_LEN, PROTO_VERSION, decode_batch_frames, encode_batch_frames, validate_raw_blob_frame,
-};
 use crate::{
     gc_coord::GcCoordinator,
     http_client::{MeteredHttpClient, MeteredResponse},
@@ -21,6 +16,14 @@ use crate::{
     transfer::{check_has_objects, parse_obj, read_batch_get_frames, store_batch_frames},
     util::project_db_path,
     wire::*,
+};
+pub use crate::{
+    negotiate::meta_etag,
+    wire::{
+        BATCH_KIND_BLOB, BATCH_KIND_GIT, BATCH_KIND_GIT_RAW, BATCH_MAGIC, BATCH_MEDIA_TYPE, BatchFrame, HEADER_PROTO, IDS_MAGIC,
+        IDS_MEDIA_TYPE, MAX_NETWORK_FRAME_RAW_LEN, PROTO_VERSION, decode_batch_frames, encode_batch_frames,
+        validate_raw_blob_frame,
+    },
 };
 use anyhow::{Context, Error as AnyError, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -69,11 +72,12 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::{net::TcpListener, spawn, sync::oneshot, task::spawn_blocking};
 use tokio::{
+    net::TcpListener,
     runtime::{Builder as RtBuilder, Handle, Runtime, RuntimeFlavor},
-    select,
-    task::{JoinHandle, block_in_place},
+    select, spawn,
+    sync::oneshot,
+    task::{JoinHandle, block_in_place, spawn_blocking},
     time::sleep,
 };
 fn parse_oid(h: &str) -> Result<GitOid> {

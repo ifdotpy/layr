@@ -19,9 +19,13 @@ use FdMode::*;
 use std::{
     fs::{File, OpenOptions},
     path::Path,
-    sync::atomic::AtomicU64,
-    sync::atomic::Ordering::{AcqRel, Acquire, Relaxed},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{
+            AtomicU64,
+            Ordering::{AcqRel, Acquire, Relaxed},
+        },
+    },
 };
 
 /// Default maximum open FDs cached per `LineVfs`.
@@ -178,8 +182,10 @@ impl Drop for FdCache {
 /// Positional read (`pread`) directly into uninitialized `dst` without zero-filling or extra copies.
 #[cfg(unix)]
 pub fn pread_into(file: &File, offset: u64, dst: &mut [std::mem::MaybeUninit<u8>]) -> VfsResult<usize> {
-    use std::io::{Error, ErrorKind};
-    use std::os::fd::AsRawFd;
+    use std::{
+        io::{Error, ErrorKind},
+        os::fd::AsRawFd,
+    };
     let fd = file.as_raw_fd();
     let mut total = 0usize;
     while total < dst.len() {
@@ -230,8 +236,7 @@ pub fn pwrite(file: &File, offset: u64, data: &[u8]) -> VfsResult<usize> {
 
 #[cfg(windows)]
 pub fn pread_into(file: &File, offset: u64, dst: &mut [std::mem::MaybeUninit<u8>]) -> VfsResult<usize> {
-    use std::io::ErrorKind;
-    use std::os::windows::fs::FileExt;
+    use std::{io::ErrorKind, os::windows::fs::FileExt};
     let mut stack = [0u8; 8192];
     let mut total = 0usize;
     while total < dst.len() {

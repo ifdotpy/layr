@@ -2,9 +2,11 @@ use super::*;
 use crate::store::{RestoreBatch, ensure_unpacked_tree};
 use layr_core::{CacheDecl, CommitOptions, Repo};
 use rusqlite::params;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;

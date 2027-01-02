@@ -10,8 +10,10 @@ use Ordering::*;
 use layr_objects::fsutil::now_unix_nanos;
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 /// Callback invoked on real-time dirty-path events with `(line_name, rel_path, seq)`.

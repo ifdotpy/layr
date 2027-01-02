@@ -1,10 +1,10 @@
-use crate::cmd_collab::{
-    CacheOutcomes, cache_outcome, print_attachments, print_caches, report_missing, warm_line, warm_line_best_effort,
-    warm_line_mode,
-};
 #[cfg(unix)]
 use crate::host_vfs;
 use crate::{
+    cmd_collab::{
+        CacheOutcomes, cache_outcome, print_attachments, print_caches, report_missing, warm_line, warm_line_best_effort,
+        warm_line_mode,
+    },
     cmd_node::cmd_node_unmount,
     cmd_surface::{CloseArgs, ForkOptions},
     context::{CliCtx, canon_or, clip_chars, preview},

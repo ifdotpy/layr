@@ -4,8 +4,7 @@
 //! (`MST_CODE_ENTRY` = 1, ignoring `MST_CODE_HASH` = 2) and skips all other subblocks in O(1).
 
 use Op::*;
-use std::collections::HashMap;
-use std::str::from_utf8;
+use std::{collections::HashMap, str::from_utf8};
 
 const BC_MAGIC: &[u8; 4] = b"BC\xc0\xde";
 const WRAP_MAGIC: &[u8; 4] = b"\xde\xc0\x17\x0b";
@@ -535,8 +534,10 @@ pub(super) mod test_bc {
 
 #[cfg(test)]
 mod tests {
-    use super::test_bc::{Writer, build_test_index, wrap_bitcode};
-    use super::*;
+    use super::{
+        test_bc::{Writer, build_test_index, wrap_bitcode},
+        *,
+    };
 
     fn char6(b: u8) -> u64 {
         CHAR6.iter().position(|&c| c == b).unwrap() as u64

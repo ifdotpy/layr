@@ -928,9 +928,11 @@ pub unsafe extern "C" fn layr_vfs_rollback(handle: *mut LayrProjectVfsHandle, li
 mod tests {
     use super::*;
     use layr_objects::{EntryKind, GitObjKind, GitTreeEntry, Tree, TreeEntry, encode_git_tree};
-    use std::collections::{BTreeMap, HashSet};
-    use std::ffi::CString;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::{
+        collections::{BTreeMap, HashSet},
+        ffi::CString,
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1626,8 +1628,10 @@ mod tests {
         target: &str,
         body: Option<&serde_json::Value>,
     ) -> (u16, serde_json::Value) {
-        use std::io::{Read, Write};
-        use std::os::unix::net::UnixStream;
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixStream,
+        };
 
         #[expect(clippy::disallowed_methods)]
         let mut stream = UnixStream::connect(sock_path).expect("connect to control socket");

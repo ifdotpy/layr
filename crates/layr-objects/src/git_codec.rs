@@ -8,7 +8,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
-use std::str::from_utf8;
 use std::{
     cmp::Ordering,
     fs::File,
@@ -16,6 +15,7 @@ use std::{
     iter, mem,
     path::Path,
     str,
+    str::from_utf8,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

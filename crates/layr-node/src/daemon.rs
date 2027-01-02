@@ -37,13 +37,12 @@ use layr_objects::{
     fsutil::{elapsed_ms, now_unix_nanos, path_lossy, unpoison},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::fs::create_dir_all;
-use std::fs::remove_dir_all;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::HashMap,
     fs,
+    fs::{create_dir_all, remove_dir_all},
     mem::DropGuard,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -1297,8 +1296,7 @@ fn is_unsupported_volatile_option(err: &anyhow::Error) -> bool {
 
 #[cfg(unix)]
 fn detach_stale_mount(path: &Path) -> Result<()> {
-    use std::io::ErrorKind;
-    use std::os::unix::fs::MetadataExt;
+    use std::{io::ErrorKind, os::unix::fs::MetadataExt};
     let is_mounted = || -> Result<bool> {
         let m = match fs::metadata(path) {
             Ok(m) => m,

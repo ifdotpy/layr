@@ -15,15 +15,19 @@ use layr_objects::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{from_str, to_vec};
-use std::collections::HashMap;
-use std::future::Future;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader as TokioBufReader};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
-use tokio::task::spawn_blocking;
+use std::{
+    collections::HashMap,
+    future::Future,
+    io::{self, BufRead, BufReader, Read, Write},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader as TokioBufReader},
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
+    task::spawn_blocking,
+};
 
 const PROJECT_CACHE_TTL: Duration = Duration::from_secs(30);
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(120);
@@ -338,13 +342,17 @@ pub use loopback::{spawn_cc_loopback_server as spawn_cc_uds_server, try_exec_via
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::uds::{cc_socket_path, spawn_cc_uds_server_with};
-    use super::*;
-    use std::fs;
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
-    use std::path::Path;
-    use std::time::Duration;
+    use super::{
+        uds::{cc_socket_path, spawn_cc_uds_server_with},
+        *,
+    };
+    use std::{
+        fs,
+        io::{BufRead, BufReader, Write},
+        os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream},
+        path::Path,
+        time::Duration,
+    };
 
     #[test]
     fn cc_socket_includes_the_layr_release() {
@@ -677,14 +685,18 @@ mod tests {
 
 #[cfg(test)]
 mod loopback_tests {
-    use super::loopback::{
-        CcAddrState, cc_addr_path, read_addr_state, remove_addr_state_if_owned, spawn_cc_loopback_server,
-        try_exec_via_cc_loopback,
+    use super::{
+        loopback::{
+            CcAddrState, cc_addr_path, read_addr_state, remove_addr_state_if_owned, spawn_cc_loopback_server,
+            try_exec_via_cc_loopback,
+        },
+        *,
     };
-    use super::*;
-    use std::fs;
-    use std::net::{TcpListener as StdTcpListener, TcpStream};
-    use std::path::Path;
+    use std::{
+        fs,
+        net::{TcpListener as StdTcpListener, TcpStream},
+        path::Path,
+    };
 
     #[test]
     fn read_addr_state_rejects_bad_entries_symlinks_and_loose_modes() {

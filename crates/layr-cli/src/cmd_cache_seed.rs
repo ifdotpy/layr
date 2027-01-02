@@ -62,8 +62,7 @@ pub fn cmd_cache_seed_cc(ctx: &CliCtx, args: CacheSeedCcArgs) -> Result<()> {
 mod tests {
     use super::*;
     use layr_core::Repo;
-    use std::fs;
-    use std::process::Command;
+    use std::{fs, process::Command};
 
     #[test]
     fn cli_seed_cc_requires_input_and_seeds_compdb() {

@@ -146,8 +146,10 @@ pub(crate) fn clock_marker(root: &Path, dev: i64, advance: bool) -> Option<(i64,
         use libc::{
             EEXIST, ENOENT, O_CLOEXEC, O_CREAT, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_WRONLY, c_uint, close, openat,
         };
-        use std::os::fd::{AsRawFd, FromRawFd};
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::fs::OpenOptionsExt,
+        };
         let dir = File::options().read(true).custom_flags(O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC).open(root.join(".git")).ok()?;
         let meta = dir.metadata().ok()?;
         let file = if meta.is_file() && meta.nlink() == 1 {

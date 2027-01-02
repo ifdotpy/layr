@@ -21,10 +21,7 @@ use std::{
     str::from_utf8,
 };
 
-use crate::{
-    adapters::registry::cache_ancestor_dirs,
-    adapters::{ORIGIN_VERSION, RelocateContext, legacy_rows_enabled},
-};
+use crate::adapters::{ORIGIN_VERSION, RelocateContext, legacy_rows_enabled, registry::cache_ancestor_dirs};
 
 /// Prefix of the identity of an install without a lockfile.
 pub(crate) const NO_LOCKFILE_SENTINEL: &str = "none";

@@ -331,22 +331,28 @@ mod linux_ublk {
     use anyhow::{Context, anyhow};
     use layr_objects::fsutil::unpoison;
     use libc::*;
-    use rustix::io::Errno;
-    use rustix::io_uring::{
-        self as ruring, IoringEnterFlags, IoringOp, IoringSetupFlags, io_cqring_offsets, io_sqring_offsets, io_uring_cqe,
-        io_uring_params, io_uring_sqe, io_uring_user_data,
+    use rustix::{
+        io::Errno,
+        io_uring::{
+            self as ruring, IoringEnterFlags, IoringOp, IoringSetupFlags, io_cqring_offsets, io_sqring_offsets, io_uring_cqe,
+            io_uring_params, io_uring_sqe, io_uring_user_data,
+        },
     };
-    use std::fs::{self, File, OpenOptions};
-    use std::io::Error;
-    use std::mem::{self, DropGuard};
-    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::ptr;
-    use std::slice;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
-    use std::sync::{Condvar, Mutex, mpsc};
-    use std::thread::{self, JoinHandle};
-    use std::time::Duration;
+    use std::{
+        fs::{self, File, OpenOptions},
+        io::Error,
+        mem::{self, DropGuard},
+        os::unix::io::{AsRawFd, FromRawFd, OwnedFd},
+        panic::{AssertUnwindSafe, catch_unwind},
+        ptr, slice,
+        sync::{
+            Condvar, Mutex,
+            atomic::{AtomicBool, AtomicU32, Ordering::*},
+            mpsc,
+        },
+        thread::{self, JoinHandle},
+        time::Duration,
+    };
 
     const EVENTFD_TAG: u64 = u64::MAX;
 

@@ -34,9 +34,11 @@ pub use reflink::{reflink_dir, reflink_dir_no_replace, reflink_file};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::{
+        collections::HashSet,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
     use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 
     fn tmp_dir(name: &str) -> std::path::PathBuf {
@@ -208,8 +210,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn ingest_stat_index_rereads_an_in_place_rewrite_with_the_old_mtime() {
-        use std::io::Write;
-        use std::os::unix::fs::MetadataExt;
+        use std::{io::Write, os::unix::fs::MetadataExt};
         // Leave the racy window, so each ingest relies on the stat key alone.
         let settle = || std::thread::sleep(Duration::from_millis(2100));
         let pool_dir = tmp_dir("stat-idx-rewrite-pool");
@@ -343,8 +344,7 @@ mod tests {
 
     #[test]
     fn decode_loose_git_rejects_noncanonical_len_and_trailing_junk() {
-        use flate2::Compression;
-        use flate2::write::ZlibEncoder;
+        use flate2::{Compression, write::ZlibEncoder};
         use std::io::Write;
         let z = |raw: &[u8]| {
             let mut e = ZlibEncoder::new(Vec::new(), Compression::fast());

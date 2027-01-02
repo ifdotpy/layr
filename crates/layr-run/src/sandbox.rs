@@ -204,10 +204,11 @@ fn build_linux_sandbox_command(
     policy: &SandboxPolicy,
 ) -> Result<Command> {
     use libc::*;
-    use std::ffi::CString;
-    use std::io::Error;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::process::CommandExt;
+    use std::{
+        ffi::CString,
+        io::Error,
+        os::unix::{ffi::OsStrExt, process::CommandExt},
+    };
 
     // Landlock ABI constants (linux/landlock.h): v1 bits 0..=12, v2 REFER (13), v3 TRUNCATE (14),
     // v4 TCP BIND/CONNECT, v6 SCOPE_ABSTRACT_UNIX_SOCKET (bit 0; SCOPE_SIGNAL stays off for job control).

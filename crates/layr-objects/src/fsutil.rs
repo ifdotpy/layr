@@ -977,8 +977,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn http1_exchange_returns_an_answer_sent_before_the_body_was_read() {
-        use std::io::{Read, Write};
-        use std::os::unix::net::UnixStream;
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixStream,
+        };
         let (mut client, mut server) = UnixStream::pair().unwrap();
         let server = std::thread::spawn(move || {
             let mut head = Vec::new();

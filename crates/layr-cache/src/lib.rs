@@ -16,18 +16,17 @@ pub mod inputs;
 pub mod promote;
 pub mod store;
 
-pub use action_cache::seed::{
-    CompDbEntry, SeedOptions, SeedReport, load_compdb_from_file, load_compdb_from_ninja, seed_compdb, seed_from_compdb_file,
-    seed_from_ninja_dir, split_shell_command, strip_compiler_wrappers,
-};
 pub use action_cache::{
     ActionCache, ActionCacheRemote, ActionCacheStats, ActionExecCtx, ActionExecOutcome, ActionLookupOutcome, CODEGEN_ENV_VARS,
     EXPLAIN_ENV, PreparedCompileMiss, RemoteActionErrors, RemoteActionGet, emit_show_includes, env_flag, explain_passthrough,
+    seed::{
+        CompDbEntry, SeedOptions, SeedReport, load_compdb_from_file, load_compdb_from_ninja, seed_compdb, seed_from_compdb_file,
+        seed_from_ninja_dir, split_shell_command, strip_compiler_wrappers,
+    },
 };
-pub use adapters::node::InstallChecks;
 pub use adapters::{
     CACHE_META_FILE, CacheAdapter, CacheOriginMeta, CargoAdapter, NinjaAdapter, NodeAdapter, NoopAdapter, RelocateContext,
-    RelocateReport, adapter_for_name, clamp_baseline_mtime, dir_disk_usage, raw_toolchain,
+    RelocateReport, adapter_for_name, clamp_baseline_mtime, dir_disk_usage, node::InstallChecks, raw_toolchain,
 };
 pub use gc::ReachableGcReport;
 pub use promote::PromoteReport;
@@ -49,9 +48,11 @@ mod tests {
         use super::super::*;
         use layr_core::{CacheDecl, CommitOptions, Repo};
         use rusqlite::params;
-        use std::fs;
-        use std::path::{Path, PathBuf};
-        use std::time::{Duration, UNIX_EPOCH};
+        use std::{
+            fs,
+            path::{Path, PathBuf},
+            time::{Duration, UNIX_EPOCH},
+        };
 
         #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;

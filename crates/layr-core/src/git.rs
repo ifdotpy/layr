@@ -1750,8 +1750,7 @@ mod pack_progress_tests {
 #[cfg(test)]
 mod fsmonitor_valid_tests {
     use super::mark_index_fsmonitor_valid;
-    use std::path::Path;
-    use std::process::Command;
+    use std::{path::Path, process::Command};
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")

@@ -59,14 +59,16 @@ use std::{
     ffi::{CString, OsStr},
     fmt, fs,
     hash::{BuildHasher, Hasher},
-    io::{self, Error as IoError, ErrorKind, Result as IoResult},
-    mem::MaybeUninit,
+    io::{self, Error as IoError, ErrorKind, Read, Result as IoResult},
+    mem::{self, MaybeUninit},
     ops::Range,
-    os::fd::AsRawFd,
-    os::unix::fs::MetadataExt,
+    os::{
+        fd::AsRawFd,
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::{Child, Command, Stdio},
     slice,
     sync::{
         Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard,
@@ -276,12 +278,6 @@ fn silently(f: impl FnOnce()) {
     let _ = catch_unwind(AssertUnwindSafe(f));
 }
 
-fn open_fuse_abort_fd(dev: u64) -> Option<fs::File> {
-    (dev != 0 && major(dev) == 0)
-        .then(|| fs::OpenOptions::new().write(true).open(format!("/sys/fs/fuse/connections/{}/abort", minor(dev))).ok())
-        .flatten()
-}
-
 fn remove_matching_line(mounted: &RwLock<HashMap<String, MountedLine>>, name: &str, vfs: &Arc<LineVfs>) -> Option<MountedLine> {
     let mut g = unpoison(mounted.write());
     g.get(name).is_some_and(|m| Arc::ptr_eq(&m.vfs, vfs)).then(|| g.remove(name)).flatten()
@@ -291,62 +287,113 @@ const fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
+fn row_matches(r: &MountRow, dev: u64, key: &str, exact: bool) -> bool {
+    r.dev == dev && if exact { r.is_layr_exact(key) } else { r.is_layr_source(key) }
+}
+
+struct StaleMount {
+    mp: PathBuf,
+    dev: u64,
+    src: String,
+    mode: DetachMode,
+    sess: Option<BackgroundSession>,
+}
+
+impl StaleMount {
+    fn new(mp: PathBuf, dev: u64, src: String) -> Self {
+        Self { mp, dev, src, mode: Closing, sess: None }
+    }
+
+    fn try_resolve_abort(&mut self) -> bool {
+        let Ok(rows) = mountinfo::read() else { return false };
+        let Some(r) = find_mount_row(&rows, &self.mp, &self.src) else { return true };
+        self.dev = r.dev;
+        if try_abort(open_verified_abort_fd(None, r.mount_id, self.dev, &self.src)) {
+            self.mode = Dead;
+        }
+        false
+    }
+
+    fn try_detach(&mut self, no_threads: bool) -> bool {
+        if (self.dev == 0 || matches!(self.mode, Closing)) && self.try_resolve_abort() {
+            return true;
+        }
+        let mode = if no_threads && matches!(self.mode, Closing) { Unprobed } else { self.mode };
+        self.dev != 0 && detach_layr_mounts_inner(&self.mp, self.dev, &self.src, true, mode).is_ok()
+    }
+}
+
 fn try_abort(fd: Option<fs::File>) -> bool {
     fd.is_some_and(|mut f| io::Write::write_all(&mut f, b"1").is_ok())
 }
 
-fn find_mount_row<'a>(rows: &'a [MountRow], mp: &Path, key: &str) -> Option<&'a MountRow> {
+fn find_mount_row<'a>(rows: &'a [MountRow], mp: &Path, src: &str) -> Option<&'a MountRow> {
     rows.iter()
         .rev()
-        .find(|r| r.mount_point == mp && r.is_layr_source(key))
-        .or_else(|| rows.iter().rev().find(|r| r.is_layr_source(key)))
+        .find(|r| r.mount_point == mp && r.is_layr_exact(src))
+        .or_else(|| rows.iter().rev().find(|r| r.is_layr_exact(src)))
 }
 
-fn open_verified_abort_fd(f: Option<&mut fs::File>, id: u64, dev: u64, key: &str) -> Option<fs::File> {
-    open_fuse_abort_fd(dev).filter(|_| {
-        f.map_or_else(mountinfo::read, mountinfo::read_file)
-            .ok()
-            .is_some_and(|rows| rows.iter().any(|r| r.mount_id == id && r.is_layr(dev, key)))
-    })
-}
-
-fn detach_or_lookup(mp: &Path, mut dev: u64, key: &str, mut mode: DetachMode) -> bool {
-    if dev == 0 {
-        let Ok(rows) = mountinfo::read() else { return false };
-        let Some(row) = find_mount_row(&rows, mp, key) else { return true };
-        dev = row.dev;
-        if try_abort(open_verified_abort_fd(None, row.mount_id, dev, key)) {
-            mode = Dead;
-        }
-    }
-    detach_layr_mounts_inner(mp, dev, key, mode).is_ok()
+fn open_verified_abort_fd(f: Option<&mut fs::File>, id: u64, dev: u64, src: &str) -> Option<fs::File> {
+    (dev != 0 && major(dev) == 0)
+        .then(|| fs::OpenOptions::new().write(true).open(format!("/sys/fs/fuse/connections/{}/abort", minor(dev))).ok())
+        .flatten()
+        .filter(|_| {
+            f.map_or_else(mountinfo::read, mountinfo::read_file)
+                .ok()
+                .is_some_and(|rows| rows.iter().any(|r| r.mount_id == id && row_matches(r, dev, src, true)))
+        })
 }
 
 fn abort_and_reap(
     abort_fd: Option<fs::File>,
     mut sess: BackgroundSession,
-    already_detached: bool,
-    detach: Option<(PathBuf, u64, String)>,
+    mut item: Option<StaleMount>,
+    stale: Arc<Mutex<Vec<StaleMount>>>,
 ) -> Option<(JoinHandle<()>, Receiver<Option<io::Error>>)> {
     let aborted = try_abort(abort_fd);
     sess.disarm_mount();
-    let mode = if aborted { Dead } else { Closing };
-    let fallback = (!already_detached).then(|| detach.clone()).flatten();
+    if aborted && let Some(m) = item.as_mut() {
+        m.mode = Dead;
+    }
+    let slot = Arc::new(Mutex::new(Some((sess, item))));
     let (tx, rx) = sync_channel(1);
+    let (slot_bg, stale_bg) = (slot.clone(), stale.clone());
     let Ok(h) = Builder::new().name("fuse-reap".into()).spawn(move || {
-        let do_detach =
-            || already_detached || detach.as_ref().is_some_and(|(mp, dev, key)| detach_or_lookup(mp, *dev, key, mode));
-        if aborted || already_detached || sess.connection_ended(ms(0)) {
-            let err = sess.connection_ended(ms(200)).then(|| sess.join().err()).flatten();
-            let _ = tx.send(err);
-            let _ = do_detach();
-        } else {
-            let wait = if do_detach() { ms(200) } else { ms(0) };
-            let _ = tx.send(sess.connection_ended(wait).then(|| sess.join().err()).flatten());
+        let (sess, mut item) = unpoison(slot_bg.lock()).take().unwrap();
+        let mut sess = Some(sess);
+        // Resolve `dev == 0` and try verified fusectl abort BEFORE choosing join-first vs
+        // detach-first so a slow detach helper can never hide a session error after abort.
+        if let Some(m) = item.as_mut()
+            && m.dev == 0
+            && m.try_resolve_abort()
+        {
+            item = None;
+        }
+        let join = |s: &mut Option<BackgroundSession>, w| {
+            s.as_ref().is_some_and(|x| x.connection_ended(w)).then(|| s.take().unwrap().join().err()).flatten()
+        };
+        let fast =
+            item.as_ref().is_none_or(|m| matches!(m.mode, Dead)) || sess.as_ref().is_some_and(|s| s.connection_ended(ms(0)));
+        if fast {
+            let _ = tx.send(join(&mut sess, ms(200)));
+        }
+        let cleared = item.as_mut().is_none_or(|m| m.try_detach(false));
+        if !fast {
+            let _ = tx.send(join(&mut sess, if cleared { ms(200) } else { ms(0) }));
+        }
+        if !cleared && let Some(mut m) = item {
+            m.sess = sess;
+            unpoison(stale_bg.lock()).push(m);
         }
     }) else {
-        if let Some((mp, dev, key)) = fallback {
-            detach_or_lookup(&mp, dev, &key, if aborted { Dead } else { Unprobed });
+        // Thread spawn failed (e.g. RLIMIT_NPROC): try inline verified abort/detach without
+        // spawning threads, and retain cleanup ownership in `stale` if still undetached.
+        if let Some((sess, Some(mut m))) = unpoison(slot.lock()).take()
+            && !m.try_detach(true)
+        {
+            m.sess = Some(sess);
+            unpoison(stale.lock()).push(m);
         }
         return None;
     };
@@ -877,7 +924,7 @@ struct MountedLine {
     vfs: Arc<LineVfs>,
     mount_point: PathBuf,
     mount_dev: u64,
-    mount_key: String,
+    mount_source: String,
     abort_fd: Option<fs::File>,
     notifier: Notifier,
     session: Option<BackgroundSession>,
@@ -896,6 +943,8 @@ pub struct FuseHub {
     /// Serializes detaches so `unmount_all` / concurrent unmounts never race past `FREEZING`.
     detach_lock: Mutex<()>,
     mounted: Arc<RwLock<HashMap<String, MountedLine>>>,
+    /// Retains cleanup ownership of any failed startup mount whose detach could not finish yet.
+    stale: Arc<Mutex<Vec<StaleMount>>>,
 }
 
 impl fmt::Debug for FuseHub {
@@ -907,12 +956,25 @@ impl fmt::Debug for FuseHub {
 impl FuseHub {
     /// Create a [`FuseHub`] backed by a shared [`TreeCache`] and [`OverlapRegistry`].
     pub fn new(tree_cache: Arc<TreeCache>, overlap_registry: Arc<OverlapRegistry>) -> Self {
-        Self {
-            tree_cache,
-            overlap_registry,
-            mount_lock: Mutex::new(()),
-            detach_lock: Mutex::new(()),
-            mounted: Arc::new(RwLock::new(HashMap::new())),
+        let mut hub = Self::default();
+        (hub.tree_cache, hub.overlap_registry) = (tree_cache, overlap_registry);
+        hub
+    }
+
+    fn drain_stale(&self) {
+        let items = mem::take(&mut *unpoison(self.stale.lock()));
+        let mut keep = Vec::new();
+        for mut m in items {
+            if m.try_detach(false) {
+                if let Some(sess) = m.sess.take() {
+                    let _ = abort_and_reap(None, sess, None, self.stale.clone());
+                }
+            } else {
+                keep.push(m);
+            }
+        }
+        if !keep.is_empty() {
+            unpoison(self.stale.lock()).extend(keep);
         }
     }
 
@@ -960,6 +1022,10 @@ impl FuseHub {
         fs::create_dir_all(&cfg.mount_point)
             .with_context(|| format!("failed to create mount point directory {}", cfg.mount_point.display()))?;
         let mount_point = fs::canonicalize(&cfg.mount_point).unwrap_or_else(|_| cfg.mount_point.clone());
+        self.drain_stale();
+        if unpoison(self.stale.lock()).iter().any(|s| s.mp == mount_point) {
+            bail!("previous failed FUSE mount at {} is still pending cleanup", mount_point.display());
+        }
         // Pre-open `/proc/self/mountinfo` before mounting so post-mount identity verification needs
         // zero additional descriptors even under tight `RLIMIT_NOFILE`.
         let mut mountinfo_file = fs::File::open("/proc/self/mountinfo").context("open /proc/self/mountinfo")?;
@@ -969,15 +1035,15 @@ impl FuseHub {
         let uring_fatal = Arc::new(AtomicBool::new(false));
         let open_session = |use_uring: bool| -> Result<(Session<LayrFuseFs>, String)> {
             let make = |allow_other: bool| -> io::Result<(Session<LayrFuseFs>, String)> {
-                let mount_key = format!("@{:016x}:{name}", RandomState::new().build_hasher().finish());
+                let mount_source = format!("layr@{:016x}:{name}", RandomState::new().build_hasher().finish());
                 let mut s = Session::new(
                     LayrFuseFs::new(vfs.clone(), &cfg, use_uring),
                     &mount_point,
-                    &build_fuser_config(&format!("layr{mount_key}"), allow_other, use_uring),
+                    &build_fuser_config(&mount_source, allow_other, use_uring),
                 )?;
                 if use_uring {
-                    let (mounted_ref, name_ref, vfs_ref, fatal_ref) =
-                        (self.mounted.clone(), name.clone(), vfs.clone(), uring_fatal.clone());
+                    let (mounted_ref, name_ref, vfs_ref, fatal_ref, stale_ref) =
+                        (self.mounted.clone(), name.clone(), vfs.clone(), uring_fatal.clone(), self.stale.clone());
                     s.set_uring_fatal_handler(Arc::new(move || {
                         // Record fatal state first so startup always observes it before any VFS close.
                         fatal_ref.store(true, Release);
@@ -987,12 +1053,17 @@ impl FuseHub {
                             if let Some(mut m) = remove_matching_line(&mounted_ref, &name_ref, &vfs_ref)
                                 && let Some(sess) = m.session.take()
                             {
-                                abort_and_reap(m.abort_fd.take(), sess, false, Some((m.mount_point, m.mount_dev, m.mount_key)));
+                                abort_and_reap(
+                                    m.abort_fd.take(),
+                                    sess,
+                                    Some(StaleMount::new(m.mount_point, m.mount_dev, m.mount_source)),
+                                    stale_ref.clone(),
+                                );
                             }
                         });
                     }));
                 }
-                Ok((s, mount_key))
+                Ok((s, mount_source))
             };
             match make(try_allow_other) {
                 Ok(v) => Ok(v),
@@ -1001,7 +1072,7 @@ impl FuseHub {
                 Err(err) => Err(Error::from(err).context(mount_ctx("failed to mount"))),
             }
         };
-        let (session, mut mount_key) = open_session(want_uring)?;
+        let (session, mut mount_source) = open_session(want_uring)?;
         let negotiated_uring = session.negotiated_uring();
         let bg = match session.spawn_checked() {
             Ok(bg) => bg,
@@ -1011,59 +1082,59 @@ impl FuseHub {
                 // Ring creation/registration failed on one or more queues and the original mount
                 // was verified detached; retry on `/dev/fuse`.
                 eprintln!("warning: FUSE io_uring setup failed for '{name}' ({err}); falling back to /dev/fuse");
-                let (fb, mk) = open_session(false)?;
-                mount_key = mk;
+                let (fb, ms) = open_session(false)?;
+                mount_source = ms;
                 fb.spawn().with_context(|| mount_ctx("failed to spawn session thread for"))?
             }
             Err((err, _)) => return Err(Error::from(err).context(mount_ctx("failed to spawn session thread for"))),
         };
         let notifier = bg.notifier();
         let is_fatal = || uring_fatal.load(Acquire) || vfs.is_closed() || bg.connection_ended(ms(0));
-        let find_our_row = |f: &mut fs::File, mk: &str| -> IoResult<Option<(u64, u64, bool)>> {
+        let find_our_row = |f: &mut fs::File, src: &str| -> IoResult<Option<(u64, u64, bool)>> {
             let rows = mountinfo::read_file(f)?;
-            let Some(row) = find_mount_row(&rows, &mount_point, mk) else { return Ok(None) };
+            let Some(row) = find_mount_row(&rows, &mount_point, src) else { return Ok(None) };
             let owned = row.mount_point == mount_point
                 && row.dev != 0
                 && row.dev != pre_mount_dev.unwrap_or(0)
-                && family_state(&rows, row.dev, mk) == Owned;
+                && family_state_inner(&rows, row.dev, src, true) == Owned;
             Ok(Some((row.mount_id, row.dev, owned)))
         };
-        let reap_err = |bg: BackgroundSession, abort_fd: Option<fs::File>, detach: Option<(PathBuf, u64, String)>| -> String {
+        let reap_err = |bg: BackgroundSession, abort_fd: Option<fs::File>, item: Option<StaleMount>| -> String {
             silently(|| vfs.mark_closed_and_unmount());
-            abort_and_reap(abort_fd, bg, detach.is_none(), detach)
+            abort_and_reap(abort_fd, bg, item, self.stale.clone())
                 .and_then(|(_, rx)| rx.recv_timeout(ms(100)).ok().flatten())
                 .map_or_else(String::new, |se| format!(" (session: {se})"))
         };
-        let (mount_id, mount_dev) = match find_our_row(&mut mountinfo_file, &mount_key) {
+        let (mount_id, mount_dev) = match find_our_row(&mut mountinfo_file, &mount_source) {
             Ok(Some((id, dev, _))) => (id, dev),
             Ok(None) => bail!("{}{}", mount_ctx("failed to verify mount identity for"), reap_err(bg, None, None)),
             Err(err) => {
-                let tail = reap_err(bg, None, Some((mount_point.clone(), 0, mount_key)));
+                let tail = reap_err(bg, None, Some(StaleMount::new(mount_point.clone(), 0, mount_source)));
                 bail!("{}: {err}{tail}", mount_ctx("failed to read mountinfo for"));
             }
         };
         // Confirm our unique per-mount row stayed continuously live across `open_fuse_abort_fd`
         // so `mount_dev` could not have been freed and recycled to another connection.
-        let abort_fd = open_verified_abort_fd(Some(&mut mountinfo_file), mount_id, mount_dev, &mount_key);
+        let abort_fd = open_verified_abort_fd(Some(&mut mountinfo_file), mount_id, mount_dev, &mount_source);
         if let Err(err) = wait_until_mount_ready(&mount_point, mount_dev, &is_fatal) {
-            let tail = reap_err(bg, abort_fd, Some((mount_point.clone(), mount_dev, mount_key)));
+            let tail = reap_err(bg, abort_fd, Some(StaleMount::new(mount_point.clone(), mount_dev, mount_source)));
             return Err(err).with_context(|| format!("{}{tail}", mount_ctx("mount did not become ready for")));
         }
-        let verified = find_our_row(&mut mountinfo_file, &mount_key)
+        let verified = find_our_row(&mut mountinfo_file, &mount_source)
             .ok()
             .flatten()
             .is_some_and(|(id, dev, owned)| id == mount_id && dev == mount_dev && owned);
         let mut mounted = unpoison(self.mounted.write());
         if !verified || is_fatal() {
             drop(mounted);
-            let tail = reap_err(bg, abort_fd, Some((mount_point.clone(), mount_dev, mount_key)));
+            let tail = reap_err(bg, abort_fd, Some(StaleMount::new(mount_point.clone(), mount_dev, mount_source)));
             let what = if !verified { "failed to verify mount identity for" } else { "FUSE session ended during startup for" };
             bail!("{}{tail}", mount_ctx(what));
         }
         // Attach the hub's shared OverlapRegistry only after verification succeeds (under `mount_lock`)
         // so a failed or losing concurrent mount never sends dirty events.
         vfs.attach_overlap_registry(self.overlap_registry.clone());
-        mounted.insert(name, MountedLine { vfs, mount_point, mount_dev, mount_key, abort_fd, notifier, session: Some(bg) });
+        mounted.insert(name, MountedLine { vfs, mount_point, mount_dev, mount_source, abort_fd, notifier, session: Some(bg) });
         Ok(())
     }
 
@@ -1088,9 +1159,10 @@ impl FuseHub {
     }
 
     fn detach_inner(&self, name: &str, expected_token: Option<&str>) -> Result<(UnmountStatus, Option<JoinHandle<()>>)> {
+        self.drain_stale();
         let _detach_guard = unpoison(self.detach_lock.lock());
-        let Some((vfs, mount_point, mount_dev, mount_key)) =
-            self.mounted_r().get(name).map(|m| (m.vfs.clone(), m.mount_point.clone(), m.mount_dev, m.mount_key.clone()))
+        let Some((vfs, mount_point, mount_dev, mount_source)) =
+            self.mounted_r().get(name).map(|m| (m.vfs.clone(), m.mount_point.clone(), m.mount_dev, m.mount_source.clone()))
         else {
             return Ok((UnmountStatus::NotMounted, None));
         };
@@ -1101,7 +1173,7 @@ impl FuseHub {
             Err(e) => return Err(e.into()),
         }
 
-        if let Err(err) = detach_layr_mounts(&mount_point, mount_dev, &mount_key) {
+        if let Err(err) = detach_layr_mounts_inner(&mount_point, mount_dev, &mount_source, true, Live) {
             vfs.unfreeze_detach();
             return Err(err);
         }
@@ -1113,13 +1185,14 @@ impl FuseHub {
         let reap = mounted.and_then(|mut m| {
             let (sess, abort_fd) = (m.session.take()?, m.abort_fd.take());
             drop(m);
-            abort_and_reap(abort_fd, sess, true, None).map(|(h, _)| h)
+            abort_and_reap(abort_fd, sess, None, self.stale.clone()).map(|(h, _)| h)
         });
         Ok((UnmountStatus::Detached { token_checked: expected_token.is_some() }, reap))
     }
 
     /// Cleanly detach all currently mounted lines with a bounded join wait on shutdown.
     pub fn unmount_all(&self) -> Result<()> {
+        self.drain_stale();
         let (mut first_err, mut reaps) = (None, vec![]);
         for name in self.list_mounted() {
             match self.detach_inner(&name, None) {
@@ -1299,7 +1372,7 @@ enum MountOwnership {
 
 /// True when `target` is safe to detach: no non-ancestor row covers `target.mount_point` or
 /// any ancestor directory of it, and no foreign child mount is nested beneath `target`.
-fn row_is_visible(rows: &[MountRow], target: &MountRow, dev: u64, key: &str) -> bool {
+fn row_is_visible(rows: &[MountRow], target: &MountRow, dev: u64, key: &str, exact: bool) -> bool {
     let mut ancestors = HashSet::new();
     let mut cur = target.mount_id;
     while ancestors.insert(cur) {
@@ -1309,25 +1382,30 @@ fn row_is_visible(rows: &[MountRow], target: &MountRow, dev: u64, key: &str) -> 
     let covered = rows.iter().any(|r| {
         !ancestors.contains(&r.mount_id)
             && target.mount_point.starts_with(&r.mount_point)
-            && !(r.mount_point == target.mount_point && r.is_layr(dev, key))
+            && !(r.mount_point == target.mount_point && row_matches(r, dev, key, exact))
     });
     // `MNT_DETACH` disconnects the entire subtree; refuse if a foreign mount sits beneath `target`.
-    let has_foreign_child = rows.iter().any(|r| r.parent_id == target.mount_id && !r.is_layr(dev, key));
+    let has_foreign_child = rows.iter().any(|r| r.parent_id == target.mount_id && !row_matches(r, dev, key, exact));
     !covered && !has_foreign_child
 }
 
-/// Pure check over parsed `/proc/self/mountinfo` rows: every mount in our `(dev, layr:<key>)`
-/// family (including bind/propagated aliases) must be visible and uncovered at its path and
+/// Pure check over parsed `/proc/self/mountinfo` rows: every mount in our `(dev, key)` family
+/// (including bind/propagated aliases) must be visible and uncovered at its path and
 /// all of its ancestor directories.
-fn family_state(rows: &[MountRow], dev: u64, key: &str) -> MountOwnership {
+fn family_state_inner(rows: &[MountRow], dev: u64, key: &str, exact: bool) -> MountOwnership {
     if dev == 0 {
         return Ambiguous;
     }
-    let ours = |r: &MountRow| r.is_layr(dev, key);
+    let ours = |r: &MountRow| row_matches(r, dev, key, exact);
     if !rows.iter().any(ours) {
         return Detached;
     }
-    if rows.iter().filter(|r| ours(r)).all(|r| row_is_visible(rows, r, dev, key)) { Owned } else { Ambiguous }
+    if rows.iter().filter(|r| ours(r)).all(|r| row_is_visible(rows, r, dev, key, exact)) { Owned } else { Ambiguous }
+}
+
+#[cfg(test)]
+fn family_state(rows: &[MountRow], dev: u64, key: &str) -> MountOwnership {
+    family_state_inner(rows, dev, key, false)
 }
 
 fn reap_child_bounded(mut child: Child) {
@@ -1350,7 +1428,6 @@ fn run_cmd_bounded(tool: LocalTool, args: &[&OsStr], timeout: Duration) -> Resul
 }
 
 fn run_cmd_bounded_inner(mut cmd: Command, bin: &str, args: &[&OsStr], timeout: Duration) -> Result<(), String> {
-    use std::process::Stdio;
     let mut child = cmd
         .args(args)
         .stdin(Stdio::null())
@@ -1367,7 +1444,6 @@ fn run_cmd_bounded_inner(mut cmd: Command, bin: &str, args: &[&OsStr], timeout: 
                     return Ok(());
                 }
                 let err = child.stderr.take().map_or_default(|mut stderr| {
-                    use io::Read;
                     let fd = stderr.as_raw_fd();
                     // SAFETY: `fd` is an open pipe descriptor owned by `stderr`.
                     unsafe {
@@ -1399,7 +1475,6 @@ fn run_cmd_bounded_inner(mut cmd: Command, bin: &str, args: &[&OsStr], timeout: 
 }
 
 fn is_enotconn(path: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
     let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
@@ -1437,30 +1512,30 @@ fn verify_target_visible(target: &Path, dev: u64, mode: DetachMode) -> bool {
 /// Lazily detach every mount of live LayrFS connection `(dev, layr:<key>)` — bind/propagated
 /// aliases first and `point` last — confirming visible mount identity before every detach.
 pub fn detach_layr_mounts(point: &Path, dev: u64, key: &str) -> Result<()> {
-    detach_layr_mounts_inner(point, dev, key, Live)
+    detach_layr_mounts_inner(point, dev, key, false, Live)
 }
 
 /// Lazily detach every mount of a disconnected (`ENOTCONN`) LayrFS connection `(dev, layr:<key>)`,
 /// confirming `ENOTCONN` and uncovered mountinfo ownership before every detach.
 pub fn detach_dead_layr_mounts(point: &Path, dev: u64, key: &str) -> Result<()> {
-    detach_layr_mounts_inner(point, dev, key, Dead)
+    detach_layr_mounts_inner(point, dev, key, false, Dead)
 }
 
-/// True when the exact mount row `(target_id, target, dev, layr:<key>)` is still mounted at `target`.
-fn target_row_matches(rows: &[MountRow], target_id: u64, target: &Path, dev: u64, key: &str) -> bool {
-    rows.iter().any(|r| r.mount_id == target_id && r.mount_point == target && r.is_layr(dev, key))
+/// True when the exact mount row `(target_id, target, dev, key)` is still mounted at `target`.
+fn target_row_matches(rows: &[MountRow], target_id: u64, target: &Path, dev: u64, key: &str, exact: bool) -> bool {
+    rows.iter().any(|r| r.mount_id == target_id && r.mount_point == target && row_matches(r, dev, key, exact))
 }
 
-fn detach_layr_mounts_inner(point: &Path, dev: u64, key: &str, mode: DetachMode) -> Result<()> {
+fn detach_layr_mounts_inner(point: &Path, dev: u64, key: &str, exact: bool, mode: DetachMode) -> Result<()> {
     let check_owned = |rows: &[MountRow], ctx: &str| -> Result<bool> {
-        match family_state(rows, dev, key) {
+        match family_state_inner(rows, dev, key, exact) {
             Detached => Ok(false),
             Ambiguous => Err(anyhow!("refusing to detach {}: mount ownership {ctx}", point.display())),
             Owned => Ok(true),
         }
     };
     let mut rows = mountinfo::read().context("read /proc/self/mountinfo")?;
-    let max_passes = rows.iter().filter(|r| r.is_layr(dev, key)).count().saturating_add(2);
+    let max_passes = rows.iter().filter(|r| row_matches(r, dev, key, exact)).count().saturating_add(2);
     for _ in 0..max_passes {
         if !check_owned(&rows, "is ambiguous or overmounted")? {
             return Ok(());
@@ -1468,8 +1543,8 @@ fn detach_layr_mounts_inner(point: &Path, dev: u64, key: &str, mode: DetachMode)
         // Detach bind/propagated aliases first so the primary mount remains live if an alias fails.
         let chosen = rows
             .iter()
-            .rfind(|r| r.is_layr(dev, key) && r.mount_point != point)
-            .or_else(|| rows.iter().rfind(|r| r.is_layr(dev, key)))
+            .rfind(|r| row_matches(r, dev, key, exact) && r.mount_point != point)
+            .or_else(|| rows.iter().rfind(|r| row_matches(r, dev, key, exact)))
             .unwrap();
         let (target_id, target) = (chosen.mount_id, chosen.mount_point.clone());
         if !verify_target_visible(&target, dev, mode) {
@@ -1486,7 +1561,7 @@ fn detach_layr_mounts_inner(point: &Path, dev: u64, key: &str, mode: DetachMode)
                 if !check_owned(&rows, "became ambiguous before fallback")? {
                     return Ok(());
                 }
-                if !target_row_matches(&rows, target_id, &target, dev, key) {
+                if !target_row_matches(&rows, target_id, &target, dev, key, exact) {
                     break;
                 }
                 if !verify_target_visible(&target, dev, mode) {
@@ -1504,10 +1579,10 @@ fn detach_layr_mounts_inner(point: &Path, dev: u64, key: &str, mode: DetachMode)
             }
         }
         rows = mountinfo::read().context("re-read /proc/self/mountinfo")?;
-        if family_state(&rows, dev, key) == Detached {
+        if family_state_inner(&rows, dev, key, exact) == Detached {
             return Ok(());
         }
-        if target_row_matches(&rows, target_id, &target, dev, key) {
+        if target_row_matches(&rows, target_id, &target, dev, key, exact) {
             if last_err.is_empty() {
                 last_err = "detach succeeded but mount remained active".to_string();
             }
@@ -1524,11 +1599,13 @@ mod tests {
         EntryKind, GitObjKind, GitOid, GitTreeEntry, LayerKey, ObjectId, ObjectPool, Tree, TreeEntry, encode_git_tree,
     };
     use layr_vfs_core::{LayerSpec, LineConfig, WritePolicy};
-    use std::collections::{BTreeMap, HashSet};
-    use std::fs::OpenOptions;
-    use std::io::{Read, Seek, SeekFrom, Write};
-    use std::os::unix::fs::{DirEntryExt, MetadataExt, PermissionsExt};
-    use std::process::Command;
+    use std::{
+        collections::{BTreeMap, HashSet},
+        fs::OpenOptions,
+        io::{Read, Seek, SeekFrom, Write},
+        os::unix::fs::{DirEntryExt, MetadataExt, PermissionsExt},
+        process::Command,
+    };
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("layr-vfs-fuse-{}-{}-{}", tag, std::process::id(), rand::random::<u32>()));
@@ -1915,8 +1992,7 @@ mod tests {
     /// pages were cached, with no delay. Both handle kinds still map shared and private.
     #[test]
     fn live_fuse_partial_write_keeps_kernel_pages_and_upper_file_coherent() {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::FileExt;
+        use std::os::{fd::AsRawFd, unix::fs::FileExt};
         if !fuse_mount_available() {
             eprintln!("skipping live FUSE test: /dev/fuse or fusermount3 unavailable");
             return;
@@ -2469,9 +2545,17 @@ mod tests {
             10,
             Path::new("/work/lines/a"),
             181,
-            "p/a"
+            "p/a",
+            false
         ));
-        assert!(target_row_matches(&[root.clone(), work.clone(), ours.clone()], 10, Path::new("/work/lines/a"), 181, "p/a"));
+        assert!(target_row_matches(
+            &[root.clone(), work.clone(), ours.clone()],
+            10,
+            Path::new("/work/lines/a"),
+            181,
+            "p/a",
+            false
+        ));
         assert_eq!(family_state(&[root.clone(), work.clone()], 181, "p/a"), MountOwnership::Detached);
         assert_eq!(family_state(&[root.clone(), work.clone(), other_dev], 181, "p/a"), MountOwnership::Detached);
         assert_eq!(family_state(&[root, work, ours], 0, "p/a"), MountOwnership::Ambiguous);

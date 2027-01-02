@@ -1,8 +1,7 @@
 //! Flag classification and keys for Chromium compile commands (GN, macOS arm64).
 use super::*;
 use layr_core::Repo;
-use std::fs;
-use std::process::Command;
+use std::{fs, process::Command};
 
 // The flags of one Blink compile that are not -I, -D or -W, in GN order.
 // Paths are relative to an out-dir two levels below the checkout.

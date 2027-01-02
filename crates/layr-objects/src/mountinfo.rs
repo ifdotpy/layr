@@ -21,22 +21,23 @@ impl MountRow {
         self.dev == dev && self.is_layr_source(key)
     }
 
-    /// True when this row has LayrFS fstype and matches an exact per-mount instance
-    /// (`layr@<16-hex>:<name>` when `key` is `@<16-hex>:<name>`), legacy `layr:<key>`, or any
-    /// per-mount instance `layr@<16-hex>:<key>`.
+    /// True when this row has LayrFS fstype and logical key `key` (legacy `layr:<key>` or
+    /// per-mount instance `layr@<16-hex>:<key>`).
     pub fn is_layr_source(&self, key: &str) -> bool {
         if !matches!(self.fstype.as_str(), "fuse.layrfs" | "fuse") {
             return false;
         }
         match self.source.strip_prefix("layr@") {
             Some(rest) => {
-                key.strip_prefix('@') == Some(rest)
-                    || rest
-                        .split_once(':')
-                        .is_some_and(|(h, k)| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) && k == key)
+                rest.split_once(':').is_some_and(|(h, k)| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) && k == key)
             }
             None => self.source.strip_prefix("layr:") == Some(key),
         }
+    }
+
+    /// True when this row has LayrFS fstype and exact mount source `source` (e.g. `layr@<16-hex>:<key>`).
+    pub fn is_layr_exact(&self, source: &str) -> bool {
+        matches!(self.fstype.as_str(), "fuse.layrfs" | "fuse") && self.source == source
     }
 }
 
@@ -144,11 +145,13 @@ mod tests {
             "290 461 0:184 / /work/inst rw - fuse.layrfs layr@0123456789abcdef:p/a rw\n",
             "291 461 0:185 / /work/badhex rw - fuse.layrfs layr@nothex:p/a rw\n",
             "292 461 0:186 / /work/hash rw - fuse.layrfs layr:p/a#0123456789abcdef rw\n",
+            "293 461 0:187 / /work/malformed rw - fuse.layrfs layr@demo/main rw\n",
+            "294 461 0:188 / /work/atkey rw - fuse.layrfs layr@0123456789abcdef:@demo/main rw\n",
             "malformed line without separator\n",
             "1 2 bad:dev / /x rw - ext4 /dev/sda1 rw\n",
         );
         let rows = parse(raw.as_bytes());
-        assert_eq!(rows.len(), 6);
+        assert_eq!(rows.len(), 8);
         assert_eq!((rows[0].mount_id, rows[0].parent_id), (287, 461));
         assert_eq!(rows[0].mount_point, PathBuf::from("/work/my dir/a\tb\\c"));
         assert_eq!(rows[0].source, "layr:p/a line");
@@ -159,12 +162,16 @@ mod tests {
         assert!(!rows[2].is_layr(rows[2].dev, "p/a"));
         assert!(rows[2].is_layr(rows[2].dev, "p/ab"));
         assert!(rows[3].is_layr(rows[3].dev, "p/a"));
-        assert!(rows[3].is_layr(rows[3].dev, "@0123456789abcdef:p/a"));
-        assert!(!rows[3].is_layr(rows[3].dev, "@fedcba9876543210:p/a"));
+        assert!(rows[3].is_layr_exact("layr@0123456789abcdef:p/a"));
+        assert!(!rows[3].is_layr_exact("layr@fedcba9876543210:p/a"));
+        assert!(!rows[3].is_layr(rows[3].dev, "@0123456789abcdef:p/a"));
         assert!(!rows[3].is_layr(rows[3].dev, "p/ab"));
         assert!(!rows[4].is_layr(rows[4].dev, "p/a"));
         assert!(!rows[5].is_layr(rows[5].dev, "p/a"));
         assert!(rows[5].is_layr(rows[5].dev, "p/a#0123456789abcdef"));
+        assert!(!rows[6].is_layr_source("@demo/main"));
+        assert!(rows[7].is_layr_source("@demo/main"));
+        assert!(rows[7].is_layr_exact("layr@0123456789abcdef:@demo/main"));
 
         #[cfg(target_os = "linux")]
         assert_eq!(rows[0].dev, libc::makedev(0, 181) as u64);

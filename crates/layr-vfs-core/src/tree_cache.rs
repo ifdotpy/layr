@@ -19,8 +19,10 @@ use layr_objects::{
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
-    sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{
+        Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
 };
 
 const MAX_PREFETCH_IN_FLIGHT: usize = 4;
@@ -366,8 +368,11 @@ fn git_object_of_kind(pool: &ObjectPool, oid: &GitOid, want: GitObjKind) -> VfsR
 #[cfg(test)]
 mod cost_contract_tests {
     use super::*;
-    use layr_objects::cost::{self, Cost};
-    use layr_objects::{GitTreeEntry, encode_git_tree};
+    use layr_objects::{
+        GitTreeEntry,
+        cost::{self, Cost},
+        encode_git_tree,
+    };
 
     #[test]
     fn tree_cache_hits_and_misses_cost_contract() {

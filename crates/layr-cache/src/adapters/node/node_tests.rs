@@ -1,11 +1,17 @@
-use super::lockfile::{NO_LOCKFILE_SENTINEL, install_identity};
-use super::{InstallChecks, NodeAdapter};
-use crate::adapters::{CACHE_META_FILE, CacheAdapter, CacheOriginMeta, RelocateContext};
-use crate::{CacheManager, PlatformKey, SaveOutcome};
+use super::{
+    InstallChecks, NodeAdapter,
+    lockfile::{NO_LOCKFILE_SENTINEL, install_identity},
+};
+use crate::{
+    CacheManager, PlatformKey, SaveOutcome,
+    adapters::{CACHE_META_FILE, CacheAdapter, CacheOriginMeta, RelocateContext},
+};
 use layr_core::{CommitOptions, Repo};
 use layr_objects::{ObjectId, Tree};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 struct TempDirGuard(PathBuf);
 

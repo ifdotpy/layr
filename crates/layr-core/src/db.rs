@@ -2011,8 +2011,7 @@ mod tests {
         assert!(ProjectDb::open_existing_project(&special_db, None, probe_err).is_ok());
         #[cfg(unix)]
         {
-            use std::ffi::OsStr;
-            use std::os::unix::ffi::OsStrExt;
+            use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
             let raw_dir = dir.join(OsStr::from_bytes(b"proj_\xff"));
             let repl_dir = dir.join("proj_\u{FFFD}");
             std::fs::create_dir_all(&repl_dir).unwrap();

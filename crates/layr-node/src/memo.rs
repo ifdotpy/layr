@@ -630,12 +630,14 @@ mod linux_tracer {
     use anyhow::anyhow;
     use layr_objects::cost::{Cost, inc};
     use libc::*;
-    use std::collections::HashSet;
-    use std::ffi::CString;
-    use std::io::{Error, ErrorKind, Read};
-    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
-    use std::ptr::null;
-    use std::thread;
+    use std::{
+        collections::HashSet,
+        ffi::CString,
+        io::{Error, ErrorKind, Read},
+        os::unix::io::{AsRawFd, FromRawFd, OwnedFd},
+        ptr::null,
+        thread,
+    };
 
     #[cfg(target_arch = "aarch64")]
     const AUDIT_ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64

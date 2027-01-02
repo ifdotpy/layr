@@ -17,15 +17,16 @@ use layr_objects::{
     GitOid, ObjectId, ObjectPool, ReadThroughFetcher,
     fsutil::{ensure_parent_dir, unpoison, write_file_atomic},
 };
-use std::mem::DropGuard;
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
     fs::{self, OpenOptions},
+    mem::DropGuard,
     path::{Path, PathBuf},
-    sync::atomic::AtomicU64,
-    sync::atomic::Ordering::Relaxed,
-    sync::{Arc, Condvar, Mutex, OnceLock},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 

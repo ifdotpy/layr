@@ -35,20 +35,21 @@ use std::{
 };
 use toml::Value as TomlValue;
 
-use crate::cache_common::{
-    MAX_DIR_WALK_BUDGET, MAX_DIR_WALK_DEPTH, dep_matches_unbumpable, for_each_makefile_prereq, is_abs_dep_path,
-    is_not_found_or_not_dir, norm_os_path, norm_slashes, push_path_components, resolve_no_symlink, trace_symlink_queue,
-    walk_symlink_queue,
-};
 use crate::{
     adapters::{Stamp, normalize_prefix},
+    cache_common::{
+        MAX_DIR_WALK_BUDGET, MAX_DIR_WALK_DEPTH, dep_matches_unbumpable, for_each_makefile_prereq, is_abs_dep_path,
+        is_not_found_or_not_dir, norm_os_path, norm_slashes, push_path_components, resolve_no_symlink, trace_symlink_queue,
+        walk_symlink_queue,
+    },
     inputs::{InputFloor, lower_to, stamp_of},
 };
 
-use super::bin_dep::{BinDepKind, parse_cargo_binary_dep};
 use super::{
-    CargoDirState, CargoFileKind, cargo_workspace_rel, collect_cargo_metadata_files, index_classic_fingerprints,
-    is_cargo_unit_hash, unit_dep_fingerprint_dir_with_map, unit_pkg_and_hash_from_fingerprint,
+    CargoDirState, CargoFileKind,
+    bin_dep::{BinDepKind, parse_cargo_binary_dep},
+    cargo_workspace_rel, collect_cargo_metadata_files, index_classic_fingerprints, is_cargo_unit_hash,
+    unit_dep_fingerprint_dir_with_map, unit_pkg_and_hash_from_fingerprint,
 };
 use CargoFileKind::*;
 use ControlFlow::*;

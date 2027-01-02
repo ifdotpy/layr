@@ -10,10 +10,8 @@
 //! - Deterministic `MtimePolicy` (`lower <= baseline`, `dirty upper > baseline`)
 //! - `OverlapRegistry` dirty events + built-in `git fsmonitor` v2 (`FsMonitorLog`)
 
-use crate::epoch::{
-    EpochInfo, EpochManager, OverlaySnapshot, SnapshotEntry, SnapshotEntryKind, ensure_owner_dir, ensure_owner_rw_file,
-};
 use crate::{
+    epoch::{EpochInfo, EpochManager, OverlaySnapshot, SnapshotEntry, SnapshotEntryKind, ensure_owner_dir, ensure_owner_rw_file},
     fd_cache::{DEFAULT_FD_CACHE_CAPACITY, FdCache, pread_into, pwrite},
     inode::{DirState, Inode, InodeInit, InodeSlab, LowerDirBinding, LowerRef},
     journal::{JournalOp, MetadataJournal},
@@ -31,12 +29,12 @@ use layr_objects::{
 };
 #[cfg(unix)]
 use std::io;
-use std::mem::take;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions, remove_file},
     io::Write,
     mem,
+    mem::take,
     path::{Path, PathBuf},
     ptr,
     sync::{
@@ -1448,8 +1446,7 @@ impl LineVfs {
         self.ensure_open()?;
         #[cfg(unix)]
         {
-            use std::ffi::CString;
-            use std::os::unix::ffi::OsStrExt;
+            use std::{ffi::CString, os::unix::ffi::OsStrExt};
             if let Ok(cpath) = CString::new(self.state_dir.as_os_str().as_bytes()) {
                 let mut st: libc::statvfs = unsafe { mem::zeroed() };
                 // SAFETY: valid null-terminated path and initialized output struct.

@@ -22,7 +22,6 @@ use GitObjKind::*;
 use Ordering::*;
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::{Compression, Crc, Decompress, FlushDecompress, Status, write::ZlibEncoder};
-use std::mem::DropGuard;
 use std::{
     array,
     cell::RefCell,
@@ -34,6 +33,7 @@ use std::{
     fs::{self, File, OpenOptions, create_dir_all, metadata},
     io::{self, BufReader, Read, Write},
     mem,
+    mem::DropGuard,
     ops::Range,
     path::{Path, PathBuf},
     process,
@@ -1357,9 +1357,10 @@ impl SourceGitObjects {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ObjectPool;
-    use crate::git_codec::decode_loose_git_with;
-    use crate::git_codec::git_hash;
+    use crate::{
+        ObjectPool,
+        git_codec::{decode_loose_git_with, git_hash},
+    };
     use sha1::{Digest, Sha1};
     use std::process::Command;
 

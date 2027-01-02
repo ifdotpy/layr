@@ -7,19 +7,21 @@ use ErrorKind::*;
 use anyhow::{Context, Result};
 use layr_objects::fsutil::{ensure_parent_dir, short_uds_path, unix_peer_uid_matches};
 use libc::*;
-use std::ffi::CString;
-use std::fs;
-use std::io::{BufReader, Error, ErrorKind, Result as IoResult};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::io::{AsRawFd, FromRawFd};
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::io::BufReader as TokioBufReader;
-use tokio::net::UnixListener;
-use tokio::sync::oneshot;
+use std::{
+    ffi::CString,
+    fs,
+    io::{BufReader, Error, ErrorKind, Result as IoResult},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, PermissionsExt},
+        io::{AsRawFd, FromRawFd},
+        net::UnixStream,
+    },
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{io::BufReader as TokioBufReader, net::UnixListener, sync::oneshot};
 
 /// Select the release-versioned IPC path (shortening Unix socket paths for macOS's 104-byte limit).
 pub(super) fn cc_socket_path(home: &Path) -> PathBuf {

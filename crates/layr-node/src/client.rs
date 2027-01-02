@@ -1,11 +1,13 @@
 //! Blocking Unix-socket HTTP client used by unprivileged runner pods (`layr node mount`,
 //! `layr node unmount`, `layr node freeze`, `layr node status`) to talk to `layr-node-daemon`.
 
-use crate::daemon::{
-    FreezeRequest, FreezeResponse, LeaseQueryRequest, MountLeaseInfo, MountRequest, MountResponse, NodeHealthResponse,
-    UnmountRequest,
+use crate::{
+    daemon::{
+        FreezeRequest, FreezeResponse, LeaseQueryRequest, MountLeaseInfo, MountRequest, MountResponse, NodeHealthResponse,
+        UnmountRequest,
+    },
+    engine::{RoLeaseRequest, RoLeaseResponse, RoReleaseRequest},
 };
-use crate::engine::{RoLeaseRequest, RoLeaseResponse, RoReleaseRequest};
 #[cfg(unix)]
 use anyhow::Context;
 use anyhow::{Result, bail};

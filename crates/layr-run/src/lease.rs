@@ -41,13 +41,14 @@ mod imp {
     use super::{LEASE_TICKET_ENV, LeaseMode, LeaseMode::*, RUN_SLOTS_ENV};
     use crate::job::retry_eintr;
     use anyhow::{Context, Result, anyhow, bail};
-    use std::time::Duration;
-    use std::{env, process, thread};
     use std::{
+        env,
         fs::{self, File, OpenOptions},
         io::Write,
         os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
+        process, thread,
+        time::Duration,
     };
 
     const POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -371,9 +372,11 @@ pub fn resolve_lease_mode(exclusive: bool, slots: Option<usize>, no_lease: bool)
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
-    use std::thread;
-    use std::time::Duration;
+    use std::{
+        sync::{Arc, Mutex},
+        thread,
+        time::Duration,
+    };
 
     fn tmp_home(name: &str) -> std::path::PathBuf {
         let p =

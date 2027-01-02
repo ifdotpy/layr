@@ -6,11 +6,13 @@
 //!   wall-clock `mtime` (and strictly `> baseline_mtime` when wall-clock time
 //!   equals or lags the baseline so build tools never miss a dirty edit).
 
-use std::sync::atomic::{
-    AtomicI64,
-    Ordering::{Acquire, Release},
+use std::{
+    sync::atomic::{
+        AtomicI64,
+        Ordering::{Acquire, Release},
+    },
+    time::{SystemTime, UNIX_EPOCH},
 };
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Per-line deterministic `mtime` policy.
 #[derive(Debug)]

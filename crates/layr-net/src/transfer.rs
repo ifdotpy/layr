@@ -1138,8 +1138,10 @@ pub(crate) fn pull_missing_objects_parallel(
 mod transfer_tests {
     use super::*;
     use crate::remote::mock_peer;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     fn scratch_pool(tag: &str) -> (PathBuf, ObjectPool) {
         let dir = std::env::temp_dir().join(format!("layr-transfer-{tag}-{}", rand::random::<u64>()));

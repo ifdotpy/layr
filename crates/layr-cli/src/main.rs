@@ -62,8 +62,10 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::OnceLock,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[derive(Parser, Debug)]
@@ -1273,13 +1275,15 @@ fn run_cli(mut cli: Cli) -> Result<i32> {
         }
     }
     let code = (|| -> Result<i32> {
-        use crate::cmd_cache_seed::cmd_cache_seed_cc;
-        use crate::cmd_cache_vol::{cmd_cache_mount, cmd_cache_publish, cmd_cache_status};
-        use crate::cmd_collab::*;
-        use crate::cmd_net::*;
-        use crate::cmd_node::*;
-        use crate::cmd_release::{cmd_release_publish, self_update_install};
-        use crate::cmd_vcs::*;
+        use crate::{
+            cmd_cache_seed::cmd_cache_seed_cc,
+            cmd_cache_vol::{cmd_cache_mount, cmd_cache_publish, cmd_cache_status},
+            cmd_collab::*,
+            cmd_net::*,
+            cmd_node::*,
+            cmd_release::{cmd_release_publish, self_update_install},
+            cmd_vcs::*,
+        };
         let ctx = &ctx;
         match cli.cmd {
             // Primary v2.3 Surface

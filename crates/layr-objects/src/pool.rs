@@ -27,7 +27,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, to_vec};
 #[cfg(unix)]
 use std::fs::Permissions;
-use std::str::from_utf8;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
@@ -41,6 +40,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     process, str,
+    str::from_utf8,
     sync::{Arc, MutexGuard, OnceLock, atomic::Ordering::Relaxed},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -2328,8 +2328,10 @@ pub fn materialize_cache_tree(
     dst: &Path,
     mut load_frames: impl FnMut(&[ObjectId]) -> Result<HashMap<ObjectId, Vec<u8>>>,
 ) -> Result<u64> {
-    use std::mem::{DropGuard, take};
-    use std::sync::{Condvar, Mutex, atomic::AtomicU64};
+    use std::{
+        mem::{DropGuard, take},
+        sync::{Condvar, Mutex, atomic::AtomicU64},
+    };
     type Dest = (PathBuf, u32, Option<SystemTime>);
     const CHUNK_WAVE_MAX: usize = 256;
     const MAX_GLOBAL_FDS: usize = 64;

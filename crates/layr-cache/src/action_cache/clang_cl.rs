@@ -6,8 +6,10 @@
 use super::bin_stem_lower;
 use crate::cache_common::resolve_under;
 use layr_objects::fsutil::lossy;
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 pub(super) const PIN_WSR: u8 = 1;
 pub(super) const PIN_VCT: u8 = 2;
@@ -344,12 +346,13 @@ pub(super) fn hazard_msg(flag: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{compute_direct_key, parse_cacheable_compile};
-    use super::*;
+    use super::{
+        super::{compute_direct_key, parse_cacheable_compile},
+        *,
+    };
     use crate::{ActionCache, ActionExecCtx, ActionLookupOutcome};
     use layr_core::Repo;
-    use std::fs;
-    use std::process::Command;
+    use std::{fs, process::Command};
 
     fn sv(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|s| s.to_string()).collect()

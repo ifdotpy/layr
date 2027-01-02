@@ -35,8 +35,10 @@ use std::{
     env, fs, future,
     io::Read,
     path::{Path, PathBuf},
-    sync::Arc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 use tokio::{
@@ -1409,8 +1411,7 @@ pub fn cmd_ref_import(ctx: &CliCtx, refs: Vec<String>, immutable: bool, dry_run:
 
 #[cfg(unix)]
 fn home_disk_space(home: &Path) -> Option<(u64, u64)> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let target = home.ancestors().find(|p| p.exists())?;
     let c = CString::new(target.as_os_str().as_bytes()).ok()?;
     let mut st: libc::statvfs = unsafe { mem::zeroed() };

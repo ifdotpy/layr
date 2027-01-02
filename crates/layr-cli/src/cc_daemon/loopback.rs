@@ -9,15 +9,19 @@ use layr_objects::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{from_str, to_vec};
-use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener as StdTcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncWriteExt, BufReader as TokioBufReader};
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use std::{
+    fs::{self, File},
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpListener as StdTcpListener, TcpStream},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncWriteExt, BufReader as TokioBufReader},
+    net::TcpListener,
+    sync::oneshot,
+};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -81,12 +85,14 @@ pub(super) fn write_addr_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(windows)]
 mod win_acl {
     use anyhow::{Result, bail};
-    use std::ffi::c_void;
-    use std::fs::{self, File, OpenOptions};
-    use std::io::Write;
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-    use std::path::Path;
-    use std::ptr::null_mut;
+    use std::{
+        ffi::c_void,
+        fs::{self, File, OpenOptions},
+        io::Write,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+        path::Path,
+        ptr::null_mut,
+    };
 
     type Ptr = *mut c_void;
     #[repr(C)]

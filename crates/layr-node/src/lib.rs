@@ -67,11 +67,13 @@ mod tests {
     use super::*;
     use crate::erofs::verify_erofs_bytes;
     use layr_objects::{ObjectPool, Tree};
-    use std::fs;
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
-    use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::{
+        fs,
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+        path::PathBuf,
+        sync::Arc,
+    };
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
@@ -595,8 +597,7 @@ mod tests {
 
     #[test]
     fn wave2_ublk_abi_sizes_backend_mode_resolution_and_io_dispatch() {
-        use std::mem::size_of;
-        use std::str::FromStr;
+        use std::{mem::size_of, str::FromStr};
 
         // 1. Verify exact Linux kernel ublk_cmd.h ABI sizes!
         assert_eq!(size_of::<UblksrvIoDesc>(), 24);
@@ -767,8 +768,10 @@ mod tests {
 
     #[test]
     fn wave2_memo_vfs_native_trace_hit_miss_and_enoent_invalidation() {
-        use std::collections::BTreeSet;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::{
+            collections::BTreeSet,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
 
         let dir = tmp_dir("wave2-memo-vfs");
         let home = dir.join("home");
@@ -1197,8 +1200,7 @@ mod tests {
     #[test]
     fn chunked_device_retries_transient_peer_errors_without_eio() {
         use http_body_util::{BodyExt, Full};
-        use hyper::body::Bytes;
-        use hyper::{Response, StatusCode};
+        use hyper::{Response, StatusCode, body::Bytes};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let dir = tmp_dir("peer-retry-no-eio");
@@ -1310,8 +1312,10 @@ mod tests {
         use http::{Response, StatusCode};
         use http_body_util::{BodyExt, Full};
         use hyper::{body::Incoming, service::service_fn};
-        use std::collections::HashMap;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::{
+            collections::HashMap,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
 
         let dir = tmp_dir("ublk-blocking-pool-deadlock");
         let src = dir.join("src");

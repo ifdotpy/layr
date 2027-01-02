@@ -486,8 +486,7 @@ impl Job {
 
 #[cfg(windows)]
 fn is_hardlinked(file: &File) -> io::Result<bool> {
-    use std::ffi::c_void;
-    use std::os::windows::io::AsRawHandle;
+    use std::{ffi::c_void, os::windows::io::AsRawHandle};
     // Win32 BY_HANDLE_FILE_INFORMATION: 10 DWORDs before nNumberOfLinks, 2 DWORDs after.
     #[repr(C)]
     #[derive(Default)]

@@ -22,14 +22,20 @@ use std::{
     io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read, Write},
     mem::DropGuard,
     net::TcpListener,
-    os::fd::{AsRawFd, RawFd},
-    os::unix::fs::{FileTypeExt, PermissionsExt},
-    os::unix::net::UnixListener,
+    os::{
+        fd::{AsRawFd, RawFd},
+        unix::{
+            fs::{FileTypeExt, PermissionsExt},
+            net::UnixListener,
+        },
+    },
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     process,
-    sync::atomic::{AtomicBool, Ordering},
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };

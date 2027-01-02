@@ -1589,8 +1589,7 @@ fn drain_queue(repo: &Repo, options: Option<SpeculativeQueueOptions>) -> Result<
 mod tests {
     use super::*;
     use layr_collab::{open_change, queue_change};
-    use layr_core::RepoConfig;
-    use layr_core::{CacheDecl, CheckDecl, CommitOptions};
+    use layr_core::{CacheDecl, CheckDecl, CommitOptions, RepoConfig};
     use layr_net::{PeerPairState, PeerServer, pair_with_peer};
     use std::path::Path;
 
@@ -1810,8 +1809,10 @@ mod tests {
         //    leaving SCOPE_SIGNAL off so job-control signaling still works.
         #[cfg(target_os = "linux")]
         {
-            use std::os::linux::net::SocketAddrExt;
-            use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener};
+            use std::os::{
+                linux::net::SocketAddrExt,
+                unix::net::{SocketAddr, UnixDatagram, UnixListener},
+            };
             let abi = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0usize, 1u32) };
             if abi >= 6 {
                 let tag = format!("{}-{}", std::process::id(), uuid::Uuid::now_v7().simple());

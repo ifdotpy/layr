@@ -24,8 +24,10 @@ use std::{
     fs::{self, create_dir_all, read_dir},
     hash::Hash,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{
+        Arc, Mutex, MutexGuard, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 pub(crate) fn keyed_lock<K: Eq + Hash, L: Default>(map: &Mutex<HashMap<K, Weak<L>>>, key: K) -> Arc<L> {

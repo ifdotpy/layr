@@ -1,10 +1,11 @@
 //! Cargo dep-info selection and per-unit invalidation on restore.
-use crate::adapters::workspace_cache;
-use crate::{CacheManager, MaterializeReport, PlatformKey};
+use crate::{CacheManager, MaterializeReport, PlatformKey, adapters::workspace_cache};
 use layr_core::{CommitOptions, Repo};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 const DTRACE: &[u8] =
     b"provider RACCompoundDisposable {\n    probe added(char *, char *, long);\n    probe removed(char *, char *, long);\n};\n";
@@ -1605,8 +1606,10 @@ fn cargo_input_floor_workspace_dep_and_precalculated_fail_closed_invariants() {
 fn real_cargo_out_dir_symlink_to_workspace_file_captures_obligation_and_recompiles() {
     use super::{CacheAdapter, CargoAdapter};
     use layr_objects::{GitObjKind, git_hash};
-    use std::collections::BTreeMap;
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::{
+        collections::BTreeMap,
+        time::{Duration, UNIX_EPOCH},
+    };
 
     let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-outdir-sym-{}", rand::random::<u64>())));
     let ws = root.0.join("ws");
@@ -1694,8 +1697,10 @@ fn real_cargo_out_dir_symlink_to_workspace_file_captures_obligation_and_recompil
 fn real_cargo_rerun_if_changed_scans_node_modules_symlink_escape_and_recompiles() {
     use super::{CacheAdapter, CargoAdapter};
     use layr_objects::{GitObjKind, git_hash};
-    use std::collections::BTreeMap;
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::{
+        collections::BTreeMap,
+        time::{Duration, UNIX_EPOCH},
+    };
 
     let root = Cleanup(std::env::temp_dir().join(format!("layr-cargo-nm-escape-{}", rand::random::<u64>())));
     let ws = root.0.join("ws");

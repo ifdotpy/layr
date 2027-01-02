@@ -22,12 +22,16 @@ use crate::{
     types::{FileAttr, FileType, FileType::*, ROOT_INO},
 };
 use layr_objects::{GitOid, LayerKey, ObjectId};
-use std::mem::take;
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::atomic::Ordering::{AcqRel, Acquire, Release},
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64},
-    sync::{Arc, Mutex, MutexGuard, RwLock},
+    mem::take,
+    sync::{
+        Arc, Mutex, MutexGuard, RwLock,
+        atomic::{
+            AtomicBool, AtomicU32, AtomicU64,
+            Ordering::{AcqRel, Acquire, Release},
+        },
+    },
 };
 
 /// Maximum directory depth guarded against cycles during ancestor walks.

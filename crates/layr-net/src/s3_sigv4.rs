@@ -19,11 +19,10 @@ use http::{Method, StatusCode};
 use jiff::Timestamp;
 use layr_cache::raw_toolchain;
 use layr_core::{git::validate_git_ref_name, layer::strictly_widens_paths, now_unix, short_oid};
-use layr_objects::fsutil::lossy;
 use layr_objects::{
     GitOid, ObjectPool, WrappedLayerKey,
     cost::NetOp,
-    fsutil::{percent_encode, sha256_hex},
+    fsutil::{lossy, percent_encode, sha256_hex},
 };
 use sha2::{Digest, Sha256};
 use std::{

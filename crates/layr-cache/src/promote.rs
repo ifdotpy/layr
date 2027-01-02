@@ -2,8 +2,10 @@
 
 use crate::{
     action_cache::truncate_diagnostic,
-    adapters::node::{InstallChecks, installed, installed_at},
-    adapters::*,
+    adapters::{
+        node::{InstallChecks, installed, installed_at},
+        *,
+    },
     inputs::{InputFloor, capture_obligations, stamp_of},
     store::*,
 };

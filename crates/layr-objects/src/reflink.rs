@@ -17,8 +17,7 @@ use std::{
 
 #[cfg(target_os = "macos")]
 fn try_clonefile(src: &Path, dst: &Path) -> io::Result<bool> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let (Ok(csrc), Ok(cdst)) = (CString::new(src.as_os_str().as_bytes()), CString::new(dst.as_os_str().as_bytes())) else {
         return Ok(false);
     };

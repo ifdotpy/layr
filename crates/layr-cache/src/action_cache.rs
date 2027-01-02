@@ -56,8 +56,10 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output, id},
     str::from_utf8,
-    sync::atomic::{AtomicU64, Ordering},
-    sync::{Mutex, MutexGuard, OnceLock},
+    sync::{
+        Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 

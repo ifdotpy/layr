@@ -649,8 +649,7 @@ mod tests {
     use super::*;
     use crate::ActionCache;
     use layr_core::Repo;
-    use std::fs;
-    use std::process::Command;
+    use std::{fs, process::Command};
 
     fn has_clang() -> bool {
         Command::new("clang++").arg("--version").output().is_ok_and(|o| o.status.success())
