@@ -155,36 +155,23 @@ fn install_no_net_seccomp() -> std::io::Result<()> {
     #[cfg(all(target_endian = "little", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         use libc::*;
-        #[repr(C)]
-        struct SockFilter {
-            code: u16,
-            jt: u8,
-            jf: u8,
-            k: u32,
-        }
-        #[repr(C)]
-        struct SockFprog {
-            len: u16,
-            filter: *const SockFilter,
-        }
 
-        const LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
-        const JMP_JEQ_K: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
-        const JMP_JGE_K: u16 = 0x35; // BPF_JMP | BPF_JGE | BPF_K
-        const RET_K: u16 = 0x06; // BPF_RET | BPF_K
-        const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
-        const DENY_EACCES: u32 = 0x0005_0000 | (EACCES as u32);
+        const LD_W_ABS: u16 = (BPF_LD | BPF_W | BPF_ABS) as u16;
+        const JMP_JEQ_K: u16 = (BPF_JMP | BPF_JEQ | BPF_K) as u16;
+        const JMP_JGE_K: u16 = (BPF_JMP | BPF_JGE | BPF_K) as u16;
+        const RET_K: u16 = (BPF_RET | BPF_K) as u16;
+        const DENY_EACCES: u32 = SECCOMP_RET_ERRNO | (EACCES as u32);
         #[cfg(target_arch = "x86_64")]
         const AUDIT_ARCH: u32 = 0xC000_003E;
         #[cfg(target_arch = "aarch64")]
         const AUDIT_ARCH: u32 = 0xC000_00B7;
 
-        const fn bpf(code: u16, jt: u8, jf: u8, k: u32) -> SockFilter {
-            SockFilter { code, jt, jf, k }
+        const fn bpf(code: u16, jt: u8, jf: u8, k: u32) -> sock_filter {
+            sock_filter { code, jt, jf, k }
         }
         // Async-signal-safe filter: fail closed on foreign/compat ABI, x32 syscalls, io_uring_setup
         // (prevents IORING_OP_SOCKET bypass), and any socket/socketpair domain other than AF_UNIX.
-        const FILTER: [SockFilter; 11] = [
+        const FILTER: [sock_filter; 11] = [
             bpf(LD_W_ABS, 0, 0, 4), // seccomp_data.arch
             bpf(JMP_JEQ_K, 0, 8, AUDIT_ARCH),
             bpf(LD_W_ABS, 0, 0, 0),            // seccomp_data.nr
@@ -197,9 +184,9 @@ fn install_no_net_seccomp() -> std::io::Result<()> {
             bpf(RET_K, 0, 0, SECCOMP_RET_ALLOW),
             bpf(RET_K, 0, 0, DENY_EACCES),
         ];
-        let prog = SockFprog { len: FILTER.len() as u16, filter: FILTER.as_ptr() };
+        let prog = sock_fprog { len: FILTER.len() as u16, filter: FILTER.as_ptr().cast_mut() };
         // SAFETY: PR_SET_NO_NEW_PRIVS is already set by caller; `prog` points to static valid BPF.
-        if unsafe { prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog as *const SockFprog, 0, 0) } != 0 {
+        if unsafe { prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog as *const sock_fprog, 0, 0) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
         Ok(())

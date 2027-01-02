@@ -633,50 +633,6 @@ mod linux_tracer {
     use std::ptr::null;
     use std::thread;
 
-    const BPF_LD: u16 = 0x00;
-    const BPF_W: u16 = 0x00;
-    const BPF_ABS: u16 = 0x20;
-    const BPF_JMP: u16 = 0x05;
-    const BPF_JEQ: u16 = 0x10;
-    const BPF_K: u16 = 0x00;
-    const BPF_RET: u16 = 0x06;
-
-    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
-    const SECCOMP_RET_TRACE: u32 = 0x7ff0_0000;
-
-    const PTRACE_TRACEME: c_long = 0;
-    const PTRACE_CONT: c_long = 7;
-    const PTRACE_SETOPTIONS: c_long = 0x4200;
-    const PTRACE_GETEVENTMSG: c_long = 0x4201;
-    const PTRACE_GETREGSET: c_long = 0x4204;
-    const NT_PRSTATUS: c_long = 1;
-
-    const PTRACE_O_TRACEFORK: c_long = 0x02;
-    const PTRACE_O_TRACEVFORK: c_long = 0x04;
-    const PTRACE_O_TRACECLONE: c_long = 0x08;
-    const PTRACE_O_TRACEEXEC: c_long = 0x10;
-    const PTRACE_O_TRACESECCOMP: c_long = 0x80;
-    const PTRACE_O_EXITKILL: c_long = 0x0010_0000;
-    const PTRACE_EVENT_EXEC: i32 = 4;
-    const PTRACE_EVENT_SECCOMP: i32 = 7;
-    const __WNOTHREAD: c_int = 0x2000_0000;
-    const __WALL: c_int = 0x4000_0000;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct SockFilter {
-        code: u16,
-        jt: u8,
-        jf: u8,
-        k: u32,
-    }
-
-    #[repr(C)]
-    struct SockFprog {
-        len: u16,
-        filter: *const SockFilter,
-    }
-
     #[cfg(target_arch = "aarch64")]
     const AUDIT_ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
     #[cfg(target_arch = "x86_64")]
@@ -711,53 +667,10 @@ mod linux_tracer {
         439, // faccessat2
     ];
 
-    #[cfg(target_arch = "aarch64")]
-    #[repr(C)]
-    #[derive(Default)]
-    struct UserRegs {
-        regs: [u64; 31],
-        sp: u64,
-        pc: u64,
-        pstate: u64,
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[repr(C)]
-    #[derive(Default)]
-    struct UserRegs {
-        r15: u64,
-        r14: u64,
-        r13: u64,
-        r12: u64,
-        rbp: u64,
-        rbx: u64,
-        r11: u64,
-        r10: u64,
-        r9: u64,
-        r8: u64,
-        rax: u64,
-        rcx: u64,
-        rdx: u64,
-        rsi: u64,
-        rdi: u64,
-        orig_rax: u64,
-        rip: u64,
-        cs: u64,
-        eflags: u64,
-        rsp: u64,
-        ss: u64,
-        fs_base: u64,
-        gs_base: u64,
-        ds: u64,
-        es: u64,
-        fs: u64,
-        gs: u64,
-    }
-
-    fn build_seccomp_bpf() -> Vec<SockFilter> {
-        let load = |offset: u32| SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: offset };
-        let jump_eq = |k: u32, jt: u8, jf: u8| SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt, jf, k };
-        let ret = |k: u32| SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k };
+    fn build_seccomp_bpf() -> Vec<sock_filter> {
+        let load = |offset: u32| sock_filter { code: (BPF_LD | BPF_W | BPF_ABS) as u16, jt: 0, jf: 0, k: offset };
+        let jump_eq = |k: u32, jt: u8, jf: u8| sock_filter { code: (BPF_JMP | BPF_JEQ | BPF_K) as u16, jt, jf, k };
+        let ret = |k: u32| sock_filter { code: (BPF_RET | BPF_K) as u16, jt: 0, jf: 0, k };
 
         let n = TRACED_SYSCALLS.len();
         // Load seccomp_data.arch (offset 4); if != AUDIT_ARCH, allow. Then load seccomp_data.nr (offset 0).
@@ -869,7 +782,7 @@ mod linux_tracer {
                 if chdir(c_cwd.as_ptr()) != 0 {
                     _exit(126);
                 }
-                if syscall(SYS_ptrace, PTRACE_TRACEME, 0, 0, 0) != 0 {
+                if syscall(SYS_ptrace, PTRACE_TRACEME as c_long, 0, 0, 0) != 0 {
                     _exit(125);
                 }
                 // Stop so parent can attach PTRACE_O_TRACESECCOMP before we install the filter!
@@ -878,8 +791,8 @@ mod linux_tracer {
                 if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     _exit(124);
                 }
-                let fprog = SockFprog { len: bpf.len() as u16, filter: bpf.as_ptr() };
-                if prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog as *const SockFprog, 0, 0) != 0 {
+                let fprog = sock_fprog { len: bpf.len() as u16, filter: bpf.as_ptr().cast_mut() };
+                if prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &fprog as *const sock_fprog, 0, 0) != 0 {
                     _exit(123);
                 }
                 if c_envp.is_empty() {
@@ -910,13 +823,13 @@ mod linux_tracer {
             bail!("child exited before ptrace attach (status={status})");
         }
 
-        let opts = PTRACE_O_TRACEFORK
+        let opts = (PTRACE_O_TRACEFORK
             | PTRACE_O_TRACEVFORK
             | PTRACE_O_TRACECLONE
             | PTRACE_O_TRACEEXEC
             | PTRACE_O_TRACESECCOMP
-            | PTRACE_O_EXITKILL;
-        if unsafe { syscall(SYS_ptrace, PTRACE_SETOPTIONS, pid, 0, opts) } != 0 {
+            | PTRACE_O_EXITKILL) as c_long;
+        if unsafe { syscall(SYS_ptrace, PTRACE_SETOPTIONS as c_long, pid, 0, opts) } != 0 {
             let err = Error::last_os_error();
             unsafe {
                 kill(pid, SIGKILL);
@@ -931,7 +844,7 @@ mod linux_tracer {
             bail!("PTRACE_SETOPTIONS failed: {err}");
         }
         unsafe {
-            syscall(SYS_ptrace, PTRACE_CONT, pid, 0, 0);
+            syscall(SYS_ptrace, PTRACE_CONT as c_long, pid, 0, 0);
         }
 
         let mut seen = HashSet::from([pid]);
@@ -958,7 +871,7 @@ mod linux_tracer {
                         root_execed = true;
                     }
                     let mut old: c_ulong = 0;
-                    if unsafe { syscall(SYS_ptrace, PTRACE_GETEVENTMSG, wpid, 0, &mut old as *mut c_ulong) } == 0
+                    if unsafe { syscall(SYS_ptrace, PTRACE_GETEVENTMSG as c_long, wpid, 0, &mut old as *mut c_ulong) } == 0
                         && old as pid_t != wpid
                     {
                         seen.remove(&(old as pid_t));
@@ -972,7 +885,7 @@ mod linux_tracer {
                 }
 
                 unsafe {
-                    syscall(SYS_ptrace, PTRACE_CONT, wpid, 0, deliver_sig);
+                    syscall(SYS_ptrace, PTRACE_CONT as c_long, wpid, 0, deliver_sig);
                 }
             }
         }
@@ -996,9 +909,9 @@ mod linux_tracer {
     }
 
     fn inspect_seccomp_syscall(pid: pid_t, workspace: &Path, excludes: &[String], res: &mut TraceResult) {
-        let mut regs = UserRegs::default();
-        let mut iov = iovec { iov_base: (&mut regs as *mut UserRegs).cast(), iov_len: size_of::<UserRegs>() };
-        if unsafe { syscall(SYS_ptrace, PTRACE_GETREGSET, pid, NT_PRSTATUS, &mut iov as *mut iovec) } != 0 {
+        let mut regs: user_regs_struct = unsafe { std::mem::zeroed() };
+        let mut iov = iovec { iov_base: (&mut regs as *mut user_regs_struct).cast(), iov_len: size_of::<user_regs_struct>() };
+        if unsafe { syscall(SYS_ptrace, PTRACE_GETREGSET as c_long, pid, NT_PRSTATUS as c_long, &mut iov as *mut iovec) } != 0 {
             return;
         }
 
@@ -1077,7 +990,7 @@ mod linux_tracer {
     }
 
     #[cfg(target_arch = "aarch64")]
-    fn extract_syscall_path_args(pid: pid_t, regs: &UserRegs) -> Option<(i32, u64, bool, bool)> {
+    fn extract_syscall_path_args(pid: pid_t, regs: &user_regs_struct) -> Option<(i32, u64, bool, bool)> {
         match regs.regs[8] as u32 {
             56 => {
                 let (w, a) = open_write_flags(regs.regs[2]);
@@ -1094,7 +1007,7 @@ mod linux_tracer {
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn extract_syscall_path_args(pid: pid_t, regs: &UserRegs) -> Option<(i32, u64, bool, bool)> {
+    fn extract_syscall_path_args(pid: pid_t, regs: &user_regs_struct) -> Option<(i32, u64, bool, bool)> {
         match regs.orig_rax as u32 {
             2 => {
                 let (w, a) = open_write_flags(regs.rsi);
