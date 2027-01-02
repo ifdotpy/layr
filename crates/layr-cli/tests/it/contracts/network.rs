@@ -138,7 +138,7 @@ contract_rows! {
         cli: { DbOpens: 3, SqlStatements: 39, ObjectReads: 388 => 400, ObjectBytesHashed: 91300 => 94132, ObjectBytesTranscoded: 134700 => 138809 },
         peer: { DbOpens: 5, SqlStatements: 457 => 469, SqlWriteTxns: 1, ObjectReads: 4, ObjectsWritten: 65 => 67, ExecTools: 1, Served: 4, ObjectBytesWritten: 3700 => 3805, ObjectBytesHashed: 16000 => 16453, ObjectBytesTranscoded: 56000 => 57722 },
         ops: { PeerBatchPut: 1, PeerHas: 1, PeerMeta: 1, PeerPush: 1 },
-        wire: { Sent: 12500 => 12800, Received: 3550 },
+        wire: { Sent: 12500 => 12800, Received: 3320 => 3380 },
         witness: [Json("/synced_commits", Want::Int(1))],
     }
 
