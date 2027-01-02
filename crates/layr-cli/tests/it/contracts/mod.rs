@@ -25,10 +25,9 @@ use layr_testkit::cost::{
 use layr_testkit::relay::{CountingRelay, ShimBinDir, SubreaperGuard, WireStats, assert_no_egress_netns_if_caged};
 use layr_testkit::{Backend, Outcome, Sandbox, TestConfig};
 
-use crate::support::{MockHttp, layr_bin};
+use crate::support::{MockHttp, layr_bin, stop_child, unmount_layr_mounts};
 
 include!("leaves.rs");
-
 mod caches;
 mod fs_pillar;
 mod network;
@@ -73,21 +72,6 @@ impl Row {
 }
 
 #[macro_export]
-macro_rules! contract_cells {
-    (@acc [$($out:expr,)*]) => { &[$($out),*] };
-    (@acc [$($out:expr,)*] $c:ident : debt($a:literal => $b:literal, $issue:literal) $(, $($rest:tt)*)?) => {
-        $crate::contract_cells!(@acc [$($out,)* layr_testkit::Cell::debt(layr_objects::cost::Cost::$c, $a, $b, $issue),] $($($rest)*)?)
-    };
-    (@acc [$($out:expr,)*] $c:ident : $a:literal => $b:literal $(, $($rest:tt)*)?) => {
-        $crate::contract_cells!(@acc [$($out,)* layr_testkit::Cell::grows(layr_objects::cost::Cost::$c, $a, $b),] $($($rest)*)?)
-    };
-    (@acc [$($out:expr,)*] $c:ident : $v:literal $(, $($rest:tt)*)?) => {
-        $crate::contract_cells!(@acc [$($out,)* layr_testkit::Cell::flat(layr_objects::cost::Cost::$c, $v),] $($($rest)*)?)
-    };
-    ($($tt:tt)*) => { $crate::contract_cells!(@acc [] $($tt)*) };
-}
-
-#[macro_export]
 macro_rules! contract_rows {
     (
         $(
@@ -115,19 +99,19 @@ macro_rules! contract_rows {
                 super::Row {
                     name: stringify!($name),
                     leaf: super::Leaf::$leaf,
-                    requires: contract_rows!(@opt_req $($req)?),
-                    init_repo: contract_rows!(@opt_bool true $(, $init)?),
-                    custom_sizes: contract_rows!(@opt_sizes $(($sn, $sn2))?),
+                    requires: contract_rows!(@opt layr_testkit::Requires::Any $(, layr_testkit::Requires::$req)?),
+                    init_repo: contract_rows!(@opt true $(, $init)?),
+                    custom_sizes: contract_rows!(@opt None $(, Some(($sn, $sn2)))?),
                     scene: $scene,
-                    cli: contract_rows!(@opt_cells $($($cli_tt)*)?),
-                    host: contract_rows!(@opt_cells $($($host_tt)*)?),
-                    node: contract_rows!(@opt_cells $($($node_tt)*)?),
-                    cc: contract_rows!(@opt_cells $($($cc_tt)*)?),
-                    peer: contract_rows!(@opt_cells $($($peer_tt)*)?),
-                    ops: &[ $($($crate::contract_rows!(@op $oc : $ov $(=> $ov2)?)),*)? ],
-                    wire: &[ $($($crate::contract_rows!(@wire $wc : $wv $(=> $wv2)?)),*)? ],
+                    cli: contract_rows!(@cells [] $($($cli_tt)*)?),
+                    host: contract_rows!(@cells [] $($($host_tt)*)?),
+                    node: contract_rows!(@cells [] $($($node_tt)*)?),
+                    cc: contract_rows!(@cells [] $($($cc_tt)*)?),
+                    peer: contract_rows!(@cells [] $($($peer_tt)*)?),
+                    ops: &[ $($($crate::contract_rows!(@pair layr_testkit::NetOpCell, layr_objects::cost::NetOp::$oc, $ov $(=> $ov2)?)),*)? ],
+                    wire: &[ $($($crate::contract_rows!(@pair layr_testkit::WireCell, layr_testkit::WireMetric::$wc, $wv $(=> $wv2)?)),*)? ],
                     witness: &[ $($w),+ ],
-                    primary_bank: contract_rows!(@opt_bank $($pbank)?),
+                    primary_bank: contract_rows!(@opt layr_objects::cost::Bank::Cli $(, layr_objects::cost::Bank::$pbank)?),
                 }.validated(),
             )*
         ];
@@ -139,36 +123,20 @@ macro_rules! contract_rows {
             }
         )*
     };
-    (@op $op:ident : $v:literal) => { layr_testkit::NetOpCell::flat(layr_objects::cost::NetOp::$op, $v) };
-    (@op $op:ident : $a:literal => $b:literal) => { layr_testkit::NetOpCell::grows(layr_objects::cost::NetOp::$op, $a, $b) };
-    (@wire $m:ident : $v:literal) => { layr_testkit::WireCell::flat(layr_testkit::WireMetric::$m, $v) };
-    (@wire $m:ident : $a:literal => $b:literal) => { layr_testkit::WireCell::grows(layr_testkit::WireMetric::$m, $a, $b) };
-    (@opt_req) => { layr_testkit::Requires::Any };
-    (@opt_req $r:ident) => { layr_testkit::Requires::$r };
-    (@opt_bool $def:expr) => { $def };
-    (@opt_bool $_def:expr, $val:expr) => { $val };
-    (@opt_sizes) => { None };
-    (@opt_sizes ($a:expr, $b:expr)) => { Some(($a, $b)) };
-    (@opt_bank) => { layr_objects::cost::Bank::Cli };
-    (@opt_bank $b:ident) => { layr_objects::cost::Bank::$b };
-    (@opt_cells) => { &[] };
-    (@opt_cells $($tt:tt)+) => { $crate::contract_cells!($($tt)+) };
-}
-
-fn stop_child(child: &mut Child, timeout: Duration) -> (Option<std::process::ExitStatus>, bool) {
-    if let Ok(Some(st)) = child.try_wait() {
-        return (Some(st), false);
-    }
-    let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Ok(Some(st)) = child.try_wait() {
-            return (Some(st), false);
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let _ = child.kill();
-    (child.wait().ok(), true)
+    (@cells [$($out:expr,)*]) => { &[$($out),*] };
+    (@cells [$($out:expr,)*] $c:ident : debt($a:literal => $b:literal, $issue:literal) $(, $($rest:tt)*)?) => {
+        $crate::contract_rows!(@cells [$($out,)* layr_testkit::Cell::debt(layr_objects::cost::Cost::$c, $a, $b, $issue),] $($($rest)*)?)
+    };
+    (@cells [$($out:expr,)*] $c:ident : $a:literal => $b:literal $(, $($rest:tt)*)?) => {
+        $crate::contract_rows!(@cells [$($out,)* layr_testkit::Cell::grows(layr_objects::cost::Cost::$c, $a, $b),] $($($rest)*)?)
+    };
+    (@cells [$($out:expr,)*] $c:ident : $v:literal $(, $($rest:tt)*)?) => {
+        $crate::contract_rows!(@cells [$($out,)* layr_testkit::Cell::flat(layr_objects::cost::Cost::$c, $v),] $($($rest)*)?)
+    };
+    (@pair $ty:path, $key:expr, $v:literal) => { <$ty>::flat($key, $v) };
+    (@pair $ty:path, $key:expr, $a:literal => $b:literal) => { <$ty>::grows($key, $a, $b) };
+    (@opt $def:expr) => { $def };
+    (@opt $_def:expr, $val:expr) => { $val };
 }
 
 const PINNED_ENV: &[(&str, &str)] = &[
@@ -253,12 +221,7 @@ pub struct LiveDaemon {
 impl Drop for LiveDaemon {
     fn drop(&mut self) {
         let _ = stop_child(&mut self.child, Duration::from_secs(5));
-        let home = fs::canonicalize(&self.home).unwrap_or_else(|_| self.home.clone());
-        if let Ok(rows) = layr_objects::mountinfo::read() {
-            for row in rows.iter().filter(|r| r.mount_point.starts_with(&home) && r.source.starts_with("layr:")) {
-                let _ = Command::new("fusermount3").arg("-uz").arg(&row.mount_point).status();
-            }
-        }
+        unmount_layr_mounts(&self.home);
     }
 }
 
@@ -695,7 +658,7 @@ fn validate_shot(row: &Row, shot: &Shot, world_n: usize, doubled: bool, cow_fs: 
 }
 
 fn dump_shot(name: &str, tag: &str, shot: &Shot) {
-    let fb = |s: &HomeSnapshot, b: Bank| -> String {
+    let fb = |s: &HomeSnapshot, b: Bank| {
         Cost::ALL
             .iter()
             .filter(|&&c| layr_testkit::cost::is_budgeted(c) && s.get(b, c) > 0)
@@ -703,19 +666,19 @@ fn dump_shot(name: &str, tag: &str, shot: &Shot) {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let ops: Vec<_> = NetOp::ALL
+    let ops = NetOp::ALL
         .iter()
         .filter(|&&o| shot.home_snap.net_op_total(o) > 0)
         .map(|&o| format!("{o:?}={}", shot.home_snap.net_op_total(o)))
-        .collect();
-    let ps = shot.peer_snap.as_ref().map(|p| fb(p, Bank::Host)).unwrap_or_default();
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (h, ps) = (&shot.home_snap, shot.peer_snap.as_ref().map(|p| fb(p, Bank::Host)).unwrap_or_default());
     eprintln!(
-        "COST_DUMP {name} [{tag}] cli=[{}] host=[{}] node=[{}] cc=[{}] peer=[{ps}] ops=[{}] wire=({}/{})",
-        fb(&shot.home_snap, Bank::Cli),
-        fb(&shot.home_snap, Bank::Host),
-        fb(&shot.home_snap, Bank::Node),
-        fb(&shot.home_snap, Bank::Cc),
-        ops.join(", "),
+        "COST_DUMP {name} [{tag}] cli=[{}] host=[{}] node=[{}] cc=[{}] peer=[{ps}] ops=[{ops}] wire=({}/{})",
+        fb(h, Bank::Cli),
+        fb(h, Bank::Host),
+        fb(h, Bank::Node),
+        fb(h, Bank::Cc),
         shot.wire.sent,
         shot.wire.received
     );
@@ -737,15 +700,29 @@ pub fn run_row(row: &Row) {
         }
     } else {
         match row.requires {
+            Requires::Any => {}
             Requires::TrustedCtime => assert!(trusted_tmp, "contract `{}` requires trusted-ctime TMPDIR", row.name),
-            Requires::UntrustedCtime if trusted_tmp => return,
-            Requires::Fuse if !Backend::Fuse.is_available() => {
-                assert!(!cfg.requires_backend(Backend::Fuse), "ci-fuse requires FUSE for `{}`", row.name);
-                return;
+            Requires::UntrustedCtime => {
+                if trusted_tmp {
+                    return;
+                }
             }
-            Requires::LinuxOnly if !cfg!(target_os = "linux") => return,
-            Requires::LinuxNodeRoot if std::env::var_os("LAYR_NODE_SOCKET").is_none() => return,
-            _ => {}
+            Requires::Fuse => {
+                if !Backend::Fuse.is_available() {
+                    assert!(!cfg.requires_backend(Backend::Fuse), "ci-fuse requires FUSE for `{}`", row.name);
+                    return;
+                }
+            }
+            Requires::LinuxOnly => {
+                if !cfg!(target_os = "linux") {
+                    return;
+                }
+            }
+            Requires::LinuxNodeRoot => {
+                if std::env::var_os("LAYR_NODE_SOCKET").is_none() {
+                    return;
+                }
+            }
         }
     }
 

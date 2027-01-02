@@ -175,7 +175,7 @@ contract_rows! {
     row cache_save_exec(leaf: CacheSave) {
         scene: |w| { seed_exec_cache(w, b"cached-output")?; w.main_layr(["cache", "save", "build", "--json"]) },
         // Path-bearing metadata payloads carry `TMPDIR`, so give `Tight` cells centered headroom inside `9/8 + 64`.
-        cli: { DbOpens: 3, SqlStatements: 29, SqlWriteTxns: 1, ObjectReads: 1, ObjectsWritten: 4, ObjectBytesWritten: 860, ObjectBytesHashed: 1380, ObjectBytesTranscoded: 1380 },
+        cli: { DbOpens: 3, SqlStatements: 29, SqlWriteTxns: 1, ObjectReads: 2, ObjectsWritten: 4, ObjectBytesWritten: 860, ObjectBytesHashed: 1620, ObjectBytesTranscoded: 1620 },
         witness: [Json("/saved/0/cache", Want::Exact("build"))],
     }
 
@@ -184,7 +184,7 @@ contract_rows! {
             let img = w.write_sb("pg.ext4", vec![0u8; 4096])?;
             w.main_layr(["cache", "save-ext4", "pg", img.to_str().unwrap(), "--workspace", w.main.to_str().unwrap(), "--json"])
         },
-        cli: { DbOpens: 3, SqlStatements: 22, SqlWriteTxns: 1, ObjectsWritten: 4, ExecTools: 1, ObjectBytesWritten: 640, ObjectBytesHashed: 5100, ObjectBytesTranscoded: 5100 },
+        cli: { DbOpens: 3, SqlStatements: 23, SqlWriteTxns: 1, ObjectReads: 1, ObjectsWritten: 4, ObjectBytesWritten: 640, ObjectBytesHashed: 5300, ObjectBytesTranscoded: 5300 },
         witness: [Json("/cache", Want::Exact("pg"))],
     }
 

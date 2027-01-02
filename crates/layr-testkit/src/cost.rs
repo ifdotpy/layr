@@ -133,12 +133,10 @@ impl LedgerHandle {
     pub fn drain(&self, timeout: Duration) -> Result<()> {
         self.wait_until(timeout, true)
     }
-
     /// Wait ONLY for `in_flight == 0` (used while a long-lived daemon intentionally stays running).
     pub fn wait_in_flight(&self, timeout: Duration) -> Result<()> {
         self.wait_until(timeout, false)
     }
-
     pub fn in_flight(&self) -> u64 {
         #[cfg(unix)]
         {
@@ -149,7 +147,6 @@ impl LedgerHandle {
             0
         }
     }
-
     pub fn reset_leaf(&self) {
         #[cfg(unix)]
         self.ledger().leaf.store(0, Release);

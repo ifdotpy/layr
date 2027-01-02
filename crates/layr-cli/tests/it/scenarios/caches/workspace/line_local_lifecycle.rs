@@ -295,30 +295,31 @@ fn cache_gc_reachable_preserves_open_lines_and_keeps_max_gb_compat() -> Result<(
 
 /// Saving external `--workspace` caches across commits and running reachability GC preserves aged entries.
 #[cfg(unix)]
+fn git_in(sb: &layr_testkit::Sandbox, dir: &std::path::Path, args: &[&str]) -> Result<String> {
+    Ok(sb
+        .cmd("git", Some(dir), args)
+        .env("GIT_AUTHOR_NAME", "T")
+        .env("GIT_AUTHOR_EMAIL", "t@e")
+        .env("GIT_COMMITTER_NAME", "T")
+        .env("GIT_COMMITTER_EMAIL", "t@e")
+        .ok()?
+        .stdout)
+}
+
+#[cfg(unix)]
 #[test]
 fn external_workspace_caches_survive_reachability_gc() -> Result<()> {
     let sb = layr_testkit::Sandbox::new("ext-ws-gc")?;
     let ws = sb.dir().join("extapp");
     fs::create_dir_all(ws.join("out"))?;
     fs::write(ws.join("layr.toml"), "[caches.build]\npath = \"out\"\nadapter = \"none\"\n")?;
-    let git = |args: &[&str]| {
-        sb.cmd("git", Some(&ws), args)
-            .env("GIT_AUTHOR_NAME", "T")
-            .env("GIT_AUTHOR_EMAIL", "t@example.com")
-            .env("GIT_COMMITTER_NAME", "T")
-            .env("GIT_COMMITTER_EMAIL", "t@example.com")
-            .ok()
-            .unwrap()
-            .stdout
-    };
-    git(&["init", "-q"]);
+    git_in(&sb, &ws, &["init", "-q"])?;
     fs::write(ws.join("out/a.bin"), b"commit-a")?;
-    git(&["add", "layr.toml"]);
-    git(&["commit", "-qm", "A"]);
-    let sha_a = git(&["rev-parse", "HEAD"]).trim().to_string();
+    git_in(&sb, &ws, &["add", "layr.toml"])?;
+    git_in(&sb, &ws, &["commit", "-qm", "A"])?;
+    let sha_a = git_in(&sb, &ws, &["rev-parse", "HEAD"])?.trim().to_string();
     sb.layr(crate::support::layr_bin(), Some(&ws), ["cache", "save", "build", "--workspace", "."]).ok()?;
 
-    // Age commit A past EVICT_PROTECT_RECENT_SECS.
     let repo = layr_core::Repo::open(sb.home(), "extapp")?;
     let old_ts = layr_core::now_unix() - layr_cache::EVICT_PROTECT_RECENT_SECS - 120;
     repo.db.write(|tx| {
@@ -328,9 +329,9 @@ fn external_workspace_caches_survive_reachability_gc() -> Result<()> {
 
     fs::write(ws.join("file.txt"), b"b")?;
     fs::write(ws.join("out/a.bin"), b"commit-b")?;
-    git(&["add", "file.txt"]);
-    git(&["commit", "-qm", "B"]);
-    let sha_b = git(&["rev-parse", "HEAD"]).trim().to_string();
+    git_in(&sb, &ws, &["add", "file.txt"])?;
+    git_in(&sb, &ws, &["commit", "-qm", "B"])?;
+    let sha_b = git_in(&sb, &ws, &["rev-parse", "HEAD"])?.trim().to_string();
     sb.layr(crate::support::layr_bin(), Some(&ws), ["cache", "save", "build", "--workspace", "."]).ok()?;
     sb.layr(crate::support::layr_bin(), Some(&ws), ["-p", "extapp", "cache", "gc", "--json"]).ok()?;
     sb.layr(crate::support::layr_bin(), Some(&ws), ["sys", "gc", "--grace-secs", "0", "--json"]).ok()?;
@@ -358,23 +359,35 @@ fn workspace_flag_on_registered_line_saves_managed_symlink_cache() -> Result<()>
     assert!(feat_dir.join("out").symlink_metadata()?.file_type().is_symlink(), "fork should link managed cache dir");
     fs::write(feat_dir.join("out/artifact.bin"), b"ok-bytes")?;
 
-    // Invoked from outside any line without -p: must detect project `demo` and line `feat`, not reject managed symlink!
-    let saved =
-        sb.layr(&bin, Some(sb.dir()), ["cache", "save", "build", "--workspace", feat_dir.to_str().unwrap(), "--json"]).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&saved.stdout)?;
-    assert_eq!(v["saved"].as_array().map(Vec::len), Some(1), "expected saved entry: {v}");
+    // Invoked from outside without -p: recognizes project `demo` and line `feat` (managed symlink + save-ext4).
+    let feat_s = feat_dir.to_str().unwrap();
+    let saved = sb.layr(&bin, Some(sb.dir()), ["cache", "save", "build", "--workspace", feat_s, "--json"]).ok()?;
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&saved.stdout)?["saved"].as_array().map(Vec::len), Some(1));
+    let img = sb.dir().join("pg.ext4");
+    fs::write(&img, vec![0u8; 4096])?;
+    sb.layr(&bin, Some(sb.dir()), ["cache", "save-ext4", "pg", img.to_str().unwrap(), "--workspace", feat_s]).ok()?;
     assert_eq!(layr_core::Repo::list_projects(sb.home())?, vec!["demo".to_string()]);
-    // Subdirectory of a line and mismatched `-p` must both fail cleanly.
-    let sub_err =
-        sb.layr(&bin, Some(sb.dir()), ["cache", "save", "build", "--workspace", feat_dir.join("sub").to_str().unwrap()]).run()?;
-    assert!(!sub_err.success && sub_err.stderr.contains("line root"), "expected line root error: {}", sub_err.stderr);
-    let proj_err = sb
-        .layr(&bin, Some(sb.dir()), ["-p", "other", "cache", "save", "build", "--workspace", feat_dir.to_str().unwrap()])
-        .run()?;
-    assert!(
-        !proj_err.success && proj_err.stderr.contains("belongs to project 'demo'"),
-        "expected project mismatch: {}",
-        proj_err.stderr
-    );
+    for (args, needle) in [
+        (vec!["cache", "save", "build", "--workspace", feat_dir.join("sub").to_str().unwrap()], "line root"),
+        (vec!["-p", "other", "cache", "save", "build", "--workspace", feat_s], "belongs to project 'demo'"),
+        (vec!["-l", "main", "cache", "save", "build", "--workspace", feat_s], "belongs to line 'feat'"),
+    ] {
+        let out = sb.layr(&bin, Some(sb.dir()), args).run()?;
+        assert!(!out.success && out.stderr.contains(needle), "expected {needle:?}, got: {}", out.stderr);
+    }
+    // Nested independent Git repo inside a line still uses external workspace path; drifted native HEAD is refused.
+    let nested = feat_dir.join("vendor/nested");
+    fs::create_dir_all(nested.join("out"))?;
+    fs::write(nested.join("layr.toml"), "[caches.build]\npath = \"out\"\nadapter = \"none\"\n")?;
+    fs::write(nested.join("out/n.bin"), b"nested")?;
+    for a in [&["init", "-q"][..], &["add", "layr.toml"], &["commit", "-qm", "init"]] {
+        git_in(&sb, &nested, a)?;
+    }
+    sb.layr(&bin, Some(sb.dir()), ["-p", "nest", "cache", "save", "build", "--workspace", nested.to_str().unwrap()]).ok()?;
+    fs::write(feat_dir.join("sub/a.txt"), "v2")?;
+    for a in [&["add", "sub/a.txt"][..], &["commit", "-qm", "native"]] {
+        git_in(&sb, &feat_dir, a)?;
+    }
+    assert!(!sb.layr(&bin, Some(sb.dir()), ["cache", "save", "build", "--workspace", feat_s]).run()?.success);
     Ok(())
 }

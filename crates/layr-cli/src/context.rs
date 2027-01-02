@@ -440,7 +440,7 @@ fn owned_by_euid(_path: &Path, _regular: bool) -> bool {
 /// `<H>`, `projects`, `<P>`, `config.toml`, and `meta.sqlite` are owned by the current user (not
 /// symlinks), neither `<H>` (nor any ancestor), `projects`, nor `<P>` is a Git checkout or Layr
 /// project DB, and `detect_from_cwd` confirms.
-fn infer_home_from_cwd(
+pub(crate) fn infer_home_from_cwd(
     default_home: &Path,
     cwd: &Path,
     explicit_project: Option<&str>,

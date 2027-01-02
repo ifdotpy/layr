@@ -22,7 +22,6 @@ pub struct Sandbox {
     layr_root: PathBuf,
     bin_dir: PathBuf,
     backend: Backend,
-    keep: bool,
 }
 
 impl Sandbox {
@@ -50,7 +49,7 @@ impl Sandbox {
         fs::create_dir_all(&home)?;
         fs::create_dir_all(&layr_root)?;
         fs::create_dir_all(&bin_dir)?;
-        Ok(Self { root: base, home, layr_root, bin_dir, backend, keep: false })
+        Ok(Self { root: base, home, layr_root, bin_dir, backend })
     }
 
     pub fn dir(&self) -> &Path {
@@ -71,11 +70,6 @@ impl Sandbox {
 
     pub fn backend(&self) -> Backend {
         self.backend
-    }
-
-    /// Keep the sandbox directory on disk even if the test succeeds (useful for debugging).
-    pub fn keep_on_exit(&mut self) {
-        self.keep = true;
     }
 
     /// Write a tiny executable shell shim into `sandbox.bin_dir()`, prepended to `PATH`.
@@ -173,7 +167,7 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        if self.keep || std::thread::panicking() {
+        if std::thread::panicking() {
             eprintln!("layr-testkit: keeping sandbox on failure at {}", self.root.display());
             return;
         }
@@ -319,12 +313,8 @@ impl Cmd {
         Ok((out.ensure_success()?, snap))
     }
 
-    /// Run the command, assert exit 0, and verify **canonical DTO serialization**:
-    /// deserializes `T` and asserts `serde_json::to_value(&T) == raw_value`.
-    /// Catches any undocumented/extra fields or non-canonical output emitted by the CLI.
     pub fn json<T: DeserializeOwned + Serialize>(self) -> Result<T> {
-        let out = self.ok()?;
-        parse_canonical_json(&out.stdout)
+        parse_canonical_json(&self.ok()?.stdout)
     }
 }
 
@@ -383,10 +373,6 @@ impl Outcome {
 
     pub fn json_value(&self) -> Result<Value> {
         from_str(&self.stdout).with_context(|| format!("parse JSON:\n{}", self.stdout))
-    }
-
-    pub fn json_canonical<T: DeserializeOwned + Serialize>(&self) -> Result<T> {
-        parse_canonical_json(&self.stdout)
     }
 }
 

@@ -28,7 +28,9 @@ pub struct SandboxPolicy {
     pub enabled: bool,
     /// Hide private/encrypted layers from the ephemeral workspace (VFS isolation).
     pub no_private: bool,
-    /// Block outbound/inbound network access (macOS Seatbelt / Linux Landlock ABI v4 + seccomp-BPF).
+    /// Block direct network sockets (macOS Seatbelt `(deny network*)`; Linux Landlock ABI v4 TCP +
+    /// seccomp-BPF denying non-`AF_UNIX` sockets and `io_uring_setup`, while permitting local
+    /// `AF_UNIX` IPC—so host Unix-socket brokers reachable in the filesystem remain accessible).
     pub no_network: bool,
     /// Additional writable host paths (e.g. native cache directories linked into the workspace).
     pub extra_rw_paths: Vec<PathBuf>,
