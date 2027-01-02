@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.25.1](https://github.com/ifdotpy/layr/compare/v2.25.0...v2.25.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* **vfs:** UDS host auth, F_SETLEASE/tmpfs cache safety, Linux --no-net sandbox, and strict mmap cost contracts ([#624](https://github.com/ifdotpy/layr/issues/624)) ([12441a0](https://github.com/ifdotpy/layr/commit/12441a0bf5e6f78e4bbde71e4c805ec7f0708ffc))
+
 ## [2.25.0](https://github.com/ifdotpy/layr/compare/v2.24.5...v2.25.0) (2027-01-01)
 
 
