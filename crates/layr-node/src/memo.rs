@@ -1013,13 +1013,25 @@ mod linux_tracer {
 
     fn read_tracee_cstr(pid: pid_t, addr: u64) -> Option<String> {
         let mut buf = [0u8; 4096];
-        // Read up to page boundary first so we never fault on an unmapped next page!
+        // Read up to page boundary first so we never fault on an unmapped next page, then
+        // continue into the next page if the NUL terminator was not reached yet.
         let first_len = (4096 - ((addr as usize) & 4095)).min(buf.len());
         let n = vm_read(pid, addr, &mut buf[..first_len]);
         if n <= 0 {
             return None;
         }
-        let slice = &buf[..(n as usize)];
+        let mut len = n as usize;
+        if !buf[..len].contains(&0)
+            && len == first_len
+            && len < buf.len()
+            && let Some(next) = addr.checked_add(len as u64)
+        {
+            let n2 = vm_read(pid, next, &mut buf[len..]);
+            if n2 > 0 {
+                len += n2 as usize;
+            }
+        }
+        let slice = &buf[..len];
         Some(lossy(slice.split_once(|&b| b == 0).map_or(slice, |p| p.0)).to_string())
     }
 }
@@ -1115,7 +1127,7 @@ mod memo_ptrace_regression_tests {
         assert_eq!(r1.trace_backend, "seccomp-ptrace");
         assert_eq!(r1.exit_code, 0);
         assert_eq!(r1.stdout.trim(), "v1");
-        assert!(r1.read_file_count >= 1);
+        assert!(r1.read_file_count >= 1, "expected traced read of data.txt, got: {r1:?}");
         assert!(run_memoized(&home, &spec).unwrap().hit);
         write(ws.join("data.txt"), "v2\n").unwrap();
         let r3 = run_memoized(&home, &spec).unwrap();
