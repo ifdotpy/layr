@@ -27,8 +27,8 @@ use layr_objects::{
     git_hash_with, mountinfo,
     reflink::populate_workspace,
 };
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
-use serde_json::{from_str, to_string};
+use rusqlite::{Connection, OptionalExtension, Result as SqlResult, Row, Transaction, params};
+use serde_json::{from_str, to_string, to_vec};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     env,
@@ -184,7 +184,7 @@ impl Repo {
         "name, path, mount_kind, layer_heads_json, active_epoch, attached_ref, change_id, dirty_paths_json, storage_id, is_attached, created_at, write_activity_at,
          write_activity_gen, pending_from_heads_json IS NOT NULL";
 
-    pub(crate) fn line_from_row(r: &Row<'_>) -> rusqlite::Result<LineRecord> {
+    pub(crate) fn line_from_row(r: &Row<'_>) -> SqlResult<LineRecord> {
         Ok(LineRecord {
             name: r.get(0)?,
             path: r.get(1)?,
@@ -318,7 +318,7 @@ impl Repo {
     pub(crate) fn raw_lines_conn(conn: &Connection) -> Result<Vec<LineRecord>> {
         let mut stmt = conn
             .prepare(&format!("SELECT {} FROM lines ORDER BY CASE WHEN name='main' THEN 0 ELSE 1 END, name", Self::LINE_COLS))?;
-        Ok(stmt.query_map([], Self::line_from_row)?.collect::<rusqlite::Result<_>>()?)
+        Ok(stmt.query_map([], Self::line_from_row)?.collect::<SqlResult<_>>()?)
     }
 
     fn list_lines_for_conn(home: &Path, project_dir: &Path, conn: &Connection) -> Result<Vec<LineRecord>> {
@@ -616,7 +616,7 @@ impl Repo {
         let marker = self.line_workspace_lock_path(name).with_extension("creating");
         let identity = || {
             let (dev, ino, born) = Self::directory_id(&path)?;
-            serde_json::to_vec(&(dev, ino, born?)).ok()
+            to_vec(&(dev, ino, born?)).ok()
         };
         if marker.try_exists()? {
             if !marker.symlink_metadata()?.is_file() {

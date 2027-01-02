@@ -2,12 +2,14 @@
 use crate::{cmd_collab, cmd_surface::UnifiedRunOptions, context::CliCtx};
 use anyhow::{Context, Result, anyhow, bail};
 use layr_core::Repo;
-use layr_run::Job;
+use layr_objects::fsutil::layr_self_cmd;
+use layr_run::{Job, RunResult, combined_log};
 use serde_json::{Value, from_str, json, to_string, to_value, to_writer};
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Write},
     process::Stdio,
     sync::Arc,
+    thread,
     time::Duration,
 };
 
@@ -59,7 +61,7 @@ impl Control {
 }
 
 fn launch(ctx: &CliCtx, opts: &UnifiedRunOptions) -> Result<Value> {
-    let mut cmd = layr_objects::fsutil::layr_self_cmd()?;
+    let mut cmd = layr_self_cmd()?;
     cmd.arg("--home")
         .arg(&ctx.home)
         .arg("-p")
@@ -72,7 +74,7 @@ fn launch(ctx: &CliCtx, opts: &UnifiedRunOptions) -> Result<Value> {
         .stderr(Stdio::null());
     let mut worker = crate::host_vfs::spawn_detached_handoff(&mut cmd)?;
     let (input, output) = (worker.stdin.take().unwrap(), worker.stdout.take().unwrap());
-    std::thread::spawn(move || worker.wait());
+    thread::spawn(move || worker.wait());
     to_writer(input, opts)?;
     let mut line = String::new();
     BufReader::new(output).read_line(&mut line)?;
@@ -112,7 +114,7 @@ pub fn dispatch(ctx: &CliCtx, opts: UnifiedRunOptions) -> Result<Value> {
     if !ctx.json {
         job.relay = Some(|stderr, bytes| {
             if stderr {
-                let _ = std::io::stderr().write_all(bytes);
+                let _ = io::stderr().write_all(bytes);
             } else {
                 crate::output(|out| out.write_all(bytes));
             }
@@ -123,14 +125,14 @@ pub fn dispatch(ctx: &CliCtx, opts: UnifiedRunOptions) -> Result<Value> {
     finish(&repo, &job, execution)
 }
 
-pub fn finish(repo: &Repo, job: &Job, execution: Result<(layr_run::RunResult, Option<String>)>) -> Result<Value> {
+pub fn finish(repo: &Repo, job: &Job, execution: Result<(RunResult, Option<String>)>) -> Result<Value> {
     let (mut value, commit) = match execution {
         Ok((res, state_id)) => {
             if job.relay.is_some() {
                 cmd_collab::print_run(repo, &res, state_id.as_deref());
             }
             if res.run.is_none()
-                && let Err(e) = job.writer()?.write_all(layr_run::combined_log(&res.stdout, &res.stderr).as_bytes())
+                && let Err(e) = job.writer()?.write_all(combined_log(&res.stdout, &res.stderr).as_bytes())
             {
                 let _ = job.log_error.set(e.to_string());
             }

@@ -6,7 +6,7 @@ use crate::{
     protocol::{CacheEntryRecord, PeerClient},
     util::{project_db_path, run_blocking},
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Error, Result, anyhow, bail};
 use http::{Method, StatusCode};
 use layr_core::{ProjectDb, Repo};
 use layr_objects::{ObjectPool, cost::NetOp, fsutil::unpoison};
@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, json, to_vec};
 use std::result::Result as StdResult;
 use std::{
+    cmp::Reverse,
+    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -261,7 +263,7 @@ pub fn delete_project_dir(home: &Path, project: &str) -> Result<usize> {
     } else {
         0
     };
-    std::fs::remove_dir_all(&proj_dir)?;
+    fs::remove_dir_all(&proj_dir)?;
     Ok(pruned)
 }
 
@@ -271,7 +273,7 @@ pub fn prune_project_caches(home: &Path, project: &str, cache_name: Option<&str>
     if !db_path.is_file() {
         bail!("project '{project}' not found");
     }
-    let map_newer = |e: anyhow::Error| {
+    let map_newer = |e: Error| {
         if ProjectDb::is_newer_schema_err(&e) {
             anyhow!("{} was written by a newer Layr; upgrade Layr before running cache prune", db_path.display())
         } else {
@@ -359,7 +361,7 @@ fn prune_oldest_home_cache_entry_keeping_one(home: &Path) -> Result<bool> {
         }
     }
     // Evict from the largest project first so one bloated repo bears eviction pressure first.
-    projects_by_size.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+    projects_by_size.sort_by_key(|(bytes, _)| Reverse(*bytes));
     for (_, db_path) in projects_by_size {
         if let Some(db) = open_for_sweep(&db_path, "pool size prune")? {
             match db.prune_oldest_cache_entry_keeping_one() {
@@ -405,7 +407,7 @@ impl PeerClient {
 
 type AdminError = (StatusCode, String);
 
-fn admin_internal(err: anyhow::Error) -> AdminError {
+fn admin_internal(err: Error) -> AdminError {
     (StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}"))
 }
 

@@ -17,7 +17,9 @@ use layr_objects::{
 use rayon::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fs, mem,
+    env, fs,
+    future::Future,
+    mem,
     sync::Arc,
 };
 use tokio::{sync::Semaphore, task::JoinSet};
@@ -35,7 +37,7 @@ const BATCH_PUT_MAX_BYTES: usize = 32 << 20;
 const BATCH_PUT_SINGLE_ITEM_LIMIT: usize = 16 << 20;
 
 pub(crate) fn sync_concurrency() -> usize {
-    std::env::var("LAYR_SYNC_CONCURRENCY").ok().and_then(|s| s.parse().ok()).map_or(24, |n: usize| n.clamp(1, 128))
+    env::var("LAYR_SYNC_CONCURRENCY").ok().and_then(|s| s.parse().ok()).map_or(24, |n: usize| n.clamp(1, 128))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -140,7 +142,7 @@ pub(crate) async fn run_concurrent<T: Send + 'static, R: Send + 'static, F, Fut>
 ) -> Result<Vec<R>>
 where
     F: Fn(T) -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = Result<R>> + Send + 'static,
+    Fut: Future<Output = Result<R>> + Send + 'static,
 {
     let (sem, f, mut set) = (Arc::new(Semaphore::new(conc)), Arc::new(f), JoinSet::new());
     for item in items {
@@ -264,7 +266,7 @@ async fn fetch_batched<R, F, Fut>(
 where
     R: Send + 'static,
     F: Fn(Vec<BatchFrame>) -> Fut + Clone + Send + Sync + 'static,
-    Fut: std::future::Future<Output = Result<(R, HashSet<String>)>> + Send + 'static,
+    Fut: Future<Output = Result<(R, HashSet<String>)>> + Send + 'static,
 {
     let mut out = vec![];
     if let ObjectBackend::Peer(client) = backend {

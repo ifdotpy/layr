@@ -7,7 +7,7 @@
 use ErrorKind::*;
 use GitHashAlgo::*;
 use GitPushOutcome::*;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Error, Result, anyhow, bail};
 use layr_objects::{
     GitHashAlgo, GitObjKind, GitOid, ObjectPool,
     cost::{self, Cost, NetOp},
@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     str::from_utf8,
-    sync::OnceLock,
+    sync::{Barrier, OnceLock},
     thread,
 };
 
@@ -193,7 +193,7 @@ pub fn mark_index_fsmonitor_valid(
             .with_context(|| format!("spawn git {}", args.join(" ")))?;
         // Feed stdin from another thread: Git may fill its stderr pipe before reading all input.
         let mut input = child.stdin.take().context("git stdin")?;
-        let out = std::thread::scope(|sc| {
+        let out = thread::scope(|sc| {
             let writer = sc.spawn(move || input.write_all(stdin));
             let out = child.wait_with_output();
             (writer.join(), out)
@@ -217,7 +217,7 @@ pub fn mark_index_fsmonitor_valid(
     if let Err(e) = run(&["update-index", "-z", "--fsmonitor-valid", "--stdin"], &entries) {
         return Ok(Some(format!("{e:#}")));
     }
-    let rollback = |e: anyhow::Error| -> Result<Option<String>> {
+    let rollback = |e: Error| -> Result<Option<String>> {
         unmark(&entries).with_context(|| format!("{e:#}; taking back the fsmonitor marks also failed"))?;
         Ok(Some(format!("{e:#}")))
     };
@@ -1071,7 +1071,7 @@ pub(crate) fn push_ref(
     remote_ref: &str,
     mode: PushMode<'_>,
     lock: Option<&File>,
-    after_precheck: Option<&std::sync::Barrier>,
+    after_precheck: Option<&Barrier>,
 ) -> Result<GitPushOutcome> {
     let count_commits = lock.is_some();
     validate_git_remote_url(remote_url)?;

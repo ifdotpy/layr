@@ -44,8 +44,9 @@ use serde_json::{Value as JsonValue, from_str, json, to_string, to_vec, to_write
 use std::cell::Cell;
 use std::{
     cell::OnceCell,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    env, fmt,
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque},
+    env, error, fmt,
     fs::{
         self, File, Metadata, canonicalize, create_dir, create_dir_all, read_dir, read_link, read_to_string, remove_dir,
         remove_dir_all, remove_file, rename, write,
@@ -54,6 +55,7 @@ use std::{
     mem,
     path::{Component, Path, PathBuf},
     process,
+    result::Result as StdResult,
     str::{self, from_utf8},
     sync::{
         Arc, Mutex,
@@ -216,7 +218,7 @@ impl fmt::Display for MergeTargetChanged {
     }
 }
 
-impl std::error::Error for MergeTargetChanged {}
+impl error::Error for MergeTargetChanged {}
 
 /// Prepared merge candidate computed before advancing a line or protected ref.
 #[derive(Clone, Debug)]
@@ -3108,11 +3110,7 @@ impl Repo {
     /// The dirty set to read for `line`: `Ok(None)` for a native line (read every file),
     /// `Ok(Some(paths))` for a live line whose host lower trees are its heads, and `Err(reason)`
     /// for a live line that must read every file because the host's set does not apply.
-    pub fn live_dirty_set(
-        &self,
-        line: &LineRecord,
-        live: Option<LiveLower>,
-    ) -> std::result::Result<Option<HashSet<String>>, &'static str> {
+    pub fn live_dirty_set(&self, line: &LineRecord, live: Option<LiveLower>) -> StdResult<Option<HashSet<String>>, &'static str> {
         if line.mount_kind != "fuse" {
             return Ok(None);
         }
@@ -4887,7 +4885,7 @@ impl Repo {
             let mut load = |oid: &str| -> Result<Option<CommitRecord>> {
                 Ok(stmt.query_row(params![oid], |r| Self::commit_from_row(r, &git_layers, &keys, false)).optional()?)
             };
-            let (mut heap, mut seq, mut seen) = (std::collections::BinaryHeap::new(), usize::MAX, HashSet::new());
+            let (mut heap, mut seq, mut seen) = (BinaryHeap::new(), usize::MAX, HashSet::new());
             if let Some(first) = load(start_oid)? {
                 seen.insert(first.oid.clone());
                 heap.push((first.timestamp, seq, start_oid.to_string()));
@@ -5764,7 +5762,7 @@ impl Repo {
                 } else {
                     2
                 };
-                (prio, std::cmp::Reverse(a.updated_at))
+                (prio, Reverse(a.updated_at))
             });
             refs.into_iter().filter_map(|r| parse_oid(&r.target_oid).ok()).take(64).collect()
         };

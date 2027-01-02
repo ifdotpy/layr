@@ -89,7 +89,7 @@ impl fmt::Display for MtimeUnavailable {
         f.write_str(&self.0)
     }
 }
-impl std::error::Error for MtimeUnavailable {}
+impl error::Error for MtimeUnavailable {}
 
 pub(crate) const CLANG_REVISION: &str = "third_party/llvm-build/Release+Asserts/cr_build_revision";
 pub(crate) const RUST_REVISION: &str = "third_party/rust-toolchain/VERSION";
@@ -99,7 +99,7 @@ pub(crate) fn checkout_revisions(root: &Path, paths: &[&str]) -> Option<String> 
     let mut hash = blake3::Hasher::new();
     for rel in paths {
         let path = root.join(rel);
-        match layr_objects::fsutil::lstat_opt(&path) {
+        match lstat_opt(&path) {
             Ok(None) => continue,
             Ok(Some(meta)) if meta.is_file() && (1..=MAX_REVISION_FILE_BYTES).contains(&meta.len()) => {}
             _ => return None,
@@ -110,12 +110,15 @@ pub(crate) fn checkout_revisions(root: &Path, paths: &[&str]) -> Option<String> 
 }
 
 use anyhow::{Result, bail};
+use layr_core::CacheDecl;
+use layr_objects::fsutil::{lstat_opt, user_exec_cmd};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    env, fmt, fs,
+    env, error, fmt, fs,
     path::{Path, PathBuf},
     process::Command,
+    str,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -176,8 +179,8 @@ pub fn legacy_rows_enabled() -> bool {
 }
 
 /// Compatibility default for Git workspaces without a cache declaration.
-pub fn workspace_cache(name: Option<&str>) -> layr_core::CacheDecl {
-    layr_core::CacheDecl { path: name.unwrap_or("target").into(), adapter: "cargo".into(), history: None, limit_gb: None }
+pub fn workspace_cache(name: Option<&str>) -> CacheDecl {
+    CacheDecl { path: name.unwrap_or("target").into(), adapter: "cargo".into(), history: None, limit_gb: None }
 }
 
 fn version(mut command: Command) -> Option<String> {
@@ -185,7 +188,7 @@ fn version(mut command: Command) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    std::str::from_utf8(&output.stdout).ok()?.lines().map(str::trim).find(|s| !s.is_empty()).map(str::to_owned)
+    str::from_utf8(&output.stdout).ok()?.lines().map(str::trim).find(|s| !s.is_empty()).map(str::to_owned)
 }
 
 pub(crate) fn executable_path(bin: &str, search: &str, root: &Path) -> Option<PathBuf> {
@@ -217,7 +220,7 @@ pub(crate) fn workspace_binary_at(bin: &str, root: &Path, path: &Path) -> Option
 
 pub(crate) fn workspace_version(bin: &str, root: &Path) -> Option<String> {
     #[expect(clippy::disallowed_methods)]
-    let mut command = layr_objects::fsutil::user_exec_cmd(bin);
+    let mut command = user_exec_cmd(bin);
     command.current_dir(root);
     version(command)
 }

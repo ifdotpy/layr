@@ -1,5 +1,5 @@
 use crate::{cmd_net::lifecycle::heal_macos_launch_agents_after_update, context::CliCtx};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Error, Result, anyhow, bail};
 use flate2::read::GzDecoder;
 use http::Method;
 use layr_core::{GlobalConfig, LocalPeerConfig};
@@ -12,13 +12,15 @@ use layr_objects::{
     fsutil::{lossy, sha256_hex, user_exec_cmd},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, to_vec};
 use std::{
     collections::BTreeMap,
     env,
     fs::{self, read_to_string},
     io::Read,
+    ops::Range,
     path::{Path, PathBuf},
+    process,
     str::from_utf8,
     sync::Arc,
     time::Duration,
@@ -105,7 +107,7 @@ pub fn extract_tar_gz_member(tar_gz: &[u8], member_basename: &str) -> Result<Vec
         if hdr.iter().all(|&b| b == 0) {
             break;
         }
-        let field = |r: std::ops::Range<usize>| from_utf8(&hdr[r]).unwrap_or("");
+        let field = |r: Range<usize>| from_utf8(&hdr[r]).unwrap_or("");
         let typeflag = hdr[156];
         let size_field = field(124..136).trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
         let size = if size_field.is_empty() {
@@ -297,8 +299,8 @@ pub fn cmd_release_publish(
         }
         let list =
             PublicReleaseList { version: pub_ctx.tag.clone(), state: merged_state, files: entries_map.into_values().collect() };
-        pub_ctx.upload("files.json", serde_json::to_vec(&list)?, use_v2, false).await?;
-        Ok::<_, anyhow::Error>(list)
+        pub_ctx.upload("files.json", to_vec(&list)?, use_v2, false).await?;
+        Ok::<_, Error>(list)
     })?;
 
     ctx.emit_or(
@@ -426,7 +428,7 @@ pub(crate) fn self_update_install(ctx: &CliCtx, args: SelfUpdateArgs) -> Result<
     };
     let exe_dir = exe_path.parent().ok_or_else(|| anyhow!("executable path has no parent: {}", exe_path.display()))?;
     fs::create_dir_all(exe_dir)?;
-    let tmp_path = exe_dir.join(format!(".layr-update-{}.tmp", std::process::id()));
+    let tmp_path = exe_dir.join(format!(".layr-update-{}.tmp", process::id()));
     fs::write(&tmp_path, &bin_bytes).with_context(|| format!("writing staging binary {}", tmp_path.display()))?;
     #[cfg(unix)]
     {

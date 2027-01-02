@@ -19,6 +19,7 @@ use std::{
     fs::{self, read, symlink_metadata, write},
     path::{Component, Path, PathBuf},
     process::Stdio,
+    result::Result as StdResult,
     time::{Duration, Instant},
 };
 
@@ -297,7 +298,7 @@ impl MemoRunReport {
     }
 }
 
-pub fn verify_attestation_against_workspace(workspace: &Path, att: &VfsAttestation) -> std::result::Result<(), String> {
+pub fn verify_attestation_against_workspace(workspace: &Path, att: &VfsAttestation) -> StdResult<(), String> {
     let canonical = to_vec(&att.body).map_err(|e| format!("serialize body: {e}"))?;
     if !verify_peer_signature(&att.signer_pub_b64, &canonical, &att.signature).map_err(|e| format!("signature error: {e}"))? {
         return Err("Ed25519 signature verification FAILED".into());
@@ -311,7 +312,7 @@ pub fn verify_attestation_against_workspace(workspace: &Path, att: &VfsAttestati
                         changed_msg: &str,
                         missing_msg: &str,
                         hash_fn: fn(&Path) -> Result<String>|
-     -> std::result::Result<(), String> {
+     -> StdResult<(), String> {
         let items: Vec<_> = map.iter().collect();
         if let Some(reason) = items.par_iter().find_map_any(|(rel, expected)| {
             let full = if rel.is_empty() { workspace.to_path_buf() } else { workspace.join(rel) };
@@ -740,7 +741,7 @@ mod linux_tracer {
     ) -> Result<TraceResult> {
         // Prepare CStrings before fork so the child does zero heap allocation after fork!
         let c_prog = CString::new(command[0].as_str())?;
-        let c_args: Vec<_> = command.iter().map(|a| CString::new(a.as_str())).collect::<std::result::Result<_, _>>()?;
+        let c_args: Vec<_> = command.iter().map(|a| CString::new(a.as_str())).collect::<StdResult<_, _>>()?;
         let mut c_argv: Vec<_> = c_args.iter().map(|s| s.as_ptr()).collect();
         c_argv.push(null());
         let mut c_env_owned = vec![];

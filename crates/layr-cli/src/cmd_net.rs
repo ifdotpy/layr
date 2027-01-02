@@ -12,14 +12,17 @@ use anyhow::{Context, Error, Result, anyhow, bail};
 use layr_cache::CacheManager;
 use layr_core::{
     db::CURRENT_SCHEMA_VERSION,
-    git::{LocalGitSubcmd, local_git_cmd},
-    git::{PushMode, push_tracked},
+    git::{LocalGitSubcmd, PushMode, local_git_cmd, push_tracked},
+    git_remotes::is_git_remote_url,
     *,
 };
 use layr_net::*;
-use layr_objects::fsutil::{LstatExt, path_lossy};
-use layr_objects::{GitOid, ObjectPool};
+use layr_objects::{
+    GitOid, ObjectPool,
+    fsutil::{LstatExt, path_lossy},
+};
 use layr_run::build_remote_run_handler;
+use layr_vfs_fuse::{fuse_direct_io_mmap_available, fuse_uring_available};
 use lifecycle::{Lease, clear_owned_state, exec_in_place, owner_alive, retire_when_idle, state_matches, stop as stop_daemon};
 use rusqlite::params;
 use serde_json::{Value, from_str, json, to_string, to_value};
@@ -1019,7 +1022,7 @@ fn emit_pull_git_layers_summary(ctx: &CliCtx, headline: &str, report: &SyncRepor
 }
 
 pub fn cmd_clone(ctx: &CliCtx, source: String, project: String, lazy: bool, remote_name: String, priority: u32) -> Result<()> {
-    let is_url = source.contains("://") || layr_core::git_remotes::is_git_remote_url(&source);
+    let is_url = source.contains("://") || is_git_remote_url(&source);
     let (rname, url_opt) = if is_url { (remote_name, Some(source.as_str())) } else { (source.clone(), None) };
     let parsed_transport = url_opt.map(RemoteTransport::parse).transpose()?;
     Repo::validate_project_name(&project)?;
@@ -1489,11 +1492,7 @@ pub fn cmd_doctor(ctx: &CliCtx) -> Result<()> {
     let vfs_info = if cfg!(target_os = "macos") {
         "macOS FSKit (single-volume ProjectVfs via liblayr_vfs_fskit.a + native host caches)"
     } else if cfg!(target_os = "linux") {
-        match (
-            Path::new("/dev/fuse").exists(),
-            layr_vfs_fuse::fuse_direct_io_mmap_available(),
-            layr_vfs_fuse::fuse_uring_available(),
-        ) {
+        match (Path::new("/dev/fuse").exists(), fuse_direct_io_mmap_available(), fuse_uring_available()) {
             (true, true, true) => "Linux FUSE3 (/dev/fuse present, direct-io-mmap=ok, io_uring=enabled)",
             (true, true, false) => "Linux FUSE3 (/dev/fuse present, direct-io-mmap=ok, /dev/fuse fallback)",
             (true, false, _) => {

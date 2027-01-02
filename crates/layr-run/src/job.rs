@@ -51,10 +51,10 @@ impl Job {
         let owner = {
             File::create_new(&path)?;
             let lock = Self::lock_path(&path);
-            let f = File::create_new(&lock).inspect_err(|_| drop(fs::remove_file(&path)))?;
+            let f = File::create_new(&lock).inspect_err(|_| drop(remove_file(&path)))?;
             f.lock().inspect_err(|_| {
-                let _ = fs::remove_file(&lock);
-                let _ = fs::remove_file(&path);
+                let _ = remove_file(&lock);
+                let _ = remove_file(&path);
             })?;
             f
         };
@@ -525,7 +525,7 @@ impl Drop for Job {
         let _ = remove_file(self.path.with_extension("cancel"));
         drop(self._owner.take());
         #[cfg(not(unix))]
-        let _ = fs::remove_file(Self::lock_path(&self.path));
+        let _ = remove_file(Self::lock_path(&self.path));
     }
 }
 

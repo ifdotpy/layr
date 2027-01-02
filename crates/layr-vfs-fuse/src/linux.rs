@@ -33,12 +33,13 @@ use crate::{FuseMountConfig, UnmountStatus, parse_fuse_conf_allow_other};
 use FileType::*;
 use MountOption::*;
 use MountOwnership::*;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Error, Result, anyhow, bail};
 use fuser::{
     BackgroundSession, Config as FuserConfig, Errno, FileAttr as FuseFileAttr, FileHandle, FileType as FuseFileType, Filesystem,
     FopenFlags, Generation, INodeNo, InitFlags, KernelConfig, LockOwner, Mode, MountOption, Notifier, OpenFlags, Owner,
     RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen,
-    ReplyStatfs, ReplyWrite, Request, SecurityContext, Session, SessionACL, SetAttr as FuseSetAttr, TimeOrNow, WriteFlags,
+    ReplyStatfs, ReplyWrite, ReplyXattr, Request, SecurityContext, Session, SessionACL, SetAttr as FuseSetAttr, TimeOrNow,
+    WriteFlags,
 };
 use layr_objects::{
     fsutil::{LocalTool, linux_kernel_at_least, local_tool_cmd, lossy, time_parts, unpoison},
@@ -46,27 +47,30 @@ use layr_objects::{
 };
 use layr_vfs_core::*;
 use libc::{
-    EACCES, ENODEV, ENOTCONN, EPERM, ESTALE, F_GETFL, F_SETFL, O_ACCMODE, O_NONBLOCK, O_RDONLY, RLIM_INFINITY, RLIMIT_NOFILE,
-    SYS_io_uring_setup, close, fcntl, geteuid, getrlimit, major, minor, rlimit, statfs, syscall,
+    EACCES, ENODATA, ENODEV, ENOSYS, ENOTCONN, EOPNOTSUPP, EPERM, ESTALE, F_GETFL, F_SETFL, O_ACCMODE, O_CLOEXEC, O_DIRECTORY,
+    O_NOFOLLOW, O_NONBLOCK, O_RDONLY, RLIM_INFINITY, RLIMIT_NOFILE, SYS_io_uring_setup, close, fcntl, fgetxattr, geteuid,
+    getrlimit, major, minor, rlimit, statfs, syscall,
 };
 use rustix::mount::UnmountFlags;
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::RandomState},
     env,
     ffi::{CString, OsStr},
     fmt, fs,
+    hash::{BuildHasher, Hasher},
     io::{self, Error as IoError, ErrorKind, Result as IoResult},
     mem::{DropGuard, MaybeUninit},
     ops::Range,
-    os::unix::fs::MetadataExt,
+    os::fd::AsRawFd,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     process::{Child, Command},
     slice,
     sync::{
         Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard,
-        atomic::{AtomicBool, AtomicU32, Ordering::*},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*},
         mpsc::{RecvTimeoutError::Timeout, sync_channel},
     },
     thread::{Builder, JoinHandle, available_parallelism, sleep},
@@ -283,19 +287,16 @@ fn remove_matching_line(mounted: &RwLock<HashMap<String, MountedLine>>, name: &s
     g.get(name).is_some_and(|m| Arc::ptr_eq(&m.vfs, vfs)).then(|| g.remove(name)).flatten()
 }
 
-fn write_abort(fd: Option<fs::File>) -> bool {
-    fd.is_some_and(|mut f| io::Write::write_all(&mut f, b"1").is_ok())
-}
-
 fn abort_and_reap(
     abort_fd: Option<fs::File>,
     mut sess: BackgroundSession,
     already_detached: bool,
     detach: Option<(PathBuf, u64, String)>,
+    force_mode: Option<DetachMode>,
 ) -> Option<JoinHandle<()>> {
-    let aborted = write_abort(abort_fd);
+    let aborted = abort_fd.is_some_and(|mut f| io::Write::write_all(&mut f, b"1").is_ok());
     sess.disarm_mount();
-    let mode = if aborted { DetachMode::Dead } else { DetachMode::Closing };
+    let mode = force_mode.unwrap_or(if aborted { DetachMode::Dead } else { DetachMode::Closing });
     Builder::new()
         .name("fuse-reap".into())
         .spawn(move || {
@@ -317,12 +318,13 @@ pub struct LayrFuseFs {
     attr_ttl: Duration,
     use_uring_requested: bool,
     negotiated_no_opendir: AtomicBool,
+    mount_probe: Arc<AtomicU64>,
     dir_cursors: DirCursorCache,
 }
 
 impl LayrFuseFs {
     /// Construct a new [`LayrFuseFs`] adapter over `vfs`.
-    fn new(vfs: Arc<LineVfs>, cfg: &FuseMountConfig, use_uring_requested: bool) -> Self {
+    fn new(vfs: Arc<LineVfs>, cfg: &FuseMountConfig, use_uring_requested: bool, mount_probe: Arc<AtomicU64>) -> Self {
         Self {
             vfs,
             uid: cfg.uid,
@@ -330,6 +332,7 @@ impl LayrFuseFs {
             attr_ttl: Duration::from_secs(cfg.attr_ttl_secs),
             use_uring_requested,
             negotiated_no_opendir: AtomicBool::new(false),
+            mount_probe,
             dir_cursors: DirCursorCache::new(),
         }
     }
@@ -805,6 +808,26 @@ impl Filesystem for LayrFuseFs {
         }
     }
 
+    fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
+        let tok = self.mount_probe.load(Acquire);
+        if tok == 0 {
+            reply.error(Errno::ENOSYS);
+            return;
+        }
+        if ino == INodeNo::ROOT && name == OsStr::new("user.layr.probe") {
+            let bytes = tok.to_le_bytes();
+            if size == 0 {
+                reply.size(bytes.len() as u32);
+            } else if (size as usize) < bytes.len() {
+                reply.error(Errno::ERANGE);
+            } else {
+                reply.data(&bytes);
+            }
+        } else {
+            reply.error(Errno::ENODATA);
+        }
+    }
+
     fn create(
         &self,
         _req: &Request,
@@ -920,33 +943,25 @@ impl FuseHub {
         let want_uring = cfg.use_uring && fuse_uring_available() && fuse_uring_has_fd_headroom();
         let pre_mount_dev = device_of(&mount_point).ok();
         let mount_ctx = |what: &str| format!("{what} FUSE line '{name}' at {}", mount_point.display());
-        let startup_abort: Arc<Mutex<Option<fs::File>>> = Arc::new(Mutex::new(None));
         let uring_fatal = Arc::new(AtomicBool::new(false));
-        let _clear_start = DropGuard::new(Arc::clone(&startup_abort), |s| {
-            unpoison(s.lock()).take();
-        });
-        let open_session = |use_uring: bool| -> Result<Session<LayrFuseFs>> {
+        let mount_probe = Arc::new(AtomicU64::new(0));
+        let _clear_probe = DropGuard::new(mount_probe.clone(), |p| p.store(0, Release));
+        let open_session = |use_uring: bool| -> Result<(Session<LayrFuseFs>, u64)> {
+            let tok = RandomState::new().build_hasher().finish() | 1;
+            mount_probe.store(tok, Release);
             let make = |allow_other: bool| -> io::Result<Session<LayrFuseFs>> {
                 let mut s = Session::new(
-                    LayrFuseFs::new(vfs.clone(), &cfg, use_uring),
+                    LayrFuseFs::new(vfs.clone(), &cfg, use_uring, mount_probe.clone()),
                     &mount_point,
                     &build_fuser_config(&name, allow_other, use_uring),
                 )?;
                 if use_uring {
-                    let (mounted_ref, name_ref, vfs_ref, start_abort, fatal_ref) = (
-                        Arc::clone(&self.mounted),
-                        name.clone(),
-                        Arc::clone(&vfs),
-                        Arc::clone(&startup_abort),
-                        Arc::clone(&uring_fatal),
-                    );
+                    let (mounted_ref, name_ref, vfs_ref, fatal_ref) =
+                        (self.mounted.clone(), name.clone(), vfs.clone(), uring_fatal.clone());
                     s.set_uring_fatal_handler(Arc::new(move || {
-                        // Record fatal state first so startup always observes it before any abort/close.
+                        // Record fatal state first so startup always observes it before any VFS close.
                         fatal_ref.store(true, Release);
-                        // Isolate each step so a panic in VFS cleanup never skips abort or hub eviction.
-                        silently(|| {
-                            write_abort(unpoison(start_abort.lock()).take());
-                        });
+                        // Isolate each step so a panic in VFS cleanup never skips hub eviction.
                         silently(|| vfs_ref.mark_closed_and_unmount());
                         silently(|| {
                             if let Some(mut m) = remove_matching_line(&mounted_ref, &name_ref, &vfs_ref)
@@ -957,6 +972,7 @@ impl FuseHub {
                                     sess,
                                     false,
                                     Some((m.mount_point, m.mount_dev, name_ref.clone())),
+                                    None,
                                 );
                             }
                         });
@@ -964,14 +980,15 @@ impl FuseHub {
                 }
                 Ok(s)
             };
-            match make(try_allow_other) {
-                Ok(session) => Ok(session),
+            let session = match make(try_allow_other) {
+                Ok(session) => session,
                 Err(err) if try_allow_other && is_permission_denied(&err) => make(false)
-                    .with_context(|| format!("{} (fallback without allow_other after: {err})", mount_ctx("failed to mount"))),
-                Err(err) => Err(anyhow::Error::from(err).context(mount_ctx("failed to mount"))),
-            }
+                    .with_context(|| format!("{} (fallback without allow_other after: {err})", mount_ctx("failed to mount")))?,
+                Err(err) => return Err(Error::from(err).context(mount_ctx("failed to mount"))),
+            };
+            Ok((session, tok))
         };
-        let session = open_session(want_uring)?;
+        let (session, mut probe_tok) = open_session(want_uring)?;
         let negotiated_uring = session.negotiated_uring();
         let mut bg = match session.spawn_checked() {
             Ok(bg) => bg,
@@ -981,90 +998,61 @@ impl FuseHub {
                 // Ring creation/registration failed on one or more queues and the original mount
                 // was verified detached; retry on `/dev/fuse`.
                 eprintln!("warning: FUSE io_uring setup failed for '{name}' ({err}); falling back to /dev/fuse");
-                open_session(false)?.spawn().with_context(|| mount_ctx("failed to spawn session thread for"))?
+                let (fb, tok) = open_session(false)?;
+                probe_tok = tok;
+                fb.spawn().with_context(|| mount_ctx("failed to spawn session thread for"))?
             }
-            Err((err, _)) => return Err(anyhow::Error::from(err).context(mount_ctx("failed to spawn session thread for"))),
+            Err((err, _)) => return Err(Error::from(err).context(mount_ctx("failed to spawn session thread for"))),
         };
         let notifier = bg.notifier();
-        let abort_early =
-            |ab, bg, dev| abort_and_reap(ab, bg, false, (dev != 0).then(|| (mount_point.clone(), dev, name.clone())));
-
-        // Bind fusectl `abort_fd` via `/proc/self/mountinfo` BEFORE `wait_until_mount_ready` so a
-        // fatal `io_uring` queue exit during startup aborts the connection instead of stalling `metadata()`.
-        let early_dev = mountinfo::read_file(&mut mountinfo_file)
-            .ok()
-            .and_then(|rows| {
-                rows.iter()
-                    .rev()
-                    .find(|r| r.mount_point == mount_point && r.dev != pre_mount_dev.unwrap_or(0) && r.is_layr(r.dev, &name))
-                    .map(|r| r.dev)
-                    .filter(|&d| family_state(&rows, d, &name) == Owned)
-            })
-            .unwrap_or(0);
-        let early_abort = open_fuse_abort_fd(early_dev);
-        let start_clone = early_abort.as_ref().and_then(|f| f.try_clone().ok());
-        let abort_armed = !negotiated_uring || start_clone.is_some();
-        {
-            let mut sa = unpoison(startup_abort.lock());
-            if uring_fatal.load(Acquire) {
-                drop(sa);
-                write_abort(start_clone);
-            } else {
-                *sa = start_clone;
-            }
-        }
         let is_fatal = || uring_fatal.load(Acquire) || vfs.is_closed();
 
-        // Wait until the kernel mount is actively answering `getattr(ROOT_INO)` before
-        // returning to the caller.
-        if let Err(err) = wait_until_mount_ready(&mount_point, abort_armed, &is_fatal) {
-            silently(|| vfs.mark_closed_and_unmount());
-            let err = if early_dev != 0 {
-                let ab = write_abort(early_abort);
-                bg.disarm_mount();
-                let mode = if ab { DetachMode::Dead } else { DetachMode::Closing };
-                let _ = detach_layr_mounts_inner(&mount_point, early_dev, &name, mode);
-                if bg.connection_ended(Duration::from_millis(200)) {
-                    let je = bg.join().err();
-                    if is_fatal() { err } else { je.map_or(err, Into::into) }
+        // Wait until THIS exact LayrFuseFs instance answers `fgetxattr(user.layr.probe)` and
+        // atomically read its `st_dev` from the same open directory descriptor (zero TOCTOU).
+        let mount_dev = match wait_until_mount_ready(&mount_point, probe_tok, &is_fatal) {
+            Ok(dev) => dev,
+            Err(err) => {
+                silently(|| vfs.mark_closed_and_unmount());
+                // Never touch any live mount on unverified readiness failure; if our connection
+                // already ended, detach only a dead (`ENOTCONN`) `Owned` mount asynchronously.
+                let dead_dev = bg
+                    .connection_ended(Duration::from_millis(50))
+                    .then(|| {
+                        mountinfo::read_file(&mut mountinfo_file).ok().and_then(|rows| {
+                            rows.iter()
+                                .rev()
+                                .find(|r| {
+                                    r.mount_point == mount_point && r.dev != pre_mount_dev.unwrap_or(0) && r.is_layr(r.dev, &name)
+                                })
+                                .map(|r| r.dev)
+                                .filter(|&d| family_state(&rows, d, &name) == Owned)
+                        })
+                    })
+                    .flatten();
+                if let Some(dev) = dead_dev {
+                    abort_and_reap(None, bg, false, Some((mount_point.clone(), dev, name.clone())), Some(DetachMode::Dead));
                 } else {
-                    err
+                    bg.disarm_mount();
                 }
-            } else {
-                drop(early_abort);
-                bg.disarm_mount();
-                err
-            };
-            return Err(err).with_context(|| mount_ctx("mount did not become ready for"));
-        }
-
-        let stat_dev = || {
-            let d = Instant::now() + Duration::from_secs(2);
-            bounded_stat(&mount_point, false, d, abort_armed, &is_fatal).ok().and_then(IoResult::ok).map(|m| m.dev())
-        };
-        let mount_dev = stat_dev().unwrap_or(0);
-        let verified = early_dev != 0
-            && mount_dev == early_dev
-            && mountinfo::read_file(&mut mountinfo_file).is_ok_and(|rows| family_state(&rows, mount_dev, &name) == Owned)
-            && stat_dev().is_some_and(|dev| dev == mount_dev);
-        if !verified {
-            silently(|| vfs.mark_closed_and_unmount());
-            // Never abort/detach an unverified `mount_dev`; only tear down our own verified `early_dev`.
-            if early_dev != 0 {
-                abort_early(early_abort, bg, early_dev);
-            } else {
-                drop(early_abort);
-                bg.disarm_mount();
+                return Err(err).with_context(|| mount_ctx("mount did not become ready for"));
             }
-            bail!("failed to verify LayrFS mount identity for line '{name}' at {}", mount_point.display());
-        }
-        // Only open/bind `abort_fd` after `(mount_dev, layr:<name>)` ownership is verified.
-        let abort_fd = early_abort.or_else(|| open_fuse_abort_fd(mount_dev));
+        };
+        // Disable the one-shot startup probe xattr immediately so runtime getxattr caches ENOSYS.
+        drop(_clear_probe);
+        // `mount_dev` is cryptographically bound to our `LayrFuseFs`; bind its fusectl abort fd now
+        // while `bg` still holds `/dev/fuse` open (preventing minor reuse).
+        let abort_fd = open_fuse_abort_fd(mount_dev);
+        let verified = mount_dev != 0
+            && mount_dev != pre_mount_dev.unwrap_or(0)
+            && mountinfo::read_file(&mut mountinfo_file).is_ok_and(|rows| family_state(&rows, mount_dev, &name) == Owned);
         let mut mounted = unpoison(self.mounted.write());
-        drop(_clear_start);
-        if is_fatal() {
+        if !verified || is_fatal() {
             drop(mounted);
-            abort_early(abort_fd, bg, mount_dev);
+            silently(|| vfs.mark_closed_and_unmount());
+            abort_and_reap(abort_fd, bg, false, Some((mount_point.clone(), mount_dev, name.clone())), None);
+            if !verified {
+                bail!("failed to verify LayrFS mount identity for line '{name}' at {}", mount_point.display());
+            }
             bail!("FUSE io_uring queue failed during startup for line '{name}'");
         }
         // Attach the hub's shared OverlapRegistry only after verification succeeds (under `mount_lock`)
@@ -1120,7 +1108,7 @@ impl FuseHub {
         let reap = mounted.and_then(|mut m| {
             let (sess, abort_fd) = (m.session.take()?, m.abort_fd.take());
             drop(m);
-            abort_and_reap(abort_fd, sess, true, None)
+            abort_and_reap(abort_fd, sess, true, None, None)
         });
         Ok((UnmountStatus::Detached { token_checked: expected_token.is_some() }, reap))
     }
@@ -1245,52 +1233,61 @@ fn require_direct_io_mmap(caps: InitFlags) -> IoResult<()> {
     ))
 }
 
-fn bounded_stat(
-    path: &Path,
-    follow: bool,
+fn run_bounded<T: Send + 'static>(
+    label: &str,
     deadline: Instant,
-    abort_armed: bool,
     is_fatal: &impl Fn() -> bool,
-) -> Result<IoResult<fs::Metadata>> {
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
     if is_fatal() {
         bail!("FUSE io_uring queue failed during startup");
     }
-    let do_stat = move |p: &Path| if follow { fs::metadata(p) } else { fs::symlink_metadata(p) };
-    if abort_armed {
-        return Ok(do_stat(path));
-    }
-    // Without a fusectl abort FD, stat off-thread so fatal io_uring exit or deadline stays bounded.
     let (tx, rx) = sync_channel(1);
-    let mp = path.to_path_buf();
-    Builder::new().name("fuse-stat".into()).spawn(move || {
-        let _ = tx.send(do_stat(&mp));
+    Builder::new().name(label.into()).spawn(move || {
+        let _ = tx.send(work());
     })?;
     loop {
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(res) => return Ok(res),
-            Err(Timeout) => {
-                if is_fatal() || Instant::now() >= deadline {
-                    bail!("FUSE mount {} did not respond in time", path.display());
-                }
-            }
-            Err(_) => bail!("mount readiness probe failed"),
+            Err(Timeout) if is_fatal() || Instant::now() >= deadline => bail!("FUSE {label} timed out"),
+            Err(Timeout) => {}
+            Err(_) => bail!("FUSE {label} failed"),
         }
     }
 }
 
-fn wait_until_mount_ready(mount_point: &Path, abort_armed: bool, is_fatal: &impl Fn() -> bool) -> Result<()> {
+fn probe_mount_once(mount_point: &Path, probe_tok: u64) -> IoResult<Option<u64>> {
+    let f = fs::OpenOptions::new().read(true).custom_flags(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC).open(mount_point)?;
+    let dev = f.metadata()?.dev();
+    let mut buf = [0u8; 8];
+    // SAFETY: `f` is an open directory fd, `"user.layr.probe"` is NUL-terminated, `buf` is 8 writable bytes.
+    let n = unsafe { fgetxattr(f.as_raw_fd(), c"user.layr.probe".as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    if n == 8 && buf == probe_tok.to_le_bytes() {
+        Ok(Some(dev))
+    } else if n < 0 {
+        let e = IoError::last_os_error();
+        matches!(e.raw_os_error(), Some(ENODATA | EOPNOTSUPP | ENOSYS)).then_some(None).ok_or(e)
+    } else {
+        Ok(None)
+    }
+}
+
+fn wait_until_mount_ready(mount_point: &Path, probe_tok: u64, is_fatal: &impl Fn() -> bool) -> Result<u64> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        match bounded_stat(mount_point, true, deadline, abort_armed, is_fatal)? {
-            Ok(meta) if meta.is_dir() => return Ok(()),
-            Ok(_) => bail!("mount point {} is not a directory", mount_point.display()),
-            Err(err) => {
-                if is_fatal() || Instant::now() >= deadline {
-                    return Err(err.into());
-                }
-                sleep(Duration::from_millis(5));
+        let mp = mount_point.to_path_buf();
+        match run_bounded("fuse-ready", deadline, is_fatal, move || probe_mount_once(&mp, probe_tok))? {
+            Ok(Some(dev)) => return Ok(dev),
+            Ok(None) => {}
+            Err(err) if is_fatal() || err.raw_os_error() == Some(ENOTCONN) || Instant::now() >= deadline => {
+                return Err(err.into());
             }
+            Err(_) => {}
         }
+        if is_fatal() || Instant::now() >= deadline {
+            bail!("FUSE mount {} did not answer readiness probe", mount_point.display());
+        }
+        sleep(Duration::from_millis(5));
     }
 }
 
@@ -1438,11 +1435,14 @@ fn verify_target_visible(target: &Path, dev: u64, mode: DetachMode) -> bool {
     match mode {
         DetachMode::Live => device_of(target).is_ok_and(|d| d == dev),
         DetachMode::Dead => is_enotconn(target),
-        DetachMode::Closing => match bounded_stat(target, false, Instant::now() + Duration::from_secs(2), false, &|| false) {
-            Ok(Ok(m)) => m.dev() == dev,
-            Ok(Err(e)) => matches!(e.raw_os_error(), Some(ESTALE | ENOTCONN)),
-            Err(_) => false,
-        },
+        DetachMode::Closing => {
+            let p = target.to_path_buf();
+            match run_bounded("fuse-stat", Instant::now() + Duration::from_secs(2), &|| false, move || fs::symlink_metadata(&p)) {
+                Ok(Ok(m)) => m.dev() == dev,
+                Ok(Err(e)) => matches!(e.raw_os_error(), Some(ESTALE | ENOTCONN)),
+                Err(_) => false,
+            }
+        }
     }
 }
 
@@ -1684,7 +1684,7 @@ mod tests {
             ))
             .unwrap(),
         );
-        let fs_impl = LayrFuseFs::new(vfs, &FuseMountConfig::new(dir.join("mnt")), true);
+        let fs_impl = LayrFuseFs::new(vfs, &FuseMountConfig::new(dir.join("mnt")), true, Arc::new(AtomicU64::new(0)));
         // Synthetic 8-byte-aligned FUSE_STATFS (opcode 17) request header (40 bytes).
         let mut words = [0u64; 5];
         let raw: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), 40) };
@@ -2577,11 +2577,15 @@ mod tests {
             LineVfs::open(layr_vfs_core::LineConfig::new("u", dir.join("st"), pool, tc, vec![], 1_700_000_000)).unwrap(),
         );
         let cfg = FuseMountConfig::new(mp.clone());
-        let session = Session::new(LayrFuseFs::new(vfs.clone(), &cfg, true), &mp, &build_fuser_config("u-test", false, true))
-            .expect("mount io_uring session");
+        let session = Session::new(
+            LayrFuseFs::new(vfs.clone(), &cfg, true, Arc::new(AtomicU64::new(1))),
+            &mp,
+            &build_fuser_config("u-test", false, true),
+        )
+        .expect("mount io_uring session");
         assert!(session.negotiated_uring(), "expected FUSE_OVER_IO_URING negotiation");
         let bg = session.spawn().expect("spawn io_uring session");
-        wait_until_mount_ready(&mp, true, &|| vfs.is_closed()).expect("mount ready");
+        wait_until_mount_ready(&mp, 1, &|| vfs.is_closed()).expect("mount ready");
         bg.umount_and_join().expect("clean io_uring umount_and_join must return Ok(()) instead of ENOTCONN");
         vfs.unmount();
         let _ = fs::remove_dir_all(&dir);

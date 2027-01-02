@@ -24,14 +24,19 @@ use anyhow::{Context, Result, anyhow, bail};
 use flate2::{Compression, Crc, Decompress, FlushDecompress, Status, write::ZlibEncoder};
 use std::mem::DropGuard;
 use std::{
+    array,
     cell::RefCell,
     cmp,
     collections::{HashMap, HashSet, VecDeque},
+    error,
     ffi::OsString,
     fmt,
     fs::{self, File, OpenOptions, create_dir_all, metadata},
     io::{self, BufReader, Read, Write},
+    mem,
+    ops::Range,
     path::{Path, PathBuf},
+    process,
     sync::{
         Arc, Mutex, RwLock, RwLockReadGuard,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -76,7 +81,7 @@ impl fmt::Display for ObjectTooLarge {
     }
 }
 
-impl std::error::Error for ObjectTooLarge {}
+impl error::Error for ObjectTooLarge {}
 
 fn too_large(what: impl FnOnce() -> String, size: u64, limit: usize) -> Result<()> {
     if size > limit as u64 {
@@ -154,7 +159,7 @@ impl fmt::Debug for GitPack {
 }
 
 /// The entries whose object ID starts with `first`, from the fanout table.
-fn idx_bucket(idx: &[u8], first: u8) -> std::ops::Range<usize> {
+fn idx_bucket(idx: &[u8], first: u8) -> Range<usize> {
     let end = |i: usize| be32(idx, 8 + i * 4) as usize;
     let first = first as usize;
     (if first == 0 { 0 } else { end(first - 1) })..end(first)
@@ -267,7 +272,7 @@ impl GitPack {
             count,
             pack_len,
             limit,
-            cache: std::array::from_fn(|_| RwLock::default()),
+            cache: array::from_fn(|_| RwLock::default()),
         })
     }
 
@@ -1016,7 +1021,7 @@ impl GitPackWriter {
     /// extra pass over the file in `finish`, appending more is an error.
     pub fn create_with(tmp_dir: &Path, algo: GitHashAlgo, count: u32) -> Result<Self> {
         create_dir_all(tmp_dir)?;
-        let tmp_pack = tmp_dir.join(format!("tmp-gitpack-{}-{:016x}.pack", std::process::id(), rand::random::<u64>()));
+        let tmp_pack = tmp_dir.join(format!("tmp-gitpack-{}-{:016x}.pack", process::id(), rand::random::<u64>()));
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1080,7 +1085,7 @@ impl GitPackWriter {
         let count = u32::try_from(self.entries.len())?;
         let mut file = self.out.into_inner().map_err(|e| e.into_error())?;
         let sum = if count == self.expected {
-            std::mem::replace(&mut self.hasher, GitHasher::new(algo)).finalize()
+            mem::replace(&mut self.hasher, GitHasher::new(algo)).finalize()
         } else {
             // Fewer objects than announced: fix the header count and hash the file again.
             use io::{Seek, SeekFrom};

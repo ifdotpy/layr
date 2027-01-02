@@ -28,7 +28,7 @@ use layr_objects::{
     fsutil::{ensure_parent_dir, lossy, opt_io, path_lossy, write_file_atomic},
     unwrap_layer_key,
 };
-use rusqlite::params;
+use rusqlite::{Result as SqlResult, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_slice, from_str, to_string, to_vec_pretty};
 use std::{
@@ -38,6 +38,7 @@ use std::{
     fs::{self, read},
     path::{Path, PathBuf},
     process::{self, Command, Output},
+    result::Result as StdResult,
     sync::Arc,
 };
 
@@ -1386,12 +1387,12 @@ pub(crate) fn infer_and_validate_git_algo(
     commits: &[WireCommitRecord],
     refs: &[RefRecord],
     expected_main_oid: Option<&str>,
-) -> std::result::Result<Option<GitHashAlgo>, String> {
+) -> StdResult<Option<GitHashAlgo>, String> {
     let mut algo = match declared {
         Some(s) => Some(GitHashAlgo::from_str_opt(s).ok_or_else(|| format!("unsupported git_hash_algo '{s}'"))?),
         None => None,
     };
-    let mut note = |hex: &str, ctx: &str| -> std::result::Result<(), String> {
+    let mut note = |hex: &str, ctx: &str| -> StdResult<(), String> {
         let oid = parse_oid(hex).map_err(|_| format!("invalid Git OID '{hex}' in {ctx}"))?;
         if let Some(prev) = algo
             && prev != oid.algo()
@@ -1522,7 +1523,7 @@ fn apply_pulled_snapshot(
             .read(|c| {
                 Ok(c.prepare("SELECT oid, layer FROM commits")?
                     .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<rusqlite::Result<Vec<(String, String)>>>()?)
+                    .collect::<SqlResult<Vec<(String, String)>>>()?)
             })
             .unwrap_or_default()
             .into_iter()

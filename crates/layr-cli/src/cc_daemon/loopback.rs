@@ -2,8 +2,11 @@
 
 use super::{CLIENT_IO_TIMEOUT, CcDaemonState, IDLE_READ_TIMEOUT, read_line_max, run_accept, run_cc_client, serve_cc_io};
 use anyhow::{Context, Result};
-use layr_net::{LocalLoopbackClient, pairing::constant_time_eq};
-use layr_objects::fsutil::{ensure_parent_dir, open_nofollow, sha256_hex};
+use layr_net::{LocalLoopbackClient, http_client::DeadlineStream, pairing::constant_time_eq};
+use layr_objects::{
+    LayerKey,
+    fsutil::{ensure_parent_dir, open_nofollow, sha256_hex},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_str, to_vec};
 use std::fs::{self, File};
@@ -45,7 +48,7 @@ pub fn cc_addr_path(home: &Path) -> PathBuf {
 }
 
 fn hex32() -> String {
-    hex::encode(layr_objects::LayerKey::generate().0)
+    hex::encode(LayerKey::generate().0)
 }
 
 fn proof(domain: &[u8], token: &str, nonce: &str) -> String {
@@ -316,7 +319,7 @@ fn client_handshake(s: TcpStream, token: &str) -> Option<TcpStream> {
     let nonce = hex32()[..NONCE_HEX_LEN].to_string();
     let mut payload = to_vec(&AuthReq { auth: proof(b"layr-cc-c2s\0", token, &nonce), nonce: nonce.clone() }).ok()?;
     payload.push(b'\n');
-    let mut ds = layr_net::http_client::DeadlineStream::new(s, deadline);
+    let mut ds = DeadlineStream::new(s, deadline);
     ds.write_all(&payload).and_then(|()| ds.flush()).ok()?;
     let mut buf = Vec::new();
     let mut r = BufReader::new(ds);

@@ -20,7 +20,7 @@ use layr_objects::{
     *,
 };
 use rusqlite::{Connection, Row, params};
-use serde_json::{Map, Value, from_reader, from_str};
+use serde_json::{Map, Value, from_reader, from_slice, from_str};
 #[cfg(unix)]
 use std::collections::hash_map;
 #[cfg(unix)]
@@ -1616,7 +1616,7 @@ fn collect_debug_snapshot_blobs(dir: &Path, pool: &ObjectPool, live_blobs: &mut 
         let Some(manifest) = entry
             .file_type()
             .is_ok_and(|t| t.is_file())
-            .then(|| fs::read(path).ok().and_then(|raw| serde_json::from_slice::<Map<String, Value>>(&raw).ok()))
+            .then(|| fs::read(path).ok().and_then(|raw| from_slice::<Map<String, Value>>(&raw).ok()))
             .flatten()
         else {
             return false;

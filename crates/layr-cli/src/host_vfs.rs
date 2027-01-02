@@ -10,14 +10,13 @@ use crate::{
 };
 use Detach::*;
 use Ordering::*;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Error, Result, anyhow, bail};
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
-use layr_core::Repo;
-use layr_core::now_unix;
+use layr_core::{CommitRecord, Repo, now_unix};
 use layr_net::LocalLoopbackClient;
 #[cfg(unix)]
 use layr_objects::fsutil::{http1_exchange, short_uds_path, unix_peer_uid_matches};
@@ -276,7 +275,7 @@ fn project_dir(home: &Path, project: &str) -> PathBuf {
 pub fn resolve_layer_specs(home: &Path, project: &str, layer_heads: &BTreeMap<String, String>) -> Result<Vec<LayerSpec>> {
     let repo = Repo::open(home, project)?;
     let keys = repo.all_layer_keys().unwrap_or_default();
-    let git_spec = |name: String, c: &layr_core::CommitRecord| -> Result<LayerSpec> {
+    let git_spec = |name: String, c: &CommitRecord| -> Result<LayerSpec> {
         Ok(LayerSpec::git(name, GitOid::from_hex(&c.tree_id)?, c.timestamp))
     };
     let mut specs = vec![];
@@ -548,7 +547,7 @@ fn ok_or_500<T: Serialize, E: fmt::Display>(res: StdResult<T, E>) -> Response<Fu
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    spawn_blocking(f).await.map_err(anyhow::Error::from)?
+    spawn_blocking(f).await.map_err(Error::from)?
 }
 
 async fn blocking_ok(f: impl FnOnce() -> Result<()> + Send + 'static) -> Response<Full<Bytes>> {
