@@ -37,6 +37,8 @@ use layr_objects::{
     fsutil::{elapsed_ms, now_unix_nanos, path_lossy, unpoison},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::fs::create_dir_all;
+use std::fs::remove_dir_all;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
@@ -488,7 +490,7 @@ impl DaemonState {
             self.engine.ensure_blobs_batch_local(&chunks, fetcher)?;
             let mut img_bytes = vec![0u8; manifest.total_bytes as usize];
             self.engine.open_chunked_device(manifest, chunks, fetcher.clone()).read_at(0, &mut img_bytes)?;
-            fs::create_dir_all(dst)?;
+            create_dir_all(dst)?;
             extract_erofs_bytes(&img_bytes, dst)?;
             return Ok(());
         }
@@ -564,17 +566,17 @@ impl DaemonState {
             if state_dir.is_dir() {
                 false
             } else {
-                fs::create_dir_all(&states_root)?;
+                create_dir_all(&states_root)?;
                 let (clean_id, target_tree_id, fetcher) = self.resolve_from_state_target(clean_id, peer_url, s3_url)?;
                 let nonce = now_unix_nanos();
                 let staging_dir = states_root.join(format!(".tmp-{clean_id}-{}-{nonce}", process::id()));
-                fs::create_dir_all(&staging_dir)?;
+                create_dir_all(&staging_dir)?;
                 if let Err(err) = self.materialize_tree_to_dir(target_tree_id, &fetcher, &staging_dir) {
-                    let _ = fs::remove_dir_all(&staging_dir);
+                    let _ = remove_dir_all(&staging_dir);
                     return Err(err);
                 }
                 if let Err(err) = fs::rename(&staging_dir, &state_dir) {
-                    let _ = fs::remove_dir_all(&staging_dir);
+                    let _ = remove_dir_all(&staging_dir);
                     if !state_dir.is_dir() {
                         return Err(err).with_context(|| {
                             format!("publish materialized state {} -> {}", staging_dir.display(), state_dir.display())
@@ -650,8 +652,8 @@ impl DaemonState {
                 mode => {
                     let pod_dir = self.cfg.data_root.join("pods").join(&req.pod_id);
                     let merged_path = self.cfg.mount_root.join("pods").join(&req.pod_id);
-                    fs::create_dir_all(&pod_dir)?;
-                    fs::create_dir_all(&merged_path)?;
+                    create_dir_all(&pod_dir)?;
+                    create_dir_all(&merged_path)?;
                     if mode == "cow-block" {
                         detach_stale_mount(&merged_path)?;
                         let (manifest, base_dev, pf) = self.engine.load_block_device(
@@ -733,8 +735,8 @@ impl DaemonState {
                                 }
                                 // Reset only `work_dir` in case a late EINVAL created `work/incompat/volatile`;
                                 // keep `upper_dir` (and its ownership) intact.
-                                let _ = fs::remove_dir_all(&work_dir);
-                                fs::create_dir_all(&work_dir)?;
+                                let _ = remove_dir_all(&work_dir);
+                                create_dir_all(&work_dir)?;
                                 mount_ovl(&opts)?;
                             }
                         } else {
@@ -822,8 +824,8 @@ impl DaemonState {
             if let Some(ref mut dev) = pm.cow_dev {
                 dev.detach();
             }
-            let _ = fs::remove_dir_all(&pm.merged_path);
-            let _ = fs::remove_dir_all(&pm.pod_dir);
+            let _ = remove_dir_all(&pm.merged_path);
+            let _ = remove_dir_all(&pm.pod_dir);
         }
         let lease_holder = format!("pod:{pod_id}");
         if !self.engine.release_ro_lease(&lease_holder, None) {

@@ -6,6 +6,8 @@ use crate::{
     model::{LineRecord, WriteActivity, now_unix},
     repo::{FlatFile, Repo},
 };
+use Cost::*;
+use GitObjKind::*;
 use anyhow::Result;
 use layr_objects::{
     GitHashAlgo, GitObjKind, GitOid,
@@ -281,13 +283,13 @@ impl Repo {
             let hashed = if keep_bytes {
                 let mut buf = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
                 f.read_to_end(&mut buf)?;
-                Some((git_hash_with(algo, GitObjKind::Blob, &buf), buf.len() as u64, Some(buf)))
+                Some((git_hash_with(algo, Blob, &buf), buf.len() as u64, Some(buf)))
             } else {
                 hash_git_blob_open_with(algo, &mut f, meta.len())?.map(|(oid, len)| (oid, len, None))
             };
             if let Some((oid, len, bytes)) = hashed {
-                cost::inc(Cost::FilesHashed);
-                cost::add(Cost::BytesHashed, len);
+                cost::inc(FilesHashed);
+                cost::add(BytesHashed, len);
                 let after_ok = before_ok
                     && len == meta.len()
                     && f.metadata().ok().is_some_and(|m| StatEntry::from_meta(&m, String::new()).matches(&stat));
@@ -298,14 +300,14 @@ impl Repo {
             use std::io::Seek;
             f.rewind()?;
             f.read_to_end(&mut buf)?;
-            cost::inc(Cost::FilesHashed);
-            cost::add(Cost::BytesHashed, buf.len() as u64);
-            return Ok((FlatFile::mode(meta), git_hash_with(algo, GitObjKind::Blob, &buf), keep_bytes.then_some(buf), None));
+            cost::inc(FilesHashed);
+            cost::add(BytesHashed, buf.len() as u64);
+            return Ok((FlatFile::mode(meta), git_hash_with(algo, Blob, &buf), keep_bytes.then_some(buf), None));
         }
         let file = FlatFile::read(path, meta)?;
-        cost::inc(Cost::FilesHashed);
-        cost::add(Cost::BytesHashed, file.bytes.len() as u64);
-        Ok((file.mode, git_hash_with(algo, GitObjKind::Blob, &file.bytes), keep_bytes.then_some(file.bytes), None))
+        cost::inc(FilesHashed);
+        cost::add(BytesHashed, file.bytes.len() as u64);
+        Ok((file.mode, git_hash_with(algo, Blob, &file.bytes), keep_bytes.then_some(file.bytes), None))
     }
 
     /// Hash one workspace file, or take its hash from a settled cache entry.

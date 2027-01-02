@@ -9,7 +9,8 @@ use std::{
     collections::{BTreeMap, HashMap},
     iter,
     path::Path,
-    str, thread,
+    str::from_utf8,
+    thread,
 };
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -215,12 +216,12 @@ impl Origins {
 fn origins(delta: &RunDelta, path: &str) -> Result<Origins> {
     use Origins::*;
     let Some(before) = delta.content(false, path)? else { return Ok(Identity(0)) };
-    let Ok(before) = str::from_utf8(&before) else { return Ok(Identity(0)) };
+    let Ok(before) = from_utf8(&before) else { return Ok(Identity(0)) };
     if delta.same_content(path) {
         return Ok(Identity(before.lines().count()));
     }
     let Some(after) = delta.content(true, path)? else { return Ok(Identity(0)) };
-    let Ok(after) = str::from_utf8(&after) else { return Ok(Identity(0)) };
+    let Ok(after) = from_utf8(&after) else { return Ok(Identity(0)) };
     // proc_macro2 keeps source maps in thread-local storage. Bound their
     // lifetime even when a long-lived MCP server compares many large files.
     thread::scope(|scope| {
@@ -318,7 +319,7 @@ fn unique(delta: &RunDelta, current: bool, error: &Error, mut candidates: impl I
     let mut found = None;
     for key in [first, second].into_iter().chain(candidates) {
         let Some(bytes) = delta.content(current, &key).ok()? else { continue };
-        let Ok(text) = str::from_utf8(&bytes) else { continue };
+        let Ok(text) = from_utf8(&bytes) else { continue };
         if text.lines().nth(error.site.line - 1) == Some(error.source.as_str()) && found.replace(key).is_some() {
             return None;
         }

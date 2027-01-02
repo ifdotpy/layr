@@ -2,10 +2,13 @@ use crate::{
     cost::{Cost, add},
     id::{GitHashAlgo, GitOid},
 };
+use Cost::*;
+use GitHashAlgo::*;
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
+use std::str::from_utf8;
 use std::{
     cmp::Ordering,
     fs::File,
@@ -58,14 +61,14 @@ pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
 /// Compute raw digest of `data` using `algo`, wrapped as a [`GitOid`].
 pub fn git_digest(algo: GitHashAlgo, data: &[u8]) -> GitOid {
     match algo {
-        GitHashAlgo::Sha1 => GitOid::Sha1(sha1_digest(data)),
-        GitHashAlgo::Sha256 => GitOid::Sha256(sha256_digest(data)),
+        Sha1 => GitOid::Sha1(sha1_digest(data)),
+        Sha256 => GitOid::Sha256(sha256_digest(data)),
     }
 }
 
 /// Compute canonical Git SHA-1 object ID (`"<kind> <len>\0<body>"`).
 pub fn git_hash(kind: GitObjKind, body: &[u8]) -> GitOid {
-    git_hash_with(GitHashAlgo::Sha1, kind, body)
+    git_hash_with(Sha1, kind, body)
 }
 
 /// Streaming Git object hasher supporting SHA-1 and SHA-256.
@@ -77,8 +80,8 @@ pub enum GitHasher {
 impl GitHasher {
     pub fn new(algo: GitHashAlgo) -> Self {
         match algo {
-            GitHashAlgo::Sha1 => Self::Sha1(Sha1::new()),
-            GitHashAlgo::Sha256 => Self::Sha256(Sha256::new()),
+            Sha1 => Self::Sha1(Sha1::new()),
+            Sha256 => Self::Sha256(Sha256::new()),
         }
     }
 
@@ -99,7 +102,7 @@ impl GitHasher {
 
 /// Compute canonical Git object ID (`"<kind> <len>\0<body>"`) using `algo`.
 pub fn git_hash_with(algo: GitHashAlgo, kind: GitObjKind, body: &[u8]) -> GitOid {
-    add(Cost::ObjectBytesHashed, body.len() as u64);
+    add(ObjectBytesHashed, body.len() as u64);
     let mut hdr = [0u8; 32];
     let mut cur = Cursor::new(&mut hdr[..]);
     let _ = write!(cur, "{} {}\0", kind.as_str(), body.len());
@@ -113,7 +116,7 @@ pub fn git_hash_with(algo: GitHashAlgo, kind: GitObjKind, body: &[u8]) -> GitOid
 /// Encode a canonical loose Git object (zlib-compressed `"<kind> <len>\0<body>"`), hashing with `algo`.
 pub fn encode_loose_git_with(algo: GitHashAlgo, kind: GitObjKind, body: &[u8]) -> Result<(GitOid, Vec<u8>)> {
     let oid = git_hash_with(algo, kind, body);
-    add(Cost::ObjectBytesTranscoded, body.len() as u64);
+    add(ObjectBytesTranscoded, body.len() as u64);
     let mut enc = ZlibEncoder::new(vec![], Compression::fast());
     let header = format!("{} {}\0", kind.as_str(), body.len());
     enc.write_all(header.as_bytes())?;
@@ -131,7 +134,7 @@ pub fn decode_loose_git_with(algo: GitHashAlgo, compressed: &[u8]) -> Result<(Gi
     }
     let (header_bytes, body) = raw.split_once(|&b| b == 0).context("missing NUL in git object")?;
     let nul = header_bytes.len();
-    let header = str::from_utf8(header_bytes)?;
+    let header = from_utf8(header_bytes)?;
     let (kind_str, len_str) = header.split_once(' ').ok_or_else(|| anyhow!("malformed git object header '{header}'"))?;
     let kind = GitObjKind::from_str(kind_str)?;
     if len_str.is_empty() || (len_str.len() > 1 && len_str.starts_with('0')) || !len_str.bytes().all(|b| b.is_ascii_digit()) {
@@ -142,8 +145,8 @@ pub fn decode_loose_git_with(algo: GitHashAlgo, compressed: &[u8]) -> Result<(Gi
     if actual_len != expected_len {
         bail!("git object length mismatch: header={expected_len}, actual={actual_len}");
     }
-    add(Cost::ObjectBytesTranscoded, actual_len as u64);
-    add(Cost::ObjectBytesHashed, raw.len() as u64);
+    add(ObjectBytesTranscoded, actual_len as u64);
+    add(ObjectBytesHashed, raw.len() as u64);
     let oid = git_digest(algo, &raw);
     raw.drain(..=nul);
     Ok((kind, oid, raw))
@@ -248,7 +251,7 @@ pub fn git_tree_entries_with(algo: GitHashAlgo, mut raw: &[u8]) -> impl Iterator
         let entry = mem::take(&mut raw);
         Some((|| {
             let (mode_bytes, rest) = entry.split_once(|&b| b == b' ').context("malformed git tree: missing space")?;
-            let mode = u32::from_str_radix(str::from_utf8(mode_bytes)?, 8)?;
+            let mode = u32::from_str_radix(from_utf8(mode_bytes)?, 8)?;
             let (name, after_nul) = rest.split_once(|&b| b == 0).context("malformed git tree: missing NUL")?;
             if matches!(name, b"" | b"." | b"..") || name.eq_ignore_ascii_case(b".git") || name.contains(&b'/') {
                 bail!("malformed git tree: unsafe entry name");
@@ -264,7 +267,7 @@ pub fn decode_git_tree_with(algo: GitHashAlgo, raw: &[u8]) -> Result<Vec<GitTree
     git_tree_entries_with(algo, raw)
         .map(|entry| {
             let (name, oid, mode) = entry?;
-            Ok(GitTreeEntry { mode, name: str::from_utf8(name)?.to_owned(), oid })
+            Ok(GitTreeEntry { mode, name: from_utf8(name)?.to_owned(), oid })
         })
         .collect()
 }
@@ -323,10 +326,10 @@ pub fn decode_git_commit(raw: &[u8]) -> Result<GitCommitData> {
     for line in raw[..end].split(|&b| b == b'\n') {
         if let Some(id) = line.strip_prefix(b"tree ") {
             if tree.is_none() {
-                tree = Some(GitOid::from_hex(str::from_utf8(id)?)?);
+                tree = Some(GitOid::from_hex(from_utf8(id)?)?);
             }
         } else if let Some(id) = line.strip_prefix(b"parent ") {
-            parents.push(GitOid::from_hex(str::from_utf8(id)?)?);
+            parents.push(GitOid::from_hex(from_utf8(id)?)?);
         } else if let Some(value) = line.strip_prefix(b"author ") {
             author = value;
         } else if let Some(value) = line.strip_prefix(b"encoding ") {
@@ -368,12 +371,12 @@ pub fn decode_git_tag(raw: &[u8]) -> Result<(GitOid, GitObjKind)> {
             if object.is_some() {
                 bail!("malformed git tag: duplicate object header");
             }
-            object = Some(GitOid::from_hex(str::from_utf8(id)?)?);
+            object = Some(GitOid::from_hex(from_utf8(id)?)?);
         } else if let Some(ty) = line.strip_prefix(b"type ") {
             if kind.is_some() {
                 bail!("malformed git tag: duplicate type header");
             }
-            kind = Some(GitObjKind::from_str(str::from_utf8(ty)?)?);
+            kind = Some(GitObjKind::from_str(from_utf8(ty)?)?);
         }
     }
     Ok((object.context("git tag missing object header")?, kind.context("git tag missing type header")?))

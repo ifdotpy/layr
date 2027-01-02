@@ -1,7 +1,7 @@
 //! Cargo binary dep-info (`dep-*` in `.fingerprint/` / `build/*/fingerprint/`) codec and relocation.
 
 use anyhow::Result;
-use std::{path::Path, str};
+use std::{path::Path, str::from_utf8};
 
 use crate::cache_common::{dep_matches_unbumpable, is_abs_dep_bytes};
 
@@ -61,7 +61,7 @@ pub(super) fn parse_cargo_binary_dep(data: &[u8]) -> Option<BinDepEntries> {
         if flag(&mut at)? {
             take(&mut at, CHECKSUM_HEADER_LEN)?;
             let c = bytes(&mut at)?;
-            str::from_utf8(&data[c]).ok()?;
+            from_utf8(&data[c]).ok()?;
         }
         let abs = is_abs_dep_bytes(&data[path.clone()]);
         let k = match (kind, abs) {
@@ -75,10 +75,10 @@ pub(super) fn parse_cargo_binary_dep(data: &[u8]) -> Option<BinDepEntries> {
     }
     for _ in 0..u32_(&mut at)? {
         let k = bytes(&mut at)?;
-        str::from_utf8(&data[k]).ok()?;
+        from_utf8(&data[k]).ok()?;
         if flag(&mut at)? {
             let v = bytes(&mut at)?;
-            str::from_utf8(&data[v]).ok()?;
+            from_utf8(&data[v]).ok()?;
         }
     }
     (at == data.len()).then_some(out)
@@ -98,7 +98,7 @@ pub(super) fn relocate_cargo_binary_dep(path: &Path, pairs: &[(String, String)])
     // so Cargo natively compares recorded compile-time env values against the live environment.
     for (kind, range) in entries {
         if kind == Absolute
-            && let Ok(s) = str::from_utf8(&data[range.clone()])
+            && let Ok(s) = from_utf8(&data[range.clone()])
             && let Some((new, rest)) = pairs.iter().find_map(|(old, new)| {
                 if old.is_empty() {
                     return None;
@@ -136,7 +136,7 @@ pub(super) fn cargo_binary_dep_hits(
         if kind == Target {
             continue;
         }
-        let p = str::from_utf8(&data[range])?;
+        let p = from_utf8(&data[range])?;
         if kind == Package && !Path::new(p).is_absolute() {
             let Some(root) = unit_root else {
                 return Ok(wctx.unproved());

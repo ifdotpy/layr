@@ -16,7 +16,9 @@ use crate::{
     id::{GitHashAlgo, GitOid, ObjectId},
     pack::{PackCompactReport, PackGcCandidate, PackGcReport, PackStore},
 };
+use Cost::*;
 use DecodedBlobFrame::*;
+use EntryKind::*;
 use GitHashAlgo::*;
 use GitObjKind::*;
 use anyhow::{Context, Result, anyhow, bail};
@@ -79,7 +81,7 @@ fn touch_existing_file(path: &Path, min_len: u64) -> bool {
 /// Count a write that an already stored copy replaced.
 fn deduped(reused: bool) -> bool {
     if reused {
-        inc(Cost::ObjectsDeduped);
+        inc(ObjectsDeduped);
     }
     reused
 }
@@ -661,8 +663,8 @@ impl ObjectPool {
         let packs = self.git_packs_for(writer.algo());
         let written = matches!(writer.finish(packs.dir())?, PackWrite::Written(_));
         if written {
-            inc(Cost::GitPacksWritten);
-            add(Cost::GitObjectsPacked, count as u64);
+            inc(GitPacksWritten);
+            add(GitObjectsPacked, count as u64);
         }
         packs.reload();
         Ok(written)
@@ -735,7 +737,7 @@ impl ObjectPool {
                 match item {
                     Packed(entry, keep) => {
                         writer.append(*oid, &entry)?;
-                        add(Cost::ObjectBytesWritten, entry.len() as u64);
+                        add(ObjectBytesWritten, entry.len() as u64);
                         if keep {
                             out.kept.push(*oid);
                         }
@@ -839,8 +841,8 @@ impl ObjectPool {
             }
             return Err(e.into());
         }
-        inc(Cost::ObjectsWritten);
-        add(Cost::ObjectBytesWritten, bytes.len() as u64);
+        inc(ObjectsWritten);
+        add(ObjectBytesWritten, bytes.len() as u64);
         Ok(())
     }
 
@@ -986,7 +988,7 @@ impl ObjectPool {
         };
         let new_pack = || self.packs.refresh_if_changed().then(|| self.packs.read_frame(id)).flatten();
         if let Some(frame) = self.packs.read_frame(id).or_else(loose).or_else(new_pack) {
-            inc(Cost::ObjectReads);
+            inc(ObjectReads);
             return frame;
         }
         let path = self.blob_path(id);
@@ -995,7 +997,7 @@ impl ObjectPool {
         {
             decode_and_verify_blob_frame(id, &bytes)?;
             self.atomic_write(&path, &bytes, private, MIN_BLOB_FRAME_LEN)?;
-            inc(Cost::ObjectReads);
+            inc(ObjectReads);
             return Ok(bytes);
         }
         if path.is_file() {
@@ -1136,7 +1138,7 @@ impl ObjectPool {
                 let encoded: Vec<_> = subset
                     .par_iter()
                     .map(|(o, k, b)| {
-                        add(Cost::ObjectBytesTranscoded, b.len() as u64);
+                        add(ObjectBytesTranscoded, b.len() as u64);
                         Ok((*o, encode_pack_entry(*k, b)?))
                     })
                     .collect::<Result<_>>()?;
@@ -1147,8 +1149,8 @@ impl ObjectPool {
                     bytes += e.len() as u64;
                 }
                 if self.finish_git_pack(w, encoded.len())? {
-                    add(Cost::ObjectsWritten, encoded.len() as u64);
-                    add(Cost::ObjectBytesWritten, bytes);
+                    add(ObjectsWritten, encoded.len() as u64);
+                    add(ObjectBytesWritten, bytes);
                 }
             }
         }
@@ -1161,7 +1163,7 @@ impl ObjectPool {
         if let Ok(bytes) = fs::read(&path)
             && bytes.len() as u64 >= MIN_GIT_OBJECT_LEN
         {
-            inc(Cost::ObjectReads);
+            inc(ObjectReads);
             return Ok(bytes);
         }
         let (kind, body) = self.get_git_object_inner(oid, false)?;
@@ -1261,7 +1263,7 @@ impl ObjectPool {
         let mut pack_err = None;
         match packs.read_if_loaded(oid, pinned) {
             Ok(Some(packed)) => {
-                inc(Cost::ObjectReads);
+                inc(ObjectReads);
                 return Ok(packed);
             }
             Ok(None) => {}
@@ -1270,7 +1272,7 @@ impl ObjectPool {
         let path = self.git_path(oid);
         let raw = match fs::read(&path) {
             Ok(bytes) if bytes.len() as u64 >= MIN_GIT_OBJECT_LEN => {
-                inc(Cost::ObjectReads);
+                inc(ObjectReads);
                 bytes
             }
             other => {
@@ -1284,7 +1286,7 @@ impl ObjectPool {
                     return Err(err);
                 }
                 if let Some(packed) = packs.read(oid)? {
-                    inc(Cost::ObjectReads);
+                    inc(ObjectReads);
                     return Ok(packed);
                 }
                 if let Some(f) = &self.fetcher
@@ -1483,7 +1485,7 @@ impl ObjectPool {
                     let target = path_lossy(fs::read_link(&path)?);
                     node.symlinks.push(cache_entry(
                         ename,
-                        EntryKind::Symlink,
+                        Symlink,
                         0o120000,
                         target.len() as u64,
                         emtime_opt,
@@ -1603,7 +1605,7 @@ impl ObjectPool {
             for &idx in &node.files {
                 let (pf, &(oid, len)) = (&all_files[idx], &file_results[idx]);
                 total_bytes += len;
-                let kind = if pf.mode & 0o111 != 0 { EntryKind::Executable } else { EntryKind::File };
+                let kind = if pf.mode & 0o111 != 0 { Executable } else { File };
                 let time = Some((pf.stat.mtime_secs, pf.stat.mtime_nanos));
                 tree.entries.insert(pf.name.clone(), cache_entry(pf.name.clone(), kind, pf.mode, len, time, Some(oid), None));
             }
@@ -1612,7 +1614,7 @@ impl ObjectPool {
                 .par_iter()
                 .map(|sub| -> Result<_> {
                     let (sub_id, sub_bytes) = build_tree(pool, sub, all_files, file_results)?;
-                    Ok((cache_entry(sub.name.clone(), EntryKind::Dir, sub.mode, 0, sub.mtime, Some(sub_id), None), sub_bytes))
+                    Ok((cache_entry(sub.name.clone(), Dir, sub.mode, 0, sub.mtime, Some(sub_id), None), sub_bytes))
                 })
                 .collect::<Result<_>>()?;
             for (entry, sub_bytes) in sub_results {

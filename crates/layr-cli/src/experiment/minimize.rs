@@ -3,6 +3,7 @@ use super::{
     Output, Series,
     edits::{Plan, Trial},
 };
+use Granularity::*;
 use Outcome::*;
 use anyhow::Result;
 use serde::Serialize;
@@ -211,12 +212,12 @@ pub(super) fn search(s: &mut Series, all: &[String], base: Output, current: Outp
     }
     let paths = files(&chosen).paths;
     let plan = Plan::new(&s.delta, &paths)?;
-    let mut granularity = Granularity::File;
+    let mut granularity = File;
     let mut stopped = None;
     let mut selected: Vec<_> = plan.hunks.iter().cloned().flatten().collect();
     let mut groups = plan.hunks.clone();
     let mut count = paths.len();
-    for level in [Granularity::Hunk, Granularity::Line] {
+    for level in [Hunk, Line] {
         // A one-to-one partition already has the previous level's replay proof.
         if groups.len() > count {
             let mut keep: Vec<_> = (0..groups.len()).collect();
@@ -234,13 +235,13 @@ pub(super) fn search(s: &mut Series, all: &[String], base: Output, current: Outp
             }
         }
         granularity = level;
-        if level == Granularity::Hunk {
+        if level == Hunk {
             groups = selected.iter().map(|&i| i..i + 1).collect();
         }
     }
     let evidence = plan.describe(s, &selected);
     if evidence.locations.is_empty() {
-        granularity = Granularity::File;
+        granularity = File;
     }
     Ok(OneMinimal { paths, granularity, unrelated: search.other, stopped, evidence })
 }

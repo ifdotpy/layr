@@ -1,6 +1,7 @@
 //! Single source of truth for local filesystem magic constants and `ctime` trust probes.
 
 use crate::cost::{Cost, inc};
+use Cost::*;
 use ErrorKind::*;
 use anyhow::{Context, Result};
 #[cfg(unix)]
@@ -81,28 +82,28 @@ impl LocalTool {
 
 /// Spawn a fixed, non-network local system tool (cannot launch `env`, `sh`, `curl`, `aws`, `git`).
 pub fn local_tool_cmd(tool: LocalTool) -> Command {
-    inc(Cost::ExecTools);
+    inc(ExecTools);
     #[expect(clippy::disallowed_methods)]
     Command::new(tool.program())
 }
 
 /// Spawn an explicit user-configured command (`layr run`, `layr memo`, compiler wrapper, editor).
 pub fn user_exec_cmd(program: impl AsRef<OsStr>) -> Command {
-    inc(Cost::ExecTools);
+    inc(ExecTools);
     #[expect(clippy::disallowed_methods)]
     Command::new(program)
 }
 
 /// Metered `File::sync_all` wrapper (production code uses this instead of raw `sync_all`).
 pub fn fsync_file(file: &File) -> IoResult<()> {
-    inc(Cost::Fsyncs);
+    inc(Fsyncs);
     #[expect(clippy::disallowed_methods)]
     file.sync_all()
 }
 
 /// Metered `File::sync_data` wrapper (production code uses this instead of raw `sync_data`).
 pub fn fsync_data(file: &File) -> IoResult<()> {
-    inc(Cost::Fsyncs);
+    inc(Fsyncs);
     #[expect(clippy::disallowed_methods)]
     file.sync_data()
 }

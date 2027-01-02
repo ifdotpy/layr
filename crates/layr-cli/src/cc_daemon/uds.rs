@@ -3,6 +3,7 @@
 use super::{
     CLIENT_IO_TIMEOUT, CcDaemonState, DEFAULT_MAX_PENDING, IDLE_READ_TIMEOUT, run_accept, run_cc_client, serve_cc_io, skip_daemon,
 };
+use ErrorKind::*;
 use anyhow::{Context, Result};
 use layr_objects::fsutil::{ensure_parent_dir, short_uds_path, unix_peer_uid_matches};
 use libc::*;
@@ -67,7 +68,7 @@ pub(super) fn spawn_cc_uds_server_with(
             || async {
                 let (s, _) = listener.accept().await?;
                 if !unix_peer_uid_matches(s.as_raw_fd(), uid) {
-                    return Err(Error::new(ErrorKind::PermissionDenied, "peer UID mismatch"));
+                    return Err(Error::new(PermissionDenied, "peer UID mismatch"));
                 }
                 Ok(s)
             },
@@ -90,15 +91,14 @@ pub(super) fn spawn_cc_uds_server_with(
 pub(crate) fn connect_uds_checked(sock: &Path, check_uid: bool, timeout: Duration) -> IoResult<UnixStream> {
     let uid = unsafe { geteuid() };
     if check_uid && fs::symlink_metadata(sock)?.uid() != uid {
-        return Err(Error::new(ErrorKind::PermissionDenied, "socket owned by another UID"));
+        return Err(Error::new(PermissionDenied, "socket owned by another UID"));
     }
-    let cpath =
-        CString::new(sock.as_os_str().as_bytes()).map_err(|_| Error::new(ErrorKind::InvalidInput, "NUL in socket path"))?;
+    let cpath = CString::new(sock.as_os_str().as_bytes()).map_err(|_| Error::new(InvalidInput, "NUL in socket path"))?;
     let mut addr: sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_family = AF_UNIX as sa_family_t;
     let bytes = cpath.as_bytes_with_nul();
     if bytes.len() > addr.sun_path.len() {
-        return Err(Error::new(ErrorKind::InvalidInput, "Unix socket path exceeds sun_path"));
+        return Err(Error::new(InvalidInput, "Unix socket path exceeds sun_path"));
     }
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr.sun_path.as_mut_ptr().cast::<u8>(), bytes.len());
@@ -115,14 +115,14 @@ pub(crate) fn connect_uds_checked(sock: &Path, check_uid: bool, timeout: Duratio
     let rc = unsafe { connect(fd, (&addr as *const sockaddr_un).cast(), size_of::<sockaddr_un>() as socklen_t) };
     if rc < 0 {
         let err = Error::last_os_error();
-        if err.kind() != ErrorKind::WouldBlock && err.raw_os_error() != Some(EINPROGRESS) {
+        if err.kind() != WouldBlock && err.raw_os_error() != Some(EINPROGRESS) {
             return Err(err);
         }
         let ms = timeout.as_millis().min(i32::MAX as u128) as c_int;
         let mut pfd = pollfd { fd, events: POLLOUT, revents: 0 };
         let pr = unsafe { poll(&mut pfd, 1, ms) };
         if pr == 0 {
-            return Err(Error::new(ErrorKind::TimedOut, "Unix socket connect timed out"));
+            return Err(Error::new(TimedOut, "Unix socket connect timed out"));
         }
         if pr < 0 {
             return Err(Error::last_os_error());
@@ -137,7 +137,7 @@ pub(crate) fn connect_uds_checked(sock: &Path, check_uid: bool, timeout: Duratio
     }
     s.set_nonblocking(false)?;
     if check_uid && !unix_peer_uid_matches(s.as_raw_fd(), uid) {
-        return Err(Error::new(ErrorKind::PermissionDenied, "socket peer UID mismatch"));
+        return Err(Error::new(PermissionDenied, "socket peer UID mismatch"));
     }
     let _ = (s.set_read_timeout(Some(timeout)), s.set_write_timeout(Some(timeout)));
     Ok(s)

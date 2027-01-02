@@ -1,6 +1,7 @@
 //! Coordinates background peer object GC with concurrent push/probe/write handlers.
 
 use crate::util::run_blocking;
+use Ordering::*;
 use anyhow::Result;
 use layr_core::Repo;
 use layr_objects::{
@@ -99,12 +100,12 @@ impl GcCoordinator {
 
     /// Record a metadata write so any in-flight non-blocking GC re-validates before unlinking.
     pub fn note_metadata_commit(&self) {
-        self.push_epoch.fetch_add(1, Ordering::Release);
+        self.push_epoch.fetch_add(1, Release);
     }
 
     /// Snapshot current live pins (pruning entries older than `pin_ttl`) along with `push_epoch`.
     pub fn snapshot_pins(&self, pin_ttl: Duration) -> (u64, HashSet<ObjectId>, HashSet<GitOid>) {
-        let epoch = self.push_epoch.load(Ordering::Acquire);
+        let epoch = self.push_epoch.load(Acquire);
         let mut p = unpoison(self.pins.lock());
         p.pin_ttl = pin_ttl.max(DEFAULT_PIN_TTL);
         p.prune(Instant::now(), pin_ttl);
@@ -132,7 +133,7 @@ impl GcCoordinator {
     }
 
     fn metadata_changed_since(&self, epoch: u64) -> bool {
-        self.push_epoch.load(Ordering::Acquire) != epoch
+        self.push_epoch.load(Acquire) != epoch
     }
 
     /// Mark live objects again after a metadata commit, returning the epoch the result is valid for.

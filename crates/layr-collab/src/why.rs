@@ -5,6 +5,7 @@
 //! metadata (`commits`, `changes`, `attachments`) with explicit [`WhyBasis`] provenance tags.
 
 use crate::{AttachmentKind, AttachmentRecord, ChangeRecord, ChangeStatus, parse_attachment_row};
+use AttachmentKind::*;
 use WhyBasis::*;
 use anyhow::{Result, bail};
 use layr_api::{
@@ -269,7 +270,7 @@ fn build_origin_evidence(
     let mut notes = vec![];
     for (att, basis) in raw_attachments {
         match att.kind {
-            AttachmentKind::Review => {
+            Review => {
                 let verdict =
                     att.payload["action"].as_str().or_else(|| att.payload["verdict"].as_str()).unwrap_or("comment").into();
                 let body = att.payload["body"].as_str().unwrap_or("").into();
@@ -284,7 +285,7 @@ fn build_origin_evidence(
                     basis,
                 });
             }
-            AttachmentKind::Check => {
+            Check => {
                 let name = att.payload["check"].as_str().or_else(|| att.payload["name"].as_str()).unwrap_or("unknown").into();
                 let exit_code = att.payload["exit_code"].as_i64();
                 let runner_peer = att.payload["runner_peer"].as_str().map(ToOwned::to_owned);
@@ -300,7 +301,7 @@ fn build_origin_evidence(
                     basis,
                 });
             }
-            AttachmentKind::Note => {
+            Note => {
                 let paths = extract_note_paths(&att.payload);
                 // Path-scoped notes (e.g. from `layr close --reason` on a shared base commit)
                 // must only surface when querying one of their declared paths.
@@ -310,7 +311,7 @@ fn build_origin_evidence(
                 seen_note_ids.insert(att.id.clone());
                 notes.push(note_from_attachment(att, basis));
             }
-            AttachmentKind::Artifact | AttachmentKind::Screenshot => {}
+            Artifact | Screenshot => {}
         }
     }
 

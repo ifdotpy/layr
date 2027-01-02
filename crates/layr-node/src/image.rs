@@ -10,6 +10,7 @@ use crate::{
     block_store::{peer_client_from_url, push_tree_closure_to_peer},
     erofs::{DEFAULT_IMAGE_CHUNK_SIZE, build_erofs_tree_to_pool},
 };
+use NetOp::*;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use http::Method;
@@ -252,7 +253,7 @@ fn push_layr_oci_manifest(oci_ref: &str, spec: &ImageComposeSpec, tree_id: &str,
     let manifest_url = format!("{base}/v2/{repo}/manifests/{tag}");
     let hdrs = oci_headers(Some("application/vnd.oci.image.manifest.v1+json"), auth.as_deref());
     client
-        .send_blocking(NetOp::OciManifestPut, Method::PUT, &manifest_url, &hdrs, manifest_bytes)?
+        .send_blocking(OciManifestPut, Method::PUT, &manifest_url, &hdrs, manifest_bytes)?
         .ensure_ok("OCI manifest push failed")?;
     Ok(manifest_digest)
 }
@@ -267,13 +268,13 @@ fn upload_oci_blob(
 ) -> Result<()> {
     let auth_hdrs = oci_headers(None, auth);
     if client
-        .send_blocking(NetOp::OciBlobHead, Method::HEAD, &format!("{base}/v2/{repo}/blobs/{digest}"), &auth_hdrs, vec![])
+        .send_blocking(OciBlobHead, Method::HEAD, &format!("{base}/v2/{repo}/blobs/{digest}"), &auth_hdrs, vec![])
         .is_ok_and(|r| r.status().is_success())
     {
         return Ok(());
     }
     let sresp = client
-        .send_blocking(NetOp::OciBlobUpload, Method::POST, &format!("{base}/v2/{repo}/blobs/uploads/"), &auth_hdrs, vec![])?
+        .send_blocking(OciBlobUpload, Method::POST, &format!("{base}/v2/{repo}/blobs/uploads/"), &auth_hdrs, vec![])?
         .ensure_ok("OCI upload init failed")?;
     let loc = sresp.header("location").context("OCI upload init response missing Location header")?;
     let sep = if loc.contains('?') { '&' } else { '?' };
@@ -284,9 +285,7 @@ fn upload_oci_blob(
         (format!("{base}{loc}{sep}digest={digest}"), true)
     };
     let put_hdrs = oci_headers(Some("application/octet-stream"), send_auth.then_some(auth).flatten());
-    client
-        .send_blocking(NetOp::OciBlobUpload, Method::PUT, &put_url, &put_hdrs, data.to_vec())?
-        .ensure_ok("OCI blob PUT failed")?;
+    client.send_blocking(OciBlobUpload, Method::PUT, &put_url, &put_hdrs, data.to_vec())?.ensure_ok("OCI blob PUT failed")?;
     Ok(())
 }
 

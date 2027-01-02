@@ -12,6 +12,7 @@
 
 mod control;
 
+use XattrPolicy::*;
 use layr_objects::{GitOid, LayerKey, ObjectId, ObjectPool};
 use layr_vfs_core::{
     DirEntry, FileAttr, FileType, LINES_DIR_INO, LayerSpec, LineConfig, LineVfs, PROJECT_ROOT_INO, ProjectVfs, RUNS_DIR_INO,
@@ -838,14 +839,14 @@ pub unsafe extern "C" fn layr_vfs_setxattr(
     unsafe {
         with_state(handle, |h| {
             let policy = match policy {
-                LAYR_VFS_XATTR_SET => XattrPolicy::Set,
-                LAYR_VFS_XATTR_CREATE => XattrPolicy::Create,
-                LAYR_VFS_XATTR_REPLACE => XattrPolicy::Replace,
-                LAYR_VFS_XATTR_DELETE => XattrPolicy::Delete,
+                LAYR_VFS_XATTR_SET => Set,
+                LAYR_VFS_XATTR_CREATE => Create,
+                LAYR_VFS_XATTR_REPLACE => Replace,
+                LAYR_VFS_XATTR_DELETE => Delete,
                 _ => return Err(EINVAL),
             };
             let value = raw_bytes(value, value_len)?;
-            let value = (policy != XattrPolicy::Delete).then_some(value);
+            let value = (policy != Delete).then_some(value);
             Ok(h.project.setxattr(ino, bytes_to_str(name, name_len)?, value, policy)?)
         })
     }

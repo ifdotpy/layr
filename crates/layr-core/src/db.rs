@@ -2,6 +2,7 @@
 //! Enforces the Millisecond-Transaction Invariant (ADR-0002): transactions hold locks
 //! ONLY for pure metadata reads/writes, never across filesystem scans, builds, or network I/O.
 
+use Cost::*;
 use anyhow::{Context, Error, Result, anyhow, bail};
 use layr_objects::{
     cost::{self, Cost, inc},
@@ -40,12 +41,12 @@ const RO_URI_FLAGS: OpenFlags =
 const RW_EXISTING_FLAGS: OpenFlags = OpenFlags::SQLITE_OPEN_READ_WRITE.union(OpenFlags::SQLITE_OPEN_NO_MUTEX);
 
 fn attach_cost_trace(conn: &mut Connection) {
-    inc(Cost::DbOpens);
+    inc(DbOpens);
     if cost::is_enabled() {
         let _ = conn.trace_v2(
             TraceEventCodes::SQLITE_TRACE_STMT,
             Some(|_: TraceEvent<'_>| {
-                inc(Cost::SqlStatements);
+                inc(SqlStatements);
             }),
         );
     }
@@ -1263,7 +1264,7 @@ impl ProjectDb {
         let _ = check_stable(&conn)?;
         // Run schema creation directly on `conn` (never `self.write()`, which could open a
         // replacement database in DELETE mode if `self.path` moved mid-init).
-        inc(Cost::SqlWriteTxns);
+        inc(SqlWriteTxns);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ver = schema_version(&tx)?;
         if ver < CURRENT_SCHEMA_VERSION {
@@ -1347,7 +1348,7 @@ impl ProjectDb {
     }
 
     fn write_inner<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>, checkpoint: bool) -> Result<T> {
-        inc(Cost::SqlWriteTxns);
+        inc(SqlWriteTxns);
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if self.sweep_pin.is_some() {

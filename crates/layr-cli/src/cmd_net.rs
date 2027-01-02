@@ -8,6 +8,7 @@ use crate::{
     context::{CliCtx, GIB, gib, mib},
     host_vfs::{self, HostStateFile, VfsHostState, bind_host_control_server, health_at, load_host_state, save_host_state},
 };
+use Ordering::*;
 use anyhow::{Context, Error, Result, anyhow, bail};
 use layr_cache::CacheManager;
 use layr_core::{
@@ -181,7 +182,7 @@ fn prewarm_object_pool_page_cache(home: &Path, stop: &AtomicBool) {
         let is_packs = sub == "objects/packs";
         let mut stack = vec![root];
         while let Some(dir) = stack.pop() {
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Relaxed) {
                 return;
             }
             let Ok(rd) = fs::read_dir(&dir) else { continue };
@@ -200,7 +201,7 @@ fn prewarm_object_pool_page_cache(home: &Path, stop: &AtomicBool) {
     let (mut warmed_files, mut warmed_bytes, mut capped) = (0usize, 0u64, false);
     let mut buf = vec![0u8; 256 * 1024];
     for (_, len, path) in files {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Relaxed) {
             return;
         }
         if max_bytes.is_some_and(|limit| warmed_bytes.saturating_add(len) > limit) {
@@ -362,7 +363,7 @@ pub fn cmd_peer_serve(ctx: &CliCtx, opts: PeerServeOptions) -> Result<()> {
         });
 
         wait_for_shutdown_signal(&ctx.home).await?;
-        stop_flag.store(true, Ordering::Relaxed);
+        stop_flag.store(true, Relaxed);
         stop_notify.notify_waiters();
         if let Some(task) = gc_task { let _ = task.await; }
         if owns_host_files { clear_owned_state(&ctx.home); }

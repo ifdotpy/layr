@@ -1,6 +1,7 @@
 //! Layr v2.2 wire framing: `LBP1` (Kinds 1–3), `LID1` binary ID lists, bitmasks, and zstd bodies.
 
 use crate::protocol::ObjectsHasRequest;
+use GitObjKind::*;
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
@@ -32,7 +33,7 @@ pub const MAX_BATCH_GET_IDS: usize = 4_096;
 pub const MAX_BATCH_GET_BYTES: usize = 48 << 20;
 pub const MAX_BATCH_GET_GIT_RAW_BYTES: usize = 16 << 20;
 
-const GIT_KINDS: [GitObjKind; 4] = [GitObjKind::Commit, GitObjKind::Tree, GitObjKind::Blob, GitObjKind::Tag];
+const GIT_KINDS: [GitObjKind; 4] = [Commit, Tree, Blob, Tag];
 
 pub type BatchFrame = (u8, String, Vec<u8>);
 

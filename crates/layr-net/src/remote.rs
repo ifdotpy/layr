@@ -13,6 +13,7 @@ use crate::{
     transfer::*,
     util::run_blocking,
 };
+use NetOp::*;
 use PullOutcome::*;
 use RemoteTransport::*;
 use anyhow::{Context, Result, anyhow, bail};
@@ -289,7 +290,7 @@ impl S3Store {
             return Ok(p.is_file());
         }
         if let Some((url, bearer)) = self.http_target(rel) {
-            let resp = self.http_send(&url, bearer.as_deref(), NetOp::S3Head, Method::HEAD, None, None, vec![]).await?;
+            let resp = self.http_send(&url, bearer.as_deref(), S3Head, Method::HEAD, None, None, vec![]).await?;
             let ok = resp.status().is_success();
             resp.drain_body().await;
             return Ok(ok);
@@ -316,7 +317,7 @@ impl S3Store {
             }));
         }
         if let Some((url, bearer)) = self.http_target(rel) {
-            let resp = self.http_send(&url, bearer.as_deref(), NetOp::S3Get, Method::GET, None, None, vec![]).await?;
+            let resp = self.http_send(&url, bearer.as_deref(), S3Get, Method::GET, None, None, vec![]).await?;
             let status = resp.status();
             if status == StatusCode::NOT_FOUND {
                 resp.drain_body().await;
@@ -380,7 +381,7 @@ impl S3Store {
         }
         if let Some((url, bearer)) = self.http_target(rel) {
             let resp = self
-                .http_send(&url, bearer.as_deref(), NetOp::S3Put, Method::PUT, Some("application/octet-stream"), cond, bytes)
+                .http_send(&url, bearer.as_deref(), S3Put, Method::PUT, Some("application/octet-stream"), cond, bytes)
                 .await?;
             let status = resp.status();
             resp.drain_body().await;
@@ -471,7 +472,7 @@ pub(crate) fn run_aws_local(cmd: AwsLocalConfig) -> Result<Output> {
 
 /// Single audited entry point for invoking remote `aws` CLI operations (S3 fallback, ECR auth).
 pub fn run_aws(args: &[&str], paths: &[&OsStr]) -> Result<Output> {
-    cost::record_net_op(NetOp::S3AwsCli);
+    cost::record_net_op(S3AwsCli);
     exec_aws(args, paths, args.get(..2).unwrap_or(args).join(" "))
 }
 

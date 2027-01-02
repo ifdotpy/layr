@@ -48,6 +48,7 @@ mod jobs;
 mod mcp;
 mod sync_loop;
 
+use Bank::*;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use cmd_surface::*;
@@ -972,7 +973,7 @@ fn maybe_dispatch_layr_cc() -> Option<ExitCode> {
     if !matches!(stem.strip_suffix(".exe").unwrap_or(&stem), "layr-cc" | "layr2-cc") {
         return None;
     }
-    cost::attach(&layr_home(), Bank::Cc);
+    cost::attach(&layr_home(), Cc);
     cost::record_leaf("layr-cc");
     let raw_args: Vec<_> = args.collect();
     let Some(compiler_args) = raw_args.iter().map(|a| a.to_str().map(str::to_owned)).collect::<Option<Vec<String>>>() else {
@@ -1014,7 +1015,7 @@ layr sys stats      shows the top passthrough reasons of the project"
             Err(_) => (layr_home(), None),
         }
     };
-    cost::attach(&home, Bank::Cc);
+    cost::attach(&home, Cc);
     cost::record_leaf("layr-cc");
 
     if let Some(project) = &project_opt
@@ -1186,10 +1187,10 @@ fn normalize_legacy_argv(mut argv: Vec<String>) -> Vec<String> {
 
 fn bank_for_cmd(cmd: &Cmd) -> Bank {
     match cmd {
-        Cmd::Daemon { sub: DaemonCmd::Start(opts) } if opts.role.eq_ignore_ascii_case("node") => Bank::Node,
-        Cmd::Daemon { sub: DaemonCmd::Start(_) } | Cmd::Trust { sub: TrustCmd::Pair(_) | TrustCmd::Invite { .. } } => Bank::Host,
-        Cmd::Snapshotter { .. } => Bank::Node,
-        _ => Bank::Cli,
+        Cmd::Daemon { sub: DaemonCmd::Start(opts) } if opts.role.eq_ignore_ascii_case("node") => Node,
+        Cmd::Daemon { sub: DaemonCmd::Start(_) } | Cmd::Trust { sub: TrustCmd::Pair(_) | TrustCmd::Invite { .. } } => Host,
+        Cmd::Snapshotter { .. } => Node,
+        _ => Cli,
     }
 }
 

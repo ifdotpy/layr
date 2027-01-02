@@ -10,6 +10,7 @@
 
 use crate::types::{VfsError, VfsResult as Result};
 use FrameStop::*;
+use VfsError::*;
 use layr_objects::fsutil::{ensure_parent_dir, fsync_data, fsync_file, opt_io};
 use std::{
     fs::{self, File, OpenOptions},
@@ -228,11 +229,11 @@ impl MetadataJournal {
             return Ok(vec![]);
         }
         let Some(body) = raw.strip_prefix(JOURNAL_MAGIC) else {
-            return Err(VfsError::Io(format!("corrupt journal header in {}", path.display())));
+            return Err(Io(format!("corrupt journal header in {}", path.display())));
         };
         let (ops, valid, stop) = decode_frames(body);
         if stop != Eof || valid != body.len() {
-            return Err(VfsError::Io(format!("incomplete journal in {}", path.display())));
+            return Err(Io(format!("incomplete journal in {}", path.display())));
         }
         Ok(ops)
     }
@@ -245,7 +246,7 @@ impl MetadataJournal {
     /// Append one `JournalOp` in `O(1)` without calling `fstat` or heap allocating. Fails closed while torn.
     pub fn append(&mut self, op: &JournalOp) -> Result<u64> {
         if self.torn {
-            return Err(VfsError::Io(format!(
+            return Err(Io(format!(
                 "journal {} ends in a torn frame (remount the line to compact and recover)",
                 self.path.display()
             )));
@@ -278,7 +279,7 @@ impl MetadataJournal {
 
     /// Atomic `temp + sync_data + rename` journal compaction.
     pub fn compact(&mut self, ops: &[JournalOp]) -> Result<()> {
-        let parent = self.path.parent().ok_or_else(|| VfsError::Io("journal path has no parent".into()))?;
+        let parent = self.path.parent().ok_or_else(|| Io("journal path has no parent".into()))?;
         let tmp_path = parent.join(format!(".journal.tmp.{}.{}", std::process::id(), rand::random::<u32>()));
 
         let mut total_bytes = JOURNAL_MAGIC.len() as u64;
@@ -337,7 +338,7 @@ fn preserve_corrupt_journal(path: &Path, raw: &[u8], reason: &str) -> VfsError {
         Ok(()) => format!("preserved copy at {}", backup.display()),
         Err(e) => format!("failed to save backup copy at {}: {e}", backup.display()),
     };
-    VfsError::Io(format!("corrupt journal {} ({reason}); {note}", path.display()))
+    Io(format!("corrupt journal {} ({reason}); {note}", path.display()))
 }
 
 /// Decode the valid frames at the start of `buf`, the byte length of that prefix,

@@ -3,7 +3,7 @@
 use layr_api::ConflictHunk;
 use serde::{Deserialize, Serialize};
 use similar::TextDiff;
-use std::{fmt, str};
+use std::{fmt, str::from_utf8};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeOutcome {
@@ -53,7 +53,7 @@ fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], union: bool) -> (MergeOut
         return clean(theirs);
     }
 
-    let (Ok(b_str), Ok(o_str), Ok(t_str)) = (str::from_utf8(base), str::from_utf8(ours), str::from_utf8(theirs)) else {
+    let (Ok(b_str), Ok(o_str), Ok(t_str)) = (from_utf8(base), from_utf8(ours), from_utf8(theirs)) else {
         // Binary conflict: keep ours with a conflict flag
         let mut marker = vec![];
         marker.extend_from_slice(b"<<<<<<< ours (binary)\n");
@@ -154,7 +154,7 @@ fn merge_text(base: &[u8], ours: &[u8], theirs: &[u8], union: bool) -> (MergeOut
 /// Extract compact structured conflict hunks (±2 context lines) from a merged file containing
 /// Layr/Git diff3 conflict markers. Returns an empty vec for binary or conflict-free content.
 pub fn extract_conflict_hunks(path: &str, bytes: &[u8]) -> Vec<ConflictHunk> {
-    let Ok(text) = str::from_utf8(bytes) else {
+    let Ok(text) = from_utf8(bytes) else {
         return vec![];
     };
     let lines: Vec<_> = text.lines().collect();
@@ -320,7 +320,7 @@ impl Diff {
         let (mut adds, mut dels) = (0, 0);
         let mut binary = false;
         if !same_bytes {
-            if let (Ok(x), Ok(y)) = (str::from_utf8(&a), str::from_utf8(&b))
+            if let (Ok(x), Ok(y)) = (from_utf8(&a), from_utf8(&b))
                 && !x.contains('\0')
                 && !y.contains('\0')
             {

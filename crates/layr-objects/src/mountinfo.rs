@@ -1,7 +1,7 @@
 //! Single `/proc/self/mountinfo` parser shared by `layr-core`, `layr-vfs-fuse`, and `layr-cli`.
 
 use crate::fsutil::lossy;
-use std::{io, path::PathBuf, str};
+use std::{io, path::PathBuf, str::from_utf8};
 
 /// One parsed `/proc/self/mountinfo` entry with octal-unescaped paths and source.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,16 +21,22 @@ impl MountRow {
         self.dev == dev && self.is_layr_source(key)
     }
 
-    /// True when this row has LayrFS fstype and source `layr:<key>` (or a per-mount instance
-    /// `layr:<key>#<16-hex>`).
+    /// True when this row has LayrFS fstype and matches an exact per-mount instance
+    /// (`layr@<16-hex>:<name>` when `key` is `@<16-hex>:<name>`), legacy `layr:<key>`, or any
+    /// per-mount instance `layr@<16-hex>:<key>`.
     pub fn is_layr_source(&self, key: &str) -> bool {
-        matches!(self.fstype.as_str(), "fuse.layrfs" | "fuse")
-            && self.source.strip_prefix("layr:").is_some_and(|s| {
-                s == key
-                    || s.strip_prefix(key)
-                        .and_then(|r| r.strip_prefix('#'))
-                        .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            })
+        if !matches!(self.fstype.as_str(), "fuse.layrfs" | "fuse") {
+            return false;
+        }
+        match self.source.strip_prefix("layr@") {
+            Some(rest) => {
+                key.strip_prefix('@') == Some(rest)
+                    || rest
+                        .split_once(':')
+                        .is_some_and(|(h, k)| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) && k == key)
+            }
+            None => self.source.strip_prefix("layr:") == Some(key),
+        }
     }
 }
 
@@ -68,7 +74,7 @@ fn bytes_to_path(bytes: Vec<u8>) -> PathBuf {
 }
 
 fn parse_dev(raw: &[u8]) -> Option<u64> {
-    let s = str::from_utf8(raw).ok()?;
+    let s = from_utf8(raw).ok()?;
     let (maj, min) = s.split_once(':')?;
     let (maj, min): (u32, u32) = (maj.parse().ok()?, min.parse().ok()?);
     #[cfg(target_os = "linux")]
@@ -85,7 +91,7 @@ fn parse_row(line: &[u8]) -> Option<MountRow> {
     let sep = line.windows(3).position(|w| w == b" - ")?;
     let mut left = line[..sep].split(|&b| b == b' ').filter(|c| !c.is_empty());
     let mut right = line[sep + 3..].split(|&b| b == b' ').filter(|c| !c.is_empty());
-    let number = |col: &[u8]| str::from_utf8(col).ok()?.parse().ok();
+    let number = |col: &[u8]| from_utf8(col).ok()?.parse().ok();
     let (mount_id, parent_id, dev) = (number(left.next()?)?, number(left.next()?)?, parse_dev(left.next()?)?);
     let (_root, mp) = (left.next()?, left.next()?);
     Some(MountRow {
@@ -93,7 +99,7 @@ fn parse_row(line: &[u8]) -> Option<MountRow> {
         parent_id,
         dev,
         mount_point: bytes_to_path(unescape_octal(mp)),
-        fstype: str::from_utf8(right.next()?).ok()?.to_owned(),
+        fstype: from_utf8(right.next()?).ok()?.to_owned(),
         source: lossy(&unescape_octal(right.next()?)).into_owned(),
     })
 }
@@ -135,13 +141,14 @@ mod tests {
             "287 461 0:181 / /work/my\\040dir/a\\011b\\134c rw,nosuid shared:484 master:2 - fuse.layrfs layr:p/a\\040line rw,user_id=1000\n",
             "288 461 0:182 / /work/direct rw - fuse layr:p/a rw\n",
             "289 461 0:183 / /work/prefix rw - fuse.layrfs layr:p/ab rw\n",
-            "290 461 0:184 / /work/inst rw - fuse.layrfs layr:p/a#0123456789abcdef rw\n",
-            "291 461 0:185 / /work/badhex rw - fuse.layrfs layr:p/a#nothex rw\n",
+            "290 461 0:184 / /work/inst rw - fuse.layrfs layr@0123456789abcdef:p/a rw\n",
+            "291 461 0:185 / /work/badhex rw - fuse.layrfs layr@nothex:p/a rw\n",
+            "292 461 0:186 / /work/hash rw - fuse.layrfs layr:p/a#0123456789abcdef rw\n",
             "malformed line without separator\n",
             "1 2 bad:dev / /x rw - ext4 /dev/sda1 rw\n",
         );
         let rows = parse(raw.as_bytes());
-        assert_eq!(rows.len(), 5);
+        assert_eq!(rows.len(), 6);
         assert_eq!((rows[0].mount_id, rows[0].parent_id), (287, 461));
         assert_eq!(rows[0].mount_point, PathBuf::from("/work/my dir/a\tb\\c"));
         assert_eq!(rows[0].source, "layr:p/a line");
@@ -152,10 +159,12 @@ mod tests {
         assert!(!rows[2].is_layr(rows[2].dev, "p/a"));
         assert!(rows[2].is_layr(rows[2].dev, "p/ab"));
         assert!(rows[3].is_layr(rows[3].dev, "p/a"));
-        assert!(rows[3].is_layr(rows[3].dev, "p/a#0123456789abcdef"));
-        assert!(!rows[3].is_layr(rows[3].dev, "p/a#fedcba9876543210"));
+        assert!(rows[3].is_layr(rows[3].dev, "@0123456789abcdef:p/a"));
+        assert!(!rows[3].is_layr(rows[3].dev, "@fedcba9876543210:p/a"));
         assert!(!rows[3].is_layr(rows[3].dev, "p/ab"));
         assert!(!rows[4].is_layr(rows[4].dev, "p/a"));
+        assert!(!rows[5].is_layr(rows[5].dev, "p/a"));
+        assert!(rows[5].is_layr(rows[5].dev, "p/a#0123456789abcdef"));
 
         #[cfg(target_os = "linux")]
         assert_eq!(rows[0].dev, libc::makedev(0, 181) as u64);

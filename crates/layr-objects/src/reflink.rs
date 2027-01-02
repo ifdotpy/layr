@@ -5,6 +5,7 @@ use crate::{
     cost::{Cost, add, inc},
     fsutil::{self, LstatExt, create_symlink, ensure_parent_dir, lstat_opt},
 };
+use Cost::*;
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use std::{
@@ -101,7 +102,7 @@ fn reflink_file_mode(src: &Path, dst: &Path, exact: bool) -> Result<()> {
 
     #[cfg(target_os = "macos")]
     if matches!(try_clonefile(src, dst), Ok(true)) {
-        inc(Cost::ReflinkFiles);
+        inc(ReflinkFiles);
         return Ok(());
     }
 
@@ -111,7 +112,7 @@ fn reflink_file_mode(src: &Path, dst: &Path, exact: bool) -> Result<()> {
             let meta = s.metadata()?;
             apply_file_mtime(&d, dst, meta.modified()?, exact)?;
             let _ = set_permissions(dst, meta.permissions());
-            inc(Cost::ReflinkFiles);
+            inc(ReflinkFiles);
             return Ok(());
         }
         drop(d);
@@ -120,8 +121,8 @@ fn reflink_file_mode(src: &Path, dst: &Path, exact: bool) -> Result<()> {
 
     let src_meta = metadata(src)?;
     let copied = fs::copy(src, dst).with_context(|| format!("copy {} -> {}", src.display(), dst.display()))?;
-    inc(Cost::CopyFallbackFiles);
-    add(Cost::CopyFallbackBytes, copied);
+    inc(CopyFallbackFiles);
+    add(CopyFallbackBytes, copied);
     let f = File::open(dst).or_else(|_| fs::OpenOptions::new().write(true).open(dst))?;
     apply_file_mtime(&f, dst, src_meta.modified()?, exact)
 }
@@ -159,7 +160,7 @@ fn reflink_dir_inner(src: &Path, dst: &Path, replace_existing: bool, keep_times:
                 remove_dir_tree_best_effort(dst);
                 return Err(err);
             }
-            inc(Cost::ReflinkDirs);
+            inc(ReflinkDirs);
             return Ok(());
         }
         Err(e) if !replace_existing && e.raw_os_error() == Some(libc::EEXIST) => {
