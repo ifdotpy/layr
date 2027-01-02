@@ -5,7 +5,7 @@ use layr_objects::{
     ObjectId,
     fsutil::{open_nofollow, opt_io},
 };
-use serde_json::{Value, from_str, json};
+use serde_json::{Value, from_reader, from_slice, from_str, json, to_vec};
 use std::{
     collections::BTreeSet,
     fs::{self, File, remove_file},
@@ -293,7 +293,7 @@ impl Job {
             && let Some(id) = out["artifacts"][path].as_str()
         {
             let bytes = repo.pool.blob_window(&ObjectId::from_hex(id)?, 0, 65537)?;
-            match serde_json::from_slice::<Value>(&bytes) {
+            match from_slice::<Value>(&bytes) {
                 Ok(m) if bytes.len() <= 65536 && m.is_object() => out["metrics"] = m,
                 _ => out["output_errors"][path] = json!("expected a metrics object up to 64 KiB"),
             }
@@ -305,7 +305,7 @@ impl Job {
     /// If retention fails, keep the command outcome beside its log until GC. Readers may open it
     /// while the worker still holds its lock, so it appears complete or not at all.
     pub fn fallback(&self, value: &Value) -> Result<()> {
-        let (tmp, bytes) = (self.path.with_extension("result.tmp"), serde_json::to_vec(value)?);
+        let (tmp, bytes) = (self.path.with_extension("result.tmp"), to_vec(value)?);
         let mut file = File::create_new(&tmp)?;
         let publish = file.write_all(&bytes).and_then(|()| fs::rename(&tmp, self.path.with_extension("result")));
         if publish.is_err() {
@@ -443,7 +443,7 @@ impl Job {
         let mut value = if let Some((report, _)) = &saved {
             from_str(report)?
         } else if let Ok(f) = open_nofollow(&path.with_extension("result"), false, false) {
-            serde_json::from_reader(f)?
+            from_reader(f)?
         } else if log.is_some() {
             timed_out = live && wait.is_some();
             json!({"state":state})

@@ -445,10 +445,13 @@ impl NodeImageEngine {
         }
 
         let seq = self.ro_use_seq.fetch_add(1, Relaxed);
-        let mount_point = self.mount_root.join("ro").join(format!("{key}-{seq}"));
+        let mount_point = self.mount_root.join("ro").join(&key);
         create_dir_all(&mount_point)?;
-        let block_dev = self.attach_block_device(dev.clone())?;
-        mount_fs("erofs", block_dev.dev_path(), &mount_point, "ro")?;
+        let rm_empty = |_: &anyhow::Error| {
+            let _ = fs::remove_dir(&mount_point);
+        };
+        let block_dev = self.attach_block_device(dev.clone()).inspect_err(rm_empty)?;
+        mount_fs("erofs", block_dev.dev_path(), &mount_point, "ro").inspect_err(rm_empty)?;
         let _ = dev.prefetch_hot_chunks();
 
         let shared = Arc::new(SharedRoMount {
@@ -551,12 +554,16 @@ impl NodeImageEngine {
             };
             let Some(ro) = victim else { continue };
             to_evict -= 1;
-            let _ = ro.device.flush_hotset();
-            let _ = umount_lazy(&ro.mount_point);
-            let mount_point = ro.mount_point.clone();
-            drop(ro);
-            let _ = fs::remove_dir(&mount_point);
+            Self::teardown_ro_mount(ro);
         }
+    }
+
+    fn teardown_ro_mount(ro: Arc<SharedRoMount>) {
+        let _ = ro.device.flush_hotset();
+        let _ = umount_lazy(&ro.mount_point);
+        let mount_point = ro.mount_point.clone();
+        drop(ro);
+        let _ = fs::remove_dir(&mount_point);
     }
 
     /// Tear down all RO mounts on daemon shutdown.
@@ -567,8 +574,7 @@ impl NodeImageEngine {
             ro_map.drain().map(|(_, v)| v).collect()
         };
         for ro in ro_list {
-            let _ = ro.device.flush_hotset();
-            let _ = umount_lazy(&ro.mount_point);
+            Self::teardown_ro_mount(ro);
         }
     }
 }

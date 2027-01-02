@@ -13,7 +13,7 @@ use anyhow::{Result, bail};
 use layr_objects::fsutil::http1_exchange;
 use layr_objects::fsutil::lossy;
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::from_slice;
+use serde_json::{from_slice, to_vec};
 use std::path::Path;
 #[cfg(unix)]
 use std::{os::unix::net::UnixStream, time::Duration};
@@ -48,7 +48,7 @@ fn node_get<T: DeserializeOwned>(socket_path: &Path, path: &str) -> Result<T> {
 }
 
 fn node_post(socket_path: &Path, path: &str, req: &impl Serialize) -> Result<Vec<u8>> {
-    ok_body(path, unix_http_raw(socket_path, "POST", path, Some(&serde_json::to_vec(req)?))?)
+    ok_body(path, unix_http_raw(socket_path, "POST", path, Some(&to_vec(req)?))?)
 }
 
 fn node_post_json<T: DeserializeOwned>(socket_path: &Path, path: &str, req: &impl Serialize) -> Result<T> {
@@ -72,7 +72,7 @@ pub fn node_freeze(socket_path: &Path, req: &FreezeRequest) -> Result<FreezeResp
 }
 pub fn node_lease_info(socket_path: &Path, req: &LeaseQueryRequest) -> Result<Option<MountLeaseInfo>> {
     let path = "/v1/lease-info";
-    let reply = unix_http_raw(socket_path, "POST", path, Some(&serde_json::to_vec(req)?))?;
+    let reply = unix_http_raw(socket_path, "POST", path, Some(&to_vec(req)?))?;
     Ok(if reply.0 == 404 { None } else { Some(from_slice(&ok_body(path, reply)?)?) })
 }
 pub fn node_ro_acquire(socket_path: &Path, req: &RoLeaseRequest) -> Result<RoLeaseResponse> {

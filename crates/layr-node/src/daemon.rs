@@ -771,11 +771,19 @@ impl DaemonState {
             mounted_at: now_unix(),
             volatile: req.volatile,
         };
-        self.pods_l().insert(
-            req.pod_id.clone(),
-            PodMount { info, merged_path, upper_path, pod_dir, devices, ro_keys, cow_dev, _state_pin: state_pin },
-        );
-        *lease_guard = false;
+        let draining = {
+            let mut pods = self.pods_l();
+            pods.insert(
+                req.pod_id.clone(),
+                PodMount { info, merged_path, upper_path, pod_dir, devices, ro_keys, cow_dev, _state_pin: state_pin },
+            );
+            *lease_guard = false;
+            self.is_draining()
+        };
+        if draining {
+            let _ = self.unmount_pod_locked(&req.pod_id);
+            bail!("node daemon is draining");
+        }
         Ok(MountResponse {
             ok: true,
             pod_id: req.pod_id,
@@ -1098,8 +1106,11 @@ pub async fn run_node_daemon(cfg: NodeDaemonConfig) -> Result<()> {
     for task in background_tasks {
         task.abort();
     }
-    // Wait for in-flight mount/unmount/snapshotter ops to finish publishing before snapshotting pods.
-    let _drain_ops = timeout(Duration::from_secs(5), state.engine.blocking_ops.acquire_many(MAX_BLOCKING_OPS as u32)).await;
+    // Wait for in-flight mount/unmount/snapshotter ops to finish, then close the semaphore and
+    // drop the permits BEFORE acquiring pod locks so no waiter can AB-BA deadlock shutdown.
+    let drain_ops = timeout(Duration::from_secs(5), state.engine.blocking_ops.acquire_many(MAX_BLOCKING_OPS as u32)).await;
+    state.engine.blocking_ops.close();
+    drop(drain_ops);
     let pod_ids: Vec<_> = state.pods_l().keys().cloned().collect();
     for pid in pod_ids {
         let _g = state.pod_lock(&pid).lock_owned().await;

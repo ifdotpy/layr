@@ -146,10 +146,11 @@ fn build_macos_seatbelt_command(
 
 #[cfg(target_os = "linux")]
 fn install_no_net_seccomp() -> std::io::Result<()> {
+    use std::io;
     #[cfg(not(all(target_endian = "little", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
             "--no-net seccomp filter is only implemented on x86_64 and aarch64 Linux",
         ));
     }
@@ -188,7 +189,7 @@ fn install_no_net_seccomp() -> std::io::Result<()> {
         let prog = sock_fprog { len: FILTER.len() as u16, filter: FILTER.as_ptr().cast_mut() };
         // SAFETY: PR_SET_NO_NEW_PRIVS is already set by caller; `prog` points to static valid BPF.
         if unsafe { prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog as *const sock_fprog, 0, 0) } != 0 {
-            return Err(std::io::Error::last_os_error());
+            return Err(io::Error::last_os_error());
         }
         Ok(())
     }

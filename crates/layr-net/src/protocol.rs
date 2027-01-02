@@ -35,6 +35,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto::Builder as AutoConnBuilder,
 };
+use layr_cache::{ENTRY_COLUMNS, SkippedSave, cache_entry_from_row};
 use layr_core::{
     GlobalConfig, LayerRecord,
     LayerVisibility::*,
@@ -50,9 +51,9 @@ use layr_objects::{
     cost::{Cost, NetOp, inc},
     decode_git_commit,
     fsutil::unpoison,
-    git_hash_with, unwrap_layer_key,
+    git_hash_with, is_encrypted_envelope, unwrap_layer_key,
 };
-use rusqlite::{OptionalExtension, Result as SqlResult, Row, Transaction, params};
+use rusqlite::{Connection, Error as SqlError, OptionalExtension, Result as SqlResult, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_slice, from_str, json, to_string, to_vec};
 use std::{
@@ -365,7 +366,7 @@ pub struct RemoteRunResponse {
     #[serde(default)]
     pub updated_caches: Vec<CacheEntryRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub skipped_caches: Vec<layr_cache::SkippedSave>,
+    pub skipped_caches: Vec<SkippedSave>,
 }
 
 /// Server-injected callback invoked on `POST /v2/projects/{project}/run`.
@@ -401,7 +402,7 @@ pub fn read_project_meta_snapshot(
         }
     }
 
-    fn query_rows<T>(conn: &rusqlite::Connection, sql: &str, f: impl FnMut(&Row<'_>) -> SqlResult<T>) -> Result<Vec<T>> {
+    fn query_rows<T>(conn: &Connection, sql: &str, f: impl FnMut(&Row<'_>) -> SqlResult<T>) -> Result<Vec<T>> {
         let mut stmt = conn.prepare(sql)?;
         Ok(stmt.query_map([], f)?.collect::<SqlResult<Vec<_>>>()?)
     }
@@ -437,8 +438,8 @@ pub fn read_project_meta_snapshot(
         let cache_entries = if include_caches {
             query_rows(
                 conn,
-                &format!("SELECT {} FROM cache_entries ORDER BY last_used_at DESC", layr_cache::ENTRY_COLUMNS),
-                layr_cache::cache_entry_from_row,
+                &format!("SELECT {ENTRY_COLUMNS} FROM cache_entries ORDER BY last_used_at DESC"),
+                cache_entry_from_row,
             )?
         } else {
             vec![]
@@ -622,7 +623,7 @@ impl HttpError {
     fn write_err(err: AnyError) -> Self {
         use io::ErrorKind as K;
         let is_io_storage = err.chain().any(|c| {
-            c.is::<rusqlite::Error>()
+            c.is::<SqlError>()
                 || c.downcast_ref::<io::Error>()
                     .is_some_and(|io| !matches!(io.kind(), K::InvalidData | K::InvalidInput | K::UnexpectedEof))
         });
@@ -652,7 +653,7 @@ fn storage_err(err: AnyError) -> HttpError {
     use io::ErrorKind as K;
     use rusqlite::{Error::SqliteFailure, ErrorCode as E};
     for c in err.chain() {
-        let m = match (c.downcast_ref::<rusqlite::Error>(), c.downcast_ref::<io::Error>().map(io::Error::kind)) {
+        let m = match (c.downcast_ref::<SqlError>(), c.downcast_ref::<io::Error>().map(io::Error::kind)) {
             (Some(SqliteFailure(f, _)), _) if f.code == E::ReadOnly => Some((StatusCode::SERVICE_UNAVAILABLE, "readonly_db")),
             (Some(SqliteFailure(f, _)), _) if f.code == E::DiskFull => Some((StatusCode::INSUFFICIENT_STORAGE, "storage_full")),
             (_, Some(K::PermissionDenied | K::ReadOnlyFilesystem)) => Some((StatusCode::SERVICE_UNAVAILABLE, "readonly_db")),
@@ -1014,7 +1015,7 @@ pub(crate) fn apply_project_meta_reconcile(
             if parse_obj(&c.oid).is_err() || parse_obj(&c.tree_id).is_err() {
                 return Err(bad_req(format!("private layer '{}' commit '{}' must use 64-char BLAKE3 ObjectIds", c.layer, c.oid)));
             }
-            if !layr_objects::is_encrypted_envelope(&msg_blob) {
+            if !is_encrypted_envelope(&msg_blob) {
                 return Err(bad_req(format!(
                     "zero-leak violation: private layer '{}' commit '{}' message_blob is not AEAD encrypted (missing LYRE2/LYRE1 header)",
                     c.layer, c.oid

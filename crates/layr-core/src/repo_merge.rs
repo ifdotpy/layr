@@ -13,7 +13,7 @@ use crate::{
     repo::{FlatFile, Repo, parse_author_name_email, push_unique},
     stat_cache::{StatEntry, StatFence, trusted_device},
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Error, Result, anyhow, bail};
 use layr_objects::fsutil::LstatExt;
 use layr_objects::{
     GitHashAlgo, GitObjKind, GitOid, GitTreeEntry, ObjectPool, cost, encode_git_tree,
@@ -765,7 +765,7 @@ impl Repo {
             };
         }
         dst.symlink_metadata()
-            .map_err(anyhow::Error::from)
+            .map_err(Error::from)
             .and_then(|meta| Self::entry_matches_leaf(dst, &meta, expected))
             .unwrap_or(false)
     }
@@ -1244,10 +1244,8 @@ impl Repo {
         let hash_one = |(rel, owner, path, meta): (String, String, PathBuf, fs::Metadata)| match Self::hash_workspace_file_with(
             algo, &path, &meta, fence, keep_bytes,
         ) {
-            Ok(h) => Ok::<_, anyhow::Error>(Some((rel, owner, h))),
-            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) => {
-                Ok(None)
-            }
+            Ok(h) => Ok::<_, Error>(Some((rel, owner, h))),
+            Err(e) if e.downcast_ref::<IoError>().is_some_and(|ioe| ioe.kind() == NotFound) => Ok(None),
             Err(e) => Err(e),
         };
         let hashed: Vec<_> = if to_hash.len() <= 1 {

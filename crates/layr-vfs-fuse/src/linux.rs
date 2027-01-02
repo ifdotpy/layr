@@ -283,13 +283,17 @@ fn remove_matching_line(mounted: &RwLock<HashMap<String, MountedLine>>, name: &s
     g.get(name).is_some_and(|m| Arc::ptr_eq(&m.vfs, vfs)).then(|| g.remove(name)).flatten()
 }
 
+fn write_abort(fd: Option<fs::File>) -> bool {
+    fd.is_some_and(|mut f| io::Write::write_all(&mut f, b"1").is_ok())
+}
+
 fn abort_and_reap(
     abort_fd: Option<fs::File>,
     mut sess: BackgroundSession,
     already_detached: bool,
     detach: Option<(PathBuf, u64, String)>,
 ) -> Option<JoinHandle<()>> {
-    let aborted = abort_fd.is_some_and(|mut f| io::Write::write_all(&mut f, b"1").is_ok());
+    let aborted = write_abort(abort_fd);
     sess.disarm_mount();
     let mode = if aborted { DetachMode::Dead } else { DetachMode::Closing };
     Builder::new()
@@ -297,7 +301,7 @@ fn abort_and_reap(
         .spawn(move || {
             let detached =
                 already_detached || detach.is_some_and(|(mp, dev, key)| detach_layr_mounts_inner(&mp, dev, &key, mode).is_ok());
-            if aborted || detached {
+            if (aborted || detached) && sess.connection_ended(Duration::from_millis(200)) {
                 let _ = sess.join();
             }
         })
@@ -917,6 +921,7 @@ impl FuseHub {
         let pre_mount_dev = device_of(&mount_point).ok();
         let mount_ctx = |what: &str| format!("{what} FUSE line '{name}' at {}", mount_point.display());
         let startup_abort: Arc<Mutex<Option<fs::File>>> = Arc::new(Mutex::new(None));
+        let uring_fatal = Arc::new(AtomicBool::new(false));
         let _clear_start = DropGuard::new(Arc::clone(&startup_abort), |s| {
             unpoison(s.lock()).take();
         });
@@ -928,14 +933,19 @@ impl FuseHub {
                     &build_fuser_config(&name, allow_other, use_uring),
                 )?;
                 if use_uring {
-                    let (mounted_ref, name_ref, vfs_ref, start_abort) =
-                        (Arc::clone(&self.mounted), name.clone(), Arc::clone(&vfs), Arc::clone(&startup_abort));
+                    let (mounted_ref, name_ref, vfs_ref, start_abort, fatal_ref) = (
+                        Arc::clone(&self.mounted),
+                        name.clone(),
+                        Arc::clone(&vfs),
+                        Arc::clone(&startup_abort),
+                        Arc::clone(&uring_fatal),
+                    );
                     s.set_uring_fatal_handler(Arc::new(move || {
+                        // Record fatal state first so startup always observes it before any abort/close.
+                        fatal_ref.store(true, Release);
                         // Isolate each step so a panic in VFS cleanup never skips abort or hub eviction.
                         silently(|| {
-                            if let Some(mut f) = unpoison(start_abort.lock()).take() {
-                                let _ = io::Write::write_all(&mut f, b"1");
-                            }
+                            write_abort(unpoison(start_abort.lock()).take());
                         });
                         silently(|| vfs_ref.mark_closed_and_unmount());
                         silently(|| {
@@ -963,7 +973,7 @@ impl FuseHub {
         };
         let session = open_session(want_uring)?;
         let negotiated_uring = session.negotiated_uring();
-        let bg = match session.spawn_checked() {
+        let mut bg = match session.spawn_checked() {
             Ok(bg) => bg,
             Err((err, true))
                 if want_uring && negotiated_uring && pre_mount_dev.is_some() && device_of(&mount_point).ok() == pre_mount_dev =>
@@ -994,12 +1004,21 @@ impl FuseHub {
         let early_abort = open_fuse_abort_fd(early_dev);
         let start_clone = early_abort.as_ref().and_then(|f| f.try_clone().ok());
         let abort_armed = !negotiated_uring || start_clone.is_some();
-        *unpoison(startup_abort.lock()) = start_clone;
+        {
+            let mut sa = unpoison(startup_abort.lock());
+            if uring_fatal.load(Acquire) {
+                drop(sa);
+                write_abort(start_clone);
+            } else {
+                *sa = start_clone;
+            }
+        }
+        let is_fatal = || uring_fatal.load(Acquire) || vfs.is_closed();
 
         // Wait until the kernel mount is actively answering `getattr(ROOT_INO)` before
         // returning to the caller.
-        if let Err(err) = wait_until_mount_ready(&mount_point, &vfs, abort_armed) {
-            if vfs.is_closed() {
+        if let Err(err) = wait_until_mount_ready(&mount_point, abort_armed, &is_fatal) {
+            if is_fatal() {
                 abort_early(early_abort, bg, early_dev);
                 return Err(err).with_context(|| mount_ctx("mount did not become ready for"));
             }
@@ -1008,33 +1027,31 @@ impl FuseHub {
             return Err(err).with_context(|| mount_ctx("mount did not become ready for"));
         }
 
-        let mount_dev = device_of(&mount_point).unwrap_or(0);
-        // Open fusectl abort fd while this session still holds `/dev/fuse` open, then verify
-        // `(mount_dev, layr:<name>)` in mountinfo so `abort_fd` is bound to this kernel `fuse_conn`.
-        let abort_fd = if early_dev != 0 && (mount_dev == 0 || early_dev == mount_dev) {
-            early_abort
-        } else {
-            open_fuse_abort_fd(mount_dev)
+        let stat_dev = || {
+            let d = Instant::now() + Duration::from_secs(2);
+            bounded_stat(&mount_point, false, d, abort_armed, &is_fatal).ok().and_then(IoResult::ok).map(|m| m.dev())
         };
+        let mount_dev = stat_dev().unwrap_or(0);
         let verified = mount_dev != 0
+            && mount_dev != pre_mount_dev.unwrap_or(0)
             && mountinfo::read_file(&mut mountinfo_file).is_ok_and(|rows| family_state(&rows, mount_dev, &name) == Owned)
-            && device_of(&mount_point).is_ok_and(|dev| dev == mount_dev);
+            && stat_dev().is_some_and(|dev| dev == mount_dev);
         if !verified {
-            if vfs.is_closed() {
-                abort_early(abort_fd, bg, if mount_dev != 0 { mount_dev } else { early_dev });
+            silently(|| vfs.mark_closed_and_unmount());
+            // Never abort/detach an unverified `mount_dev`; only tear down our own verified `early_dev`.
+            if early_dev != 0 {
+                abort_early(early_abort, bg, early_dev);
             } else {
-                drop(abort_fd);
-                // Permanently close VFS so an unverified session can never stay writable outside the hub.
-                vfs.mark_closed_and_unmount();
-                let mut bg = bg;
+                drop(early_abort);
                 bg.disarm_mount();
-                drop(bg);
             }
             bail!("failed to verify LayrFS mount identity for line '{name}' at {}", mount_point.display());
         }
+        // Only open/bind `abort_fd` after `(mount_dev, layr:<name>)` ownership is verified.
+        let abort_fd = if early_dev != 0 && early_dev == mount_dev { early_abort } else { open_fuse_abort_fd(mount_dev) };
         let mut mounted = unpoison(self.mounted.write());
         drop(_clear_start);
-        if vfs.is_closed() {
+        if is_fatal() {
             drop(mounted);
             abort_early(abort_fd, bg, mount_dev);
             bail!("FUSE io_uring queue failed during startup for line '{name}'");
@@ -1217,39 +1234,47 @@ fn require_direct_io_mmap(caps: InitFlags) -> IoResult<()> {
     ))
 }
 
-fn wait_until_mount_ready(mount_point: &Path, vfs: &LineVfs, abort_armed: bool) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let probe = || -> Result<IoResult<fs::Metadata>> {
-        if abort_armed {
-            return Ok(fs::metadata(mount_point));
-        }
-        // Without a fusectl abort FD, probe off-thread so fatal io_uring exit or deadline stays bounded.
-        let (tx, rx) = sync_channel(1);
-        let mp = mount_point.to_path_buf();
-        Builder::new().name("fuse-ready".into()).spawn(move || {
-            let _ = tx.send(fs::metadata(&mp));
-        })?;
-        loop {
-            match rx.recv_timeout(Duration::from_millis(20)) {
-                Ok(res) => return Ok(res),
-                Err(Timeout) => {
-                    if vfs.is_closed() || Instant::now() >= deadline {
-                        bail!("FUSE mount {} did not become ready", mount_point.display());
-                    }
-                }
-                Err(_) => bail!("mount readiness probe failed"),
-            }
-        }
-    };
+fn bounded_stat(
+    path: &Path,
+    follow: bool,
+    deadline: Instant,
+    abort_armed: bool,
+    is_fatal: &impl Fn() -> bool,
+) -> Result<IoResult<fs::Metadata>> {
+    if is_fatal() {
+        bail!("FUSE io_uring queue failed during startup");
+    }
+    let do_stat = move |p: &Path| if follow { fs::metadata(p) } else { fs::symlink_metadata(p) };
+    if abort_armed {
+        return Ok(do_stat(path));
+    }
+    // Without a fusectl abort FD, stat off-thread so fatal io_uring exit or deadline stays bounded.
+    let (tx, rx) = sync_channel(1);
+    let mp = path.to_path_buf();
+    Builder::new().name("fuse-stat".into()).spawn(move || {
+        let _ = tx.send(do_stat(&mp));
+    })?;
     loop {
-        if vfs.is_closed() {
-            bail!("FUSE io_uring queue failed during startup");
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(res) => return Ok(res),
+            Err(Timeout) => {
+                if is_fatal() || Instant::now() >= deadline {
+                    bail!("FUSE mount {} did not respond in time", path.display());
+                }
+            }
+            Err(_) => bail!("mount readiness probe failed"),
         }
-        match probe()? {
+    }
+}
+
+fn wait_until_mount_ready(mount_point: &Path, abort_armed: bool, is_fatal: &impl Fn() -> bool) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match bounded_stat(mount_point, true, deadline, abort_armed, is_fatal)? {
             Ok(meta) if meta.is_dir() => return Ok(()),
             Ok(_) => bail!("mount point {} is not a directory", mount_point.display()),
             Err(err) => {
-                if vfs.is_closed() || Instant::now() >= deadline {
+                if is_fatal() || Instant::now() >= deadline {
                     return Err(err.into());
                 }
                 sleep(Duration::from_millis(5));
@@ -2544,7 +2569,7 @@ mod tests {
             .expect("mount io_uring session");
         assert!(session.negotiated_uring(), "expected FUSE_OVER_IO_URING negotiation");
         let bg = session.spawn().expect("spawn io_uring session");
-        wait_until_mount_ready(&mp, &vfs, true).expect("mount ready");
+        wait_until_mount_ready(&mp, true, &|| vfs.is_closed()).expect("mount ready");
         bg.umount_and_join().expect("clean io_uring umount_and_join must return Ok(()) instead of ENOTCONN");
         vfs.unmount();
         let _ = fs::remove_dir_all(&dir);

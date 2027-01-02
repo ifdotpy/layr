@@ -15,15 +15,17 @@ mod control;
 use layr_objects::{GitOid, LayerKey, ObjectId, ObjectPool};
 use layr_vfs_core::{
     DirEntry, FileAttr, FileType, LINES_DIR_INO, LayerSpec, LineConfig, LineVfs, PROJECT_ROOT_INO, ProjectVfs, RUNS_DIR_INO,
-    SetAttr, StatFs, TreeCache, VfsError, VfsResult, WritePolicy, XattrPolicy,
+    SetAttr, StatFs, TreeCache, VfsError, VfsResult, WritePolicy, XATTR_MAX_VALUE_LEN, XattrPolicy,
 };
 use libc::{c_char, c_int};
 use serde_json::{Value, from_str};
 use std::{
     ffi::CStr,
+    io,
     mem::MaybeUninit,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
+    ptr, slice, str,
     sync::{Arc, Mutex},
 };
 
@@ -52,7 +54,7 @@ pub const LAYR_VFS_XATTR_CREATE: u32 = 1;
 pub const LAYR_VFS_XATTR_REPLACE: u32 = 2;
 pub const LAYR_VFS_XATTR_DELETE: u32 = 3;
 /// `LAYR_VFS_XATTR_MAX_VALUE_LEN` in the header.
-const _: () = assert!(layr_vfs_core::XATTR_MAX_VALUE_LEN == 65536);
+const _: () = assert!(XATTR_MAX_VALUE_LEN == 65536);
 
 /// C-compatible file attributes (`include/layr_vfs_fskit.h::LayrVfsAttr`).
 #[repr(C)]
@@ -255,8 +257,8 @@ impl From<VfsError> for Errno {
     }
 }
 
-impl From<std::io::Error> for Errno {
-    fn from(err: std::io::Error) -> Self {
+impl From<io::Error> for Errno {
+    fn from(err: io::Error) -> Self {
         Self(err.raw_os_error().unwrap_or(libc::EIO))
     }
 }
@@ -296,12 +298,12 @@ unsafe fn raw_bytes<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8], Errno> {
     if ptr.is_null() {
         return Err(EINVAL);
     }
-    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+    Ok(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
 /// Parse a `(ptr, len)` UTF-8 slice; `EINVAL` if `ptr` is NULL (for `len > 0`) or invalid UTF-8.
 unsafe fn bytes_to_str<'a>(ptr: *const c_char, len: usize) -> Result<&'a str, Errno> {
-    std::str::from_utf8(unsafe { raw_bytes(ptr.cast(), len) }?).map_err(|_| EINVAL)
+    str::from_utf8(unsafe { raw_bytes(ptr.cast(), len) }?).map_err(|_| EINVAL)
 }
 
 /// Parse a NUL-terminated C string as UTF-8; `EINVAL` if NULL or invalid UTF-8.
@@ -355,7 +357,7 @@ unsafe fn copy_out<B: AsRef<[u8]>>(
             return Err(Errno(libc::ERANGE));
         }
         if !bytes.is_empty() {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+            ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
         }
         Ok(())
     }
@@ -440,7 +442,7 @@ pub unsafe extern "C" fn layr_vfs_project_open(
         }))
         .ok()
         .flatten()
-        .unwrap_or(std::ptr::null_mut())
+        .unwrap_or(ptr::null_mut())
     }
 }
 
@@ -639,7 +641,7 @@ pub unsafe extern "C" fn layr_vfs_read_v2(
             if out_read.is_null() || (len > 0 && buf.is_null()) {
                 return Err(EINVAL);
             }
-            let dst = if len == 0 { &mut [] } else { std::slice::from_raw_parts_mut(buf.cast::<MaybeUninit<u8>>(), len) };
+            let dst = if len == 0 { &mut [] } else { slice::from_raw_parts_mut(buf.cast::<MaybeUninit<u8>>(), len) };
             let (n, attr) = h.project.read_into(ino, offset, dst)?;
             *out_read = n;
             write_attr(out_attr, attr)

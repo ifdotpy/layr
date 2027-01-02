@@ -19,7 +19,7 @@ use layr_objects::{
     git_codec::git_tree_entries_with,
     *,
 };
-use rusqlite::params;
+use rusqlite::{Connection, Row, params};
 use serde_json::{Map, Value, from_reader, from_str};
 #[cfg(unix)]
 use std::collections::hash_map;
@@ -284,18 +284,16 @@ impl Repo {
             if name.starts_with(".run-") && (name.ends_with(".log") || name.ends_with(".log.lock")) {
                 if meta.is_file() && older_than_grace(&meta, now, grace) {
                     let is_lock = name.ends_with(".lock");
-                    if is_lock
-                        && !fs::symlink_metadata(canon_runs.join(name.trim_end_matches(".lock")))
-                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                    {
+                    if is_lock && !matches!(lstat_opt(&canon_runs.join(name.trim_end_matches(".lock"))), Ok(None)) {
                         continue;
                     }
                     #[cfg(unix)]
                     let unlocked = File::open(&path).is_ok_and(|f| f.try_lock().is_ok());
                     #[cfg(not(unix))]
-                    let unlocked = match File::open(if is_lock { path.clone() } else { path.with_extension("log.lock") }) {
-                        Ok(f) => f.try_lock().is_ok(),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => !is_lock,
+                    let unlocked = match opt_io(File::open(if is_lock { path.clone() } else { path.with_extension("log.lock") }))
+                    {
+                        Ok(Some(f)) => f.try_lock().is_ok(),
+                        Ok(None) => !is_lock,
                         Err(_) => false,
                     };
                     if unlocked && is_lock {
@@ -762,7 +760,7 @@ fn mark_hex_blob(
 }
 
 /// Run `on_row` on each row of `sql` as it is read. The first failure stops the query.
-fn each_row(conn: &rusqlite::Connection, sql: &str, mut on_row: impl FnMut(&rusqlite::Row<'_>) -> Result<()>) -> Result<()> {
+fn each_row(conn: &Connection, sql: &str, mut on_row: impl FnMut(&Row<'_>) -> Result<()>) -> Result<()> {
     let mut stmt = conn.prepare(sql)?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {

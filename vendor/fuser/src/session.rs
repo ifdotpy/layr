@@ -1101,6 +1101,11 @@ impl BackgroundSession {
         )
     }
 
+    /// Wait up to `timeout` for the kernel FUSE connection to end before joining.
+    pub fn connection_ended(&self, timeout: std::time::Duration) -> bool {
+        crate::mnt::connection_ended(&self.fuse_device, timeout)
+    }
+
     /// Join the filesystem thread without unmounting first: blocks until
     /// something else ends the session, e.g. an external unmount.
     pub fn join(mut self) -> io::Result<()> {

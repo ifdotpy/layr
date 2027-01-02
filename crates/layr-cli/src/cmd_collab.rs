@@ -9,17 +9,16 @@ use layr_cache::{adapters, store::RestoreBatch, *};
 use layr_collab::*;
 use layr_core::{
     FileChangeKind, LineRecord, MAIN_LAYER, ProtectDecl, Repo, RepoConfig, RunStateSweep,
-    git::{LocalGitSubcmd, local_git_cmd},
+    git::{LocalGitSubcmd, local_git_cmd, short_branch},
     normalize_repo_path, short_oid,
 };
-use layr_objects::fsutil::{FileStatKey, LstatExt, lossy, path_lossy};
+use layr_objects::fsutil::{FileStatKey, LstatExt, lossy, opt_io, path_lossy};
 use layr_run::*;
 use serde_json::{from_str, json, to_value};
 use std::{
     cell::OnceCell,
     collections::{BTreeMap, HashMap, HashSet},
     env, fs,
-    io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -112,7 +111,7 @@ pub fn execute_run(
         }
     };
     let spec = RunSpec { job, ..run_spec(ctx, opts)? };
-    let res = layr_run::run_with_host(repo, spec, host, freeze_on_fail.then_some(&freeze))?;
+    let res = run_with_host(repo, spec, host, freeze_on_fail.then_some(&freeze))?;
     if res.exit_code != 0 && freeze_on_fail && res.runner_peer != repo.global_cfg.peer.id {
         eprintln!("warning: remote run workspace unavailable for --freeze-on-fail");
     }
@@ -355,7 +354,7 @@ pub fn cmd_protect(ctx: &CliCtx, ref_name: Option<String>, checks: Vec<String>, 
         }
         let (next_checks, next_review) = if clear { (vec![], false) } else { (checks, require_review) };
         let mut rcfg = repo.load_project_local_config()?;
-        let short_branch = layr_core::git::short_branch(&full).to_string();
+        let short_branch = short_branch(&full).to_string();
         if clear {
             repo.unprotect_ref(&full)?;
             rcfg.protect.remove(&short_branch);
@@ -542,7 +541,7 @@ pub fn cmd_cache_save(
     let mut any_saved_unlimited = false;
     for (cname, decl) in rcfg.caches.iter().filter(|(c, _)| name.as_ref().is_none_or(|n| n == *c)) {
         let dir = CacheManager::declared_dir(&repo, &root, scope.as_deref(), cname, decl)?;
-        if layr_cache::nothing_to_save(&decl.adapter, &dir)? {
+        if nothing_to_save(&decl.adapter, &dir)? {
             missing.push((cname.as_str(), decl.path.as_str()));
             continue;
         }
@@ -992,7 +991,7 @@ pub fn cmd_cache_sweep(
                 return Ok(());
             }
             loop {
-                if fs::remove_file(&pending).is_err_and(|e| e.kind() != ErrorKind::NotFound) {
+                if opt_io(fs::remove_file(&pending)).is_err() {
                     return Ok(());
                 }
                 if Repo::sweep_all_projects_trash(&ctx.home, None, Some(&mut failed)) == 0 && !pending.exists() {

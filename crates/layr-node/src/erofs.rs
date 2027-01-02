@@ -12,8 +12,9 @@ use NodePayload::*;
 use anyhow::{Context, Result, anyhow, bail};
 use layr_cache::adapters::{CacheAdapter, adapter_for_cache_dir, cache_hotness_tier};
 use layr_objects::{
-    ObjectId, ObjectPool, Tree, TreeEntry,
+    MAX_BLOB_FRAME_RAW_LEN, ObjectId, ObjectPool, Tree, TreeEntry,
     fsutil::{lossy, path_lossy},
+    validate_single_segment_name,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -21,7 +22,7 @@ use serde_json::to_vec_pretty;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     io::Read,
     mem,
@@ -178,7 +179,7 @@ pub fn build_erofs_tree_to_pool_filtered(
 }
 
 fn validate_chunk_size(chunk_size: usize) -> Result<()> {
-    let max = layr_objects::MAX_BLOB_FRAME_RAW_LEN as usize;
+    let max = MAX_BLOB_FRAME_RAW_LEN as usize;
     if chunk_size == 0 || !chunk_size.is_multiple_of(EROFS_BLOCK_SIZE) || chunk_size > max {
         bail!("chunk_size must be a positive multiple of 4096 and <= {max}, got {chunk_size}");
     }
@@ -912,7 +913,7 @@ pub fn extract_erofs_bytes(img: &[u8], dst: &Path) -> Result<u64> {
             if name == "." || name == ".." || name.is_empty() {
                 return Ok(true);
             }
-            layr_objects::validate_single_segment_name(name.as_ref())?;
+            validate_single_segment_name(name.as_ref())?;
             let child_path = out_dir.join(name.as_ref());
             let (cmode, csize, cblk) = r.inode(enid)?;
             match cmode & 0o170000 {
@@ -967,7 +968,7 @@ pub fn erofs_file_chunk_ranges(meta_bytes: &[u8], chunk_size: usize) -> Result<V
         prefix: &str,
         chunk_size: u64,
         depth: usize,
-        visited: &mut std::collections::HashSet<u64>,
+        visited: &mut HashSet<u64>,
         out: &mut Vec<(String, u32, u32)>,
     ) -> Result<()> {
         const MAX_DEPTH: usize = 64;
@@ -1006,7 +1007,7 @@ pub fn erofs_file_chunk_ranges(meta_bytes: &[u8], chunk_size: usize) -> Result<V
     }
 
     let mut out = vec![];
-    let mut visited = std::collections::HashSet::new();
+    let mut visited = HashSet::new();
     walk_meta(&r, r.root_nid, "", chunk_size as u64, 0, &mut visited, &mut out)?;
     Ok(out)
 }

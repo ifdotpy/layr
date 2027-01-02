@@ -9,17 +9,17 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use layr_cache::{CacheEntryRecord, PlatformKey};
+use layr_cache::{CacheEntryRecord, PlatformKey, dir_disk_usage, sync_workspace_source_mtimes_from_git, verify_unbumpable_dir};
 use layr_core::{
-    CacheSyncPolicy, RemotePolicyConfig, Repo,
+    CacheSyncPolicy, ProjectDb, RemotePolicyConfig, Repo,
     db::{CACHE_FORMAT_EROFS, CACHE_FORMAT_EXT4},
     git::{LocalGitSubcmd, local_git_cmd},
     now_unix, short_oid,
 };
-use layr_net::{PushOptions, resolve_peer_client_url, sync_push_with_options};
+use layr_net::{PushOptions, read_project_meta_snapshot, resolve_peer_client_url, sync_push_with_options};
 use layr_node::{
-    DEFAULT_NODE_SOCKET, LeaseQueryRequest, MountRequest, NodeHealthResponse, node_health, node_lease_info, node_leases,
-    node_mount, node_unmount,
+    DEFAULT_NODE_SOCKET, LeaseQueryRequest, MountRequest, MountResponse, NodeHealthResponse, node_health, node_lease_info,
+    node_leases, node_mount, node_unmount,
 };
 use layr_objects::{
     ObjectId,
@@ -187,7 +187,7 @@ pub(crate) fn mount_workspace_context(workspace: Option<&Path>) -> Result<(Optio
 /// Sync source mtimes and link `into` to a mounted volume. On any failure, release the mount lease.
 pub(crate) fn attach_volume(
     socket: &Path,
-    rep: &layr_node::MountResponse,
+    rep: &MountResponse,
     canon_ws: Option<&Path>,
     head_oid: Option<&str>,
     rel_target: &str,
@@ -200,7 +200,7 @@ pub(crate) fn attach_volume(
             && rep.baseline_mtime > 0
             && let (Some(head), Some(warm)) = (head_oid, rep.commit_oid.as_deref())
         {
-            layr_cache::sync_workspace_source_mtimes_from_git(
+            sync_workspace_source_mtimes_from_git(
                 ws,
                 rel_target,
                 None,
@@ -209,7 +209,7 @@ pub(crate) fn attach_volume(
                 rep.baseline_mtime,
                 None,
                 |unbumpable, bumped_links| {
-                    layr_cache::verify_unbumpable_dir(
+                    verify_unbumpable_dir(
                         Path::new(&rep.merged_path),
                         ws,
                         rel_target,
@@ -386,7 +386,7 @@ pub fn cmd_cache_publish(ctx: &CliCtx, args: CachePublishArgs) -> Result<()> {
             already_present = has_entry(&snap.cache_entries);
         }
         if !already_present && let Ok(repo) = Repo::open(&ctx.home, &project) {
-            already_present = layr_net::read_project_meta_snapshot(&repo, None, true).is_ok_and(|s| has_entry(&s.cache_entries));
+            already_present = read_project_meta_snapshot(&repo, None, true).is_ok_and(|s| has_entry(&s.cache_entries));
         }
         if already_present {
             return ctx.emit_or(
@@ -401,7 +401,7 @@ pub fn cmd_cache_publish(ctx: &CliCtx, args: CachePublishArgs) -> Result<()> {
 
     if args.max_size_gb > 0 {
         let meta = fs::metadata(&src_path).with_context(|| format!("stat {}", src_path.display()))?;
-        let actual = if meta.is_file() { meta.len() } else { layr_cache::dir_disk_usage(&src_path) };
+        let actual = if meta.is_file() { meta.len() } else { dir_disk_usage(&src_path) };
         if actual > args.max_size_gb.saturating_mul(GIB) {
             bail!(
                 "refusing to publish '{}': source {} is {:.2} GiB (exceeds --max-size-gb {})",
@@ -495,7 +495,7 @@ pub fn cmd_cache_status(ctx: &CliCtx, peer: Option<String>, socket: PathBuf) -> 
     };
     let local_groups = project
         .as_deref()
-        .map(|p| layr_core::ProjectDb::cache_entries_summary_conn(&Repo::open_project_db_readonly(&ctx.home, p)?.1))
+        .map(|p| ProjectDb::cache_entries_summary_conn(&Repo::open_project_db_readonly(&ctx.home, p)?.1))
         .transpose()?
         .unwrap_or_default();
     let local_entries: usize = local_groups.iter().map(|g| g.3).sum();

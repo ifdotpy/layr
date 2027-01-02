@@ -8,7 +8,7 @@
 use crate::{Errno, ProjectState, parse_layers_json, parse_layers_value};
 use Ordering::*;
 use VfsError::*;
-use layr_objects::fsutil::parse_query_form;
+use layr_objects::fsutil::{lstat_opt, parse_query_form};
 use layr_vfs_core::{
     LayerSpec, LineVfs, VfsError, VfsResult, WritePolicy,
     overlap::{collect_line_overlaps, collect_line_who_else},
@@ -83,11 +83,12 @@ pub(crate) struct ControlServer {
 impl ControlServer {
     pub(crate) fn start(state: Arc<ProjectState>, sock_path: PathBuf) -> Result<Self, Errno> {
         // Remove stale socket file if present, refusing to clobber non-socket files.
-        match symlink_metadata(&sock_path) {
-            Ok(meta) if meta.file_type().is_socket() => remove_file(&sock_path)?,
-            Ok(_) => return Err(Errno(libc::EEXIST)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+        if let Some(meta) = lstat_opt(&sock_path)? {
+            if meta.file_type().is_socket() {
+                remove_file(&sock_path)?;
+            } else {
+                return Err(Errno(libc::EEXIST));
+            }
         }
 
         let (listener, ctl_path) = match UnixListener::bind(&sock_path) {

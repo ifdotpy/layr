@@ -5,14 +5,18 @@
 use crate::util::project_db_path;
 use anyhow::{Result, anyhow, bail};
 use ed25519_dalek::VerifyingKey;
-use layr_core::{GlobalConfig, LocalPeerConfig, PeerRecord, ProjectDb, Repo, now_unix, verify_peer_signature};
-use layr_objects::{LayerKey, decode_b64_array, fsutil::unpoison, wrap_layer_key};
-use rusqlite::params;
+use layr_core::{
+    GlobalConfig, LocalPeerConfig, MAIN_LAYER, PeerRecord, ProjectDb, Repo, db::set_layer_keys_tx,
+    layer::validate_non_main_layer_name, now_unix, verify_peer_signature,
+};
+use layr_objects::{LayerKey, WrappedLayerKey, decode_b64_array, fsutil::unpoison, wrap_layer_key};
+use rusqlite::{Result as SqlResult, Row, params};
 use serde::{Deserialize, Serialize};
-use serde_json::to_string;
+use serde_json::{from_str, to_string};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
+    mem,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -78,14 +82,14 @@ pub fn register_peer(db: &ProjectDb, peer: &PeerRecord) -> Result<()> {
     })
 }
 
-fn peer_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PeerRecord> {
+fn peer_from_row(r: &Row<'_>) -> SqlResult<PeerRecord> {
     let caps_s: String = r.get(4)?;
     Ok(PeerRecord {
         peer_id: r.get(0)?,
         name: r.get(1)?,
         pub_sign: r.get(2)?,
         pub_box: r.get(3)?,
-        caps: serde_json::from_str(&caps_s).unwrap_or_default(),
+        caps: from_str(&caps_s).unwrap_or_default(),
         added_at: r.get(5)?,
     })
 }
@@ -186,7 +190,7 @@ fn mutate_peer_caps(db: &ProjectDb, peer_id: &str, mut transform: impl FnMut(&mu
 pub fn grant_caps(db: &ProjectDb, peer_id: &str, caps: &[String]) -> Result<PeerRecord> {
     let add: Vec<_> = caps.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
     mutate_peer_caps(db, peer_id, |cur| {
-        let mut set: BTreeSet<_> = std::mem::take(cur).into_iter().collect();
+        let mut set: BTreeSet<_> = mem::take(cur).into_iter().collect();
         for c in &add {
             set.insert((*c).to_string());
         }
@@ -241,7 +245,7 @@ pub fn load_merged_peers(repo: &Repo) -> BTreeMap<String, PeerRecord> {
 /// excluded and listed in `revoked_peers`.
 pub fn rotate_private_layer_key(repo: &Repo, layer_name: &str) -> Result<LayerKeyRotationReport> {
     let layer_name = layer_name.trim();
-    layr_core::layer::validate_non_main_layer_name(layer_name)?;
+    validate_non_main_layer_name(layer_name)?;
     let layers = repo.list_layers()?;
     let layer_rec =
         layers.iter().find(|l| l.name == layer_name).ok_or_else(|| anyhow!("private layer '{layer_name}' not found"))?;
@@ -257,7 +261,7 @@ pub fn rotate_private_layer_key(repo: &Repo, layer_name: &str) -> Result<LayerKe
     let next_epoch =
         layer_rec.wrapped_keys.iter().filter(|w| w.is_signed()).map(|w| w.key_epoch).max().unwrap_or(0).saturating_add(1);
     let (local_peer_id, my_box_pub) = (repo.global_cfg.peer.id.clone(), repo.global_cfg.peer.box_public_bytes()?);
-    let sign_wk = |mut wk: layr_objects::WrappedLayerKey| -> Result<layr_objects::WrappedLayerKey> {
+    let sign_wk = |mut wk: WrappedLayerKey| -> Result<WrappedLayerKey> {
         wk.key_epoch = next_epoch;
         repo.sign_layer_wrap(&mut wk, layer_name, &new_key_id, &layer_rec.paths)?;
         Ok(wk)
@@ -282,7 +286,7 @@ pub fn rotate_private_layer_key(repo: &Repo, layer_name: &str) -> Result<LayerKe
     let (history_path, archived_key_count) = repo.archive_layer_key(layer_name, old_key)?;
     let wrapped_json = to_string(&new_wrapped_keys)?;
     repo.db.write(|tx| {
-        layr_core::db::set_layer_keys_tx(tx, layer_name, &new_key_id, &wrapped_json)?;
+        set_layer_keys_tx(tx, layer_name, &new_key_id, &wrapped_json)?;
         Ok(())
     })?;
     Ok(LayerKeyRotationReport {
@@ -305,7 +309,7 @@ pub fn has_cap(peer: &PeerRecord, required: &str) -> bool {
 /// Public layer `"main"` requires `"read"` (or `"write"`/`"admin"`); private layers require
 /// `"layer:<name>"` (or `"layer:*"` or `"admin"`).
 pub fn has_layer_cap(peer: &PeerRecord, layer_name: &str) -> bool {
-    if layer_name == layr_core::MAIN_LAYER {
+    if layer_name == MAIN_LAYER {
         return true;
     }
     let explicit = format!("layer:{layer_name}");

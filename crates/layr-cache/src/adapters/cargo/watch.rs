@@ -25,7 +25,7 @@
 
 use BinDepKind::{Absolute, Package, Target};
 use anyhow::Result;
-use serde_json::Value;
+use serde_json::{Value, from_str};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ffi::{OsStr, OsString},
@@ -874,7 +874,7 @@ pub(super) fn collect_cargo_unit_roots(
 
     for (run_dir, pkg, json_path) in run_bs_units {
         let Ok(raw) = read_to_string(&json_path) else { continue };
-        let Ok(val) = serde_json::from_str::<Value>(&raw) else { continue };
+        let Ok(val) = from_str::<Value>(&raw) else { continue };
         let Some(deps) = val.get("deps").and_then(Value::as_array) else { continue };
         let resolved = deps
             .iter()
@@ -1388,7 +1388,7 @@ pub(super) fn cargo_input_floor(cache_dir: &Path, root: Option<&Path>, cache_rel
             continue;
         }
         let ts = base_ts(path);
-        let val = read_to_string(path).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let val = read_to_string(path).ok().and_then(|raw| from_str::<Value>(&raw).ok());
         let Some(local) = val.as_ref().and_then(|v| v.get("local")?.as_array()).filter(|a| !a.is_empty()) else {
             rec.floor.min_global(ts);
             continue;

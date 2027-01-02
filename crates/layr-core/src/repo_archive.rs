@@ -20,13 +20,13 @@ use crate::{
     proc_paths,
     repo::{Repo, same_fs_dev},
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Error, Result, anyhow, bail};
 use layr_objects::fsutil::{LstatExt, lstat_opt, opt_io, path_lossy};
 use rusqlite::{
-    Connection, OptionalExtension, Result as SqlResult, params,
+    Connection, OptionalExtension, Result as SqlResult, params, params_from_iter,
     types::{Value, ValueRef},
 };
-use serde_json::{Number, Value as JsonValue, from_str, to_string};
+use serde_json::{Map, Number, Value as JsonValue, from_slice, from_str, to_string};
 use std::{
     collections::{BTreeMap, HashSet},
     ffi,
@@ -87,7 +87,7 @@ fn json_to_value(v: &JsonValue) -> Result<Value> {
     })
 }
 
-type Row = serde_json::Map<String, JsonValue>;
+type Row = Map<String, JsonValue>;
 /// The columns of [`Repo::ARCHIVED_COLS`].
 type ArchivedRow = (String, String, String, i64, i64, i64);
 
@@ -290,7 +290,7 @@ impl Repo {
         if !path.try_exists()? {
             return Ok(false);
         }
-        let manifest: JsonValue = serde_json::from_slice(&fs::read(&path)?).context("invalid FSKit manifest")?;
+        let manifest: JsonValue = from_slice(&fs::read(&path)?).context("invalid FSKit manifest")?;
         let lines = manifest["lines"].as_array().context("invalid FSKit manifest")?;
         Ok(lines.iter().any(|entry| entry["name"] == line.name))
     }
@@ -552,7 +552,7 @@ impl Repo {
             (1..=cols.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", "),
         );
         let vals = cols.iter().map(|c| json_to_value(&row[c.as_str()])).collect::<Result<Vec<_>>>()?;
-        tx.execute(&sql, rusqlite::params_from_iter(vals))?;
+        tx.execute(&sql, params_from_iter(vals))?;
         tx.execute("DELETE FROM archived_lines WHERE name = ?1", params![name])?;
         Ok(())
     }
@@ -611,8 +611,7 @@ impl Repo {
             .and_then(|_| self.db.write(|tx| Self::reinsert_archived_row_tx(tx, name, Some(&stored_path))))
         {
             if let Some(src) = moved
-                && let Err(m) =
-                    rename(&managed, &src).map_err(anyhow::Error::from).and_then(|_| self.relink_worktree(&a.record, &src))
+                && let Err(m) = rename(&managed, &src).map_err(Error::from).and_then(|_| self.relink_worktree(&a.record, &src))
             {
                 return Err(e.context(format!("also failed to move {} back to {}: {m}", managed.display(), src.display())));
             }

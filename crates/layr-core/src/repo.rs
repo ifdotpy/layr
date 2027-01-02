@@ -28,7 +28,7 @@ use Component::*;
 use GitHashAlgo::*;
 use GitObjKind::*;
 use LayerVisibility::*;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Error, Result, anyhow, bail};
 #[cfg(unix)]
 use layr_objects::fsutil::DirCursor;
 use layr_objects::{
@@ -522,7 +522,7 @@ impl Repo {
         Ok(())
     }
 
-    pub(crate) fn probe_error(dir: &Path, project: &str, verdict: Option<bool>) -> anyhow::Error {
+    pub(crate) fn probe_error(dir: &Path, project: &str, verdict: Option<bool>) -> Error {
         match verdict {
             None => anyhow!(
                 "cannot read {}: check permissions and locks, then run layr --project {project} status to recover the WAL",
@@ -3656,7 +3656,7 @@ impl Repo {
         Ok(())
     }
 
-    pub(crate) fn uncommitted_overwrite_err(rel: &str, line_name: &str) -> anyhow::Error {
+    pub(crate) fn uncommitted_overwrite_err(rel: &str, line_name: &str) -> Error {
         anyhow!("local uncommitted changes to '{rel}' in line '{line_name}' would be overwritten; commit or stash them first")
     }
 

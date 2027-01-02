@@ -6,7 +6,11 @@ use Cow::*;
 use GitHashAlgo::*;
 use NotContained::*;
 use anyhow::{Context, Result, bail};
-use layr_objects::{GitHashAlgo, GitObjKind, GitOid, fsutil::lstat_opt, git_hash_with};
+use layr_objects::{
+    GitHashAlgo, GitObjKind, GitOid,
+    fsutil::{LstatExt, lstat_opt},
+    git_hash_with,
+};
 use serde_json::{Map, Value};
 use std::{
     borrow::Cow,
@@ -340,7 +344,7 @@ fn npm_package_installed(
     let logical = dir.join(path);
     let Ok(at) = npm_package_path(dir, staged_leaf, path) else { return false };
     if got.get("link") != Some(&true.into()) {
-        return at.symlink_metadata().is_ok_and(|m| m.is_dir()) && version(&at) == Some(got.get("version").cloned());
+        return at.is_plain_dir() && version(&at) == Some(got.get("version").cloned());
     }
     let (Some(target), Ok(link), Ok(canon_dir)) =
         (got.get("resolved").and_then(Value::as_str), fs::read_link(&at), fs::canonicalize(dir))
