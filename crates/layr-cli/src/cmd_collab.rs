@@ -8,7 +8,7 @@ use anyhow::{Result, anyhow, bail};
 use layr_cache::{adapters, store::RestoreBatch, *};
 use layr_collab::*;
 use layr_core::{
-    LineRecord, MAIN_LAYER, ProtectDecl, Repo, RepoConfig, RunStateSweep,
+    FileChangeKind, LineRecord, MAIN_LAYER, ProtectDecl, Repo, RepoConfig, RunStateSweep,
     git::{LocalGitSubcmd, local_git_cmd},
     normalize_repo_path, short_oid,
 };
@@ -397,12 +397,17 @@ pub(crate) fn check_cache_source(
         return Ok(());
     }
     if let Some(line) = scope {
-        let in_cache = |p: &str| cfg.caches.values().any(|d| p == d.path || p.starts_with(&format!("{}/", d.path)));
+        let in_cache = |p: &str| {
+            cfg.caches.values().any(|d| {
+                let dp = d.path.trim_end_matches('/');
+                !dp.is_empty() && p.strip_prefix(dp).is_some_and(|r| r.is_empty() || r.starts_with('/'))
+            })
+        };
         let dirty: Vec<_> = repo
             .workspace_changes(line)?
             .into_values()
             .flatten()
-            .filter(|c| !in_cache(&c.path))
+            .filter(|c| !(c.kind == FileChangeKind::Added && in_cache(&c.path)))
             .map(|c| format!("{:?}", c.path))
             .collect();
         if !dirty.is_empty() {

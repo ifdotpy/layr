@@ -644,7 +644,7 @@ fn validate_shot(row: &Row, shot: &Shot, world_n: usize, doubled: bool, cow_fs: 
 }
 
 fn dump_shot(name: &str, tag: &str, shot: &Shot) {
-    let fb = |s: &HomeSnapshot, b: Bank| {
+    let fb = |s: &HomeSnapshot, b: Bank| -> String {
         Cost::ALL
             .iter()
             .filter(|&&c| layr_testkit::cost::is_budgeted(c) && s.get(b, c) > 0)
@@ -652,7 +652,7 @@ fn dump_shot(name: &str, tag: &str, shot: &Shot) {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let ops = NetOp::ALL
+    let ops: String = NetOp::ALL
         .iter()
         .filter(|&&o| shot.home_snap.net_op_total(o) > 0)
         .map(|&o| format!("{o:?}={}", shot.home_snap.net_op_total(o)))
@@ -688,27 +688,14 @@ pub fn run_row(row: &Row) {
         match row.requires {
             Requires::Any => {}
             Requires::TrustedCtime => assert!(trusted_tmp, "contract `{}` requires trusted-ctime TMPDIR", row.name),
-            Requires::UntrustedCtime => {
-                if trusted_tmp {
-                    return;
-                }
+            Requires::UntrustedCtime if trusted_tmp => return,
+            Requires::Fuse if !Backend::Fuse.is_available() => {
+                assert!(!cfg.requires_backend(Backend::Fuse), "ci-fuse requires FUSE for `{}`", row.name);
+                return;
             }
-            Requires::Fuse => {
-                if !Backend::Fuse.is_available() {
-                    assert!(!cfg.requires_backend(Backend::Fuse), "ci-fuse requires FUSE for `{}`", row.name);
-                    return;
-                }
-            }
-            Requires::LinuxOnly => {
-                if !cfg!(target_os = "linux") {
-                    return;
-                }
-            }
-            Requires::LinuxNodeRoot => {
-                if std::env::var_os("LAYR_NODE_SOCKET").is_none() {
-                    return;
-                }
-            }
+            Requires::LinuxOnly if !cfg!(target_os = "linux") => return,
+            Requires::LinuxNodeRoot if std::env::var_os("LAYR_NODE_SOCKET").is_none() => return,
+            Requires::UntrustedCtime | Requires::Fuse | Requires::LinuxOnly | Requires::LinuxNodeRoot => {}
         }
     }
 

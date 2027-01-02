@@ -375,35 +375,51 @@ fn workspace_flag_on_registered_line_saves_managed_symlink_cache() -> Result<()>
         let out = sb.layr(&bin, Some(sb.dir()), args).run()?;
         assert!(!out.success && out.stderr.contains(needle), "expected {needle:?}, got: {}", out.stderr);
     }
-    // Nested independent Git repo inside a line still uses external workspace path; drifted native HEAD is refused.
-    let nested = feat_dir.join("vendor/nested");
-    fs::create_dir_all(nested.join("out"))?;
-    fs::write(nested.join("layr.toml"), "[caches.build]\npath = \"out\"\nadapter = \"none\"\n")?;
-    fs::write(nested.join("out/n.bin"), b"nested")?;
-    for a in [&["init", "-q"][..], &["add", "layr.toml"], &["commit", "-qm", "init"]] {
-        git_in(&sb, &nested, a)?;
+    // Nested independent Git repo inside a line and standalone external checkout with `.layr-project` both use external path.
+    for (dir, args) in [
+        (feat_dir.join("vendor/nested"), vec!["-p", "nest", "cache", "save", "build", "--workspace"]),
+        (sb.dir().join("ext-marked"), vec!["cache", "save", "build", "--workspace"]),
+    ] {
+        fs::create_dir_all(dir.join("out"))?;
+        fs::write(dir.join("layr.toml"), "[caches.build]\npath = \"out\"\nadapter = \"none\"\n")?;
+        fs::write(dir.join("out/n.bin"), b"ext")?;
+        for a in [&["init", "-q"][..], &["add", "layr.toml"], &["commit", "-qm", "init"]] {
+            git_in(&sb, &dir, a)?;
+        }
+        if dir.ends_with("ext-marked") {
+            fs::write(dir.join(".layr-project"), "markerproj:main\n")?;
+        }
+        let mut full = args;
+        full.push(dir.to_str().unwrap());
+        sb.layr(&bin, Some(if dir.ends_with("ext-marked") { &dir } else { sb.dir() }), full).ok()?;
     }
-    fs::write(nested.join(".layr-project"), "markerproj:main\n")?;
-    sb.layr(&bin, Some(&nested), ["cache", "save", "build", "--workspace", "."]).ok()?;
-    sb.layr(&bin, Some(sb.dir()), ["-p", "nest", "cache", "save", "build", "--workspace", nested.to_str().unwrap()]).ok()?;
-    // Implicit cache fallback without layr.toml or .gitignore, plus explicit --home isolation & non-default -p guard.
+    assert!(layr_core::Repo::list_projects(sb.home())?.iter().any(|p| p == "markerproj"));
+    // Explicit `--home` isolation, implicit Cargo fallback without `.gitignore`, tracked cache-dir dirtiness, & `-p` guard.
     sb.layr(&bin, Some(sb.dir()), ["new", "plain"]).ok()?;
     let plain_main = sb.home().join("projects/plain/lines/main");
-    fs::write(plain_main.join("src.rs"), "fn main() {}\n")?;
-    sb.layr(&bin, Some(&plain_main), ["snap", "-m", "init"]).ok()?;
+    let plain_s = plain_main.to_str().unwrap();
     fs::create_dir_all(plain_main.join("target/debug"))?;
+    fs::write(plain_main.join("target/lib.rs"), "pub fn v() -> u8 { 1 }\n")?;
+    sb.layr(&bin, Some(&plain_main), ["snap", "-m", "init"]).ok()?;
     fs::write(plain_main.join("target/debug/out.o"), b"obj")?;
-    sb.layr(&bin, Some(sb.dir()), ["cache", "save", "target", "--workspace", plain_main.to_str().unwrap()]).ok()?;
     let (other_home, fake_user) = (sb.dir().join("home-b"), sb.dir().join("user-home"));
     fs::create_dir_all(&other_home)?;
     fs::create_dir_all(&fake_user)?;
     layr_core::GlobalConfig::load_or_init(sb.home())?;
-    let _ = sb
-        .cmd(&bin, Some(sb.dir()), ["--home", other_home.to_str().unwrap(), "cache", "save", "build", "--workspace", feat_s])
+    sb.cmd(&bin, Some(sb.dir()), ["--home", other_home.to_str().unwrap(), "cache", "save", "target", "--workspace", plain_s])
         .env("HOME", &fake_user)
         .env_remove("LAYR_HOME")
-        .run()?;
-    assert!(!other_home.join("projects/demo").exists());
+        .ok()?;
+    assert_eq!(layr_core::Repo::list_projects(&other_home)?, vec!["main".to_string()]);
+    assert!(layr_cache::CacheManager::stats(&layr_core::Repo::open(sb.home(), "plain")?)?.entries.is_empty());
+    sb.layr(&bin, Some(sb.dir()), ["cache", "save", "target", "--workspace", plain_s]).ok()?;
+    // Modifying or deleting a tracked file inside a cache dir must still be refused as unsaved changes.
+    fs::write(plain_main.join("target/lib.rs"), "pub fn v() -> u8 { 2 }\n")?;
+    let mod_err = sb.layr(&bin, Some(sb.dir()), ["cache", "save", "target", "--workspace", plain_s]).run()?;
+    assert!(!mod_err.success && mod_err.stderr.contains("unsaved changes"), "mod: {}", mod_err.stderr);
+    fs::remove_file(plain_main.join("target/lib.rs"))?;
+    let del_err = sb.layr(&bin, Some(sb.dir()), ["cache", "save", "target", "--workspace", plain_s]).run()?;
+    assert!(!del_err.success && del_err.stderr.contains("unsaved changes"), "del: {}", del_err.stderr);
     let mismatch = sb
         .cmd(&bin, Some(sb.dir()), ["-p", "foreign", "cache", "save", "build", "--workspace", feat_s])
         .env("HOME", &fake_user)
