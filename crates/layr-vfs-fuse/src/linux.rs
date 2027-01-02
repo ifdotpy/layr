@@ -47,9 +47,9 @@ use layr_objects::{
 };
 use layr_vfs_core::*;
 use libc::{
-    EACCES, ENODATA, ENODEV, ENOSYS, ENOTCONN, EOPNOTSUPP, EPERM, ESTALE, F_GETFL, F_SETFL, O_ACCMODE, O_CLOEXEC, O_DIRECTORY,
-    O_NOFOLLOW, O_NONBLOCK, O_RDONLY, RLIM_INFINITY, RLIMIT_NOFILE, SYS_io_uring_setup, close, fcntl, fgetxattr, geteuid,
-    getrlimit, major, minor, rlimit, statfs, syscall,
+    EACCES, ENODATA, ENODEV, ENOSYS, ENOTCONN, EOPNOTSUPP, EPERM, ERANGE, ESTALE, F_GETFL, F_SETFL, O_ACCMODE, O_CLOEXEC,
+    O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, RLIM_INFINITY, RLIMIT_NOFILE, SYS_io_uring_setup, close, fcntl, fgetxattr,
+    geteuid, getrlimit, major, minor, rlimit, statfs, syscall,
 };
 use rustix::mount::UnmountFlags;
 use std::{
@@ -287,6 +287,10 @@ fn remove_matching_line(mounted: &RwLock<HashMap<String, MountedLine>>, name: &s
     g.get(name).is_some_and(|m| Arc::ptr_eq(&m.vfs, vfs)).then(|| g.remove(name)).flatten()
 }
 
+const fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
 fn abort_and_reap(
     abort_fd: Option<fs::File>,
     mut sess: BackgroundSession,
@@ -302,7 +306,7 @@ fn abort_and_reap(
         .spawn(move || {
             let detached =
                 already_detached || detach.is_some_and(|(mp, dev, key)| detach_layr_mounts_inner(&mp, dev, &key, mode).is_ok());
-            if (aborted || detached) && sess.connection_ended(Duration::from_millis(200)) {
+            if (aborted || detached) && sess.connection_ended(ms(200)) {
                 let _ = sess.join();
             }
         })
@@ -814,7 +818,7 @@ impl Filesystem for LayrFuseFs {
             reply.error(Errno::ENOSYS);
             return;
         }
-        if ino == INodeNo::ROOT && name == OsStr::new("user.layr.probe") {
+        if ino == INodeNo::ROOT && name == "user.layr.probe" {
             let bytes = tok.to_le_bytes();
             if size == 0 {
                 reply.size(bytes.len() as u32);
@@ -1009,14 +1013,14 @@ impl FuseHub {
 
         // Wait until THIS exact LayrFuseFs instance answers `fgetxattr(user.layr.probe)` and
         // atomically read its `st_dev` from the same open directory descriptor (zero TOCTOU).
-        let mount_dev = match wait_until_mount_ready(&mount_point, probe_tok, &is_fatal) {
-            Ok(dev) => dev,
+        let (mount_dev, probe_dir) = match wait_until_mount_ready(&mount_point, probe_tok, &is_fatal) {
+            Ok(v) => v,
             Err(err) => {
                 silently(|| vfs.mark_closed_and_unmount());
                 // Never touch any live mount on unverified readiness failure; if our connection
                 // already ended, detach only a dead (`ENOTCONN`) `Owned` mount asynchronously.
                 let dead_dev = bg
-                    .connection_ended(Duration::from_millis(50))
+                    .connection_ended(ms(50))
                     .then(|| {
                         mountinfo::read_file(&mut mountinfo_file).ok().and_then(|rows| {
                             rows.iter()
@@ -1039,12 +1043,13 @@ impl FuseHub {
         };
         // Disable the one-shot startup probe xattr immediately so runtime getxattr caches ENOSYS.
         drop(_clear_probe);
-        // `mount_dev` is cryptographically bound to our `LayrFuseFs`; bind its fusectl abort fd now
-        // while `bg` still holds `/dev/fuse` open (preventing minor reuse).
+        // Holding `probe_dir` open pins our proven superblock in the kernel so `mount_dev` cannot
+        // be freed or recycled before `open_fuse_abort_fd` and `mountinfo` bind to our connection.
         let abort_fd = open_fuse_abort_fd(mount_dev);
         let verified = mount_dev != 0
             && mount_dev != pre_mount_dev.unwrap_or(0)
             && mountinfo::read_file(&mut mountinfo_file).is_ok_and(|rows| family_state(&rows, mount_dev, &name) == Owned);
+        drop(probe_dir);
         let mut mounted = unpoison(self.mounted.write());
         if !verified || is_fatal() {
             drop(mounted);
@@ -1077,7 +1082,7 @@ impl FuseHub {
     pub fn unmount_line_checked(&self, name: &str, expected_token: Option<&str>) -> Result<UnmountStatus> {
         let (status, reap) = self.detach_inner(name, expected_token)?;
         if let Some(handle) = reap {
-            wait_reap(handle, Instant::now() + Duration::from_millis(200));
+            wait_reap(handle, Instant::now() + ms(200));
         }
         Ok(status)
     }
@@ -1124,7 +1129,7 @@ impl FuseHub {
                 Err(_) => {}
             }
         }
-        let deadline = Instant::now() + Duration::from_millis(500);
+        let deadline = Instant::now() + ms(500);
         for h in reaps {
             wait_reap(h, deadline);
         }
@@ -1247,7 +1252,7 @@ fn run_bounded<T: Send + 'static>(
         let _ = tx.send(work());
     })?;
     loop {
-        match rx.recv_timeout(Duration::from_millis(20)) {
+        match rx.recv_timeout(ms(20)) {
             Ok(res) => return Ok(res),
             Err(Timeout) if is_fatal() || Instant::now() >= deadline => bail!("FUSE {label} timed out"),
             Err(Timeout) => {}
@@ -1256,28 +1261,28 @@ fn run_bounded<T: Send + 'static>(
     }
 }
 
-fn probe_mount_once(mount_point: &Path, probe_tok: u64) -> IoResult<Option<u64>> {
+fn probe_mount_once(mount_point: &Path, probe_tok: u64) -> IoResult<Option<(u64, fs::File)>> {
     let f = fs::OpenOptions::new().read(true).custom_flags(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC).open(mount_point)?;
     let dev = f.metadata()?.dev();
     let mut buf = [0u8; 8];
     // SAFETY: `f` is an open directory fd, `"user.layr.probe"` is NUL-terminated, `buf` is 8 writable bytes.
     let n = unsafe { fgetxattr(f.as_raw_fd(), c"user.layr.probe".as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
     if n == 8 && buf == probe_tok.to_le_bytes() {
-        Ok(Some(dev))
+        Ok(Some((dev, f)))
     } else if n < 0 {
         let e = IoError::last_os_error();
-        matches!(e.raw_os_error(), Some(ENODATA | EOPNOTSUPP | ENOSYS)).then_some(None).ok_or(e)
+        matches!(e.raw_os_error(), Some(ENODATA | EOPNOTSUPP | ENOSYS | ERANGE)).then_some(None).ok_or(e)
     } else {
         Ok(None)
     }
 }
 
-fn wait_until_mount_ready(mount_point: &Path, probe_tok: u64, is_fatal: &impl Fn() -> bool) -> Result<u64> {
+fn wait_until_mount_ready(mount_point: &Path, probe_tok: u64, is_fatal: &impl Fn() -> bool) -> Result<(u64, fs::File)> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let mp = mount_point.to_path_buf();
         match run_bounded("fuse-ready", deadline, is_fatal, move || probe_mount_once(&mp, probe_tok))? {
-            Ok(Some(dev)) => return Ok(dev),
+            Ok(Some(v)) => return Ok(v),
             Ok(None) => {}
             Err(err) if is_fatal() || err.raw_os_error() == Some(ENOTCONN) || Instant::now() >= deadline => {
                 return Err(err.into());
@@ -1287,13 +1292,13 @@ fn wait_until_mount_ready(mount_point: &Path, probe_tok: u64, is_fatal: &impl Fn
         if is_fatal() || Instant::now() >= deadline {
             bail!("FUSE mount {} did not answer readiness probe", mount_point.display());
         }
-        sleep(Duration::from_millis(5));
+        sleep(ms(5));
     }
 }
 
 fn wait_reap(handle: JoinHandle<()>, deadline: Instant) {
     while !handle.is_finished() && Instant::now() < deadline {
-        sleep(Duration::from_millis(2));
+        sleep(ms(2));
     }
     if handle.is_finished() {
         let _ = handle.join();
@@ -1345,11 +1350,11 @@ fn family_state(rows: &[MountRow], dev: u64, key: &str) -> MountOwnership {
 
 fn reap_child_bounded(mut child: Child) {
     let _ = child.kill();
-    let deadline = Instant::now() + Duration::from_millis(50);
+    let deadline = Instant::now() + ms(50);
     while Instant::now() < deadline {
         match child.try_wait() {
             Ok(Some(_)) | Err(_) => return,
-            Ok(None) => sleep(Duration::from_millis(2)),
+            Ok(None) => sleep(ms(2)),
         }
     }
     // Child may be stuck in uninterruptible kernel wait; reap off the caller's deadline.
@@ -1372,7 +1377,7 @@ fn run_cmd_bounded_inner(mut cmd: Command, bin: &str, args: &[&OsStr], timeout: 
         .spawn()
         .map_err(|e| format!("{bin}: {e}"))?;
     let deadline = Instant::now() + timeout;
-    let mut backoff = Duration::from_millis(1);
+    let mut backoff = ms(1);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -1381,7 +1386,6 @@ fn run_cmd_bounded_inner(mut cmd: Command, bin: &str, args: &[&OsStr], timeout: 
                 }
                 let err = child.stderr.take().map_or_default(|mut stderr| {
                     use io::Read;
-                    use std::os::fd::AsRawFd;
                     let fd = stderr.as_raw_fd();
                     // SAFETY: `fd` is an open pipe descriptor owned by `stderr`.
                     unsafe {
@@ -1402,7 +1406,7 @@ fn run_cmd_bounded_inner(mut cmd: Command, bin: &str, args: &[&OsStr], timeout: 
                     return Err(format!("{bin} timed out after {} ms", timeout.as_millis()));
                 }
                 sleep(backoff);
-                backoff = (backoff * 2).min(Duration::from_millis(20));
+                backoff = (backoff * 2).min(ms(20));
             }
             Err(e) => {
                 reap_child_bounded(child);
