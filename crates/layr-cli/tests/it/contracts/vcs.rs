@@ -26,9 +26,17 @@ fn dirty_one_and_tick(w: &World, content: &str) -> anyhow::Result<()> {
 }
 
 contract_rows! {
+    #[cfg(not(target_os = "macos"))]
     row new_project(leaf: New, init_repo: false) {
         scene: |w| w.layr(None, ["new", "fresh", "--json"]),
         cli: { DbOpens: 1, SqlStatements: 58, SqlWriteTxns: 3, ExecTools: 2 },
+        witness: [Json("/project", Want::Exact("fresh"))],
+    }
+
+    #[cfg(target_os = "macos")]
+    row new_project(leaf: New, init_repo: false) {
+        scene: |w| w.layr(None, ["new", "fresh", "--json"]),
+        cli: { DbOpens: 1, SqlStatements: 58, SqlWriteTxns: 3, ExecTools: 2, Fsyncs: 1 },
         witness: [Json("/project", Want::Exact("fresh"))],
     }
 
@@ -46,13 +54,21 @@ contract_rows! {
             w.sb.cmd("git", Some(&src), ["commit", "-m", "init"]).ok()?;
             w.layr(None, ["new", "imported", "--from-git", src.to_str().unwrap(), "--json"])
         },
-        cli: { DbOpens: 1, SqlStatements: 106, SqlWriteTxns: 8, ObjectReads: 103 => 203, GitPacksWritten: 1, GitObjectsPacked: 102 => 202, ExecTools: 10, Fsyncs: 7, ObjectBytesWritten: 4450 => 8900, ObjectBytesHashed: 13100 => 26200 },
+        cli: { DbOpens: 1, SqlStatements: os(106, 105), SqlWriteTxns: 8, ObjectReads: 103 => 203, GitPacksWritten: 1, GitObjectsPacked: 102 => 202, ExecTools: 10, Fsyncs: os(7, 8), ObjectBytesWritten: 4450 => 8900, ObjectBytesHashed: 13100 => 26200 },
         witness: [Json("/project", Want::Exact("imported"))],
     }
 
+    #[cfg(not(target_os = "macos"))]
     row fork_clean(leaf: Fork, requires: CowFs) {
         scene: |w| { w.warm_stat_cache()?; w.main_layr(["fork", "feat", "--json"]) },
         cli: { DbOpens: 3, SqlStatements: 51, SqlWriteTxns: 1, ObjectReads: 2, ExecTools: 2, Fsyncs: 1, ObjectBytesHashed: 308 => 452, ObjectBytesTranscoded: 289 => 434 },
+        witness: [Json("/name", Want::Exact("feat")), FileExists("../feat/root.txt")],
+    }
+
+    #[cfg(target_os = "macos")]
+    row fork_clean(leaf: Fork, requires: TrustedCtime) {
+        scene: |w| { w.warm_stat_cache()?; w.main_layr(["fork", "feat", "--json"]) },
+        cli: { DbOpens: 3, SqlStatements: 49, SqlWriteTxns: 1, ObjectReads: 9 => 13, ExecTools: 2, Fsyncs: 2, ObjectBytesHashed: 485 => 760, ObjectBytesTranscoded: 415 => 660 },
         witness: [Json("/name", Want::Exact("feat")), FileExists("../feat/root.txt")],
     }
 

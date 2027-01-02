@@ -75,6 +75,7 @@ impl Row {
 macro_rules! contract_rows {
     (
         $(
+            $(#[$meta:meta])*
             row $name:ident (
                 leaf: $leaf:ident
                 $(, requires: $req:ident)?
@@ -96,6 +97,7 @@ macro_rules! contract_rows {
     ) => {
         pub const ROWS: &[super::Row] = &[
             $(
+                $(#[$meta])*
                 super::Row {
                     name: stringify!($name),
                     leaf: super::Leaf::$leaf,
@@ -117,6 +119,7 @@ macro_rules! contract_rows {
         ];
 
         $(
+            $(#[$meta])*
             #[test]
             fn $name() {
                 super::run_row(ROWS.iter().find(|r| r.name == stringify!($name)).unwrap());
@@ -124,6 +127,9 @@ macro_rules! contract_rows {
         )*
     };
     (@cells [$($out:expr,)*]) => { &[$($out),*] };
+    (@cells [$($out:expr,)*] $c:ident : os($linux:literal, $macos:literal) $(, $($rest:tt)*)?) => {
+        $crate::contract_rows!(@cells [$($out,)* layr_testkit::Cell::flat(layr_objects::cost::Cost::$c, if cfg!(target_os = "macos") { $macos } else { $linux }),] $($($rest)*)?)
+    };
     (@cells [$($out:expr,)*] $c:ident : debt($a:literal => $b:literal, $issue:literal) $(, $($rest:tt)*)?) => {
         $crate::contract_rows!(@cells [$($out,)* layr_testkit::Cell::debt(layr_objects::cost::Cost::$c, $a, $b, $issue),] $($($rest)*)?)
     };

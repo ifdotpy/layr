@@ -196,7 +196,7 @@ contract_rows! {
             fs::remove_dir_all(w.main.join("out"))?;
             w.main_layr(["cache", "warm", "build", "--json"])
         },
-        cli: { DbOpens: 3, SqlStatements: 24, SqlWriteTxns: 1, ObjectReads: 3, ExecTools: 1, ObjectBytesHashed: 890, ObjectBytesTranscoded: 890 },
+        cli: { DbOpens: 3, SqlStatements: 24, SqlWriteTxns: 1, ObjectReads: 3, ExecTools: os(1, 2), ObjectBytesHashed: 890, ObjectBytesTranscoded: 890 },
         witness: [Json("/build", Want::Exact("exact")), FileContains("out/a.bin", "warm-bytes")],
     }
 

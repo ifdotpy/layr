@@ -25,9 +25,17 @@ fn review_on_change(w: &World, prefix: &[&str], suffix: &[&str]) -> anyhow::Resu
 }
 
 contract_rows! {
+    #[cfg(not(target_os = "macos"))]
     row run_local_ephemeral(leaf: Run, requires: CowFs) {
         scene: |w| { w.advance_tick()?; w.main_layr(["run", "--json", "--", "echo", "ok"]) },
         cli: { DbOpens: 3, SqlStatements: 50, SqlWriteTxns: 1, FilesStat: 7 => 11, ObjectReads: 11, ObjectsWritten: 1, ExecTools: 3, Fsyncs: 1, ObjectBytesWritten: 32, ObjectBytesHashed: 1831 => 2409, ObjectBytesTranscoded: 1727 => 2304 },
+        witness: [Json("/state", Want::Exact("passed"))],
+    }
+
+    #[cfg(target_os = "macos")]
+    row run_local_ephemeral(leaf: Run, requires: TrustedCtime) {
+        scene: |w| { w.advance_tick()?; w.main_layr(["run", "--json", "--", "echo", "ok"]) },
+        cli: { DbOpens: 3, SqlStatements: 48, SqlWriteTxns: 1, FilesStat: 7 => 11, ObjectReads: 18 => 22, ObjectsWritten: 1, ExecTools: 3, Fsyncs: 1, ObjectBytesWritten: 32, ObjectBytesHashed: 1970 => 2670, ObjectBytesTranscoded: 1815 => 2485 },
         witness: [Json("/state", Want::Exact("passed"))],
     }
 
@@ -38,15 +46,23 @@ contract_rows! {
             w.main_layr(["run", "--on", &remote, "--json", "--", "echo", "remote-ok"])
         },
         cli: { DbOpens: 3, SqlStatements: 43, SqlWriteTxns: 1, ObjectReads: 11 => 19, ObjectsWritten: 1, ObjectBytesWritten: 39, ObjectBytesHashed: 2905 => 4992, ObjectBytesTranscoded: 4674 => 7995 },
-        peer: { DbOpens: 7, SqlStatements: 67, SqlWriteTxns: 1, ObjectReads: 11 => 15, ExecTools: 3, Fsyncs: 1, Served: 3, ObjectBytesHashed: 795 => 1224, ObjectBytesTranscoded: 2597 => 4317 },
+        peer: { DbOpens: 7, SqlStatements: os(67, 65), SqlWriteTxns: 1, ObjectReads: 11 => 15, ExecTools: 3, Fsyncs: 1, Served: 3, ObjectBytesHashed: 795 => 1224, ObjectBytesTranscoded: 2597 => 4317 },
         ops: { PeerMeta: 1, PeerPush: 1, PeerRun: 1 },
         wire: { Sent: 1673 => 1847, Received: 1309 => 1457 },
         witness: [Json("/state", Want::Exact("passed"))],
     }
 
+    #[cfg(not(target_os = "macos"))]
     row bisect_linear(leaf: Bisect, requires: CowFs) {
         scene: |w| { w.advance_tick()?; w.main_layr(["bisect", "v0", "@", "--json", "--", "test", "!", "-f", "bad.flag"]) },
         cli: { DbOpens: 3, SqlStatements: 87 => 111, ObjectReads: 11 => 16, ExecTools: 6 => 9, Fsyncs: 2 => 3, ObjectBytesHashed: 1486 => 2971, ObjectBytesTranscoded: 1413 => 2826 },
+        witness: [Json("/first_bad_oid", Want::NonEmpty)],
+    }
+
+    #[cfg(target_os = "macos")]
+    row bisect_linear(leaf: Bisect, requires: TrustedCtime) {
+        scene: |w| { w.advance_tick()?; w.main_layr(["bisect", "v0", "@", "--json", "--", "test", "!", "-f", "bad.flag"]) },
+        cli: { DbOpens: 3, SqlStatements: 83 => 105, ObjectReads: debt(22 => 45, "macos-donor-clone"), ExecTools: 6 => 9, Fsyncs: 2 => 3, ObjectBytesHashed: debt(1750 => 3800, "macos-donor-clone"), ObjectBytesTranscoded: debt(1570 => 3420, "macos-donor-clone") },
         witness: [Json("/first_bad_oid", Want::NonEmpty)],
     }
 
